@@ -38,6 +38,7 @@ pub struct Frame {
     pub focused: bool = false
     pub inspect: bool = false
     pub focus: u64 = 0
+    priv pending_focus: Option<u64> = .None
     pub hover: u64 = 0
     pub pressed: u64 = 0
     priv ids: Ids
@@ -86,6 +87,28 @@ pub fn Frame.begin(mut f: Frame, data: Packet) {
     f.boxes.clear()
     f.bounds = Rect.new(0.0, 0.0, data.width, data.height)
     f.scale = data.scale
+    if f.pending_focus is .Some(key) {
+        f.focus = key
+        f.pending_focus = .None
+    }
+}
+
+/// Update the clear color used by Scene.present for subsequent frames.
+pub fn Frame.set_background(mut f: Frame, color: u32) {
+    f.background = color
+}
+
+/// Focus a current target immediately, or defer until the next Frame.begin
+/// when the target is about to be mounted or scrolled into view.
+pub fn Frame.request_focus(mut f: Frame, key: u64) -> bool {
+    if key == 0 || f.order.contains(key) {
+        f.pending_focus = .None
+        if f.focus == key { return false }
+        f.focus = key
+        return true
+    }
+    f.pending_focus = .Some(key)
+    true
 }
 
 /// A modal layer keeps the painted background but replaces its tab order,
@@ -134,22 +157,30 @@ pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Com
         }
         if paired { return .Quiet }
     }
-    if e.kind == .KeyDown && e.control() && e.shift() && e.data.key == 73 {
+    if e.kind == .KeyDown && e.control() && e.shift() && !e.alt() && e.data.key == 73 {
         f.inspect = !f.inspect
         return .Redraw
     }
+    if e.kind == .Activate && (e.data.key == 0 || !f.order.contains(e.data.key)) { return .Quiet }
     let old_focus = f.focus
     let old_hover = f.hover
     let old_press = f.pressed
     let activate: u64 = 0
     match e.kind {
-        .Focus => f.focused = true
+        .Focus => {
+            f.focused = true
+            if e.data.key != 0 && f.order.contains(e.data.key) {
+                f.focus = e.data.key
+                f.pending_focus = .None
+            }
+        }
         .Blur => { f.focused = false; f.pressed = 0 }
         .Cancel => f.pressed = 0
         .Leave => f.hover = 0
         .Down => {
             f.hover = f.hit(e.data.x, e.data.y)
             f.focus = f.hover
+            f.pending_focus = .None
             if e.data.key == 1 { f.pressed = f.hover }
         }
         .Move => f.hover = f.hit(e.data.x, e.data.y)
@@ -161,8 +192,13 @@ pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Com
             }
         }
         .KeyDown => {
-            if e.data.key == 9 { f.focus = focus_next(f.order, f.focus, e.shift()) }
-            if e.data.key == 13 || e.data.key == 32 { activate = f.focus }
+            if !e.control() && !e.alt() {
+                if e.data.key == 9 {
+                    f.focus = focus_next(f.order, f.focus, e.shift())
+                    f.pending_focus = .None
+                }
+                if !e.shift() && (e.data.key == 13 || e.data.key == 32) { activate = f.focus }
+            }
         }
         _ => {}
     }

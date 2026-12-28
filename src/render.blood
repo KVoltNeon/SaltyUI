@@ -37,7 +37,26 @@ pub fn text_hit(value: str, size: f32, weight: u32, x: f32) -> Option<u64> needs
         return .None
     }
     let index = Graphics.hit(value, size, weight, x)
-    if index <= value.len() { .Some(index) } else { .None }
+    if index > value.len() { return .None }
+    if index == 0 || index == value.len() { return .Some(index) }
+    // Snap mid-cluster native hits (e.g. unligated Windows flags or ZWJ sequences)
+    // to the nearest UAX #29 grapheme boundary by visual midpoint.
+    let prev: u64 = 0
+    let next: u64 = 0
+    while next < index {
+        prev = next
+        next = std.text.next_grapheme(value, prev)
+    }
+    if next == index { return .Some(index) }
+    let left: f32 = 0.0
+    if prev > 0 {
+        let prefix = value[0..prev].clone()
+        let .Some(m) = measure_text(prefix, size, weight) else { return .Some(prev) }
+        left = m.width
+    }
+    let full = value[0..next].clone()
+    let .Some(end_metrics) = measure_text(full, size, weight) else { return .Some(prev) }
+    if x >= (left + end_metrics.width) * 0.5 { .Some(next) } else { .Some(prev) }
 }
 
 @derive(Copy)
@@ -74,8 +93,14 @@ pub fn Scene.len(s: Scene) -> u64 { s.commands.len() }
 
 pub fn Scene.is_balanced(s: Scene) -> bool { s.balanced && s.depth == 0 }
 
+priv fn finite_rect(rect: Rect) -> bool {
+    rect.x.is_finite() && rect.y.is_finite() && rect.w.is_finite() && rect.h.is_finite() &&
+        rect.right().is_finite() && rect.bottom().is_finite()
+}
+
 priv fn Scene.shape(mut s: Scene, rect: Rect, color: u32, radius: f32, stroke: f32) {
-    if rect.w > 0.0 && rect.h > 0.0 && (color & 255) != 0 {
+    if finite_rect(rect) && radius.is_finite() && stroke.is_finite() &&
+        rect.w > 0.0 && rect.h > 0.0 && (color & 255) != 0 {
         let r = std.num.max(0.0, std.num.min(radius, std.num.min(rect.w, rect.h) * 0.5))
         s.commands.push(.Box { rect, color, radius: r, stroke })
     }
@@ -87,18 +112,20 @@ pub fn Scene.fill(mut s: Scene, rect: Rect, color: u32, radius: f32) {
 
 /// Draws a stroke centered on the edge of the given rounded rectangle.
 pub fn Scene.stroke(mut s: Scene, rect: Rect, color: u32, radius: f32, width: f32) {
-    if width > 0.0 { s.shape(rect, color, radius, width) }
+    if width.is_finite() && width > 0.0 { s.shape(rect, color, radius, width) }
 }
 
 pub fn Scene.line(mut s: Scene, x: f32, y: f32, x2: f32, y2: f32, color: u32, width: f32) {
-    if width > 0.0 && (color & 255) != 0 {
+    if x.is_finite() && y.is_finite() && x2.is_finite() && y2.is_finite() &&
+        width.is_finite() && width > 0.0 && (color & 255) != 0 {
         s.commands.push(.Line { x, y, x2, y2, color, stroke: width })
     }
 }
 
 /// Draws text at the left edge, vertically centered and clipped to the rectangle.
 pub fn Scene.text(mut s: Scene, rect: Rect, value: str, size: f32, color: u32, weight: u32) {
-    if rect.w > 0.0 && rect.h > 0.0 && value.len() > 0 && size > 0.0 && (color & 255) != 0 {
+    if finite_rect(rect) && rect.w > 0.0 && rect.h > 0.0 && value.len() > 0 &&
+        size.is_finite() && size > 0.0 && (color & 255) != 0 {
         let first = s.bytes.len()
         s.bytes.push_bytes(value)
         s.commands.push(.Text { rect, first, last: s.bytes.len(), size, color, weight })
@@ -110,8 +137,8 @@ priv fn mark_boundary(value: [u8], index: u64) -> bool {
 }
 
 priv fn Scene.mark(mut s: Scene, rect: Rect, value: str, first: u64, last: u64, size: f32, color: u32, weight: u32) {
-    if rect.w > 0.0 && rect.h > 0.0 && size > 0.0 && (color & 255) != 0 &&
-        mark_boundary(value, first) && mark_boundary(value, last) {
+    if finite_rect(rect) && rect.w > 0.0 && rect.h > 0.0 && size.is_finite() && size > 0.0 &&
+        (color & 255) != 0 && mark_boundary(value, first) && mark_boundary(value, last) {
         let start = s.bytes.len()
         s.bytes.push_bytes(value)
         s.commands.push(.Mark { rect, start, end: s.bytes.len(), first, last, size, color, weight })
@@ -132,7 +159,8 @@ pub fn Scene.selection(mut s: Scene, rect: Rect, value: str, first: u64, last: u
 
 pub fn Scene.clip(mut s: Scene, rect: Rect) {
     s.depth += 1
-    s.commands.push(.Clip(rect))
+    let safe = if finite_rect(rect) { rect } else { Rect.new(0.0, 0.0, 0.0, 0.0) }
+    s.commands.push(.Clip(safe))
 }
 
 pub fn Scene.unclip(mut s: Scene) {
@@ -146,23 +174,31 @@ pub fn Scene.unclip(mut s: Scene) {
 
 /// Replays an intact scene on the window's owning thread. Rejects unbalanced clips.
 pub fn Scene.present(s: Scene, hwnd: u64, bg: u32) -> bool needs { Graphics } {
-    if !s.is_balanced() || Graphics.begin(hwnd, bg) == 0 { return false }
-    for cmd in s.commands {
-        match cmd {
-            .Box { rect, color, radius, stroke } => Graphics.box(hwnd, rect.x, rect.y, rect.w, rect.h, color, radius, stroke),
-            .Line { x, y, x2, y2, color, stroke } => Graphics.line(hwnd, x, y, x2, y2, color, stroke),
-            .Text { rect, first, last, size, color, weight } => {
-                Graphics.label(hwnd, rect.x, rect.y, rect.w, rect.h, s.bytes[first..last], size, color, weight)
-            },
-            .Mark { rect, start, end, first, last, size, color, weight } => {
-                Graphics.mark(hwnd, rect.x, rect.y, rect.w, rect.h, s.bytes[start..end], first, last, size, color, weight)
-            },
-            .Premium { rect, kind, first, last, a, b, radius, width } => {
-                Graphics.premium(hwnd, kind, rect.x, rect.y, rect.w, rect.h, s.bytes[first..last], a, b, radius, width)
-            },
-            .Clip(r) => Graphics.clip(hwnd, r.x, r.y, r.w, r.h),
-            .Unclip => Graphics.unclip(hwnd)
+    if !s.is_balanced() { return false }
+    for attempt in 0..2 {
+        let started = Graphics.begin(hwnd, bg)
+        if started == 0 { return false }
+        if started == 2 { return true }
+        for cmd in s.commands {
+            match cmd {
+                .Box { rect, color, radius, stroke } => Graphics.box(hwnd, rect.x, rect.y, rect.w, rect.h, color, radius, stroke),
+                .Line { x, y, x2, y2, color, stroke } => Graphics.line(hwnd, x, y, x2, y2, color, stroke),
+                .Text { rect, first, last, size, color, weight } => {
+                    Graphics.label(hwnd, rect.x, rect.y, rect.w, rect.h, s.bytes[first..last], size, color, weight)
+                },
+                .Mark { rect, start, end, first, last, size, color, weight } => {
+                    Graphics.mark(hwnd, rect.x, rect.y, rect.w, rect.h, s.bytes[start..end], first, last, size, color, weight)
+                },
+                .Premium { rect, kind, first, last, a, b, radius, width } => {
+                    Graphics.premium(hwnd, kind, rect.x, rect.y, rect.w, rect.h, s.bytes[first..last], a, b, radius, width)
+                },
+                .Clip(r) => Graphics.clip(hwnd, r.x, r.y, r.w, r.h),
+                .Unclip => Graphics.unclip(hwnd)
+            }
         }
+        let ended = Graphics.end(hwnd)
+        if ended == 1 { return true }
+        if ended != 2 || attempt == 1 { return false }
     }
-    Graphics.end(hwnd) != 0
+    false
 }

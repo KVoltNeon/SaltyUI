@@ -8,20 +8,87 @@ pub struct RowHeights {
     priv sums: Vec<f64>
 }
 
-pub fn RowHeights.new(count: u64, estimate: f32) -> RowHeights {
+priv fn tree_base(count: u64) -> u64 {
     let base: u64 = 1
     while base < count { base *= 2 }
+    base
+}
+
+priv fn sum_parents(mut sums: Vec<f64>, base: u64) {
+    let i = base
+    while i > 1 {
+        i -= 1
+        sums[i] = sums[i * 2] + sums[i * 2 + 1]
+    }
+}
+
+pub fn RowHeights.new(count: u64, estimate: f32) -> RowHeights {
+    let base = tree_base(count)
     let sums = Vec.filled<f64>(base * 2, 0.0)
     let h = positive_size(estimate).to_f64()
     if h > 0.0 {
         for i in 0..count { sums[base + i] = h }
-        let i = base
-        while i > 1 {
-            i -= 1
-            sums[i] = sums[i * 2] + sums[i * 2 + 1]
-        }
+        sum_parents(mut sums, base)
     }
     RowHeights { count, base, sums }
+}
+
+/// Build an index in O(n) time from measured row heights. Nonpositive or
+/// nonfinite entries become collapsed (zero-height) rows.
+pub fn RowHeights.from_heights(heights: [f32]) -> RowHeights {
+    let count = heights.len()
+    let base = tree_base(count)
+    let sums = Vec.filled<f64>(base * 2, 0.0)
+    for i in 0..count {
+        sums[base + i] = positive_size(heights[i]).to_f64()
+    }
+    sum_parents(mut sums, base)
+    RowHeights { count, base, sums }
+}
+
+/// Replace [start..start+remove) with insert in O(n) time while retaining all
+/// remaining measured heights. Rejects out-of-range slices without mutating.
+pub fn RowHeights.splice(mut rows: RowHeights, start: u64, remove: u64, insert: [f32]) -> bool {
+    if start > rows.count || remove > rows.count - start { return false }
+    let tail = rows.count - start - remove
+    let next_count = start + insert.len() + tail
+    let next_base = tree_base(next_count)
+    let sums = Vec.filled<f64>(next_base * 2, 0.0)
+    for i in 0..start {
+        sums[next_base + i] = rows.sums[rows.base + i]
+    }
+    for i in 0..insert.len() {
+        sums[next_base + start + i] = positive_size(insert[i]).to_f64()
+    }
+    let old_tail = rows.base + start + remove
+    let new_tail = next_base + start + insert.len()
+    for i in 0..tail {
+        sums[new_tail + i] = rows.sums[old_tail + i]
+    }
+    sum_parents(mut sums, next_base)
+    rows.count = next_count
+    rows.base = next_base
+    rows.sums = move sums
+    true
+}
+
+/// Rebuild row heights by mapping each new position i to old row source_indices[i].
+/// Rejects out-of-range indices without mutating.
+pub fn RowHeights.reorder(mut rows: RowHeights, source_indices: [u64]) -> bool {
+    let next_count = source_indices.len()
+    for i in 0..next_count {
+        if source_indices[i] >= rows.count { return false }
+    }
+    let next_base = tree_base(next_count)
+    let sums = Vec.filled<f64>(next_base * 2, 0.0)
+    for i in 0..next_count {
+        sums[next_base + i] = rows.sums[rows.base + source_indices[i]]
+    }
+    sum_parents(mut sums, next_base)
+    rows.count = next_count
+    rows.base = next_base
+    rows.sums = move sums
+    true
 }
 
 pub fn RowHeights.len(rows: RowHeights) -> u64 { rows.count }
@@ -96,9 +163,10 @@ pub fn RowHeights.visible(rows: RowHeights, offset: f64, viewport: f32, overscan
     }
     let origin = clamp_origin(offset, std.num.max(0.0, total - extent))
     let margin = positive_size(overdraw).to_f64()
-    let first = seek_row(rows, std.num.max(0.0, origin - margin), true)
+    let start = std.num.max(0.0, origin - margin)
+    let first = if start >= total { seek_row(rows, total, false) } else { seek_row(rows, start, true) }
     let last = seek_row(rows, std.num.min(total, origin + extent + margin), false)
-    padded_rows(first, std.num.max(first, last) + 1, rows.count, overscan, origin)
+    padded_rows(std.num.min(first, last), std.num.max(first, last) + 1, rows.count, overscan, origin)
 }
 
 /// Keep the same row at the top across a batch of size changes.
@@ -108,6 +176,18 @@ pub struct RowAnchor {
     pub within: f64
     priv fraction: f64
     priv at_end: bool
+}
+
+/// Remap a captured anchor to a row's new index after insert, delete or reorder.
+/// Clears tail-follow state by default so reordering an end-anchored item stays
+/// on that item; pass preserve_end = true to keep tail-following across appends.
+pub fn RowAnchor.remap(anchor: RowAnchor, index: u64, preserve_end: bool = false) -> RowAnchor {
+    RowAnchor {
+        index,
+        within: anchor.within,
+        fraction: anchor.fraction,
+        at_end: if preserve_end { anchor.at_end } else { false },
+    }
 }
 
 @derive(Copy)

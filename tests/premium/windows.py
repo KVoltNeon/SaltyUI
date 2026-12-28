@@ -1,14 +1,33 @@
-"""Read pixels and exercise image retention in a single temporary probe window."""
+"""Read pixels and exercise image retention, eviction, stale reload and minimize safety."""
 import argparse
+import binascii
+import ctypes as c
+from ctypes import wintypes as w
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
+import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from windows_smoke import pixel, post, send_key, user, wait_for, windows
+
+user.ShowWindow.argtypes = [w.HWND, c.c_int]
+user.ShowWindow.restype = w.BOOL
+user.IsIconic.argtypes = [w.HWND]
+user.IsIconic.restype = w.BOOL
+user.SetWindowPos.argtypes = [w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT]
+user.SetWindowPos.restype = w.BOOL
+user.InvalidateRect.argtypes = [w.HWND, c.c_void_p, w.BOOL]
+user.InvalidateRect.restype = w.BOOL
+user.SendMessageTimeoutW.argtypes = [
+    w.HWND, w.UINT, w.WPARAM, w.LPARAM, w.UINT, w.UINT, c.POINTER(c.c_size_t)
+]
+user.SendMessageTimeoutW.restype = w.LPARAM
 
 FIXTURES = r"""
 $ErrorActionPreference = "Stop"
@@ -72,6 +91,130 @@ def probe(exe, folder, target):
         post(hwnd, 0x10)
         assert proc.wait(timeout=8) == 0
         print(f"{target} paint, cover, cache replay, gradients, vectors, shadow and close passed at {scale:g}x")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def _png_chunk(tag, payload):
+    return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", binascii.crc32(tag + payload))
+
+
+def write_solid_png(path, width, height, rgb):
+    row = b"\0" + bytes(rgb) * width
+    raw = row * height
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    data = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr) + _png_chunk(b"IDAT", zlib.compress(raw, 1)) + _png_chunk(b"IEND", b"")
+    path.write_bytes(data)
+
+
+def small_color(index):
+    return (20 + (index * 5) % 200, 40 + (index * 17) % 180, 60 + (index * 29) % 160)
+
+
+BIG_COLORS = [
+    (220, 40, 40), (40, 200, 40), (40, 80, 220), (220, 200, 40),
+    (40, 200, 200), (200, 100, 40), (140, 60, 220), (80, 180, 120),
+]
+TICK_COLORS = [(16, 32, 48), (32, 192, 64), (208, 128, 16), (128, 32, 208)]
+
+
+def probe_cache(exe, folder, target):
+    write_solid_png(folder / "mutable.png", 64, 64, (0, 255, 0))
+    for i in range(48):
+        write_solid_png(folder / f"small_{i}.png", 128, 128, small_color(i))
+    for i, color in enumerate(BIG_COLORS):
+        write_solid_png(folder / f"big_{i}.png", 2048, 2048, color)
+
+    proc = subprocess.Popen([str(exe)], cwd=folder, env=dict(os.environ, SALTY_D2D=target))
+    try:
+        hwnd = wait_for(proc, lambda: windows(proc.pid).get("SaltyUI cache probe"))
+        user.SetWindowPos(hwnd, w.HWND(-1), 60, 60, 0, 0, 0x0001 | 0x0010 | 0x0040)
+        scale = user.GetDpiForWindow(hwnd) / 96
+
+        def rgb(x, y):
+            val = pixel(hwnd, round(x * scale), round(y * scale))
+            return val & 255, (val >> 8) & 255, (val >> 16) & 255
+
+        def check(x, y, expected):
+            actual = rgb(x, y)
+            assert actual == expected, ((x, y), actual, expected)
+
+        tick = 0
+
+        def wait_tick(expected):
+            wait_for(proc, lambda: rgb(306, 14) == TICK_COLORS[expected % 4], timeout=12)
+
+        def step(vk):
+            nonlocal tick
+            tick += 1
+            send_key(hwnd, vk)
+            wait_tick(tick)
+
+        # 1. Stale overwrite reload + Option A retention when file disappears.
+        wait_tick(0)
+        check(50, 50, (0, 255, 0))
+        mutable = folder / "mutable.png"
+        before_stat = mutable.stat()
+        write_solid_png(mutable, 72, 72, (255, 0, 0))
+        os.utime(mutable, (before_stat.st_atime + 2.0, before_stat.st_mtime + 2.0))
+        step(116)
+        check(50, 50, (255, 0, 0))
+        mutable.rename(folder / "mutable.png.gone")
+        step(116)
+        check(50, 50, (255, 0, 0))
+
+        # 2. >32 unique images under 96 MiB (48 x 128x128 = 3 MiB) stay cached without thrashing.
+        step(117)
+        for i in (0, 15, 31, 32, 47):
+            check(26 + (i % 8) * 32, 26 + (i // 8) * 32, small_color(i))
+        for i in range(48):
+            (folder / f"small_{i}.png").rename(folder / f"small_{i}.png.moved")
+        step(116)
+        for i in range(48):
+            check(26 + (i % 8) * 32, 26 + (i // 8) * 32, small_color(i))
+
+        # 3. >96 MiB unique image cycling (8 x 2048x2048 = 128 MiB decoded, 3 cycles = 384 MiB).
+        quads = [(70, 58), (190, 58), (70, 154), (190, 154)]
+        for _ in range(3):
+            step(118)
+            for idx, (x, y) in enumerate(quads):
+                check(x, y, BIG_COLORS[idx])
+            step(119)
+            for idx, (x, y) in enumerate(quads):
+                check(x, y, BIG_COLORS[4 + idx])
+
+        # 4. WM_FONTCHANGE / WM_SETTINGCHANGE text-cache invalidation survival.
+        post(hwnd, 0x001D, 0, 0)
+        res = c.c_size_t()
+        if not user.SendMessageTimeoutW(hwnd, 0x001A, 0, 0, 0x0002, 2000, c.byref(res)):
+            raise c.WinError(c.get_last_error())
+        step(116)
+        for idx, (x, y) in enumerate(quads):
+            check(x, y, BIG_COLORS[4 + idx])
+
+        # 5. Minimize with queued redraws + restore must not abort with exit code 3.
+        send_key(hwnd, 116)
+        post(hwnd, 0x0112, 0xF020, 0)
+        wait_for(proc, lambda: bool(user.IsIconic(hwnd)), timeout=8)
+        for _ in range(3):
+            send_key(hwnd, 116)
+            user.InvalidateRect(hwnd, None, False)
+        time.sleep(0.15)
+        assert proc.poll() is None, f"Minimized window exited unexpectedly with {proc.returncode}"
+        user.ShowWindow(hwnd, 9)
+        wait_for(proc, lambda: not user.IsIconic(hwnd), timeout=8)
+        user.SetWindowPos(hwnd, w.HWND(-1), 60, 60, 0, 0, 0x0001 | 0x0010 | 0x0040)
+        tick += 4
+        wait_tick(tick)
+        step(116)
+        for idx, (x, y) in enumerate(quads):
+            check(x, y, BIG_COLORS[4 + idx])
+
+        post(hwnd, 0x10)
+        assert proc.wait(timeout=8) == 0
+        print(f"{target} stale reload, 48-image cache, 128 MiB eviction, font invalidation and minimize/restore passed")
     finally:
         if proc.poll() is None:
             proc.kill()

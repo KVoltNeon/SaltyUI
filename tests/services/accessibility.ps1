@@ -23,6 +23,8 @@ public static class SaltyAccessibilityProbe {
     [DllImport("user32.dll")]
     public static extern bool ShowWindowAsync(IntPtr window, int how);
     [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")]
     public static extern bool PostMessageW(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
     [DllImport("oleacc.dll")]
     static extern int AccessibleObjectFromWindow(IntPtr window, uint objectId, ref Guid iid,
@@ -49,6 +51,17 @@ public static class SaltyAccessibilityProbe {
     public static bool Checked(object obj) {
         IAccessible client = (IAccessible)obj;
         return ((int)client.get_accState(1) & 16) != 0;
+    }
+
+    public static bool Focused(object obj) {
+        IAccessible client = (IAccessible)obj;
+        object focus = client.accFocus;
+        return focus != null && (int)focus == 1 && (((int)client.get_accState(1) & 4) != 0);
+    }
+
+    public static void FocusChild(object obj) {
+        IAccessible client = (IAccessible)obj;
+        client.accSelect(1, 1);
     }
 
     public static void Verify(object obj) {
@@ -79,7 +92,7 @@ try {
         Start-Sleep -Milliseconds 25
     }
     if ($handle -eq [IntPtr]::Zero) { throw 'The Lights test window did not open.' }
-    [void][SaltyAccessibilityProbe]::ShowWindowAsync($handle, 4)
+    [void][SaltyAccessibilityProbe]::ShowWindowAsync($handle, 5)
     while ([DateTime]::UtcNow -lt $deadline -and !$process.HasExited) {
         $client = [SaltyAccessibilityProbe]::Client($handle)
         if ($null -ne $client) { break }
@@ -92,19 +105,36 @@ try {
         Start-Sleep -Milliseconds 25
     }
     if (![SaltyAccessibilityProbe]::Checked($client)) { throw 'MSAA default action did not check the switch.' }
-    # Give the same control focus with Tab, then toggle it with Space.
+    # Move focus to child 1 via MSAA accSelect(SELFLAG_TAKEFOCUS), then toggle with Space without Tab.
+    [SaltyAccessibilityProbe]::FocusChild($client)
+    Start-Sleep -Milliseconds 80
+    if ([SaltyAccessibilityProbe]::GetForegroundWindow() -eq $handle) {
+        $deadline = [DateTime]::UtcNow.AddSeconds(3)
+        while ([DateTime]::UtcNow -lt $deadline -and ![SaltyAccessibilityProbe]::Focused($client)) {
+            Start-Sleep -Milliseconds 25
+        }
+        if (![SaltyAccessibilityProbe]::Focused($client)) { throw 'MSAA accSelect did not synchronize accFocus/STATE_SYSTEM_FOCUSED.' }
+    }
+    [void][SaltyAccessibilityProbe]::PostMessageW($handle, 0x100, [IntPtr]32, [IntPtr]1)
+    [void][SaltyAccessibilityProbe]::PostMessageW($handle, 0x101, [IntPtr]32, [IntPtr]1)
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ([DateTime]::UtcNow -lt $deadline -and [SaltyAccessibilityProbe]::Checked($client)) {
+        Start-Sleep -Milliseconds 25
+    }
+    if ([SaltyAccessibilityProbe]::Checked($client)) { throw 'MSAA accSelect followed by Space did not uncheck the switch.' }
+    # Verify Tab + Space toggles it back on.
     foreach ($key in 9, 32) {
         [void][SaltyAccessibilityProbe]::PostMessageW($handle, 0x100, [IntPtr]$key, [IntPtr]1)
         [void][SaltyAccessibilityProbe]::PostMessageW($handle, 0x101, [IntPtr]$key, [IntPtr]1)
     }
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
-    while ([DateTime]::UtcNow -lt $deadline -and [SaltyAccessibilityProbe]::Checked($client)) {
+    while ([DateTime]::UtcNow -lt $deadline -and ![SaltyAccessibilityProbe]::Checked($client)) {
         Start-Sleep -Milliseconds 25
     }
-    if ([SaltyAccessibilityProbe]::Checked($client)) { throw 'Tab and Space did not uncheck the switch.' }
+    if (![SaltyAccessibilityProbe]::Checked($client)) { throw 'Tab and Space did not re-check the switch.' }
     [void][SaltyAccessibilityProbe]::PostMessageW($handle, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
     if (!$process.WaitForExit(5000) -or $process.ExitCode -ne 0) { throw 'Lights did not close cleanly.' }
-    Write-Host 'MSAA name, role, state, bounds, hit test, activation, keyboard toggle and clean exit passed.'
+    Write-Host 'MSAA name, role, state, bounds, hit test, accSelect focus, activation, keyboard toggle and clean exit passed.'
 } finally {
     if ($null -ne $client) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($client) }
     if (!$process.HasExited) {

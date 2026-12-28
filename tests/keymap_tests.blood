@@ -143,3 +143,55 @@ test "sequence length bound, indefinite waits and saturating deadlines" {
     assert timed.pending_deadline() == .Some(std.u64.MAX)
     assert timed.tick(tree, 0, std.u64.MAX)[0] == .Replay(key)
 }
+
+test "handle_event suppresses paired Text for chords and cancels on IME, blur and pointer" {
+    let tree = keymap_tree(10)
+    let map = Keymap.new(200)
+    let c = Keystroke.new(67, 0)
+    let g = Keystroke.new(71, 0)
+    let x = Keystroke.new(88, 0)
+    assert map.bind(KeyBinding.new(20, 75, 2, 7), [c], 0)
+    assert map.bind(KeyBinding.new(20, 71, 0, 8), [g], 0)
+    let ctrl_k = Event { kind: .KeyDown, data: Packet { key: 75, modifiers: 2 }, time_ns: 10 }
+    let key_c = Event { kind: .KeyDown, data: Packet { key: 67, modifiers: 0 }, time_ns: 20 }
+    let text_c = Event { kind: .Text, data: Packet {}, text: "c", time_ns: 21 }
+    assert !map.suppress_text(ctrl_k)
+    assert map.handle_event(tree, 20, ctrl_k).is_empty() && map.pending_len() == 1
+    assert !map.suppress_text(key_c)
+    let hit = map.handle_event(tree, 20, key_c)
+    assert hit.len() == 1 && hit[0] == .Action(7)
+    // The paired Text("c") from the completed chord stroke must be suppressed once.
+    assert map.suppress_text(text_c)
+    assert !map.suppress_text(text_c)
+    // Ordinary unbound keys do not suppress their paired Text.
+    let key_a = Event { kind: .KeyDown, data: Packet { key: 65, modifiers: 0 }, time_ns: 30 }
+    let text_a = Event { kind: .Text, data: Packet {}, text: "a", time_ns: 31 }
+    assert map.handle_event(tree, 20, key_a)[0] == .Replay(Keystroke.new(65, 0))
+    assert !map.suppress_text(text_a)
+    // Printable chord prefix suppresses while pending, but a mismatch replays and allows its own Text.
+    let key_g = Event { kind: .KeyDown, data: Packet { key: 71, modifiers: 0 }, time_ns: 40 }
+    let key_x = Event { kind: .KeyDown, data: Packet { key: 88, modifiers: 0 }, time_ns: 50 }
+    assert map.handle_event(tree, 20, key_g).is_empty()
+    assert map.suppress_text(Event { kind: .Text, data: Packet {}, text: "g" })
+    let miss = map.handle_event(tree, 20, key_x)
+    assert miss.len() == 2 && miss[0] == .Replay(g) && miss[1] == .Replay(x)
+    assert !map.suppress_text(Event { kind: .Text, data: Packet {}, text: "x" })
+    // IME composition start cancels pending chords and lets IME keys/commits pass untouched.
+    assert map.handle_event(tree, 20, ctrl_k).is_empty() && map.pending_len() == 1
+    assert map.handle_event(tree, 20, Event { kind: .Composition, data: Packet {}, text: "ni" }).is_empty()
+    assert map.pending_len() == 0 && map.is_composing()
+    assert map.handle_event(tree, 20, key_c).is_empty()
+    assert !map.suppress_text(Event { kind: .Text, data: Packet {}, text: "\u{4f60}" })
+    assert map.handle_event(tree, 20, Event { kind: .Composition, data: Packet {}, text: "" }).is_empty()
+    assert !map.is_composing()
+    // Escape, pointer press, capture cancel and blur cancel pending chords.
+    for cancel_ev in [
+        Event { kind: .KeyDown, data: Packet { key: 27, modifiers: 0 }, time_ns: 100 },
+        Event { kind: .Down, data: Packet { key: 1 }, time_ns: 110 },
+        Event { kind: .Cancel, data: Packet {}, time_ns: 120 },
+        Event { kind: .Blur, data: Packet {}, time_ns: 130 },
+    ] {
+        assert map.handle_event(tree, 20, ctrl_k).is_empty() && map.pending_len() == 1
+        assert map.handle_event(tree, 20, cancel_ev).is_empty() && map.pending_len() == 0
+    }
+}

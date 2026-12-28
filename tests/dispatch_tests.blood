@@ -60,3 +60,63 @@ test "timers with equal deadlines precede a fresh reschedule" {
     assert t.poll(0) is .Some(d) && d.data.window == 1
     assert t.poll(0).is_none()
 }
+
+@derive(Copy)
+priv struct ModalProbe { priv open: bool = false }
+
+impl Application for ModalProbe {
+    fn view(app: ModalProbe, mut f: Frame) {
+        let _ = f.button(10, Rect.new(0.0, 0.0, 100.0, 30.0), "Open")
+        if app.open {
+            f.begin_modal()
+            let _ = f.button(20, Rect.new(10.0, 10.0, 100.0, 30.0), "Confirm")
+        }
+    }
+    fn event(mut _app: ModalProbe, _e: Event, _f: Frame, mut _out: Commands) -> Update { .Quiet }
+}
+
+test "modified Tab, Space, Enter and stale Activate events do not hijack controls" {
+    let app = TextProbe {}
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 140.0, 100.0))
+    app.view(mut f)
+    f.commit()
+    f.focus = 1
+    let out = Commands.new()
+    for mods in [2u32, 4, 6] {
+        let _ = dispatch(mut app, mut f, Event { kind: .KeyDown, data: Packet { key: 9, modifiers: mods } }, mut out)
+        assert f.focus == 1
+    }
+    for mods in [1u32, 2, 4, 6] {
+        for key in [13u64, 32] {
+            let _ = dispatch(mut app, mut f, Event { kind: .KeyDown, data: Packet { key, modifiers: mods } }, mut out)
+        }
+    }
+    assert app.actions == 0
+    assert dispatch(mut app, mut f, Event { kind: .Activate, data: Packet { key: 99 } }, mut out) == .Quiet
+    assert dispatch(mut app, mut f, Event { kind: .Activate, data: Packet { key: 0 } }, mut out) == .Quiet
+    assert app.actions == 0
+    assert dispatch(mut app, mut f, Event { kind: .Focus, data: Packet { key: 2 } }, mut out) == .Redraw
+    assert f.focused && f.focus == 2
+    assert dispatch(mut app, mut f, Event { kind: .Focus, data: Packet { key: 99 } }, mut out) == .Redraw
+    assert f.focus == 2
+}
+
+test "deferred request_focus applies before view so focus and accessibility sync on frame 1" {
+    let app = ModalProbe {}
+    let p = Packet { width: 200.0, height: 120.0 }
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 200.0, 120.0))
+    f.focused = true
+    draw(app, mut f, p)
+    assert f.request_focus(10) && f.focus == 10
+    app.open = true
+    // Key 20 is not yet in f.order; request_focus defers it to the next Frame.begin.
+    assert f.request_focus(20)
+    draw(app, mut f, p)
+    assert f.focus == 20 && f.access.contains(20)
+    // Adding a second focused node fails, proving node 20 was already marked focused on frame 1.
+    assert !f.access.add(99, .Button, "Extra", "", Rect.new(0.0, 0.0, 10.0, 10.0), .{ focused: true })
+    // Requesting a target that never renders resets focus cleanly at commit.
+    assert f.request_focus(999)
+    draw(app, mut f, p)
+    assert f.focus == 0
+}

@@ -5,10 +5,12 @@
 #endif
 #include <windows.h>
 #include <commdlg.h>
+#include <ole2.h>
 #include <oleacc.h>
 #include <stdint.h>
 #include <limits.h>
 #include <wchar.h>
+#include "window.h"
 
 namespace {
 HWND owner(uint64_t handle) {
@@ -181,6 +183,9 @@ class Accessible final : public IAccessible {
         *out = SysAllocString(value);
         return *out ? S_OK : E_OUTOFMEMORY;
     }
+    static LONG round_px(float v) {
+        return (LONG)(v >= 0.f ? v + 0.5f : v - 0.5f);
+    }
     bool actionable(long id) const {
         if (!id) return false;
         const auto &data = children[id - 1].data;
@@ -188,15 +193,21 @@ class Accessible final : public IAccessible {
         return !(data.state & 2) && (role == ROLE_SYSTEM_PUSHBUTTON ||
             role == ROLE_SYSTEM_CHECKBUTTON || role == ROLE_SYSTEM_LINK || role == ROLE_SYSTEM_LISTITEM);
     }
+    bool focusable(long id) const {
+        if (!id) return false;
+        const auto &data = children[id - 1].data;
+        return !(data.state & 2) && roles[data.role] != ROLE_SYSTEM_STATICTEXT;
+    }
     RECT bounds(long id) const {
         RECT area = {};
         if (!id) {
             GetClientRect(hwnd, &area);
         } else {
-            float scale = GetDpiForWindow(hwnd) / 96.f;
+            UINT dpi = GetDpiForWindow(hwnd);
+            float scale = dpi ? dpi / 96.f : 1.f;
             const auto &item = children[id - 1].data;
-            area = { (LONG)(item.x * scale), (LONG)(item.y * scale),
-                (LONG)((item.x + item.width) * scale), (LONG)((item.y + item.height) * scale) };
+            area = { round_px(item.x * scale), round_px(item.y * scale),
+                round_px((item.x + item.width) * scale), round_px((item.y + item.height) * scale) };
         }
         MapWindowPoints(hwnd, nullptr, (POINT *)&area, 2);
         return area;
@@ -233,10 +244,17 @@ public:
                 NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, hwnd, OBJID_CLIENT, i + 1);
             if (next[i].data.state != old[i].data.state)
                 NotifyWinEvent(EVENT_OBJECT_STATECHANGE, hwnd, OBJID_CLIENT, i + 1);
+            if (next[i].data.x != old[i].data.x || next[i].data.y != old[i].data.y ||
+                next[i].data.width != old[i].data.width || next[i].data.height != old[i].data.height)
+                NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd, OBJID_CLIENT, i + 1);
         }
         if ((reorder || oldFocus != focus) && GetFocus() == hwnd)
             NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd, OBJID_CLIENT, focus);
         free_children(old, oldCount);
+    }
+    void notify_focus() const {
+        if (hwnd && focused > 0 && GetFocus() == hwnd)
+            NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd, OBJID_CLIENT, focused);
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override {
         if (!out) return E_POINTER;
@@ -332,7 +350,17 @@ public:
         if (!valid(id)) return E_INVALIDARG;
         return actionable(id.lVal) ? string(out, L"Activate") : missing(out);
     }
-    HRESULT STDMETHODCALLTYPE accSelect(long, VARIANT) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE accSelect(long flags, VARIANT id) override {
+        if (!valid(id)) return E_INVALIDARG;
+        if (!(flags & SELFLAG_TAKEFOCUS)) return S_FALSE;
+        if (id.lVal == 0) {
+            SetFocus(hwnd);
+            return S_OK;
+        }
+        if (!focusable(id.lVal)) return E_INVALIDARG;
+        SetFocus(hwnd);
+        return PostMessageW(hwnd, SUI_MSG_FOCUS_TARGET, (WPARAM)children[id.lVal - 1].data.key, 0) ? S_OK : E_FAIL;
+    }
     HRESULT STDMETHODCALLTYPE accLocation(long *x, long *y, long *w, long *h, VARIANT id) override {
         if (!x || !y || !w || !h) return E_POINTER;
         if (!valid(id)) return E_INVALIDARG;
@@ -365,7 +393,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE accDoDefaultAction(VARIANT id) override {
         if (!valid(id) || !actionable(id.lVal)) return E_INVALIDARG;
-        return PostMessageW(hwnd, WM_APP + 51, children[id.lVal - 1].data.key, 0) ? S_OK : E_FAIL;
+        return PostMessageW(hwnd, SUI_MSG_ACTIVATE, (WPARAM)children[id.lVal - 1].data.key, 0) ? S_OK : E_FAIL;
     }
     HRESULT STDMETHODCALLTYPE put_accName(VARIANT, BSTR) override { return E_NOTIMPL; }
     HRESULT STDMETHODCALLTYPE put_accValue(VARIANT, BSTR) override { return E_NOTIMPL; }
@@ -417,6 +445,12 @@ extern "C" void sui_accessibility_clear(uint64_t handle) {
     auto *provider = (Accessible *)RemovePropW((HWND)handle, ACCESSIBLE_PROP);
     if (provider) {
         provider->disconnect();
+        CoDisconnectObject(static_cast<IAccessible *>(provider), 0);
         provider->Release();
     }
+}
+
+extern "C" void sui_accessibility_focus(uint64_t handle) {
+    auto *provider = (Accessible *)GetPropW((HWND)(uintptr_t)handle, ACCESSIBLE_PROP);
+    if (provider) provider->notify_focus();
 }

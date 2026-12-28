@@ -44,6 +44,18 @@ frame.scene.unclip()
 
 ## Scrolling and updates
 
+* `RowHeights.from_heights(heights)` builds an index in O(n) time from measured
+  heights. Nonpositive or nonfinite values become zero.
+* `splice(start, remove, insert)` replaces `[start..start+remove)` with `insert`
+  in O(n) time while retaining unchanged measured heights. Out-of-range slices
+  return false without modifying the index.
+* `reorder(source_indices)` rebuilds the index by mapping each new position `i`
+  to old index `source_indices[i]` in O(n) time. Out-of-range source indices
+  return false without modifying the index.
+* `RowAnchor.remap(index, preserve_end)` relocates a captured anchor to its new
+  index after a splice or reorder. It clears tail-follow state by default so a
+  reordered tail item stays tracked; pass `preserve_end = true` to keep tail
+  anchoring across appends.
 * `set(index, height)` returns false for a missing row, negative value, infinity
   or NaN and leaves the index unchanged. A height of zero collapses a row.
   Nonpositive or nonfinite initial estimates become zero.
@@ -73,13 +85,14 @@ Long runs of collapsed rows inside an interval still count toward k.
 
 Keep absolute offsets in `f64` and convert only local differences to `f32`.
 The `RowRange.offset` field is a lower-precision projection. Row dimensions are
-individual `f32` values. Rebuild the index and remap selection by application
-key when inserting, deleting or reordering rows. This implementation does not
-schedule measurement, own row entities, splice a sequence or infer padding.
+individual `f32` values. Use `splice`, `reorder` and `RowAnchor.remap` together
+with stable application keys when inserting, deleting or reordering rows. This
+implementation does not schedule measurement, own row entities or infer padding.
 
 [Source](../src/row_heights.blood) and [tests](../tests/layout/row_heights_tests.blood)
 cover exact edges, a linear reference scan after repeated updates, rejection
-of invalid measurements, overscan, scroll anchoring and a million rows.
+of invalid measurements, overscan, scroll anchoring, splice, reorder and a
+million rows.
 
 ```sh
 blood test tests/layout/row_heights_tests.blood --engine native --release

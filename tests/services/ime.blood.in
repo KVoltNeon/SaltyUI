@@ -3,8 +3,11 @@ namespace salty.ime_probe
 priv extern service TestHost {
     fn send(hwnd: u64, msg: u32, word: u32, param: u32) -> u32 = "sui_probe_send"
     fn release(hwnd: u64) -> u32 = "sui_probe_release"
+    fn captured(hwnd: u64) -> u32 = "sui_probe_captured"
+    fn dpichanged(hwnd: u64, with_rect: u32) -> u32 = "sui_probe_dpichanged"
     fn forms(hwnd: u64, x: f32, y: f32) -> u32 = "sui_probe_forms"
     fn preedit(hwnd: u64) -> u32 = "sui_probe_preedit"
+    fn result_commit(hwnd: u64) -> u32 = "sui_probe_result_commit"
 }
 
 priv fn expect(h: u64, kind: salty.Kind, value: str = "") -> bool needs { salty.Desktop } {
@@ -16,6 +19,26 @@ priv fn expect(h: u64, kind: salty.Kind, value: str = "") -> bool needs { salty.
         if e.kind == .Text { return false }
     }
     false
+}
+
+priv fn expect_key(h: u64, kind: salty.Kind, key: u64) -> bool needs { salty.Desktop } {
+    for _ in 0..128 {
+        let .Some(e) = salty.next_event(5) else { return false }
+        if e.kind == .Timeout { return false }
+        if e.data.window != h { continue }
+        if e.kind == kind { return e.data.key == key }
+    }
+    false
+}
+
+priv fn expect_absent(h: u64, forbidden: salty.Kind) -> bool needs { salty.Desktop } {
+    for _ in 0..64 {
+        let .Some(e) = salty.next_event(5) else { return false }
+        if e.kind == .Timeout { return true }
+        if e.data.window != h { continue }
+        if e.kind == forbidden { return false }
+    }
+    true
 }
 
 priv fn drain() needs { salty.Desktop } {
@@ -82,6 +105,60 @@ pub fn main() -> u8 {
         send(h, 0x102, 8)
         send(h, 0x102, 0xdd8a)
         if !expect(h, .Text, "\u{fffd}") { return 17 }
+        drain()
+        // VK_PROCESSKEY (0xE5) from active IME must not leak as KeyDown/KeyUp.
+        send(h, 0x100, 0xe5)
+        send(h, 0x101, 0xe5)
+        if !expect_absent(h, .KeyDown) { return 18 }
+        // WM_SYSKEYDOWN must deliver Alt-modified shortcuts to BLOOD.
+        send(h, 0x104, 75)
+        if !expect_key(h, .KeyDown, 75) { return 19 }
+        drain()
+        // Balanced pointer press/release must not emit a spurious Cancel event.
+        send(h, 0x201, 1, 0x000a000a)
+        send(h, 0x202, 0, 0x000a000a)
+        if !expect(h, .Down) || !expect(h, .Up) || !expect_absent(h, .Cancel) { return 20 }
+        // Releasing secondary button while primary is held preserves capture until primary release.
+        send(h, 0x201, 1, 0x000a000a)
+        send(h, 0x204, 2, 0x000a000a)
+        send(h, 0x205, 0, 0x000a000a)
+        if TestHost.captured(h) != 1 { return 21 }
+        send(h, 0x202, 0, 0x000a000a)
+        if TestHost.captured(h) != 0 || !expect_absent(h, .Cancel) { return 21 }
+        drain()
+        // Focus loss during active composition must clear preedit before Blur.
+        send(h, 0x10d)
+        send(h, 0x008)
+        if !expect(h, .Composition) || !expect(h, .Blur) { return 22 }
+        send(h, 0x007)
+        if !expect(h, .Focus) { return 22 }
+        // Simulated WM_DPICHANGED (null lParam and valid RECT) survives and preserves IMM32 forms.
+        if TestHost.dpichanged(h, 0) != 1 || TestHost.dpichanged(h, 1) != 1 { return 23 }
+        if TestHost.forms(h, 61.5, 102.875) != status { return 23 }
+        // Non-finite coordinates and invalid handles must leave stored IMM32 coordinates intact.
+        salty.Desktop.ime(h, std.f32.NAN, 10.0)
+        salty.Desktop.ime(h, 10.0, std.f32.INFINITY)
+        salty.Desktop.ime(0, 10.0, 10.0)
+        if TestHost.forms(h, 61.5, 102.875) != status { return 24 }
+        drain()
+        // GCS_RESULTSTR clears preedit and emits one atomic Text event when available.
+        let committed = TestHost.result_commit(h)
+        if committed == 1 {
+            if !expect(h, .Composition) || !expect(h, .Text, "\u{4f60}\u{597d}") || !expect_absent(h, .Text) {
+                return 25
+            }
+        } else {
+            let saw_comp = false
+            for _ in 0..64 {
+                let .Some(e) = salty.next_event(5) else { break }
+                if e.kind == .Timeout { break }
+                if e.data.window != h { continue }
+                if e.kind == .Composition && e.text.is_empty() { saw_comp = true; break }
+                std.sys.Stdio.eprintln("step25 unexpected kind=${e.data.kind} text=${e.text}")
+            }
+            if !saw_comp { return 25 }
+            std.sys.Stdio.eprintln("SKIP nonempty GCS_RESULTSTR unavailable")
+        }
         0
     }
 }

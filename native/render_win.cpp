@@ -5,12 +5,18 @@
 #include <windows.h>
 #include <d2d1.h>
 #include <dwrite.h>
+#include <math.h>
 #include <stdint.h>
+#include <string.h>
 
+extern "C" void sui_premium_reset_bitmaps(uint64_t hwnd);
 extern "C" void sui_premium_release(uint64_t hwnd);
 
 namespace {
 constexpr WCHAR key[] = L"SaltyUI.Render.Direct2D.v1";
+constexpr size_t labelSets = 64;
+constexpr size_t labelWays = 4;
+constexpr size_t labelSlots = labelSets * labelWays;
 
 template<class T> void drop(T *&p) {
     if (p) { p->Release(); p = nullptr; }
@@ -23,9 +29,10 @@ struct TextFormat {
 };
 
 // Cache shaped short labels independently of their origin and brush.
-// Bound both the number of retained layouts and the UTF-8 key size.
+// Bound both the number of retained layouts (64 sets x 4 ways LRU) and the UTF-8 key size.
 struct Label {
     IDWriteTextLayout *layout;
+    uint64_t stamp;
     uint32_t weight, length;
     float w, h, size;
     char key[96];
@@ -37,14 +44,16 @@ struct Surface {
     ID2D1HwndRenderTarget *target;
     ID2D1SolidColorBrush *brush;
     TextFormat formats[16];
-    Label labels[64];
-    unsigned nextLabel;
+    Label labels[labelSlots];
+    uint64_t labelClock;
+    uint64_t frameId;
     unsigned next;
     unsigned depth;
     bool firstSoftwareFrame;
     bool adaptive;
     bool drawing;
     bool error;
+    bool staleText;
 };
 
 struct Metrics {
@@ -80,12 +89,19 @@ Surface *surface(uint64_t hwnd) {
     return (Surface *)GetPropW((HWND)(uintptr_t)hwnd, key);
 }
 
+void clearTextCache(Surface *s) {
+    if (!s) return;
+    for (auto &slot : s->labels) { drop(slot.layout); slot = {}; }
+    for (auto &slot : s->formats) { drop(slot.font); slot = {}; }
+    s->labelClock = 0;
+    s->next = 0;
+}
+
 void destroy(Surface *s) {
     if (!s) return;
     drop(s->brush);
     drop(s->target);
-    for (auto &slot : s->labels) drop(slot.layout);
-    for (auto &slot : s->formats) drop(slot.font);
+    clearTextCache(s);
     drop(s->write);
     drop(s->d2d);
     HeapFree(GetProcessHeap(), 0, s);
@@ -96,18 +112,83 @@ bool create_write(IDWriteFactory **factory) {
                                         reinterpret_cast<IUnknown **>(factory)));
 }
 
+IDWriteFactory *sharedWriteFactory = nullptr;
+
+IDWriteFactory *shared_write() {
+    auto *factory = (IDWriteFactory *)InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID volatile *>(&sharedWriteFactory), nullptr, nullptr);
+    if (factory) return factory;
+    IDWriteFactory *created = nullptr;
+    if (!create_write(&created)) return nullptr;
+    auto *prev = (IDWriteFactory *)InterlockedCompareExchangePointer(
+        reinterpret_cast<PVOID volatile *>(&sharedWriteFactory), created, nullptr);
+    if (prev) {
+        created->Release();
+        return prev;
+    }
+    return created;
+}
+
+uint32_t hashLabel(const char *bytes, size_t n, uint32_t weight, float size, float w, float h) {
+    uint32_t hash = 2166136261u;
+    for (size_t i = 0; i < n; ++i) hash = (hash ^ (uint8_t)bytes[i]) * 16777619u;
+    uint32_t parts[4] = { weight, 0, 0, 0 };
+    memcpy(&parts[1], &size, sizeof(float));
+    memcpy(&parts[2], &w, sizeof(float));
+    memcpy(&parts[3], &h, sizeof(float));
+    for (uint32_t v : parts) {
+        hash = (hash ^ (v & 255u)) * 16777619u;
+        hash = (hash ^ ((v >> 8) & 255u)) * 16777619u;
+        hash = (hash ^ ((v >> 16) & 255u)) * 16777619u;
+        hash = (hash ^ ((v >> 24) & 255u)) * 16777619u;
+    }
+    return hash;
+}
+
 // A software-first window owns one reference to a pending target. The worker
 // owns the second. It never calls BLOOD, accesses the live scene, or paints.
-// Publishing is one-way. A closed window drops its reference without waiting
-// on a driver that may itself be waiting for the window thread.
+// Publishing is one-way. A closed window marks cancellation and drops its
+// reference without waiting on a driver that may wait for the window thread.
 struct Upgrade {
-    LONG refs, complete;
+    LONG refs, complete, cancelled;
     HWND win;
     D2D1_SIZE_U size;
     ID2D1Factory *factory;
     ID2D1HwndRenderTarget *target;
     ID2D1SolidColorBrush *brush;
+    Upgrade *nextInFlight;
 };
+
+SRWLOCK upgradeLock = SRWLOCK_INIT;
+Upgrade *inFlightHead = nullptr;
+
+bool beginInFlight(Upgrade *p) {
+    AcquireSRWLockExclusive(&upgradeLock);
+    for (Upgrade *it = inFlightHead; it; it = it->nextInFlight) {
+        if (it->win == p->win) {
+            ReleaseSRWLockExclusive(&upgradeLock);
+            return false;
+        }
+    }
+    p->nextInFlight = inFlightHead;
+    inFlightHead = p;
+    ReleaseSRWLockExclusive(&upgradeLock);
+    return true;
+}
+
+void endInFlight(Upgrade *p) {
+    AcquireSRWLockExclusive(&upgradeLock);
+    Upgrade **link = &inFlightHead;
+    while (*link) {
+        if (*link == p) {
+            *link = p->nextInFlight;
+            p->nextInFlight = nullptr;
+            break;
+        }
+        link = &(*link)->nextInFlight;
+    }
+    ReleaseSRWLockExclusive(&upgradeLock);
+}
 
 void releaseUpgrade(Upgrade *p) {
     if (!p || InterlockedDecrement(&p->refs)) return;
@@ -117,52 +198,86 @@ void releaseUpgrade(Upgrade *p) {
     HeapFree(GetProcessHeap(), 0, p);
 }
 
+void cancelUpgrade(HWND win) {
+    auto p = (Upgrade *)RemovePropW(win, L"SaltyUI.Render.Pending");
+    if (!p) return;
+    InterlockedExchange(&p->cancelled, 1);
+    releaseUpgrade(p);
+}
+
+bool isCancelled(Upgrade *p) {
+    return InterlockedCompareExchange(&p->cancelled, 0, 0) != 0;
+}
+
 DWORD WINAPI prepare(void *data) {
     auto p = (Upgrade *)data;
     HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    if (SUCCEEDED(com) && IsWindow(p->win) &&
+    const bool comInit = SUCCEEDED(com);
+    const bool comReady = comInit || com == RPC_E_CHANGED_MODE;
+    if (comReady && !isCancelled(p) && IsWindow(p->win) &&
         SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, &p->factory)) &&
+        !isCancelled(p) && IsWindow(p->win) &&
         SUCCEEDED(p->factory->CreateHwndRenderTarget(
             D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_HARDWARE),
-            D2D1::HwndRenderTargetProperties(p->win, p->size), &p->target))) {
+            D2D1::HwndRenderTargetProperties(p->win, p->size), &p->target)) &&
+        !isCancelled(p)) {
         p->target->CreateSolidColorBrush(D2D1::ColorF(0u), &p->brush);
     }
+    if (isCancelled(p)) {
+        drop(p->brush);
+        drop(p->target);
+        drop(p->factory);
+    }
     InterlockedExchange(&p->complete, 1);
-    if (GetPropW(p->win, L"SaltyUI.Render.Pending") == p)
+    if (!isCancelled(p) && GetPropW(p->win, L"SaltyUI.Render.Pending") == p) {
         InvalidateRect(p->win, nullptr, FALSE);
+    }
+    endInFlight(p);
     releaseUpgrade(p);
-    if (SUCCEEDED(com)) CoUninitialize();
+    if (comInit) CoUninitialize();
     return 0;
 }
 
 void prepareHardware(HWND win, D2D1_SIZE_U size) {
+    if (GetPropW(win, L"SaltyUI.Render.Pending")) return;
     auto p = (Upgrade *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Upgrade));
     if (!p) return;
     p->win = win;
     p->size = size;
     p->refs = 2;
+    if (!beginInFlight(p)) {
+        HeapFree(GetProcessHeap(), 0, p);
+        return;
+    }
     if (SetPropW(win, L"SaltyUI.Render.Pending", p)) {
         if (QueueUserWorkItem(prepare, p, WT_EXECUTEDEFAULT)) return;
         RemovePropW(win, L"SaltyUI.Render.Pending");
     }
+    endInFlight(p);
     HeapFree(GetProcessHeap(), 0, p);
 }
 
-// Exchange resources only between frames. The next draw repopulates the
-// bitmap cache from the same asset paths. Retain the DirectWrite factory.
-void applyHardware(HWND win, Surface *s) {
+// Exchange resources only between frames after verifying the hardware target
+// matches the current pixel size and DPI. Retain the DirectWrite and WIC factories.
+void applyHardware(HWND win, Surface *s, D2D1_SIZE_U size, float dpi) {
     auto p = (Upgrade *)GetPropW(win, L"SaltyUI.Render.Pending");
     if (!p || !InterlockedCompareExchange(&p->complete, 0, 0)) return;
     RemovePropW(win, L"SaltyUI.Render.Pending");
-    if (p->brush) {
-        sui_premium_release((uint64_t)win);
-        drop(s->brush);
-        drop(s->target);
-        drop(s->d2d);
-        s->d2d = p->factory; p->factory = nullptr;
-        s->target = p->target; p->target = nullptr;
-        s->brush = p->brush; p->brush = nullptr;
-        SetPropW(win, L"SaltyUI.Render.Upgraded", (HANDLE)1);
+    if (p->brush && p->target && p->factory) {
+        auto current = p->target->GetPixelSize();
+        bool sized = (current.width == size.width && current.height == size.height) ||
+                     SUCCEEDED(p->target->Resize(size));
+        if (sized) {
+            p->target->SetDpi(dpi, dpi);
+            sui_premium_reset_bitmaps((uint64_t)(uintptr_t)win);
+            drop(s->brush);
+            drop(s->target);
+            drop(s->d2d);
+            s->d2d = p->factory; p->factory = nullptr;
+            s->target = p->target; p->target = nullptr;
+            s->brush = p->brush; p->brush = nullptr;
+            SetPropW(win, L"SaltyUI.Render.Upgraded", (HANDLE)1);
+        }
     }
     releaseUpgrade(p);
 }
@@ -194,12 +309,12 @@ Surface *create(HWND win, D2D1_SIZE_U size) {
 constexpr UINT_PTR firstFrameTimer = 0x534649;
 void CALLBACK repaintAfterShow(HWND win, UINT, UINT_PTR timer, DWORD) {
     KillTimer(win, timer);
-    if (surface((uint64_t)win) && !IsIconic(win)) InvalidateRect(win, nullptr, FALSE);
+    if (surface((uint64_t)(uintptr_t)win) && !IsIconic(win)) InvalidateRect(win, nullptr, FALSE);
 }
 
 IDWriteTextFormat *make_font(IDWriteFactory *write, float size, uint32_t weight) {
     IDWriteTextFormat *font = nullptr;
-    if (!(size > 0)) return nullptr;
+    if (!isfinite(size) || !(size > 0)) return nullptr;
     if (weight < 1 || weight > 999) weight = 400;
     if (FAILED(write->CreateTextFormat(L"Segoe UI", nullptr, (DWRITE_FONT_WEIGHT)weight,
                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"", &font))) return nullptr;
@@ -209,6 +324,7 @@ IDWriteTextFormat *make_font(IDWriteFactory *write, float size, uint32_t weight)
 }
 
 IDWriteTextFormat *get_font(Surface *s, float size, uint32_t weight) {
+    if (!isfinite(size) || !(size > 0)) return nullptr;
     for (auto &slot : s->formats)
         if (slot.font && slot.size == size && slot.weight == weight) return slot.font;
     auto &slot = s->formats[s->next++ % 16];
@@ -222,41 +338,65 @@ struct Measure {
     IDWriteTextFormat *font = nullptr;
     IDWriteTextLayout *layout = nullptr;
     Measure(const Wide &value, float size, uint32_t weight) {
-        if (!value.ptr || !create_write(&write)) return;
+        if (!value.ptr) return;
+        write = shared_write();
+        if (!write) return;
         font = make_font(write, size, weight);
         if (!font) return;
         if (FAILED(write->CreateTextLayout(value.ptr, value.len, font, 1000000.0f, 1000000.0f, &layout))) return;
         if (FAILED(layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR))) drop(layout);
     }
-    ~Measure() { drop(layout); drop(font); drop(write); }
+    ~Measure() { drop(layout); drop(font); }
 };
 }
 
+extern "C" void sui_render_invalidate_text(uint64_t hwnd) {
+    Surface *s = surface(hwnd);
+    if (!s) return;
+    if (s->drawing) {
+        s->staleText = true;
+        return;
+    }
+    clearTextCache(s);
+}
+
 extern "C" void sui_render_release(uint64_t hwnd) {
-    releaseUpgrade((Upgrade *)RemovePropW((HWND)hwnd, L"SaltyUI.Render.Pending"));
-    RemovePropW((HWND)hwnd, L"SaltyUI.Render.Upgraded");
+    HWND win = (HWND)(uintptr_t)hwnd;
+    cancelUpgrade(win);
+    RemovePropW(win, L"SaltyUI.Render.Upgraded");
     sui_premium_release(hwnd);
-    KillTimer((HWND)(uintptr_t)hwnd, firstFrameTimer);
-    destroy((Surface *)RemovePropW((HWND)(uintptr_t)hwnd, key));
+    KillTimer(win, firstFrameTimer);
+    destroy((Surface *)RemovePropW(win, key));
 }
 
 extern "C" uint32_t sui_render_begin(uint64_t hwnd, uint32_t bg) {
     HWND win = (HWND)(uintptr_t)hwnd;
     RECT r;
-    if (!win || GetWindowThreadProcessId(win, nullptr) != GetCurrentThreadId() ||
-        !GetClientRect(win, &r) || r.right <= 0 || r.bottom <= 0) return 0;
+    if (!win || !IsWindow(win) || GetWindowThreadProcessId(win, nullptr) != GetCurrentThreadId() ||
+        !GetClientRect(win, &r)) return 0;
+    if (IsIconic(win) || r.right <= 0 || r.bottom <= 0) return 2;
     auto size = D2D1::SizeU((UINT32)r.right, (UINT32)r.bottom);
+    const float dpi = (float)GetDpiForWindow(win);
     Surface *s = surface(hwnd);
     if (!s) s = create(win, size);
     if (!s || s->drawing) return 0;
-    applyHardware(win, s);
-    auto current = s->target->GetPixelSize();
-    if ((current.width != size.width || current.height != size.height) && FAILED(s->target->Resize(size))) {
-        sui_render_release(hwnd);
-        return 0;
+    if (s->staleText) {
+        s->staleText = false;
+        clearTextCache(s);
     }
-    const float dpi = (float)GetDpiForWindow(win);
+    applyHardware(win, s, size, dpi);
+    auto current = s->target->GetPixelSize();
+    if (current.width != size.width || current.height != size.height) {
+        HRESULT hr = s->target->Resize(size);
+        if (FAILED(hr)) {
+            sui_render_release(hwnd);
+            if (hr != D2DERR_RECREATE_TARGET) return 0;
+            s = create(win, size);
+            if (!s) return 0;
+        }
+    }
     s->target->SetDpi(dpi, dpi);
+    ++s->frameId;
     s->target->BeginDraw();
     s->target->Clear(rgba(bg));
     s->drawing = true;
@@ -270,10 +410,10 @@ extern "C" uint32_t sui_render_end(uint64_t hwnd) {
     if (s->depth) s->error = true;
     while (s->depth) { s->target->PopAxisAlignedClip(); --s->depth; }
     s->drawing = false;
-    if (FAILED(s->target->EndDraw())) { sui_render_release(hwnd); return 0; }
+    if (FAILED(s->target->EndDraw())) { sui_render_release(hwnd); return s->error ? 0 : 2; }
     if (s->firstSoftwareFrame) {
         s->firstSoftwareFrame = false;
-        if (s->adaptive) prepareHardware((HWND)hwnd, s->target->GetPixelSize());
+        if (s->adaptive) prepareHardware((HWND)(uintptr_t)hwnd, s->target->GetPixelSize());
         SetTimer((HWND)(uintptr_t)hwnd, firstFrameTimer, 50, repaintAfterShow);
     }
     return !s->error;
@@ -305,10 +445,14 @@ extern "C" void sui_render_label(uint64_t hwnd, float x, float y, float w, float
     const auto flags = (D2D1_DRAW_TEXT_OPTIONS)(D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     const auto origin = D2D1::Point2F(x, y);
     bool cache = bytes && n <= sizeof(Label::key);
+    size_t setBase = 0;
     if (cache) {
-        for (auto &slot : s->labels) {
+        setBase = (hashLabel(bytes, n, weight, size, w, h) & (labelSets - 1)) * labelWays;
+        for (size_t i = 0; i < labelWays; ++i) {
+            auto &slot = s->labels[setBase + i];
             if (slot.layout && slot.length == n && slot.weight == weight && slot.size == size &&
                 slot.w == w && slot.h == h && memcmp(slot.key, bytes, n) == 0) {
+                slot.stamp = ++s->labelClock;
                 s->target->DrawTextLayout(origin, slot.layout, s->brush, flags);
                 return;
             }
@@ -318,14 +462,20 @@ extern "C" void sui_render_label(uint64_t hwnd, float x, float y, float w, float
     auto font = get_font(s, size, weight);
     if (!font || !value.ptr) { s->error = true; return; }
     if (cache) {
-        auto &slot = s->labels[s->nextLabel++ % 64];
-        drop(slot.layout);
-        if (SUCCEEDED(s->write->CreateTextLayout(value.ptr, value.len, font, w, h, &slot.layout))) {
-            slot.length = (uint32_t)n;
-            slot.weight = weight;
-            slot.w = w; slot.h = h; slot.size = size;
-            memcpy(slot.key, bytes, n);
-            s->target->DrawTextLayout(origin, slot.layout, s->brush, flags);
+        Label *victim = &s->labels[setBase];
+        for (size_t i = 0; i < labelWays; ++i) {
+            auto &candidate = s->labels[setBase + i];
+            if (!candidate.layout) { victim = &candidate; break; }
+            if (candidate.stamp < victim->stamp) victim = &candidate;
+        }
+        drop(victim->layout);
+        if (SUCCEEDED(s->write->CreateTextLayout(value.ptr, value.len, font, w, h, &victim->layout))) {
+            victim->length = (uint32_t)n;
+            victim->weight = weight;
+            victim->w = w; victim->h = h; victim->size = size;
+            victim->stamp = ++s->labelClock;
+            memcpy(victim->key, bytes, n);
+            s->target->DrawTextLayout(origin, victim->layout, s->brush, flags);
             return;
         }
     }
@@ -398,7 +548,7 @@ extern "C" void sui_render_mark(uint64_t hwnd, float x, float y, float w, float 
         float px = 0, py = 0;
         DWRITE_HIT_TEST_METRICS hit = {};
         if (SUCCEEDED(layout->HitTestTextPosition(a, FALSE, &px, &py, &hit))) {
-            float left = x + (px == w ? w - 1.0f : px);
+            float left = x + (w >= 1.0f && px > w - 1.0f && px <= w ? w - 1.0f : px);
             s->target->FillRectangle(D2D1::RectF(left, y + py, left + 1.0f, y + py + hit.height), s->brush);
         } else s->error = true;
     } else {

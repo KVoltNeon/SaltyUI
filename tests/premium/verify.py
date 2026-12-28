@@ -18,7 +18,7 @@ def run(compiler, folder, mode):
         shutil.copy2(ROOT / name, folder)
     for name in ("native", "src"):
         shutil.copytree(ROOT / name, folder / name)
-    for name in ("profile", "paint_probe"):
+    for name in ("profile", "paint_probe", "cache_probe"):
         shutil.copy2(HERE / (name + ".blood.in"), folder / (name + ".blood"))
     env = os.environ.copy()
     env.pop("BLOOD_DB", None)
@@ -33,11 +33,14 @@ def run(compiler, folder, mode):
     blood("check")
     blood("lint")
     if mode != "timings":
-        from windows import probe
+        from windows import probe, probe_cache
         blood("build", "salty.paint_probe.main", "-o", "paint_probe.exe")
+        blood("build", "salty.cache_probe.main", "-o", "cache_probe.exe")
         for target in ("default", "software"):
             with TemporaryDirectory(prefix="salty-colors-") as assets:
                 probe(folder / "paint_probe.exe", Path(assets), target)
+            with TemporaryDirectory(prefix="salty-cache-") as assets:
+                probe_cache(folder / "cache_probe.exe", Path(assets), target)
     if mode == "pixels":
         return
     blood("build", "salty.path_profile.main", "-o", "digits.exe")

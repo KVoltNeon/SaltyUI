@@ -43,6 +43,8 @@ pub struct Keymap {
     priv timeout: u64
     priv now: u64 = 0
     priv due: u64 = 0
+    priv composing: bool = false
+    priv suppress_text: bool = false
 }
 
 /// Zero selects one second. std.u64.MAX keeps a prefix pending until explicitly resolved.
@@ -51,7 +53,12 @@ pub fn Keymap.new(timeout_ns: u64) -> Keymap {
     Keymap { sequences: [], scopes: [], pending: [], timeout }
 }
 
-pub fn Keymap.cancel(mut map: Keymap) { map.pending.clear() }
+pub fn Keymap.cancel(mut map: Keymap) {
+    map.pending.clear()
+    map.suppress_text = false
+}
+
+pub fn Keymap.is_composing(map: Keymap) -> bool { map.composing }
 
 pub fn Keymap.pending_len(map: Keymap) -> u64 { map.pending.len() }
 
@@ -160,5 +167,66 @@ pub fn Keymap.press(mut map: Keymap, tree: InputTree, focus: u64, stroke: Keystr
 pub fn Keymap.tick(mut map: Keymap, tree: InputTree, focus: u64, now_ns: u64) -> Vec<KeyResult> {
     let results: Vec<KeyResult> = []
     if !map.pending.is_empty() { map.prepare(tree, focus, now_ns, mut results) }
+    results
+}
+
+/// Return true when a Text event pairs with a keystroke just held or dispatched
+/// by handle_event and should be suppressed from ordinary text input.
+pub fn Keymap.suppress_text(mut map: Keymap, e: Event) -> bool {
+    if e.kind == .Text {
+        let drop = map.suppress_text
+        map.suppress_text = false
+        return drop
+    }
+    if e.kind == .KeyDown || e.kind == .KeyUp || e.kind == .Composition ||
+        e.kind == .Blur || e.kind == .Down || e.kind == .Cancel {
+        map.suppress_text = false
+    }
+    false
+}
+
+/// Route an Event through the keymap with IME, focus and pointer integration.
+/// Cancels pending chords on non-empty composition, blur, pointer press,
+/// capture cancel, or Escape, ignores keys while composing, and arms paired
+/// Text suppression when a keystroke is held or completes an action.
+pub fn Keymap.handle_event(mut map: Keymap, tree: InputTree, focus: u64, e: Event) -> Vec<KeyResult> {
+    match e.kind {
+        .Composition => {
+            map.suppress_text = false
+            if e.text.is_empty() {
+                map.composing = false
+            } else {
+                map.composing = true
+                map.cancel()
+            }
+            return []
+        }
+        .Blur => {
+            map.composing = false
+            map.cancel()
+            return []
+        }
+        .Down | .Cancel => {
+            map.cancel()
+            return []
+        }
+        .KeyUp => {
+            map.suppress_text = false
+            return []
+        }
+        .Timeout => return map.tick(tree, focus, e.time_ns)
+        .KeyDown => {}
+        _ => return []
+    }
+    map.suppress_text = false
+    if map.composing { return [] }
+    if e.data.key == 27 && e.data.modifiers == 0 && !map.pending.is_empty() {
+        map.cancel()
+        return []
+    }
+    let stroke = Keystroke.new(e.data.key, e.data.modifiers.to_u64())
+    let results = map.press(tree, focus, stroke, e.time_ns)
+    let replayed_last = !results.is_empty() && results[results.len() - 1] == .Replay(stroke)
+    map.suppress_text = !replayed_last && (!results.is_empty() || !map.pending.is_empty())
     results
 }

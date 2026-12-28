@@ -92,8 +92,8 @@ pub fn Timers.poll(mut t: Timers, now: u64) -> Option<Event> {
 priv fn read_reply(data: Packet, path: str) -> Event needs { std.sys.Fs } {
     let result: Option<str> = try std.sys.Fs.read_text(path)
     match move result {
-        .Some(text) => Event { kind: .Opened, data, text: move text }
-        .None => Event { kind: .Error, data, text: "Cannot read this file as UTF-8" }
+        .Some(text) => Event { kind: .Opened, data, text: move text, time_ns: std.perf.now_ns() }
+        .None => Event { kind: .Error, data, text: "Cannot read this file as UTF-8", time_ns: std.perf.now_ns() }
     }
 }
 
@@ -107,19 +107,21 @@ priv fn perform(mut timers: Timers, mut windows: WindowSet, data: Packet, comman
         .After { token, ms } => timers.set(h, token, std.perf.now_ns() + ms.to_u64() * 1000000)
         .Ime { x, y } => Desktop.ime(h, x, y)
         .Copy(value) => {
-            if !clipboard_write(h, value) { return .Some(Event { kind: .Error, data, text: "Clipboard unavailable" }) }
+            if !clipboard_write(h, value) {
+                return .Some(Event { kind: .Error, data, text: "Clipboard unavailable", time_ns: std.perf.now_ns() })
+            }
         }
         .Cut(value) => {
             if value.is_empty() || !clipboard_write(h, value) {
-                return .Some(Event { kind: .Error, data, text: "Clipboard unavailable" })
+                return .Some(Event { kind: .Error, data, text: "Clipboard unavailable", time_ns: std.perf.now_ns() })
             }
             return .Some(Event { kind: .Copied, data, text: value.clone(), time_ns: std.perf.now_ns() })
         }
-        .Paste => return .Some(Event { kind: .Paste, data, text: clipboard_read(h) })
+        .Paste => return .Some(Event { kind: .Paste, data, text: clipboard_read(h), time_ns: std.perf.now_ns() })
         .Menu(labels) => {
             let packet = data
             packet.key = context_menu(h, labels).to_u64()
-            return .Some(Event { kind: .Menu, data: packet })
+            return .Some(Event { kind: .Menu, data: packet, time_ns: std.perf.now_ns() })
         }
         .OpenWindow(spec) => {
             let packet = Packet { window: h }
@@ -139,15 +141,17 @@ priv fn perform(mut timers: Timers, mut windows: WindowSet, data: Packet, comman
             let path = file_dialog(h, true)
             if !path.is_empty() {
                 let result = try std.sys.write_text(path, value)
-                if result.is_err() { return .Some(Event { kind: .Error, data, text: "Save failed" }) }
-                return .Some(Event { kind: .Saved, data, text: move path })
+                if result.is_err() {
+                    return .Some(Event { kind: .Error, data, text: "Save failed", time_ns: std.perf.now_ns() })
+                }
+                return .Some(Event { kind: .Saved, data, text: move path, time_ns: std.perf.now_ns() })
             }
         }
         .Hit { value, x, size, weight, start } => {
             if text_hit(value, size, weight, x) is .Some(at) {
                 let packet = data
                 packet.key = start + at
-                return .Some(Event { kind: .Hit, data: packet })
+                return .Some(Event { kind: .Hit, data: packet, time_ns: std.perf.now_ns() })
             }
         }
     }
@@ -161,9 +165,8 @@ priv fn handle<A: Application>(mut app: A, mut windows: WindowSet, i: u64, e: Ev
     let cursor: u64 = 0
     while cursor < out.items.len() && update != .Close {
         if out.items[cursor] is .Focus(key) {
-            if key == 0 || windows.frames[i].order.contains(key) {
-                windows.frames[i].focus = key
-                if update == .Quiet { update = .Redraw }
+            if Frame.request_focus(mut windows.frames[i], key) && update == .Quiet {
+                update = .Redraw
             }
             cursor += 1
             continue

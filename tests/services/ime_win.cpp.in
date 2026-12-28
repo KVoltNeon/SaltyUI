@@ -23,7 +23,8 @@ extern "C" uint32_t sui_probe_send(uint64_t id, uint32_t message, uint32_t word,
     switch (message) {
         case WM_CHAR: case WM_IME_CHAR: case WM_SETFOCUS: case WM_KILLFOCUS:
         case WM_IME_STARTCOMPOSITION: case WM_IME_COMPOSITION: case WM_IME_ENDCOMPOSITION:
-        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONDOWN: case WM_RBUTTONUP:
+        case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
             SendMessageW(h, message, word, param);
             return 1;
         default:
@@ -34,6 +35,26 @@ extern "C" uint32_t sui_probe_send(uint64_t id, uint32_t message, uint32_t word,
 extern "C" uint32_t sui_probe_release(uint64_t id) {
     HWND h = probe_window(id);
     return h && GetCapture() == h && ReleaseCapture() && GetCapture() != h;
+}
+
+extern "C" uint32_t sui_probe_captured(uint64_t id) {
+    HWND h = probe_window(id);
+    return h && GetCapture() == h ? 1 : 0;
+}
+
+extern "C" uint32_t sui_probe_dpichanged(uint64_t id, uint32_t with_rect) {
+    HWND h = probe_window(id);
+    if (!h) return 0;
+    UINT dpi = GetDpiForWindow(h);
+    WPARAM wp = MAKEWPARAM(dpi, dpi);
+    if (!with_rect) {
+        SendMessageW(h, WM_DPICHANGED, wp, 0);
+        return 1;
+    }
+    RECT rect = {};
+    if (!GetWindowRect(h, &rect)) return 0;
+    SendMessageW(h, WM_DPICHANGED, wp, (LPARAM)&rect);
+    return 1;
 }
 
 extern "C" uint32_t sui_probe_forms(uint64_t id, float x, float y) {
@@ -47,7 +68,9 @@ extern "C" uint32_t sui_probe_forms(uint64_t id, float x, float y) {
     BOOL b = ImmGetCandidateWindow(ic, 0, &candidate);
     ImmReleaseContext(h, ic);
     UINT dpi = GetDpiForWindow(h);
-    LONG expectedX = (LONG)(x * (dpi / 96.f)), expectedY = (LONG)(y * (dpi / 96.f));
+    float s = dpi ? dpi / 96.f : 1.f;
+    LONG expectedX = (LONG)(x * s >= 0.f ? x * s + 0.5f : x * s - 0.5f);
+    LONG expectedY = (LONG)(y * s >= 0.f ? y * s + 0.5f : y * s - 0.5f);
     printf("dpi=%u expected=(%ld,%ld) composition=%d style=%lu (%ld,%ld) candidate=%d style=%lu (%ld,%ld)\n",
         dpi, expectedX, expectedY, a, comp.dwStyle, comp.ptCurrentPos.x, comp.ptCurrentPos.y,
         b, candidate.dwStyle, candidate.ptCurrentPos.x, candidate.ptCurrentPos.y);
@@ -75,4 +98,26 @@ extern "C" uint32_t sui_probe_preedit(uint64_t id) {
     ImmDestroyContext(ic);
     printf("Probe-local ImmSetCompositionStringW=%d composition bytes=%ld\n", set, got);
     return ready ? 1 : (got == 0 ? 2 : 0);
+}
+
+extern "C" uint32_t sui_probe_result_commit(uint64_t id) {
+    HWND h = probe_window(id);
+    if (!h) return 0;
+    HIMC ic = ImmCreateContext();
+    if (!ic) return 0;
+    HIMC original = ImmAssociateContext(h, ic);
+    WCHAR text[] = { 0x4f60, 0x597d, 0 };
+    WCHAR actual[4] = {};
+    BOOL set = ImmSetCompositionStringW(ic, SCS_SETSTR, text, 4, nullptr, 0);
+    LONG got = ImmGetCompositionStringW(ic, GCS_RESULTSTR, actual, sizeof(actual));
+    bool ready = set && got == 4 && actual[0] == text[0] && actual[1] == text[1];
+    HIMC attached = ImmGetContext(h);
+    bool hasContext = attached != nullptr;
+    if (attached) ImmReleaseContext(h, attached);
+    SendMessageW(h, WM_IME_STARTCOMPOSITION, 0, 0);
+    SendMessageW(h, WM_IME_COMPOSITION, 0, GCS_RESULTSTR);
+    ImmAssociateContext(h, original);
+    ImmDestroyContext(ic);
+    printf("Probe-local GCS_RESULTSTR set=%d bytes=%ld ctx=%d\n", set, got, hasContext ? 1 : 0);
+    return ready ? 1 : 2;
 }

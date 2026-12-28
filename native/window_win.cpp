@@ -9,9 +9,9 @@
 #include <stdlib.h>
 #include "window.h"
 
-extern "C" void sui_render_release(uint64_t);
-extern "C" int64_t sui_accessibility_get(uint64_t, uint64_t, int64_t);
-extern "C" void sui_accessibility_clear(uint64_t);
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 
 namespace {
 struct Message {
@@ -22,12 +22,53 @@ struct Message {
 };
 // All calls including callbacks run on one STA. A queued event owns its UTF-8 payload.
 Message *head, *tail;
+HANDLE waitTimer;
 bool ole;
-struct Local { WCHAR high; bool tracking; float caption, left, right; };
+struct Local {
+    WCHAR high;
+    bool tracking;
+    bool composing;
+    bool has_ime;
+    bool releasing_capture;
+    uint32_t buttons;
+    float caption, left, right;
+    float ime_x, ime_y;
+};
 
 float scale(HWND hwnd) {
     UINT dpi = GetDpiForWindow(hwnd);
     return dpi ? dpi / 96.f : 1.f;
+}
+
+bool valid_coord(float v) {
+    return v == v && v >= -1e7f && v <= 1e7f;
+}
+
+LONG round_px(float v) {
+    return (LONG)(v >= 0.f ? v + 0.5f : v - 0.5f);
+}
+
+void apply_ime(HWND h, const Local *state) {
+    if (!state || !state->has_ime) return;
+    HIMC ic = ImmGetContext(h);
+    if (!ic) return;
+    float s = scale(h);
+    COMPOSITIONFORM f = {CFS_POINT, {round_px(state->ime_x * s), round_px(state->ime_y * s)}, {}};
+    ImmSetCompositionWindow(ic, &f);
+    CANDIDATEFORM c = {0, CFS_CANDIDATEPOS, f.ptCurrentPos, {}};
+    ImmSetCandidateWindow(ic, &c);
+    ImmReleaseContext(h, ic);
+}
+
+void purge_kind(HWND hwnd, uint32_t kind) {
+    uint64_t id = (uint64_t)(uintptr_t)hwnd;
+    Message **link = &head;
+    tail = nullptr;
+    while (*link) {
+        Message *m = *link;
+        if (m->event.window == id && m->event.kind == kind) { *link = m->next; free(m); }
+        else { tail = m; link = &m->next; }
+    }
 }
 
 void enqueue(HWND hwnd, uint32_t kind, uint64_t key = 0, int x = 0, int y = 0,
@@ -101,7 +142,10 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
         if (r) return (LRESULT)r;
         break;
     }
-    case WM_APP + 51: enqueue(h, ACTIVATE, w); return 0;
+    case SUI_MSG_ACTIVATE: enqueue(h, ACTIVATE, w); return 0;
+    case SUI_MSG_FOCUS_TARGET:
+        if (w) enqueue(h, FOCUS_IN, w);
+        return 0;
     case WM_NCDESTROY:
         RemovePropW(h, L"SaltyUI.Render.Adaptive");
         sui_accessibility_clear((uint64_t)h);
@@ -112,25 +156,52 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
     case WM_CLOSE: enqueue(h, REQUEST_CLOSE); return 0;
     case WM_ERASEBKGND: return 1;
     case WM_SIZE:
-        if (w != SIZE_MINIMIZED) InvalidateRect(h, nullptr, FALSE);
+        if (w == SIZE_MINIMIZED) purge_kind(h, PAINT_FRAME);
+        else InvalidateRect(h, nullptr, FALSE);
         return 0;
     case WM_DPICHANGED: {
-        auto r = (RECT *)l;
-        SetWindowPos(h, nullptr, r->left, r->top, r->right-r->left, r->bottom-r->top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+        if (l) {
+            auto r = (RECT *)l;
+            SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if (state && state->has_ime) apply_ime(h, state);
         InvalidateRect(h, nullptr, FALSE);
         return 0;
     }
+    case WM_FONTCHANGE:
+        sui_render_invalidate_text((uint64_t)(uintptr_t)h);
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_SETTINGCHANGE:
+        if (!w || w == SPI_SETFONTSMOOTHING || w == SPI_SETFONTSMOOTHINGTYPE ||
+            w == SPI_SETFONTSMOOTHINGCONTRAST || w == SPI_SETFONTSMOOTHINGORIENTATION ||
+            w == SPI_SETNONCLIENTMETRICS || w == SPI_SETHIGHCONTRAST) {
+            sui_render_invalidate_text((uint64_t)(uintptr_t)h);
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        break;
     case WM_PAINT: {
         PAINTSTRUCT ps;
         BeginPaint(h, &ps);
         EndPaint(h, &ps);
-        if (!IsIconic(h)) enqueue(h, PAINT_FRAME);
+        RECT r = {};
+        if (!IsIconic(h) && GetClientRect(h, &r) && r.right > 0 && r.bottom > 0)
+            enqueue(h, PAINT_FRAME);
         return 0;
     }
-    case WM_SETFOCUS: enqueue(h, FOCUS_IN); return 0;
+    case WM_SETFOCUS:
+        sui_accessibility_focus((uint64_t)(uintptr_t)h);
+        enqueue(h, FOCUS_IN);
+        return 0;
     case WM_KILLFOCUS:
-        if (state) state->high = 0;
+        if (state) {
+            state->high = 0;
+            if (state->composing) {
+                state->composing = false;
+                enqueue(h, COMPOSING);
+            }
+        }
         enqueue(h, FOCUS_OUT);
         return 0;
     case WM_MOUSEMOVE:
@@ -142,15 +213,30 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
     case WM_MOUSELEAVE:
         if (state) state->tracking = false;
         enqueue(h, POINTER_LEAVE); return 0;
-    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN:
-        SetFocus(h); SetCapture(h);
-        enqueue(h, POINTER_DOWN, msg == WM_LBUTTONDOWN ? 1 : 2, GET_X_LPARAM(l), GET_Y_LPARAM(l));
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: {
+        uint32_t bit = msg == WM_LBUTTONDOWN ? 1u : 2u;
+        if (state) state->buttons |= bit;
+        SetFocus(h);
+        if (GetCapture() != h) SetCapture(h);
+        enqueue(h, POINTER_DOWN, bit, GET_X_LPARAM(l), GET_Y_LPARAM(l));
         return 0;
-    case WM_LBUTTONUP: case WM_RBUTTONUP:
-        enqueue(h, POINTER_UP, msg == WM_LBUTTONUP ? 1 : 2, GET_X_LPARAM(l), GET_Y_LPARAM(l));
-        if (GetCapture() == h) ReleaseCapture();
+    }
+    case WM_LBUTTONUP: case WM_RBUTTONUP: {
+        uint32_t bit = msg == WM_LBUTTONUP ? 1u : 2u;
+        enqueue(h, POINTER_UP, bit, GET_X_LPARAM(l), GET_Y_LPARAM(l));
+        if (state) state->buttons &= ~bit;
+        if ((!state || !state->buttons) && GetCapture() == h) {
+            if (state) state->releasing_capture = true;
+            ReleaseCapture();
+            if (state) state->releasing_capture = false;
+        }
         return 0;
-    case WM_CAPTURECHANGED: enqueue(h, CANCEL_POINTER); return 0;
+    }
+    case WM_CAPTURECHANGED:
+        if ((HWND)l == h || (state && state->releasing_capture)) return 0;
+        if (state) state->buttons = 0;
+        enqueue(h, CANCEL_POINTER);
+        return 0;
     case WM_MOUSEWHEEL: {
         POINT p = { GET_X_LPARAM(l), GET_Y_LPARAM(l) };
         ScreenToClient(h, &p);
@@ -158,7 +244,14 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_KEYDOWN: case WM_KEYUP:
-        enqueue(h, msg == WM_KEYDOWN ? KEY_DOWN : KEY_UP, w); return 0;
+        if (w == VK_PROCESSKEY) return 0;
+        enqueue(h, msg == WM_KEYDOWN ? KEY_DOWN : KEY_UP, w);
+        return 0;
+    case WM_SYSKEYDOWN: case WM_SYSKEYUP:
+        if (w != VK_PROCESSKEY)
+            enqueue(h, msg == WM_SYSKEYDOWN ? KEY_DOWN : KEY_UP, w);
+        if (w == VK_F4 || w == VK_SPACE || w == VK_TAB || w == VK_MENU) break;
+        return 0;
     case WM_COMMAND: enqueue(h, MENU, LOWORD(w)); return 0;
     case WM_CHAR: {
         if (!state) return 0;
@@ -170,30 +263,79 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
         enqueue(h, TEXT_INPUT, 0, 0, 0, 0, pair + !two, two ? 2 : 1);
         return 0;
     }
-    case WM_IME_COMPOSITION:
+    case WM_IME_STARTCOMPOSITION:
+        if (state) {
+            state->high = 0;
+            state->composing = true;
+        }
+        break;
+    case WM_IME_COMPOSITION: {
+        if (state) state->high = 0;
+        const LPARAM allGcs = GCS_COMPREADSTR | GCS_COMPREADATTR | GCS_COMPREADCLAUSE |
+                              GCS_COMPSTR | GCS_COMPATTR | GCS_COMPCLAUSE | GCS_CURSORPOS |
+                              GCS_DELTASTART | GCS_RESULTREADSTR | GCS_RESULTREADCLAUSE |
+                              GCS_RESULTSTR | GCS_RESULTCLAUSE;
         // No GCS flags means cancellation, even without WM_IME_ENDCOMPOSITION.
-        if (!(l & (GCS_COMPREADSTR | GCS_COMPREADATTR | GCS_COMPREADCLAUSE |
-                   GCS_COMPSTR | GCS_COMPATTR | GCS_COMPCLAUSE | GCS_CURSORPOS |
-                   GCS_DELTASTART | GCS_RESULTREADSTR | GCS_RESULTREADCLAUSE |
-                   GCS_RESULTSTR | GCS_RESULTCLAUSE))) {
+        if (!(l & allGcs)) {
+            if (state) state->composing = false;
             enqueue(h, COMPOSING);
-        } else if (l & GCS_COMPSTR) {
-            HIMC ic = ImmGetContext(h);
-            if (ic) {
-                LONG bytes = ImmGetCompositionStringW(ic, GCS_COMPSTR, nullptr, 0);
-                if (bytes >= 0) {
-                    auto buf = (WCHAR *)calloc(1, bytes + 2);
+            break;
+        }
+        HIMC ic = (l & (GCS_RESULTSTR | GCS_COMPSTR)) ? ImmGetContext(h) : nullptr;
+        bool cleared = false;
+        if (ic) {
+            if (l & GCS_RESULTSTR) {
+                LONG bytes = ImmGetCompositionStringW(ic, GCS_RESULTSTR, nullptr, 0);
+                if (bytes > 0) {
+                    auto buf = (WCHAR *)calloc(1, (size_t)bytes + 2);
                     if (buf) {
-                        LONG got = ImmGetCompositionStringW(ic, GCS_COMPSTR, buf, bytes);
-                        if (got >= 0) enqueue(h, COMPOSING, 0, 0, 0, 0, buf, got/2);
+                        LONG got = ImmGetCompositionStringW(ic, GCS_RESULTSTR, buf, bytes);
+                        if (got > 0) {
+                            if (!(l & GCS_COMPSTR) && state && state->composing) {
+                                state->composing = false;
+                                enqueue(h, COMPOSING);
+                                cleared = true;
+                            }
+                            enqueue(h, TEXT_INPUT, 0, 0, 0, 0, buf, got / 2);
+                        }
                         free(buf);
                     }
                 }
-                ImmReleaseContext(h, ic);
             }
+            if (l & GCS_COMPSTR) {
+                LONG bytes = ImmGetCompositionStringW(ic, GCS_COMPSTR, nullptr, 0);
+                if (bytes >= 0) {
+                    auto buf = (WCHAR *)calloc(1, (size_t)bytes + 2);
+                    if (buf) {
+                        LONG got = ImmGetCompositionStringW(ic, GCS_COMPSTR, buf, bytes);
+                        if (got >= 0) {
+                            if (state) state->composing = got > 0;
+                            enqueue(h, COMPOSING, 0, 0, 0, 0, buf, got / 2);
+                        }
+                        free(buf);
+                    }
+                }
+            }
+            ImmReleaseContext(h, ic);
         }
-        break; // DefWindowProc sends the committed result through WM_CHAR.
-    case WM_IME_ENDCOMPOSITION: enqueue(h, COMPOSING); break;
+        if ((l & GCS_RESULTSTR) && !(l & GCS_COMPSTR) && !cleared && state && state->composing) {
+            state->composing = false;
+            enqueue(h, COMPOSING);
+        }
+        if (l & GCS_RESULTSTR) {
+            // Suppress DefWindowProcW's per-character WM_IME_CHAR/WM_CHAR decomposition.
+            LPARAM rest = l & ~(GCS_RESULTSTR | GCS_RESULTCLAUSE | GCS_RESULTREADSTR | GCS_RESULTREADCLAUSE);
+            return rest ? DefWindowProcW(h, msg, w, rest) : 0;
+        }
+        break;
+    }
+    case WM_IME_ENDCOMPOSITION:
+        if (state) {
+            state->high = 0;
+            state->composing = false;
+        }
+        enqueue(h, COMPOSING);
+        break;
     case WM_DROPFILES: {
         auto drop = (HDROP)w;
         POINT p = {};
@@ -217,6 +359,10 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
 extern "C" int32_t sui_start() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     ole = SUCCEEDED(OleInitialize(nullptr));
+    if (!waitTimer) {
+        waitTimer = CreateWaitableTimerExW(nullptr, nullptr,
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    }
     WNDCLASSW wc = {};
     wc.lpfnWndProc = receive;
     wc.hInstance = GetModuleHandleW(nullptr);
@@ -227,6 +373,7 @@ extern "C" int32_t sui_start() {
 
 extern "C" void sui_stop() {
     while (head) pop();
+    if (waitTimer) { CloseHandle(waitTimer); waitTimer = nullptr; }
     UnregisterClassW(L"SaltyUI.Window", GetModuleHandleW(nullptr));
     if (ole) OleUninitialize();
     ole = false;
@@ -245,6 +392,13 @@ extern "C" uint64_t sui_open_config(const char *title, size_t len, int32_t width
         GetModuleHandleW(nullptr), nullptr);
     free(buf);
     if (hwnd) {
+        UINT actualDpi = GetDpiForWindow(hwnd);
+        if (actualDpi && actualDpi != dpi) {
+            RECT adjusted = {0, 0, MulDiv(width, actualDpi, 96), MulDiv(height, actualDpi, 96)};
+            AdjustWindowRectExForDpi(&adjusted, WS_OVERLAPPEDWINDOW, FALSE, 0, actualDpi);
+            SetWindowPos(hwnd, nullptr, 0, 0, adjusted.right - adjusted.left,
+                         adjusted.bottom - adjusted.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
         if (flags & 1) {
             BOOL instant = TRUE;
             DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &instant, sizeof(instant));
@@ -252,7 +406,7 @@ extern "C" uint64_t sui_open_config(const char *title, size_t len, int32_t width
         if (flags & 2) SetPropW(hwnd, L"SaltyUI.Render.Adaptive", (HANDLE)1);
         DragAcceptFiles(hwnd, TRUE);
         ShowWindow(hwnd, SW_SHOWNORMAL);
-        UpdateWindow(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
     }
     return (uint64_t)hwnd;
 }
@@ -296,15 +450,15 @@ extern "C" void sui_close(uint64_t hwnd) {
 }
 extern "C" void sui_redraw(uint64_t hwnd) { InvalidateRect((HWND)hwnd, nullptr, FALSE); }
 extern "C" void sui_ime(uint64_t hwnd, float x, float y) {
-    HWND h = (HWND)hwnd;
-    HIMC ic = ImmGetContext(h);
-    if (!ic) return;
-    float s = scale(h);
-    COMPOSITIONFORM f = {CFS_POINT, {(LONG)(x*s), (LONG)(y*s)}, {}};
-    ImmSetCompositionWindow(ic, &f);
-    CANDIDATEFORM c = {0, CFS_CANDIDATEPOS, f.ptCurrentPos, {}};
-    ImmSetCandidateWindow(ic, &c);
-    ImmReleaseContext(h, ic);
+    HWND h = (HWND)(uintptr_t)hwnd;
+    if (!h || GetWindowThreadProcessId(h, nullptr) != GetCurrentThreadId()) return;
+    if (!valid_coord(x) || !valid_coord(y)) return;
+    auto state = (Local *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (!state) return;
+    state->has_ime = true;
+    state->ime_x = x;
+    state->ime_y = y;
+    apply_ime(h, state);
 }
 
 extern "C" uint32_t sui_next(SuiEvent *event, uint32_t wait) {
@@ -315,6 +469,18 @@ extern "C" uint32_t sui_next(SuiEvent *event, uint32_t wait) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         } else if (!head) {
+            if (wait == 0) { *event = {}; event->kind = IDLE; return 1; }
+            if (wait != INFINITE && waitTimer) {
+                LARGE_INTEGER due = {};
+                due.QuadPart = -(LONGLONG)wait * 10000LL;
+                if (SetWaitableTimer(waitTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                    DWORD r = MsgWaitForMultipleObjectsEx(1, &waitTimer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    if (r == WAIT_OBJECT_0) { *event = {}; event->kind = IDLE; return 1; }
+                    CancelWaitableTimer(waitTimer);
+                    if (r == WAIT_FAILED) return 0;
+                    continue;
+                }
+            }
             DWORD r = MsgWaitForMultipleObjectsEx(0, nullptr, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if (r == WAIT_FAILED) return 0;
             if (r == WAIT_TIMEOUT) { *event = {}; event->kind = IDLE; return 1; }
