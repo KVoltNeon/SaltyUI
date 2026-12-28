@@ -150,11 +150,30 @@ def workspace(proc, hwnd):
     wait_for(proc, selected)
     click(other, int(60*s), int(265*s))
     wait_for(proc, lambda: pixel(hwnd, int(35*s), int(96*s)) == 0x896953)
+    def spawn(n):
+        width = rect(hwnd)[0]
+        click(hwnd, width - round(75*s), round(45*s))
+        added = wait_for(proc, lambda: windows(proc.pid).get(f"SaltyUI Inspector {n}"))
+        wait_for(proc, lambda: pixel(added, int(35*s), int(260*s)) in (0xbc5922, 0xa74b17))
+        return added
+    for index in range(2, 6):
+        instance = spawn(index)
+        post(instance, 0x10)
+        wait_for(proc, lambda: len(windows(proc.pid)) == 2)
+    added = spawn(6)
+    post(other, 0x10)
+    wait_for(proc, lambda: other not in windows(proc.pid).values())
+    assert user.MoveWindow(added, int(650*s), 30, int(370*s), int(365*s), True)
+    click(added, int(60*s), int(265*s))
+    wait_for(proc, lambda: pixel(hwnd, int(405*s), int(96*s)) == 0xbc5826)
     post(hwnd, 0x10)
     wait_for(proc, lambda: len(windows(proc.pid)) == 1)
-    assert other in windows(proc.pid).values()
-    click(other, int(60*s), int(265*s))
-    print("Cross-window update and independent close passed")
+    assert added in windows(proc.pid).values()
+    # The final dynamic window retains live input after both initial windows close.
+    before = pixel(added, int(39*s), int(130*s))
+    click(added, int(40*s), int(130*s))
+    wait_for(proc, lambda: pixel(added, int(39*s), int(130*s)) != before)
+    print("Cross-window update, dynamic creation and independent close passed")
 
 def gallery(proc, hwnd):
     s = user.GetDpiForWindow(hwnd) / 96

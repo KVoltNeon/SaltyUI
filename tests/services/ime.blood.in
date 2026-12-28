@@ -1,0 +1,87 @@
+namespace salty.ime_probe
+
+priv extern service TestHost {
+    fn send(hwnd: u64, msg: u32, word: u32, param: u32) -> u32 = "sui_probe_send"
+    fn release(hwnd: u64) -> u32 = "sui_probe_release"
+    fn forms(hwnd: u64, x: f32, y: f32) -> u32 = "sui_probe_forms"
+    fn preedit(hwnd: u64) -> u32 = "sui_probe_preedit"
+}
+
+priv fn expect(h: u64, kind: salty.Kind, value: str = "") -> bool needs { salty.Desktop } {
+    for _ in 0..128 {
+        let .Some(e) = salty.next_event(5) else { return false }
+        if e.kind == .Timeout { return false }
+        if e.data.window != h { continue }
+        if e.kind == kind { return e.text == value }
+        if e.kind == .Text { return false }
+    }
+    false
+}
+
+priv fn drain() needs { salty.Desktop } {
+    for _ in 0..128 {
+        let .Some(e) = salty.next_event(0) else { return }
+        if e.kind == .Timeout { return }
+    }
+}
+
+priv fn send(h: u64, msg: u32, word: u32 = 0, param: u32 = 0) needs { TestHost } {
+    assert TestHost.send(h, msg, word, param) == 1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, salty.Desktop, TestHost } {
+        if salty.Desktop.start() == 0 { return 2 }
+        defer salty.Desktop.stop()
+        let h = salty.Desktop.open("SaltyUI input probe", 300, 160)
+        if h == 0 { return 3 }
+        defer salty.Desktop.close(h)
+        drain()
+        // WM_CHAR surrogate pair and interrupted pair across a focus reset.
+        send(h, 0x102, 0xd83e)
+        send(h, 0x102, 0xdd8a)
+        if !expect(h, .Text, "\u{1f98a}") { return 4 }
+        send(h, 0x102, 0xd83e)
+        send(h, 0x008)
+        if !expect(h, .Blur) { return 5 }
+        send(h, 0x007)
+        if !expect(h, .Focus) { return 6 }
+        send(h, 0x102, 0xdd8a)
+        if !expect(h, .Text, "\u{fffd}") { return 7 }
+        // WM_LBUTTONDOWN acquires a real capture. ReleaseCapture signals cancellation.
+        send(h, 0x201, 1, 0x000a000a)
+        if !expect(h, .Down) || TestHost.release(h) != 1 || !expect(h, .Cancel) { return 8 }
+        drain()
+        // WM_IME_CHAR follows the Unicode conversion result path through DefWindowProc.
+        send(h, 0x286, 0x754c, 1)
+        if !expect(h, .Text, "\u{754c}") { return 9 }
+        send(h, 0x286, 0xd83e, 1)
+        send(h, 0x286, 0xdd8a, 1)
+        if !expect(h, .Text, "\u{1f98a}") { return 14 }
+        send(h, 0x10d)
+        salty.Desktop.ime(h, 32.0, 48.0)
+        let status = TestHost.forms(h, 32.0, 48.0)
+        if status == 8 { return 10 }
+        if status != 3 { std.sys.Stdio.eprintln("SKIP one or both IMM32 forms unavailable") }
+        salty.Desktop.ime(h, 61.5, 102.875)
+        if TestHost.forms(h, 61.5, 102.875) != status { return 15 }
+        let ready = TestHost.preedit(h)
+        if ready == 1 {
+            if !expect(h, .Composition, "\u{754c}") { return 11 }
+        } else {
+            if ready == 2 && !expect(h, .Composition) { return 16 }
+            std.sys.Stdio.eprintln("SKIP nonempty preedit unavailable")
+        }
+        drain()
+        send(h, 0x10f)
+        if !expect(h, .Composition) { return 12 }
+        send(h, 0x10e)
+        if !expect(h, .Composition) { return 13 }
+        // A filtered control unit must interrupt a pending surrogate pair.
+        send(h, 0x102, 0xd83e)
+        send(h, 0x102, 8)
+        send(h, 0x102, 0xdd8a)
+        if !expect(h, .Text, "\u{fffd}") { return 17 }
+        0
+    }
+}

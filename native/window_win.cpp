@@ -133,7 +133,8 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
         enqueue(h, msg == WM_KEYDOWN ? KEY_DOWN : KEY_UP, w); return 0;
     case WM_COMMAND: enqueue(h, MENU, LOWORD(w)); return 0;
     case WM_CHAR: {
-        if (!state || w < 32 || w == 127) return 0;
+        if (!state) return 0;
+        if (w < 32 || w == 127) { state->high = 0; return 0; }
         if (w >= 0xd800 && w <= 0xdbff) { state->high = (WCHAR)w; return 0; }
         WCHAR pair[2] = {state->high, (WCHAR)w};
         state->high = 0;
@@ -142,7 +143,13 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_IME_COMPOSITION:
-        if (l & GCS_COMPSTR) {
+        // No GCS flags means cancellation, even without WM_IME_ENDCOMPOSITION.
+        if (!(l & (GCS_COMPREADSTR | GCS_COMPREADATTR | GCS_COMPREADCLAUSE |
+                   GCS_COMPSTR | GCS_COMPATTR | GCS_COMPCLAUSE | GCS_CURSORPOS |
+                   GCS_DELTASTART | GCS_RESULTREADSTR | GCS_RESULTREADCLAUSE |
+                   GCS_RESULTSTR | GCS_RESULTCLAUSE))) {
+            enqueue(h, COMPOSING);
+        } else if (l & GCS_COMPSTR) {
             HIMC ic = ImmGetContext(h);
             if (ic) {
                 LONG bytes = ImmGetCompositionStringW(ic, GCS_COMPSTR, nullptr, 0);
