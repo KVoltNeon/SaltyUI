@@ -9,6 +9,8 @@ const web = join(root, "web");
 const work = mkdtempSync(join(tmpdir(), "salty-web-"));
 const output = join(web, "out");
 const source = join(work, "src");
+const env = { ...process.env };
+delete env.BLOOD_DB;
 try {
     mkdirSync(source);
     mkdirSync(output, { recursive: true });
@@ -23,7 +25,7 @@ try {
     const result = spawnSync(process.env.BLOOD || "blood", [
         "build", ".", "--release", "--target", "wasm32-unknown-unknown",
         "--emit", "cdylib", "-o", join(output, "lights.wasm")
-    ], { cwd: work, stdio: "inherit" });
+    ], { cwd: work, env, stdio: "inherit" });
     if (result.error) throw result.error;
     if (result.status !== 0) process.exitCode = result.status || 1;
 } finally {

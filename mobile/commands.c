@@ -92,11 +92,25 @@ uint32_t sui_mobile_frame(SuiMobileFrame *out, uint32_t state, uint32_t kind, ui
 
 #if defined(__ANDROID__)
 #include <jni.h>
-JNIEXPORT jint JNICALL Java_org_saltyui_lights_Lights_step(
+static jint JNICALL android_step(
     JNIEnv *env, jclass cls, jobject buffer, jint state, jint kind, jint key,
     jfloat x, jfloat y, jfloat width, jfloat height, jfloat scale) {
     if ((*env)->GetDirectBufferCapacity(env, buffer) < (jlong)sizeof(SuiMobileFrame)) return -1;
     SuiMobileFrame *out = (*env)->GetDirectBufferAddress(env, buffer);
     return (jint)sui_mobile_frame(out, state, kind, key, x, y, width, height, scale);
+}
+
+// BLOOD's Android linker exports JNI_OnLoad but hides arbitrary C symbols.
+JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
+    JNIEnv *env = NULL;
+    if ((*vm)->GetEnv(vm, (void **)&env, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
+    jclass type = (*env)->FindClass(env, "org/saltyui/lights/Lights");
+    if (!type) return JNI_ERR;
+    const JNINativeMethod methods[] = {
+        {"step", "(Ljava/nio/ByteBuffer;IIIFFFFF)I", (void *)android_step}
+    };
+    jint status = (*env)->RegisterNatives(env, type, methods, 1);
+    (*env)->DeleteLocalRef(env, type);
+    return status == JNI_OK ? JNI_VERSION_1_6 : JNI_ERR;
 }
 #endif

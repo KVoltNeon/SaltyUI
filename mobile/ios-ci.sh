@@ -15,3 +15,6 @@ plutil -lint "$app/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify "$app"
 file "$app/Lights"
+if [[ "${CI:-}" == true || "${SALTY_IOS_SMOKE:-}" == 1 ]]; then
+  python3 mobile/ios/smoke.py "$app"
+fi

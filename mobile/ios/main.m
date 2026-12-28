@@ -9,6 +9,9 @@ static UIColor *ink(uint32_t color) {
 @interface LightsView : UIView {
     uint32_t state;
     SuiMobileFrame frameData;
+#if TARGET_OS_SIMULATOR
+    BOOL probeStarted;
+#endif
 }
 @end
 
@@ -51,6 +54,27 @@ static UIColor *ink(uint32_t color) {
     [self step:14 key:(uint32_t)frameData.key at:CGPointZero];
     return YES;
 }
+#if TARGET_OS_SIMULATOR
+- (void)probe {
+    BOOL valid = self.window != nil && frameData.key == 1 && frameData.role == 4 &&
+                 frameData.count == 3 && !(frameData.flags & 4);
+    CGPoint center = CGPointMake(frameData.x + frameData.width / 2, frameData.y + frameData.height / 2);
+    [self step:3 key:1 at:center];
+    [self step:16 key:0 at:CGPointZero];
+    [self step:4 key:1 at:center];
+    valid = valid && !(frameData.flags & 4);
+    [self step:3 key:1 at:center];
+    [self step:4 key:1 at:center];
+    valid = valid && (frameData.flags & 4) && [self.accessibilityValue isEqualToString:@"Lights on"];
+    valid = valid && [self accessibilityActivate] && !(frameData.flags & 4);
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/lights-check.txt"];
+    NSString *result = valid ? @"passed" : @"failed";
+    NSError *error = nil;
+    if (![result writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:&error]) {
+        NSLog(@"Failed to record test result: %@", error);
+    }
+}
+#endif
 - (void)drawRect:(CGRect)rect {
     CGContextRef context = UIGraphicsGetCurrentContext();
     [ink(frameData.background) setFill];
@@ -91,6 +115,12 @@ static UIColor *ink(uint32_t color) {
             case 5: CGContextRestoreGState(context); break;
         }
     }
+#if TARGET_OS_SIMULATOR
+    if (!probeStarted && [NSProcessInfo.processInfo.arguments containsObject:@"--salty-smoke"]) {
+        probeStarted = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{ [self probe]; });
+    }
+#endif
 }
 @end
 

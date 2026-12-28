@@ -19,6 +19,8 @@ const [format, name] = outputs.get(target);
 const work = mkdtempSync(join(tmpdir(), "salty-mobile-"));
 const output = join(mobile, "out", target);
 const source = join(work, "src");
+const env = { ...process.env };
+delete env.BLOOD_DB;
 try {
     mkdirSync(source);
     mkdirSync(output, { recursive: true });
@@ -48,7 +50,7 @@ pub fn main() -> u8 {
         : [".", "--emit", format, "-o", join(output, name), "--emit-header", join(output, "lights.h")];
     const result = spawnSync(process.env.BLOOD || "blood", [
         "build", ...args, "--release", "--target", target
-    ], { cwd: work, stdio: "inherit" });
+    ], { cwd: work, env, stdio: "inherit" });
     if (result.error) throw result.error;
     if (result.status !== 0) process.exitCode = result.status || 1;
 } finally {

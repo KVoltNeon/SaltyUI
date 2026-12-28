@@ -1,0 +1,54 @@
+namespace salty
+
+priv fn check_result() -> bool needs { std.tasks.Tasks } {
+    with_work<str, bool>({ stop =>
+        let text = "the worker"
+        text.push(" produced this owned string")
+        if stop.is_cancelled() { "" } else { move text }
+    }, { work =>
+        let result = work.wait(2000000000)
+        result is .Ready(value) && value == "the worker produced this owned string" && work.poll() is .Finished
+    })
+}
+
+test "deterministic task delivers an owned result once" {
+    provide { std.tasks.Tasks.Deterministic } { assert check_result() }
+}
+
+test "pool task delivers an owned result once" {
+    provide { std.tasks.PoolTasks } { assert check_result() }
+}
+
+test "cancel hides queued values and is idempotent" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let cancelled = with_work<u64, bool>({ _stop => 7 }, { work =>
+            work.cancel()
+            work.cancel()
+            work.poll() is .Cancelled && work.wait(100) is .Cancelled
+        })
+        assert cancelled
+    }
+}
+
+test "worker observes cancellation and joins before the parent leaves" {
+    provide { std.tasks.PoolTasks } {
+        let started = std.sync.Channel.new<u64>(1)
+        let exited = std.sync.Channel.new<u64>(1)
+        let was_pending = with_work<u64, bool>({ stop =>
+            let _ = started.try_send(1)
+            let _ = stop.token().wait_timeout(2000000000)
+            let _ = exited.try_send(if stop.is_cancelled() { 1 } else { 0 })
+            99
+        }, { work =>
+            let ready = started.recv_timeout(2000000000)
+            let pending = work.poll() is .Pending
+            work.cancel()
+            ready is .Ok(_) && pending && work.poll() is .Cancelled
+        })
+        let exit = exited.try_recv()
+        std.sync.Channel.release(move exited)
+        std.sync.Channel.release(move started)
+        assert was_pending
+        assert exit is .Ok(code) && code == 1
+    }
+}

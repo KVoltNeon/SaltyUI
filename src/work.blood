@@ -1,0 +1,61 @@
+namespace salty
+
+/// A borrowed, one-shot completion mailbox. Its worker cannot outlive with_work.
+pub struct Work<T> {
+    priv stop: std.tasks.CancelSource
+    priv output: std.sync.Channel<T>
+}
+
+pub enum WorkState<T> { Pending, Ready { value: T }, Cancelled, Finished }
+
+/// Cancellation wins over an unread result. The worker should check its
+/// CancelSource between chunks and return promptly when cancellation is set.
+pub fn Work.cancel<T: std.Portable>(w: Work<T>) {
+    w.stop.cancel()
+    w.output.close()
+}
+
+/// Wait for at most timeout_ns. Desktop event handlers should use poll instead.
+pub fn Work.wait<T: std.Portable>(w: Work<T>, timeout_ns: u64) -> WorkState<T> {
+    if w.stop.is_cancelled() { return .Cancelled }
+    let result = w.output.recv_timeout(timeout_ns)
+    if w.stop.is_cancelled() { return .Cancelled }
+    match move result {
+        .Ok(value) => {
+            w.output.close()
+            .Ready(move value)
+        }
+        .Err(e) => if e is .Closed { .Finished } else { .Pending }
+    }
+}
+
+/// Take a completed value once without waiting for the producer.
+pub fn Work.poll<T: std.Portable>(w: Work<T>) -> WorkState<T> { w.wait(0) }
+
+/// Compute a portable value in a child task while consume runs on the caller.
+/// The caller may store a view of the mailbox inside an application for the
+/// duration of consume. Returning from consume requests cancellation and joins.
+@inline
+pub fn with_work<T: std.Portable, R>(
+    compute: std.tasks.CancelSource -> T from {},
+    consume: Work<T> -> R from {},
+) -> R needs { std.tasks.Tasks } {
+    let work = Work<T> { stop: std.tasks.CancelSource.new(), output: std.sync.Channel.new<T>(1) }
+    let result = scope {
+        let task = fork {
+            if !work.stop.is_cancelled() {
+                let value = compute(work.stop)
+                if !work.stop.is_cancelled() { let _ = work.output.try_send(move value) }
+            }
+            work.output.close()
+        }
+        let r = consume(work)
+        work.cancel()
+        std.tasks.Task.join_ok(move task)
+        move r
+    }
+    let Work { stop, output } = move work
+    std.sync.Channel.release(move output)
+    std.tasks.CancelSource.close(move stop)
+    move result
+}

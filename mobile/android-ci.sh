@@ -12,10 +12,12 @@ jar="$(find "$sdk/platforms" -name android.jar | sort -V | tail -1)"
 node mobile/build.mjs android-arm64
 out="$PWD/mobile/out/android-arm64"
 readelf --dyn-syms --wide "$out/liblights.so" > "$out/symbols.txt"
-grep -F Java_org_saltyui_lights_Lights_step "$out/symbols.txt"
+grep -F JNI_OnLoad "$out/symbols.txt"
+grep -F sui_web_step "$out/symbols.txt"
 mkdir -p "$out/lib/arm64-v8a" "$out/classes"
 cp "$out/liblights.so" "$out/lib/arm64-v8a/"
 javac -encoding UTF-8 -source 8 -target 8 -classpath "$jar" -d "$out/classes" mobile/android/Lights.java
+javap -s -p "$out/classes/org/saltyui/lights/Lights.class" | grep -F '(Ljava/nio/ByteBuffer;IIIFFFFF)I'
 "$tools/d8" --lib "$jar" --min-api 28 --output "$out" "$out"/classes/org/saltyui/lights/*.class
 "$tools/aapt2" link -I "$jar" --manifest mobile/android/AndroidManifest.xml -o "$out/resources.apk"
 (
