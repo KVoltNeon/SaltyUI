@@ -1,7 +1,8 @@
 [CmdletBinding()]
-param([string]$Executable)
-# Public MSAA client. Interact only through the Gallery window created here.
+param([string]$Executable, [switch]$Starter)
+# Public MSAA client. Interact only through the Gallery or photo counter window created here.
 $ErrorActionPreference = 'Stop'
+if ($Starter -and !$Executable) { throw 'Supply the path to the built photo counter with -Executable.' }
 if (!$Executable) { $Executable = Join-Path $PSScriptRoot '..\..\build\gallery.exe' }
 $exe = (Get-Item -LiteralPath $Executable).FullName
 if (!('SaltyPickerProbe' -as [type])) {
@@ -51,6 +52,25 @@ public static class SaltyPickerProbe {
         return 0;
     }
 
+    public static bool StarterStep(object obj, int step) {
+        var client = (IAccessible)obj;
+        int id = 0;
+        switch (step) {
+            case 0: id = Child(client, 43, "Count: 0", 0); break;
+            case 1:
+                if (Child(client,43,"Count: 1",0)==0) return false;
+                id = Child(client,43,"Photo: Alpine lake",0x400); break;
+            case 2:
+                if (Child(client,42,"Find a photo",0)==0) return false;
+                id = Child(client,34,"Coastal path",0); break;
+            case 3: return Child(client,43,"Photo: Coastal path",0x400)>0 &&
+                                 Child(client,43,"Count: 1",0)>0;
+        }
+        if (id == 0) return false;
+        client.accDoDefaultAction(id);
+        return true;
+    }
+
     public static bool Trigger(object obj) {
         var client = (IAccessible)obj;
         int trigger = Child(client, 43, "Find a component", 0x400);
@@ -90,27 +110,41 @@ try {
         if ($hwnd -ne [IntPtr]::Zero) { break }
         Start-Sleep -Milliseconds 20
     }
-    if ($hwnd -eq [IntPtr]::Zero) { throw 'Could not find Gallery.' }
+    if ($hwnd -eq [IntPtr]::Zero) { throw 'Could not find the test window.' }
     while ([DateTime]::UtcNow -lt $deadline -and !$process.HasExited) {
         $client = [SaltyPickerProbe]::Client($hwnd)
         if ($null -ne $client) { break }
         Start-Sleep -Milliseconds 20
     }
-    if ($null -eq $client) { throw 'Gallery did not expose MSAA.' }
-    foreach ($selected in $false, $true) {
-        $deadline = [DateTime]::UtcNow.AddSeconds(5)
-        while (![SaltyPickerProbe]::Trigger($client)) {
-            if ([DateTime]::UtcNow -gt $deadline) { throw 'Expected a collapsed component picker.' }
-            Start-Sleep -Milliseconds 20
+    if ($null -eq $client) { throw 'The client did not expose MSAA.' }
+    if ($Starter) {
+        foreach ($step in 0..3) {
+            $deadline = [DateTime]::UtcNow.AddSeconds(4)
+            while (![SaltyPickerProbe]::StarterStep($client, $step)) {
+                if ([DateTime]::UtcNow -gt $deadline) { throw "Starter failed at step $step" }
+                Start-Sleep -Milliseconds 20
+            }
         }
-        while (![SaltyPickerProbe]::Check($client, $selected)) {
-            if ([DateTime]::UtcNow -gt $deadline) { throw 'Picker did not expand.' }
-            Start-Sleep -Milliseconds 20
+    } else {
+        foreach ($selected in $false, $true) {
+            $deadline = [DateTime]::UtcNow.AddSeconds(5)
+            while (![SaltyPickerProbe]::Trigger($client)) {
+                if ([DateTime]::UtcNow -gt $deadline) { throw 'Expected a collapsed component picker.' }
+                Start-Sleep -Milliseconds 20
+            }
+            while (![SaltyPickerProbe]::Check($client, $selected)) {
+                if ([DateTime]::UtcNow -gt $deadline) { throw 'Picker did not expand.' }
+                Start-Sleep -Milliseconds 20
+            }
         }
     }
     [void][SaltyPickerProbe]::PostMessageW($hwnd, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
-    if (!$process.WaitForExit(5000) -or $process.ExitCode) { throw 'Gallery did not close cleanly.' }
-    Write-Host 'MSAA picker expansion, child roles, disabled action, selection and reopening passed.'
+    if (!$process.WaitForExit(5000) -or $process.ExitCode) { throw 'Client did not close cleanly.' }
+    if ($Starter) {
+        Write-Host 'MSAA count activation, opening and choosing Coastal path, count preservation and shutdown passed.'
+    } else {
+        Write-Host 'MSAA picker expansion, child roles, disabled action, selection and reopening passed.'
+    }
 } finally {
     if ($null -ne $client) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($client) }
     if (!$process.HasExited) {

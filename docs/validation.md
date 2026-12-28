@@ -2,6 +2,23 @@
 
 This is an engineering preview. A successful build, an executed host test, a model assertion and an upstream comparison answer different questions. This document records each separately.
 
+## Published v0.3.0
+
+[SaltyUI v0.3.0](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.3.0) points to [44a17bd](https://github.com/KVoltNeon/SaltyUI/commit/44a17bd4a5e10aa1254263fa40157a950a14751d). All four public downloads matched the staged bytes. [SHA256SUMS](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.3.0/SHA256SUMS) has SHA-256 `f828a9d25016a4669b4c6593b5fda9a4bf6f9bd3c05257e19f59f666c6c5cd5d`.
+
+The release [Windows](https://github.com/KVoltNeon/SaltyUI/actions/runs/52370677693/job/161985782722) and [Linux](https://github.com/KVoltNeon/SaltyUI/actions/runs/52370677693/job/161985782496) jobs each passed 241 BLOOD tests and built all eight demos. Windows tested the extracted demo ZIP, system reduction, the MSAA picker, simulated target loss, resize and shutdown. The hosted Atlas executable matched the binary used for the [final paired measurements](wheel-latency.md). Hosted and local Windows demo ZIPs have different binary hashes. The published ZIP is the locally rebuilt one listed in the release record. Ubuntu passed the ATK picker probe, Wayland 2x, APK signature and WebAssembly checks.
+
+The release shipped with the [Mac job](https://github.com/KVoltNeon/SaltyUI/actions/runs/52370677693) and [alternate runner](https://github.com/KVoltNeon/SaltyUI/actions/runs/52374898952) queued due to limited Apple Silicon capacity. [Earlier macOS CI](https://github.com/KVoltNeon/SaltyUI/actions/runs/52364692962/job/161965268793) passed 240 BLOOD tests and produced the exact published library and starter SHA-256 values. That run predates the Gallery batching, Atlas grid turn and AppKit picker test. The framework sources and starter are unchanged between those revisions.
+
+On Windows 11 build 26200, the public starter installed offline, passed its test and built with BLOOD 0.0.25. The [external MSAA check](../tests/services/picker.ps1) incremented Count, selected Coastal path and confirmed the count was preserved. All eight public demo executables started and closed on a private 96 DPI desktop. Lights and Gallery also passed MSAA checks. Both commands below passed on the release checkout. The original v0.2.0 updater fetched v0.3.0 over HTTPS, tested and rebuilt the existing app, then restored the v0.2.0 lock and all 39 staged files from a cold cache.
+
+~~~powershell
+python -B tools/release/verify.py --published
+python -B tools/release/upgrade.py --published
+~~~
+
+For the separate Windows starter probe, build the downloaded starter as described in [the consumer guide](updates.md). From this checkout, supply the resulting executable to `python -B tools/isolated_windows.py powershell -NoProfile -ExecutionPolicy Bypass -File tests/services/picker.ps1 -Starter -Executable PATH`. The isolated runner requires pywin32.
+
 ## 0.3.0 release validation
 
 The [release record](release-candidate-0.3.0.md) identifies the tested source, distributions, host results, current test counts and remaining manual checks. See the [wheel investigation](wheel-latency.md) and [recording procedure](appearance-0.3.md) for raw data and reproduction. The two sections immediately below are historical.

@@ -4,7 +4,9 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 [Source evidence](inventory/README.md) · [API](docs/api.md) · [Native captures](docs/screens/README.md) · [Platform checks](docs/validation.md) · [Measurements](docs/benchmarks.md) · [Pinned inputs](upstream.lock.json)
 
-## v0.3.0 release candidate
+## v0.3.0 published
+
+[SaltyUI v0.3.0](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.3.0) · [Public download verification and CI](docs/validation.md#published-v030)
 
 [Release record](docs/release-candidate-0.3.0.md) · [Release notes](docs/notes-0.3.0.md) · [Wheel investigation](docs/wheel-latency.md) · [Screens and recordings](docs/appearance-0.3.md)
 
@@ -14,7 +16,7 @@ Use `build/rc-0.3.0-final` for the unsigned release files. All 13 window-free in
 
 The original proposal below remains the acceptance baseline on `plan/0.3.0`. Start with the [packaged photo counter](tests/consumer/starter.blood.in) to exercise the public API. The separate `validation/0.3.0` branch is for CI.
 
-Live CJK composition, screen-reader sessions, original-laptop foreground measurements, physical high-refresh and mixed-DPI displays and a fully public upgrade round trip remain unverified. No new upstream subsystem is marked verified.
+The downloaded starter passed offline and public upgrade and rollback restored all 39 managed files. Final Mac CI was queued at publication. Live CJK composition, screen-reader sessions, original-laptop foreground measurements, physical high-refresh and mixed-DPI displays remain unverified. No new upstream subsystem is marked verified.
 
 ## v0.3.0 proposal · Responsive controls and motion
 

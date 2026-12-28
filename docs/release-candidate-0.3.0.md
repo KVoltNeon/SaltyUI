@@ -12,7 +12,7 @@ This document records the pre-publication checks. The three unsigned archives ar
 
 ## Validation record
 
-Local checks used Windows 11 x64 build 26200, Core i5-1335U, Intel Iris Xe 32.0.101.6733, 96 DPI, BLOOD 0.0.25 and LLVM 23.1.6. No Rust build dependency was added. Release packages use the existing native ABI. Framework interaction and animation logic lives in BLOOD.
+Local checks used Windows 11 x64 build 26200, Core i5-1335U, Intel Iris Xe 32.0.101.6733, 96 DPI, BLOOD 0.0.25 and LLVM 23.1.6. No Rust build dependency was added. The native ABI adds queries for the OS motion preference and refresh rate. Framework interaction and animation logic lives in BLOOD.
 
 | Area | Executed checks and limits |
 | --- | --- |
