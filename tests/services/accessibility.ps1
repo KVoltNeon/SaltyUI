@@ -1,0 +1,115 @@
+[CmdletBinding()]
+param([string]$Executable)
+
+# Exercise the public MSAA interface from another process. Only the new test
+# window receives input. No system pointer, keyboard or clipboard changes.
+$ErrorActionPreference = 'Stop'
+if (!$Executable) { $Executable = Join-Path $PSScriptRoot '..\..\build\hello.exe' }
+$exe = (Get-Item -LiteralPath $Executable).FullName
+if (!('SaltyAccessibilityProbe' -as [type])) {
+    Add-Type -AssemblyName Accessibility
+    $options = @{}
+    if ($PSVersionTable.PSEdition -eq 'Core') { $options.CompilerOptions = '/nowarn:1701' }
+    Add-Type @options -ReferencedAssemblies ([Accessibility.IAccessible].Assembly.Location) -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using Accessibility;
+
+public static class SaltyAccessibilityProbe {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string cls, string title);
+    [DllImport("user32.dll")]
+    static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindowAsync(IntPtr window, int how);
+    [DllImport("user32.dll")]
+    public static extern bool PostMessageW(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
+    [DllImport("oleacc.dll")]
+    static extern int AccessibleObjectFromWindow(IntPtr window, uint objectId, ref Guid iid,
+        [MarshalAs(UnmanagedType.Interface)] out IAccessible provider);
+
+    public static IntPtr Find(uint pid) {
+        IntPtr h = IntPtr.Zero;
+        while ((h = FindWindowExW(IntPtr.Zero, h, "SaltyUI.Window", null)) != IntPtr.Zero) {
+            uint owner;
+            GetWindowThreadProcessId(h, out owner);
+            if (owner == pid) return h;
+        }
+        return IntPtr.Zero;
+    }
+
+    public static IAccessible Client(IntPtr h) {
+        Guid iid = typeof(IAccessible).GUID;
+        IAccessible provider;
+        int hr = AccessibleObjectFromWindow(h, 0xfffffffc, ref iid, out provider);
+        if (hr != 0 || provider == null || provider.accChildCount != 1) return null;
+        return provider;
+    }
+
+    public static bool Checked(object obj) {
+        IAccessible client = (IAccessible)obj;
+        return ((int)client.get_accState(1) & 16) != 0;
+    }
+
+    public static void Verify(object obj) {
+        IAccessible client = (IAccessible)obj;
+        if (client.get_accName(1) != "Lights") throw new Exception("Unexpected accessible name.");
+        if ((int)client.get_accRole(1) != 44) throw new Exception("The switch was not a checkbox.");
+        if (Checked(client)) throw new Exception("Expected the initial unchecked state.");
+        int x, y, w, h;
+        client.accLocation(out x, out y, out w, out h, 1);
+        if (w <= 0 || h <= 0 || (int)client.accHitTest(x + w / 2, y + h / 2) != 1)
+            throw new Exception("Location and hit testing disagreed.");
+        if (String.IsNullOrEmpty(client.get_accDefaultAction(1)))
+            throw new Exception("The enabled control needs an action.");
+        client.accDoDefaultAction(1);
+    }
+}
+'@
+}
+
+$process = Start-Process -FilePath $exe -PassThru -WindowStyle Hidden
+$handle = [IntPtr]::Zero
+$client = $null
+try {
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    while ([DateTime]::UtcNow -lt $deadline -and !$process.HasExited) {
+        $handle = [SaltyAccessibilityProbe]::Find($process.Id)
+        if ($handle -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 25
+    }
+    if ($handle -eq [IntPtr]::Zero) { throw 'The Lights test window did not open.' }
+    [void][SaltyAccessibilityProbe]::ShowWindowAsync($handle, 4)
+    while ([DateTime]::UtcNow -lt $deadline -and !$process.HasExited) {
+        $client = [SaltyAccessibilityProbe]::Client($handle)
+        if ($null -ne $client) { break }
+        Start-Sleep -Milliseconds 25
+    }
+    if ($null -eq $client) { throw 'The MSAA client did not report one child.' }
+    [SaltyAccessibilityProbe]::Verify($client)
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ([DateTime]::UtcNow -lt $deadline -and ![SaltyAccessibilityProbe]::Checked($client)) {
+        Start-Sleep -Milliseconds 25
+    }
+    if (![SaltyAccessibilityProbe]::Checked($client)) { throw 'MSAA default action did not check the switch.' }
+    # Give the same control focus with Tab, then toggle it with Space.
+    foreach ($key in 9, 32) {
+        [void][SaltyAccessibilityProbe]::PostMessageW($handle, 0x100, [IntPtr]$key, [IntPtr]1)
+        [void][SaltyAccessibilityProbe]::PostMessageW($handle, 0x101, [IntPtr]$key, [IntPtr]1)
+    }
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ([DateTime]::UtcNow -lt $deadline -and [SaltyAccessibilityProbe]::Checked($client)) {
+        Start-Sleep -Milliseconds 25
+    }
+    if ([SaltyAccessibilityProbe]::Checked($client)) { throw 'Tab and Space did not uncheck the switch.' }
+    [void][SaltyAccessibilityProbe]::PostMessageW($handle, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+    if (!$process.WaitForExit(5000) -or $process.ExitCode -ne 0) { throw 'Lights did not close cleanly.' }
+    Write-Host 'MSAA name, role, state, bounds, hit test, activation, keyboard toggle and clean exit passed.'
+} finally {
+    if ($null -ne $client) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($client) }
+    if (!$process.HasExited) {
+        [void]$process.CloseMainWindow()
+        if (!$process.WaitForExit(2000)) { $process.Kill() }
+    }
+    $process.Dispose()
+}

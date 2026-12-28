@@ -1,0 +1,171 @@
+namespace salty
+
+priv struct Snapshot {
+    priv text: str
+    priv anchor: u64
+    priv caret: u64
+}
+
+/// UTF-8 offsets. Edits normalize CRLF and CR line breaks to LF. A Document
+/// owns its content and a bounded history of complete versions.
+pub struct Document {
+    priv value: Snapshot
+    priv undo_stack: Vec<Snapshot>
+    priv redo_stack: Vec<Snapshot>
+    priv starts: Vec<u64>
+}
+
+priv fn normalize_text(text: str) -> str {
+    text.replace("\r\n", "\n").replace("\r", "\n")
+}
+
+priv fn Document.reindex(mut d: Document) {
+    d.starts.clear()
+    d.starts.push(0)
+    for i in 0..d.value.text.len() {
+        if d.value.text.byte(i) == '\n' { d.starts.push(i + 1) }
+    }
+}
+
+pub fn Document.new(text: str) -> Document {
+    let d = Document {
+        value: Snapshot { text: normalize_text(text), anchor: 0, caret: 0 }
+        undo_stack: [], redo_stack: [], starts: []
+    }
+    d.reindex()
+    move d
+}
+
+pub fn Document.text(d: Document) -> view str { d.value.text }
+pub fn Document.caret(d: Document) -> u64 { d.value.caret }
+pub fn Document.first(d: Document) -> u64 { std.num.min(d.value.anchor, d.value.caret) }
+pub fn Document.last(d: Document) -> u64 { std.num.max(d.value.anchor, d.value.caret) }
+pub fn Document.selected(d: Document) -> view str { d.value.text[d.first()..d.last()] }
+pub fn Document.lines(d: Document) -> u64 { d.starts.len() }
+
+pub fn Document.start(d: Document, line: u64) -> u64 {
+    if line < d.starts.len() { d.starts[line] } else { d.value.text.len() }
+}
+
+pub fn Document.line(d: Document, line: u64) -> view str {
+    let end = if line < d.starts.len() - 1 { d.starts[line + 1] - 1 } else { d.value.text.len() }
+    d.value.text[d.start(line)..end]
+}
+
+pub fn Document.current_line(d: Document) -> u64 {
+    let low: u64 = 0
+    let high = d.starts.len()
+    while high > low + 1 {
+        let mid = low + (high - low) / 2
+        if d.starts[mid] <= d.value.caret { low = mid } else { high = mid }
+    }
+    low
+}
+
+priv fn previous_edge(text: str, cursor: u64) -> u64 {
+    if cursor == 0 { return 0 }
+    let i = cursor
+    while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
+    if i == cursor { return cursor - 1 }
+    let last = i
+    while i < cursor {
+        last = i
+        i = std.text.next_grapheme(text, i)
+    }
+    last
+}
+
+priv fn next_edge(text: str, cursor: u64) -> u64 {
+    if cursor >= text.len() { text.len() } else { std.text.next_grapheme(text, cursor) }
+}
+
+pub fn Document.select(mut d: Document, offset: u64, extend: bool) {
+    let at = d.value.text.floor_char_boundary(std.num.min(d.value.text.len(), offset))
+    d.value.caret = at
+    if !extend { d.value.anchor = at }
+}
+
+pub fn Document.replace(mut d: Document, text: str) {
+    let first = d.first()
+    let last = d.last()
+    if first == last && text.is_empty() { return }
+    let insert = normalize_text(text)
+    let value = ""
+    value.push(d.value.text[0..first])
+    value.push(insert)
+    value.push(d.value.text[last..d.value.text.len()])
+    let caret = first + insert.len()
+    let old = std.mem.replace(mut d.value, Snapshot { text: move value, caret, anchor: caret })
+    d.undo_stack.push(move old)
+    if d.undo_stack.len() > 64 { let _ = d.undo_stack.try_remove(0) }
+    d.redo_stack.clear()
+    d.reindex()
+}
+
+pub fn Document.undo(mut d: Document) {
+    if !d.undo_stack.is_empty() {
+        let item: Option<Snapshot> = try d.undo_stack.pop()
+        if move item is .Some(old) {
+            d.redo_stack.push(std.mem.replace(mut d.value, move old))
+            d.reindex()
+        }
+    }
+}
+
+pub fn Document.redo(mut d: Document) {
+    if !d.redo_stack.is_empty() {
+        let item: Option<Snapshot> = try d.redo_stack.pop()
+        if move item is .Some(next) {
+            d.undo_stack.push(std.mem.replace(mut d.value, move next))
+            d.reindex()
+        }
+    }
+}
+
+/// Consumes editing keys, leaving application commands to the caller.
+pub fn Document.edit(mut d: Document, e: Event, mut out: Commands) -> bool {
+    if e.kind == .Text || e.kind == .Paste { d.replace(e.text); return true }
+    if e.kind == .Hit { d.select(e.data.key, e.shift() || e.data.kind == 5); return true }
+    if e.kind != .KeyDown { return false }
+    let key = e.data.key
+    let extend = e.shift()
+    let at = d.caret()
+    let line = d.current_line()
+    if e.control() {
+        match key {
+            65 => { d.select(0, false); d.select(d.value.text.len(), true) }
+            67 => out.send(.Copy(d.selected().to_owned()))
+            88 => { out.send(.Copy(d.selected().to_owned())); d.replace("") }
+            86 => out.send(.Paste)
+            90 => { if extend { d.redo() } else { d.undo() } }
+            89 => d.redo()
+            36 => d.select(0, extend)
+            35 => d.select(d.value.text.len(), extend)
+            _ => return false
+        }
+        return true
+    }
+    match key {
+        8 => {
+            if d.first() == d.last() { d.select(previous_edge(d.value.text, at), true) }
+            d.replace("")
+        }
+        46 => {
+            if d.first() == d.last() { d.select(next_edge(d.value.text, at), true) }
+            d.replace("")
+        }
+        13 => d.replace("\n")
+        37 => d.select(if !extend && d.first() < d.last() { d.first() } else { previous_edge(d.value.text, at) }, extend)
+        39 => d.select(if !extend && d.first() < d.last() { d.last() } else { next_edge(d.value.text, at) }, extend)
+        36 => d.select(d.start(line), extend)
+        35 => d.select(d.start(line) + d.line(line).len(), extend)
+        38 => {
+            if line > 0 { d.select(d.start(line - 1) + std.num.min(at - d.start(line), d.line(line - 1).len()), extend) }
+        }
+        40 => {
+            if line + 1 < d.lines() { d.select(d.start(line + 1) + std.num.min(at - d.start(line), d.line(line + 1).len()), extend) }
+        }
+        _ => return false
+    }
+    true
+}

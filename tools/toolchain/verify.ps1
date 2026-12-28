@@ -1,10 +1,12 @@
 [CmdletBinding()]
 param(
-    [string]$Blood = (Join-Path $PSScriptRoot '..\..\..\SaltyUI-references\blood-0.0.25\bin\blood.exe')
+    [string]$Blood
 )
 
 $ErrorActionPreference = 'Stop'
-$compiler = (Get-Command $Blood -CommandType Application -ErrorAction Stop).Source
+if (!$Blood) { $Blood = Join-Path $PSScriptRoot '..\..\..\SaltyUI-references\blood-0.0.25\bin\blood.exe' }
+$compiler = Get-Command $Blood -CommandType Application -ErrorAction Stop |
+    Select-Object -First 1 -ExpandProperty Source
 $version = & $compiler --version
 if ($LASTEXITCODE -or $version -notmatch '^blood 0\.0\.25\b') { throw "Expected Blood 0.0.25, got $version" }
 Write-Host $version

@@ -1,0 +1,727 @@
+#import <Cocoa/Cocoa.h>
+#import <CoreText/CoreText.h>
+#import <QuartzCore/QuartzCore.h>
+#include <math.h>
+#include <string.h>
+#include "window.h"
+
+#if !__has_feature(objc_arc)
+#error SaltyUI requires -fobjc-arc
+#endif
+
+_Static_assert(sizeof(SuiEvent) == 48, "Packet ABI");
+
+@interface SuiMessage : NSObject
+@property(nonatomic) SuiEvent packet;
+@property(nonatomic, copy) NSData *payload;
+@end
+@implementation SuiMessage
+@end
+
+@interface SuiView : NSView <NSWindowDelegate, NSTextInputClient, NSDraggingDestination>
+@property(nonatomic) uint64_t token;
+@property(nonatomic) NSPoint caret;
+@property(nonatomic, copy) NSString *marked;
+@property(nonatomic) NSRange markedSelection;
+@property(nonatomic, strong) NSTrackingArea *tracker;
+@property(nonatomic, strong) CALayer *surface;
+@property(nonatomic) CGContextRef drawing;
+@property(nonatomic) NSUInteger clipDepth;
+@property(nonatomic, copy) NSDictionary<NSNumber *, NSAccessibilityElement *> *nodes;
+@property(nonatomic) uint64_t focusKey;
+@property(nonatomic) NSInteger selectedItem;
+@end
+
+// Owned by the main thread. Window delegates enqueue packets and never call BLOOD.
+static NSMutableDictionary<NSNumber *, NSWindow *> *windows;
+static NSMutableArray<SuiMessage *> *queue;
+static uint64_t nextToken;
+static BOOL waiting;
+
+static SuiView *viewFor(uint64_t token) {
+    return (SuiView *)windows[@(token)].contentView;
+}
+
+static NSString *decode(const char *bytes, size_t len) {
+    if (!len) return @"";
+    if (!bytes) return nil;
+    return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
+}
+
+static uint64_t copyText(NSString *string, char *out, size_t capacity) {
+    NSData *bytes = [string dataUsingEncoding:NSUTF8StringEncoding];
+    if (out && bytes.length && bytes.length <= capacity) memcpy(out, bytes.bytes, bytes.length);
+    return bytes.length;
+}
+
+static uint32_t modifiers(NSEventModifierFlags f) {
+    return ((f & NSEventModifierFlagShift) ? 1 : 0) |
+           ((f & (NSEventModifierFlagControl | NSEventModifierFlagCommand)) ? 2 : 0) |
+           ((f & NSEventModifierFlagOption) ? 4 : 0);
+}
+
+static void enqueue(SuiView *view, uint32_t kind, uint64_t key,
+                    NSPoint point, float delta, NSString *text) {
+    if (!view || !view.token || !view.window) return;
+    NSSize size = view.bounds.size;
+    SuiEvent packet = {view.token, key, kind, modifiers(NSEvent.modifierFlags),
+                       point.x, point.y, size.width, size.height,
+                       view.window.backingScaleFactor, delta};
+    SuiMessage *tail = queue.lastObject;
+    if ((kind == POINTER_MOVE || kind == PAINT_FRAME) &&
+        tail.packet.window == packet.window && tail.packet.kind == kind) {
+        tail.packet = packet;
+        return;
+    }
+    SuiMessage *message = [SuiMessage new];
+    message.packet = packet;
+    message.payload = [text dataUsingEncoding:NSUTF8StringEncoding];
+    if (message.payload.length >= UINT32_MAX) return;
+    [queue addObject:message];
+    // Delegate calls from timers and accessibility can occur inside nextEvent.
+    if (waiting && queue.count == 1) {
+        NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                           location:NSZeroPoint modifierFlags:0 timestamp:0
+                                       windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+        [NSApp postEvent:wake atStart:YES];
+    }
+}
+
+static uint64_t keyFor(NSEvent *event) {
+    NSString *s = event.charactersIgnoringModifiers.uppercaseString;
+    if (!s.length) return 0;
+    unichar c = [s characterAtIndex:0];
+    switch (c) {
+        case NSDeleteCharacter: case NSBackspaceCharacter: return 8;
+        case NSBackTabCharacter: return 9;
+        case NSEnterCharacter: return 13;
+        case NSPageUpFunctionKey: return 33;
+        case NSPageDownFunctionKey: return 34;
+        case NSEndFunctionKey: return 35;
+        case NSHomeFunctionKey: return 36;
+        case NSLeftArrowFunctionKey: return 37;
+        case NSUpArrowFunctionKey: return 38;
+        case NSRightArrowFunctionKey: return 39;
+        case NSDownArrowFunctionKey: return 40;
+        case NSDeleteFunctionKey: return 46;
+        default:
+            if (c >= NSF1FunctionKey && c <= NSF24FunctionKey) return 112 + c - NSF1FunctionKey;
+            return c;
+    }
+}
+
+static NSString *plain(id value) {
+    return [value isKindOfClass:NSAttributedString.class] ? [value string] : value;
+}
+
+@implementation SuiView
+- (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstResponder { return YES; }
+- (void)dealloc {
+    if (_drawing) CGContextRelease(_drawing);
+}
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    enqueue(self, REQUEST_CLOSE, 0, NSZeroPoint, 0, nil);
+    return NO;
+}
+- (void)windowDidResize:(NSNotification *)notification {
+    enqueue(self, PAINT_FRAME, 0, NSZeroPoint, 0, nil);
+}
+- (void)windowDidChangeBackingProperties:(NSNotification *)notification {
+    enqueue(self, PAINT_FRAME, 0, NSZeroPoint, 0, nil);
+}
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+    enqueue(self, FOCUS_IN, 0, NSZeroPoint, 0, nil);
+}
+- (void)windowDidResignKey:(NSNotification *)notification {
+    [self.inputContext discardMarkedText];
+    [self unmarkText];
+    enqueue(self, CANCEL_POINTER, 0, NSZeroPoint, 0, nil);
+    enqueue(self, FOCUS_OUT, 0, NSZeroPoint, 0, nil);
+}
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.tracker) [self removeTrackingArea:self.tracker];
+    self.tracker = [[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingInVisibleRect | NSTrackingActiveInActiveApp |
+                NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited
+        owner:self userInfo:nil];
+    [self addTrackingArea:self.tracker];
+}
+- (void)pointer:(NSEvent *)event kind:(uint32_t)kind button:(uint64_t)button {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    CGFloat delta = kind == WHEEL ? event.scrollingDeltaY : 0;
+    if (kind == WHEEL && event.hasPreciseScrollingDeltas) delta /= 40.0;
+    enqueue(self, kind, button, p, delta, nil);
+}
+- (void)mouseDown:(NSEvent *)e { [self pointer:e kind:POINTER_DOWN button:1]; }
+- (void)mouseUp:(NSEvent *)e { [self pointer:e kind:POINTER_UP button:1]; }
+- (void)rightMouseDown:(NSEvent *)e { [self pointer:e kind:POINTER_DOWN button:2]; }
+- (void)rightMouseUp:(NSEvent *)e { [self pointer:e kind:POINTER_UP button:2]; }
+- (void)mouseMoved:(NSEvent *)e { [self pointer:e kind:POINTER_MOVE button:0]; }
+- (void)mouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
+- (void)rightMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
+- (void)mouseExited:(NSEvent *)e { [self pointer:e kind:POINTER_LEAVE button:0]; }
+- (void)scrollWheel:(NSEvent *)e { [self pointer:e kind:WHEEL button:0]; }
+- (void)keyDown:(NSEvent *)event {
+    // Candidate navigation belongs to the active input method.
+    if (!self.hasMarkedText) enqueue(self, KEY_DOWN, keyFor(event), NSZeroPoint, 0, nil);
+    if (!(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) {
+        [self interpretKeyEvents:@[event]];
+    }
+}
+- (void)keyUp:(NSEvent *)event {
+    enqueue(self, KEY_UP, keyFor(event), NSZeroPoint, 0, nil);
+}
+- (void)doCommandBySelector:(SEL)selector {
+    // Editing commands travel through KEY_DOWN. Prevent a duplicate insert or alert sound.
+    if (selector == @selector(cancelOperation:)) [self unmarkText];
+}
+- (BOOL)hasMarkedText { return self.marked.length > 0; }
+- (NSRange)markedRange {
+    return self.hasMarkedText ? NSMakeRange(0, self.marked.length) : NSMakeRange(NSNotFound, 0);
+}
+- (NSRange)selectedRange { return self.markedSelection; }
+- (void)setMarkedText:(id)text selectedRange:(NSRange)selection replacementRange:(NSRange)range {
+    self.marked = plain(text);
+    self.markedSelection = selection;
+    enqueue(self, COMPOSING, 0, NSZeroPoint, 0, self.marked);
+}
+- (void)unmarkText {
+    if (self.hasMarkedText) enqueue(self, COMPOSING, 0, NSZeroPoint, 0, nil);
+    self.marked = nil;
+    self.markedSelection = NSMakeRange(0, 0);
+}
+- (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText { return @[]; }
+- (void)insertText:(id)text replacementRange:(NSRange)range {
+    [self unmarkText];
+    NSString *string = plain(text);
+    if (string.length && !(string.length == 1 && [string characterAtIndex:0] < 32)) {
+        enqueue(self, TEXT_INPUT, 0, NSZeroPoint, 0, string);
+    }
+}
+- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range
+                                               actualRange:(NSRangePointer)actual {
+    if (!self.hasMarkedText || range.location >= self.marked.length) return nil;
+    range.length = MIN(range.length, self.marked.length - range.location);
+    if (actual) *actual = range;
+    return [[NSAttributedString alloc] initWithString:[self.marked substringWithRange:range]];
+}
+- (NSUInteger)characterIndexForPoint:(NSPoint)point { return NSNotFound; }
+- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actual {
+    if (actual) *actual = NSMakeRange(range.location, 0);
+    NSRect r = NSMakeRect(self.caret.x, self.caret.y, 1, 1);
+    return [self.window convertRectToScreen:[self convertRect:r toView:nil]];
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    return sender.draggingSourceOperationMask & NSDragOperationCopy;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    NSPoint p = [self convertPoint:sender.draggingLocation fromView:nil];
+    NSArray *urls = [sender.draggingPasteboard readObjectsForClasses:@[NSURL.class]
+        options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+    for (NSURL *url in urls) enqueue(self, DROP_PATH, 0, p, 0, url.path);
+    return urls.count > 0;
+}
+- (void)chooseItem:(NSMenuItem *)item { self.selectedItem = item.tag; }
+@end
+
+@interface SuiDelegate : NSObject <NSApplicationDelegate>
+@end
+@implementation SuiDelegate
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    for (NSWindow *window in windows.allValues) [window performClose:nil];
+    return NSTerminateCancel;
+}
+@end
+static SuiDelegate *delegate;
+
+int32_t sui_start(void) {
+    @autoreleasepool {
+        if (![NSThread isMainThread] || windows) return 0;
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        delegate = [SuiDelegate new];
+        NSApp.delegate = delegate;
+        windows = [NSMutableDictionary dictionary];
+        queue = [NSMutableArray array];
+        NSMenu *bar = [NSMenu new];
+        NSMenuItem *entry = [bar addItemWithTitle:@"" action:NULL keyEquivalent:@""];
+        NSMenu *menu = [NSMenu new];
+        [menu addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
+        [menu addItemWithTitle:@"Quit" action:@selector(terminate:) keyEquivalent:@"q"];
+        entry.submenu = menu;
+        NSApp.mainMenu = bar;
+        [NSApp finishLaunching];
+        [NSApp activateIgnoringOtherApps:YES];
+        return 1;
+    }
+}
+
+uint64_t sui_open(const char *title, size_t len, int32_t width, int32_t height) {
+    @autoreleasepool {
+        if (!windows || width <= 0 || height <= 0 || nextToken == UINT64_MAX) return 0;
+        NSString *name = decode(title, len);
+        if (!name) return 0;
+        NSRect bounds = NSMakeRect(0, 0, width, height);
+        NSWindow *window = [[NSWindow alloc] initWithContentRect:bounds
+            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                      NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable
+            backing:NSBackingStoreBuffered defer:NO];
+        if (!window) return 0;
+        window.releasedWhenClosed = NO;
+        window.title = name;
+        window.acceptsMouseMovedEvents = YES;
+        SuiView *view = [[SuiView alloc] initWithFrame:bounds];
+        view.token = ++nextToken;
+        windows[@(view.token)] = window;
+        window.contentView = view;
+        window.delegate = view;
+        view.wantsLayer = YES;
+        view.surface = [CALayer layer];
+        view.surface.frame = view.bounds;
+        view.surface.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+        [view.layer addSublayer:view.surface];
+        [view registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+        [window center];
+        [window makeFirstResponder:view];
+        [window makeKeyAndOrderFront:nil];
+        enqueue(view, PAINT_FRAME, 0, NSZeroPoint, 0, nil);
+        return view.token;
+    }
+}
+
+void sui_close(uint64_t token) {
+    @autoreleasepool {
+        NSWindow *window = windows[@(token)];
+        SuiView *view = viewFor(token);
+        view.token = 0;
+        view.nodes = nil;
+        [view setAccessibilityChildren:@[]];
+        window.delegate = nil;
+        [window close];
+        [windows removeObjectForKey:@(token)];
+        for (NSUInteger i = queue.count; i > 0; i--) {
+            if (queue[i - 1].packet.window == token) [queue removeObjectAtIndex:i - 1];
+        }
+    }
+}
+
+void sui_stop(void) {
+    @autoreleasepool {
+        for (NSNumber *token in windows.allKeys) sui_close(token.unsignedLongLongValue);
+        NSApp.delegate = nil;
+        NSApp.mainMenu = nil;
+        delegate = nil;
+        windows = nil;
+        queue = nil;
+    }
+}
+
+void sui_redraw(uint64_t token) {
+    @autoreleasepool { enqueue(viewFor(token), PAINT_FRAME, 0, NSZeroPoint, 0, nil); }
+}
+
+void sui_ime(uint64_t token, float x, float y) {
+    @autoreleasepool {
+        SuiView *view = viewFor(token);
+        view.caret = NSMakePoint(x, y);
+        [view.inputContext invalidateCharacterCoordinates];
+    }
+}
+
+uint32_t sui_next(SuiEvent *out, uint32_t wait) {
+    @autoreleasepool {
+        if (!queue || !out) return 0;
+        NSDate *deadline = wait == UINT32_MAX ? NSDate.distantFuture :
+            [NSDate dateWithTimeIntervalSinceNow:wait / 1000.0];
+        // At least one nonblocking poll per frame keeps animations from starving input.
+        do {
+            @autoreleasepool {
+                waiting = !queue.count;
+                NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
+                    untilDate:waiting ? deadline : NSDate.distantPast
+                    inMode:NSDefaultRunLoopMode dequeue:YES];
+                waiting = NO;
+                if (event) [NSApp sendEvent:event];
+                [NSApp updateWindows];
+                if (!queue.count && (!event || deadline.timeIntervalSinceNow <= 0)) {
+                    *out = (SuiEvent){.kind = IDLE};
+                    return 1;
+                }
+            }
+        } while (!queue.count);
+        *out = queue.firstObject.packet;
+        return 1 + (uint32_t)queue.firstObject.payload.length;
+    }
+}
+
+void sui_take(char *out, size_t capacity) {
+    @autoreleasepool {
+        if (!queue.count) return;
+        NSData *bytes = queue.firstObject.payload;
+        if (out && bytes.length && bytes.length <= capacity) memcpy(out, bytes.bytes, bytes.length);
+        [queue removeObjectAtIndex:0];
+    }
+}
+
+static void ink(CGContextRef context, uint32_t rgba) {
+    CGFloat r = (rgba >> 24) / 255.0;
+    CGFloat g = ((rgba >> 16) & 255) / 255.0;
+    CGFloat b = ((rgba >> 8) & 255) / 255.0;
+    CGFloat a = (rgba & 255) / 255.0;
+    CGContextSetRGBFillColor(context, r, g, b, a);
+    CGContextSetRGBStrokeColor(context, r, g, b, a);
+}
+
+uint32_t sui_render_begin(uint64_t token, uint32_t background) {
+    @autoreleasepool {
+        SuiView *view = viewFor(token);
+        if (!view || view.drawing) return 0;
+        CGFloat scale = view.window.backingScaleFactor;
+        NSSize size = view.bounds.size;
+        CGFloat width = ceil(size.width * scale), height = ceil(size.height * scale);
+        if (!(width > 0 && height > 0 && width * height <= 134217728)) return 0;
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!space) return 0;
+        CGContextRef context = CGBitmapContextCreate(NULL, width, height, 8, 0, space,
+            kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+        CGColorSpaceRelease(space);
+        if (!context) return 0;
+        view.drawing = context;
+        view.clipDepth = 0;
+        CGContextTranslateCTM(context, 0, height);
+        CGContextScaleCTM(context, scale, -scale);
+        ink(context, background);
+        CGContextFillRect(context, view.bounds);
+        return 1;
+    }
+}
+
+uint32_t sui_render_end(uint64_t token) {
+    @autoreleasepool {
+        SuiView *view = viewFor(token);
+        if (!view.drawing) return 0;
+        CGImageRef frame = view.clipDepth ? NULL : CGBitmapContextCreateImage(view.drawing);
+        CGContextRelease(view.drawing);
+        view.drawing = NULL;
+        if (!frame) return 0;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        view.surface.frame = view.bounds;
+        view.surface.contentsScale = view.window.backingScaleFactor;
+        view.surface.contents = (__bridge id)frame;
+        [CATransaction commit];
+        CGImageRelease(frame);
+        [CATransaction flush];
+        return 1;
+    }
+}
+
+void sui_render_box(uint64_t token, float x, float y, float w, float h,
+                    uint32_t color, float radius, float stroke) {
+    @autoreleasepool {
+        CGContextRef context = viewFor(token).drawing;
+        if (!context || w <= 0 || h <= 0) return;
+        CGRect rect = CGRectMake(x, y, w, h);
+        ink(context, color);
+        if (radius > 0) {
+            CGPathRef path = CGPathCreateWithRoundedRect(rect, radius, radius, NULL);
+            if (!path) return;
+            CGContextAddPath(context, path);
+            CGPathRelease(path);
+        } else {
+            CGContextAddRect(context, rect);
+        }
+        if (stroke > 0) {
+            CGContextSetLineWidth(context, stroke);
+            CGContextStrokePath(context);
+        } else {
+            CGContextFillPath(context);
+        }
+    }
+}
+
+void sui_render_line(uint64_t token, float x, float y, float x2, float y2,
+                     uint32_t color, float stroke) {
+    @autoreleasepool {
+        CGContextRef context = viewFor(token).drawing;
+        if (!context) return;
+        ink(context, color);
+        CGContextSetLineWidth(context, stroke);
+        CGContextMoveToPoint(context, x, y);
+        CGContextAddLineToPoint(context, x2, y2);
+        CGContextStrokePath(context);
+    }
+}
+
+void sui_render_clip(uint64_t token, float x, float y, float w, float h) {
+    @autoreleasepool {
+        SuiView *view = viewFor(token);
+        if (!view.drawing) return;
+        CGContextSaveGState(view.drawing);
+        CGContextClipToRect(view.drawing, CGRectMake(x, y, MAX(w, 0), MAX(h, 0)));
+        view.clipDepth++;
+    }
+}
+
+void sui_render_unclip(uint64_t token) {
+    @autoreleasepool {
+        SuiView *view = viewFor(token);
+        if (!view.drawing || !view.clipDepth) return;
+        CGContextRestoreGState(view.drawing);
+        view.clipDepth--;
+    }
+}
+
+typedef struct SuiMetrics {
+    float width, height, baseline;
+} SuiMetrics;
+
+static NSFontWeight fontWeight(uint32_t weight) {
+    if (weight >= 900) return NSFontWeightBlack;
+    if (weight >= 800) return NSFontWeightHeavy;
+    if (weight >= 700) return NSFontWeightBold;
+    if (weight >= 600) return NSFontWeightSemibold;
+    if (weight >= 500) return NSFontWeightMedium;
+    if (weight >= 400) return NSFontWeightRegular;
+    if (weight >= 300) return NSFontWeightLight;
+    if (weight >= 200) return NSFontWeightThin;
+    return NSFontWeightUltraLight;
+}
+
+static CTLineRef createLine(NSString *text, float size, uint32_t weight, SuiMetrics *metrics) {
+    if (!text || !(size > 0) || !isfinite(size)) return NULL;
+    NSFont *font = [NSFont systemFontOfSize:size weight:fontWeight(weight)];
+    NSAttributedString *attributed = [[NSAttributedString alloc] initWithString:text attributes:@{
+        NSFontAttributeName: font, (__bridge NSString *)kCTForegroundColorFromContextAttributeName: @YES
+    }];
+    CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attributed);
+    if (line && metrics) {
+        CGFloat ascent, descent, leading;
+        metrics->width = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+        metrics->baseline = MAX(ascent, font.ascender);
+        metrics->height = metrics->baseline + MAX(descent, -font.descender) + MAX(leading, 0);
+    }
+    return line;
+}
+
+uint32_t sui_render_metrics(const char *bytes, size_t count, float size, uint32_t weight, SuiMetrics *out) {
+    @autoreleasepool {
+        if (!out) return 0;
+        CTLineRef line = createLine(decode(bytes, count), size, weight, out);
+        if (!line) return 0;
+        CFRelease(line);
+        return 1;
+    }
+}
+
+uint64_t sui_render_hit(const char *bytes, size_t count, float size, uint32_t weight, float x) {
+    @autoreleasepool {
+        NSString *text = decode(bytes, count);
+        CTLineRef line = createLine(text, size, weight, NULL);
+        if (!line) return UINT64_MAX;
+        CFIndex index = CTLineGetStringIndexForPosition(line, CGPointMake(x, 0));
+        if (index > 0 && index < (CFIndex)text.length) {
+            NSRange cluster = [text rangeOfComposedCharacterSequenceAtIndex:index];
+            if (index != (CFIndex)cluster.location) {
+                CGFloat a = CTLineGetOffsetForStringIndex(line, cluster.location, NULL);
+                CGFloat b = CTLineGetOffsetForStringIndex(line, NSMaxRange(cluster), NULL);
+                index = fabs(x - a) < fabs(x - b) ? cluster.location : NSMaxRange(cluster);
+            }
+        }
+        CFRelease(line);
+        if (index == kCFNotFound) return count ? UINT64_MAX : 0;
+        if (index < 0 || (NSUInteger)index > text.length) return UINT64_MAX;
+        return [[text substringToIndex:index] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    }
+}
+
+void sui_render_label(uint64_t token, float x, float y, float w, float h,
+                      const char *bytes, size_t count, float size, uint32_t color, uint32_t weight) {
+    @autoreleasepool {
+        CGContextRef context = viewFor(token).drawing;
+        if (!context) return;
+        SuiMetrics metrics;
+        CTLineRef line = createLine(decode(bytes, count), size, weight, &metrics);
+        if (!line) return;
+        CGContextSaveGState(context);
+        CGContextClipToRect(context, CGRectMake(x, y, w, h));
+        CGContextTranslateCTM(context, x, y + (h - metrics.height) * 0.5 + metrics.baseline);
+        CGContextScaleCTM(context, 1, -1);
+        CGContextSetTextMatrix(context, CGAffineTransformIdentity);
+        CGContextSetTextPosition(context, 0, 0);
+        ink(context, color);
+        CTLineDraw(line, context);
+        CGContextRestoreGState(context);
+        CFRelease(line);
+    }
+}
+
+void sui_render_mark(uint64_t token, float x, float y, float w, float h,
+                     const char *bytes, size_t count, uint64_t first, uint64_t last,
+                     float size, uint32_t color, uint32_t weight) {
+    @autoreleasepool {
+        CGContextRef context = viewFor(token).drawing;
+        if (!context || first > last || last > count) return;
+        NSString *before = decode(bytes, first), *through = decode(bytes, last);
+        if (!before || !through) return;
+        SuiMetrics metrics;
+        CTLineRef line = createLine(decode(bytes, count), size, weight, &metrics);
+        if (!line) return;
+        CGFloat a = CTLineGetOffsetForStringIndex(line, before.length, NULL);
+        CGFloat b = CTLineGetOffsetForStringIndex(line, through.length, NULL);
+        CGFloat top = y + (h - metrics.height) * 0.5;
+        CGContextSaveGState(context);
+        CGContextClipToRect(context, CGRectMake(x, y, w, h));
+        ink(context, color);
+        CGContextFillRect(context, CGRectMake(x + MIN(a, b), top,
+                                              first == last ? 1 : fabs(b - a), metrics.height));
+        CGContextRestoreGState(context);
+        CFRelease(line);
+    }
+}
+
+uint64_t sui_clipboard_read(uint64_t token, char *out, size_t cap) {
+    @autoreleasepool {
+        if (!viewFor(token)) return 0;
+        return copyText([NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString], out, cap);
+    }
+}
+
+uint32_t sui_clipboard_write(uint64_t token, const char *bytes, size_t len) {
+    @autoreleasepool {
+        NSString *text = decode(bytes, len);
+        if (!viewFor(token) || !text) return 0;
+        NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
+        [pasteboard clearContents];
+        return [pasteboard setString:text forType:NSPasteboardTypeString];
+    }
+}
+
+uint64_t sui_file_dialog(uint64_t token, uint32_t save, char *out, size_t cap) {
+    @autoreleasepool {
+        if (!viewFor(token)) return 0;
+        [windows[@(token)] makeKeyAndOrderFront:nil];
+        NSSavePanel *panel = save ? NSSavePanel.savePanel : NSOpenPanel.openPanel;
+        if ([panel runModal] != NSModalResponseOK) return 0;
+        return copyText(panel.URL.path, out, cap);
+    }
+}
+
+static NSString *takeString(const char *bytes, size_t len, size_t *offset) {
+    if (*offset >= len) return nil;
+    const char *begin = bytes + *offset;
+    const char *end = memchr(begin, 0, len - *offset);
+    if (!end) return nil;
+    *offset += (size_t)(end - begin) + 1;
+    return decode(begin, (size_t)(end - begin));
+}
+
+uint32_t sui_context_menu(uint64_t token, const char *bytes, size_t len) {
+    @autoreleasepool {
+        SuiView *view = viewFor(token);
+        if (!view || !bytes || !len) return 0;
+        NSMenu *menu = [NSMenu new];
+        size_t offset = 0;
+        while (offset < len) {
+            NSString *label = takeString(bytes, len, &offset);
+            if (!label) return 0;
+            if (!label.length) {
+                [menu addItem:NSMenuItem.separatorItem];
+                continue;
+            }
+            NSMenuItem *item = [menu addItemWithTitle:label action:@selector(chooseItem:) keyEquivalent:@""];
+            item.target = view;
+            item.tag = menu.numberOfItems;
+        }
+        view.selectedItem = 0;
+        [menu popUpMenuPositioningItem:nil atLocation:NSEvent.mouseLocation inView:nil];
+        return (uint32_t)view.selectedItem;
+    }
+}
+
+typedef struct SemanticEntry {
+    uint64_t key;
+    uint32_t role, state;
+    float x, y, width, height;
+} SemanticEntry;
+_Static_assert(sizeof(SemanticEntry) == 32, "SemanticEntry ABI");
+
+@interface SuiNode : NSAccessibilityElement
+@property(nonatomic, weak) SuiView *owner;
+@property(nonatomic) uint64_t identity;
+@property(nonatomic) BOOL actionable;
+@end
+
+@implementation SuiNode
+- (BOOL)accessibilityPerformPress {
+    SuiView *view = self.owner;
+    if (!view.token || view.nodes[@(self.identity)] != self || !self.actionable) return NO;
+    enqueue(view, ACTIVATE, self.identity, NSZeroPoint, 0, nil);
+    return YES;
+}
+@end
+
+static NSAccessibilityRole roleFor(uint32_t role) {
+    switch (role) {
+        case 1: return NSAccessibilityButtonRole;
+        case 2: return NSAccessibilityStaticTextRole;
+        case 3: return NSAccessibilityTextAreaRole;
+        case 4: return NSAccessibilityCheckBoxRole;
+        case 5: return NSAccessibilityListRole;
+        case 6: return NSAccessibilityRowRole;
+        case 7: return NSAccessibilityLinkRole;
+        case 8: return NSAccessibilitySliderRole;
+        case 9: return NSAccessibilityWindowRole;
+        default: return NSAccessibilityGroupRole;
+    }
+}
+
+uint32_t sui_accessibility_publish(uint64_t token, const SemanticEntry *entries,
+                                   size_t count, const char *bytes, size_t len) {
+    @autoreleasepool {
+        SuiView *view = viewFor(token);
+        if (!view || count > len / 2 || (count && (!bytes || !entries))) return 0;
+        size_t pos = 0;
+        NSMutableArray<NSString *> *strings = [NSMutableArray arrayWithCapacity:count * 2];
+        for (size_t i = 0; i < count * 2; ++i) {
+            NSString *string = takeString(bytes, len, &pos);
+            if (!string) return 0;
+            [strings addObject:string];
+        }
+        if (pos != len) return 0;
+        NSMutableArray *children = [NSMutableArray arrayWithCapacity:count];
+        NSMutableDictionary *nodes = [NSMutableDictionary dictionaryWithCapacity:count];
+        uint64_t focused = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const SemanticEntry *entry = &entries[i];
+            NSNumber *key = @(entry->key);
+            SuiNode *node = (SuiNode *)view.nodes[key] ?: [SuiNode new];
+            node.owner = view;
+            node.identity = entry->key;
+            node.actionable = !(entry->state & 2) &&
+                (entry->role == 1 || entry->role == 4 || entry->role == 6 || entry->role == 7);
+            [node setAccessibilityParent:view];
+            [node setAccessibilityRole:roleFor(entry->role)];
+            [node setAccessibilityLabel:strings[i * 2]];
+            if (entry->role == 4) [node setAccessibilityValue:@((entry->state & 4) != 0)];
+            else [node setAccessibilityValue:strings[i * 2 + 1]];
+            [node setAccessibilityEnabled:!(entry->state & 2)];
+            [node setAccessibilityFocused:(entry->state & 1) != 0];
+            [node setAccessibilityFrameInParentSpace:NSMakeRect(entry->x, entry->y, entry->width, entry->height)];
+            if (entry->state & 1) focused = entry->key;
+            nodes[key] = node;
+            [children addObject:node];
+        }
+        BOOL changed = ![view.nodes isEqualToDictionary:nodes];
+        view.nodes = nodes;
+        [view setAccessibilityChildren:children];
+        if (changed) NSAccessibilityPostNotification(view, NSAccessibilityLayoutChangedNotification);
+        if (focused && focused != view.focusKey) {
+            NSAccessibilityPostNotification(nodes[@(focused)], NSAccessibilityFocusedUIElementChangedNotification);
+        }
+        view.focusKey = focused;
+        return 1;
+    }
+}

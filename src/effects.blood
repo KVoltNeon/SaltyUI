@@ -1,0 +1,158 @@
+namespace salty
+
+/// Requests are data. Headless callers inspect them and inject recorded replies.
+pub enum Command {
+    Copy { text: str }
+    Paste
+    Open
+    Read { path: str }
+    SaveAs { text: str }
+    Menu { labels: Vec<str> }
+    Hit { value: str, x: f32, size: f32, weight: u32, start: u64 }
+    Ime { x: f32, y: f32 }
+    After { token: u64, ms: u32 }
+}
+
+pub struct Commands {
+    pub items: Vec<Command>
+}
+
+pub fn Commands.new() -> Commands { Commands { items: [] } }
+
+pub fn Commands.send(mut out: Commands, move command: Command) {
+    out.items.push(move command)
+}
+
+@derive(Copy)
+priv struct Timer {
+    priv window: u64
+    priv token: u64
+    priv due: u64
+}
+
+/// At most one deadline per (window, token). Rescheduling supersedes old work.
+pub struct Timers {
+    priv scheduled: Vec<Timer>
+}
+
+pub fn Timers.new() -> Timers { Timers { scheduled: [] } }
+
+pub fn Timers.set(mut t: Timers, window: u64, token: u64, due: u64) {
+    for timer in mut t.scheduled {
+        if timer.window == window && timer.token == token {
+            timer.due = due
+            return
+        }
+    }
+    t.scheduled.push(Timer { window, token, due })
+}
+
+pub fn Timers.cancel(mut t: Timers, window: u64) {
+    let i = t.scheduled.len()
+    while i > 0 {
+        i -= 1
+        if t.scheduled[i].window == window {
+            let last = t.scheduled.len() - 1
+            t.scheduled[i] = t.scheduled[last]
+            let _ = try t.scheduled.pop()
+        }
+    }
+}
+
+pub fn Timers.delay(t: Timers, now: u64) -> u32 {
+    let delay = std.u32.MAX
+    for timer in t.scheduled {
+        if timer.due <= now { return 0 }
+        delay = std.num.min(delay, std.num.min((timer.due - now - 1) / 1000000 + 1, 4294967294).to_u32())
+    }
+    delay
+}
+
+pub fn Timers.poll(mut t: Timers, now: u64) -> Option<Event> {
+    let found = t.scheduled.len()
+    let earliest = now
+    for i in 0..t.scheduled.len() {
+        if t.scheduled[i].due <= earliest {
+            found = i
+            earliest = t.scheduled[i].due
+        }
+    }
+    if found == t.scheduled.len() { return .None }
+    let timer = t.scheduled[found]
+    let last = t.scheduled.len() - 1
+    t.scheduled[found] = t.scheduled[last]
+    let _ = try t.scheduled.pop()
+    .Some(Event { kind: .Timeout, data: Packet { window: timer.window, key: timer.token } })
+}
+
+priv fn read_reply(data: Packet, path: str) -> Event needs { std.sys.Fs } {
+    let result: Option<str> = try std.sys.Fs.read_text(path)
+    match move result {
+        .Some(text) => Event { kind: .Opened, data, text: move text }
+        .None => Event { kind: .Error, data, text: "Cannot read this file as UTF-8" }
+    }
+}
+
+priv fn perform(mut timers: Timers, data: Packet, command: Command) -> Option<Event>
+    needs { Graphics, Desktop, Services, std.sys.Fs } {
+    let h = data.window
+    match command {
+        .After { token, ms } => timers.set(h, token, std.perf.now_ns() + ms.to_u64() * 1000000)
+        .Ime { x, y } => Desktop.ime(h, x, y)
+        .Copy(value) => {
+            if !clipboard_write(h, value) { return .Some(Event { kind: .Error, data, text: "Clipboard unavailable" }) }
+        }
+        .Paste => return .Some(Event { kind: .Paste, data, text: clipboard_read(h) })
+        .Menu(labels) => {
+            let packet = data
+            packet.key = context_menu(h, labels).to_u64()
+            return .Some(Event { kind: .Menu, data: packet })
+        }
+        .Open => {
+            let path = file_dialog(h, false)
+            if !path.is_empty() { return .Some(read_reply(data, path)) }
+        }
+        .Read(path) => return .Some(read_reply(data, path))
+        .SaveAs(value) => {
+            let path = file_dialog(h, true)
+            if !path.is_empty() {
+                let result = try std.sys.write_text(path, value)
+                if result.is_err() { return .Some(Event { kind: .Error, data, text: "Save failed" }) }
+                return .Some(Event { kind: .Saved, data, text: move path })
+            }
+        }
+        .Hit { value, x, size, weight, start } => {
+            if text_hit(value, size, weight, x) is .Some(at) {
+                let packet = data
+                packet.key = start + at
+                return .Some(Event { kind: .Hit, data: packet })
+            }
+        }
+    }
+    .None
+}
+
+priv fn handle<A: Application>(mut app: A, mut f: Frame, e: Event, mut timers: Timers) -> Update
+    needs { Graphics, Desktop, Services, std.sys.Fs } {
+    let out = Commands.new()
+    let update = dispatch(mut app, mut f, e, mut out)
+    let cursor: u64 = 0
+    while cursor < out.items.len() && update != .Close {
+        let reply = perform(mut timers, e.data, out.items[cursor])
+        cursor += 1
+        if move reply is .Some(result) {
+            let next = dispatch(mut app, mut f, result, mut out)
+            if next != .Quiet && (update != .All || next == .Close) { update = next }
+        }
+    }
+    update
+}
+
+priv fn upcoming(mut timers: Timers) -> Option<Event> needs { Desktop } {
+    loop {
+        let now = std.perf.now_ns()
+        if timers.poll(now) is .Some(event) { return .Some(move event) }
+        let .Some(event) = next_event(timers.delay(now)) else { return .None }
+        if event.kind != .Timeout { return .Some(move event) }
+    }
+}

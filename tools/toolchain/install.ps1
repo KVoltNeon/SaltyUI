@@ -1,10 +1,11 @@
 [CmdletBinding()]
 param(
-    [string]$Destination = (Join-Path $PSScriptRoot '..\..\..\SaltyUI-references\blood-0.0.25'),
+    [string]$Destination,
     [string]$Archive
 )
 
 $ErrorActionPreference = 'Stop'
+if (!$Destination) { $Destination = Join-Path $PSScriptRoot '..\..\..\SaltyUI-references\blood-0.0.25' }
 $version = '0.0.25'
 $url = "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-windows-x86_64.zip"
 $archiveDigest = '5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914'
