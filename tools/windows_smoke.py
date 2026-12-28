@@ -22,6 +22,7 @@ user.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
 user.IsWindowVisible.argtypes = [w.HWND]
 user.MoveWindow.argtypes = [w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.BOOL]
 user.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
+user.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
 enum_handler = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "build"
@@ -35,6 +36,13 @@ def windows(pid):
         if owner.value == pid and user.IsWindowVisible(hwnd):
             title = c.create_unicode_buffer(512)
             user.GetWindowTextW(hwnd, title, len(title))
+            # Windows can create an untitled input indicator on a private
+            # desktop. Keep counting untitled application windows.
+            if not title.value:
+                kind = c.create_unicode_buffer(128)
+                user.GetClassNameW(hwnd, kind, len(kind))
+                if kind.value == "UAC Input Indicator":
+                    return True
             result[title.value] = hwnd
         return True
     user.EnumWindows(match, 0)
@@ -194,14 +202,15 @@ def gallery(proc, hwnd):
         return pixel(hwnd, round(x*s), round(y*s))
     def press(x, y):
         click(hwnd, round(x*s), round(y*s))
-    wait_for(proc, lambda: at(42, 160) == 0xfbf6f3 and at(600, 353) == 0xf8f0ea)
+    # Sample the canvas above the selected tab's background.
+    wait_for(proc, lambda: at(42, 151) == 0xfbf6f3 and at(600, 353) == 0xf8f0ea)
     left = at(536, 351)
     press(590, 552)
     wait_for(proc, lambda: at(854, 351) == left)
     press(60, 300)
-    wait_for(proc, lambda: at(42, 160) == 0x241810)
+    wait_for(proc, lambda: at(42, 151) == 0x241810)
     press(846, 550)
-    wait_for(proc, lambda: at(42, 160) == 0xfbf6f3 and at(536, 351) == left)
+    wait_for(proc, lambda: at(42, 151) == 0xfbf6f3 and at(536, 351) == left)
     press(183, 179)
     wait_for(proc, lambda: at(192, 200) == 0xbc5826)
     send_key(hwnd, 37)

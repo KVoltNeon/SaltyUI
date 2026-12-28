@@ -76,6 +76,12 @@ def run():
         check("dark mode", lambda: at(10, 35) == (20,24,23) and at(20, 470) == (20,24,23))
         press(920, 36)
         check("light mode", lambda: at(10, 35) == PAPER and at(20, 470) == PAPER)
+        # Compare against the uncovered, settled photo, never a frame from
+        # the middle of a viewer exit. The two renderers can round differently.
+        wait_for(proc, lambda: not user.GetPropW(hwnd, "SaltyUI.Render.Pending"))
+        time.sleep(.12)
+        reference = at(580, 656)
+        second_row = at(490, 792)
         press(872, 36)
         check("photo picker", lambda: at(568, 162) == (255, 255, 255))
         for ch in "morocco":
@@ -84,8 +90,7 @@ def run():
         send_key(hwnd, 13)
         check("search by location opens Monolith", lambda: warm(306, 320) and at(10, 400)[0] < 90)
         send_key(hwnd, 27)
-        check("dismiss picked photo", lambda: at(10, 400) == PAPER and warm(580, 656))
-        reference = at(580, 656)
+        check("dismiss picked photo", lambda: at(10, 400) == PAPER and at(580, 656) == reference)
         press(1102, 435)
         check("sort opened for keyboard", lambda: at(989, 484) == (255,255,255))
         time.sleep(0.25)
@@ -113,20 +118,26 @@ def run():
         check("reopen for keyboard commit", lambda: at(989, 484) == (255,255,255))
         send_key(hwnd, 40)
         send_key(hwnd, 13)
-        check("sort Enter commits", lambda: warm(605, 532))
+        def settled_sort(name, color):
+            # A crossing thumbnail can match the destination hue before the
+            # outgoing popup has finished painting. Wait one full transition.
+            time.sleep(.25)
+            check(name, lambda: color(605, 532) and at(989, 484) != (255, 255, 255))
+
+        settled_sort("sort Enter commits", warm)
         press(1102, 435)
         check("reopen for keyboard restore", lambda: at(989, 484) == (255,255,255))
         send_key(hwnd, 38)
         send_key(hwnd, 13)
-        check("restore via keyboard", lambda: cool(605, 532))
+        settled_sort("restore via keyboard", cool)
         press(1102, 435)
         check("sort overlay", lambda: at(989, 484) == (255,255,255))
         press(1055, 524)
-        check("reverse order", lambda: warm(605, 532))
+        settled_sort("reverse order", warm)
         press(1102, 435)
         check("reopen sort", lambda: at(989, 484) == (255,255,255))
         press(1055, 482)
-        check("restore order", lambda: cool(605, 532))
+        settled_sort("restore order", cool)
         press(1000, 36)
         check("save series", lambda: at(966, 36) == LIME)
         press(365, 36)
@@ -154,9 +165,8 @@ def run():
         send_key(hwnd, 37)
         check("previous preview", lambda: cool(306, 320))
         send_key(hwnd, 27)
-        check("escape preview", lambda: at(10, 400) == PAPER and warm(580, 656))
-        reference = at(580, 656)
-        second_row = at(490, 792)
+        check("escape preview", lambda: at(10, 400) == PAPER and at(580, 656) == reference
+              and at(490, 792) == second_row)
         # With two rows at a 304px stride, End moves 476 + 2*304 - 800 = 284px.
         post(hwnd, 0x20A, (65536 - 120) << 16, point(origin.x + 580, origin.y + 560))
         check("wheel 96 pixels", lambda: at(580, 560) == reference and at(580, 656) == PAPER)

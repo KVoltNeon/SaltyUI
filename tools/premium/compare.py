@@ -134,9 +134,13 @@ def trial(name, exe, args, take_picture, *, stdout=subprocess.DEVNULL, observer=
             print(name, read(1059, 36), [read(*coord) for coord in POINTS])
             raise
         upgrade_ms = None
-        if name in ("adaptive", "baseline"):
+        adaptive = name in ("adaptive", "baseline")
+        if adaptive and not getattr(args, "allow_fallback", False):
             upgrade_ms = wait(proc, start, lambda: user.GetPropW(hwnd, "SaltyUI.Render.Upgraded"))
         time.sleep(.85)
+        if adaptive and upgrade_ms is None and user.GetPropW(hwnd, "SaltyUI.Render.Pending"):
+            wait(proc, time.perf_counter(), lambda: not user.GetPropW(hwnd, "SaltyUI.Render.Pending"))
+        upgraded = bool(user.GetPropW(hwnd, "SaltyUI.Render.Upgraded"))
         if not ready(read):
             raise RuntimeError("Lost initial view")
         colors = [read(*coord) for coord in POINTS]
@@ -182,11 +186,15 @@ def trial(name, exe, args, take_picture, *, stdout=subprocess.DEVNULL, observer=
         if not ready(read):
             raise RuntimeError("Failed to restore initial scroll position")
         after = snapshot(proc)
+        if adaptive and (upgraded != bool(user.GetPropW(hwnd, "SaltyUI.Render.Upgraded"))
+                         or user.GetPropW(hwnd, "SaltyUI.Render.Pending")):
+            raise RuntimeError("Renderer changed during input measurement")
         t = time.perf_counter()
         post(hwnd, 0x10)
         if proc.wait(timeout=6):
             raise RuntimeError(f"{name} failed to exit cleanly")
-        return dict(app=name, window_ms=window_ms, images_ms=first, upgraded_ms=upgrade_ms, colors=colors, before=before,
+        return dict(app=name, window_ms=window_ms, images_ms=first, upgraded_ms=upgrade_ms,
+                    upgraded=upgraded, colors=colors, before=before,
                     idle=idle, clicks_ms=clicks, scroll_ms=scrolls, after=after, close_ms=elapsed(t))
     finally:
         if dc:
@@ -221,9 +229,13 @@ def main():
     parser.add_argument("--capture", action="store_true")
     parser.add_argument("--apps", nargs="+", choices=NAMES, default=[k for k in NAMES if k != "baseline"])
     parser.add_argument("--baseline", type=Path, default=REF/"salty-020/build/atlas-gui.exe")
+    parser.add_argument("--allow-fallback", action="store_true",
+                        help="Also accept the same settled software fallback on both virtualized clients")
     args = wheel_observer.parse_options(parser, ROOT/"build"/"atlas.json")
     if min(args.pairs, args.rounds, args.idle) <= 0:
         parser.error("Need positive durations and counts")
+    if args.allow_fallback and sorted(args.apps) != ["adaptive", "baseline"]:
+        parser.error("Fallback mode requires just --apps baseline adaptive")
     programs = {k: (args.baseline if k == "baseline" else ROOT/"build/gui/atlas.exe" if NAMES[k]=="SaltyUI"
                     else REF/k/"target/release/examples/salty_premium.exe") for k in args.apps}
     trials = []
@@ -258,6 +270,8 @@ def main():
                         raise
                     time.sleep(.5)
             trials.append(result)
+            if args.allow_fallback and result["upgraded"] != trials[0]["upgraded"]:
+                raise RuntimeError("Cannot compare different adaptive targets")
             args.output.write_text(json.dumps(data,indent=2)+"\n",encoding="utf8")
             print(i+1, name, " ".join(f"{k}={s['median']}" for k,s in summary([result],name).items()), flush=True)
             time.sleep(.3)

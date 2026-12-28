@@ -127,15 +127,33 @@ jobs:
       - name: Check the Windows desktop for manual release validation
         id: display
         if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch'
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        shell: pwsh
+        run: python -B tools/ci_display.py
+      - name: Measure Atlas input on a disposable Windows desktop
+        if: steps.display.outputs.available == '1'
         shell: pwsh
         run: |
-          python -c "import ctypes as c; u=c.windll.user32; u.SetProcessDpiAwarenessContext(c.c_void_p(-4)); print('Windows display', u.GetSystemMetrics(0), u.GetSystemMetrics(1), u.GetDpiForSystem(), 'DPI', 'foreground', bool(u.GetForegroundWindow()))"
-          $available = python -c "import ctypes as c; u=c.windll.user32; u.SetProcessDpiAwarenessContext(c.c_void_p(-4)); print(int(u.GetSystemMetrics(0)>=1280 and u.GetSystemMetrics(1)>=900 and u.GetDpiForSystem()==96 and bool(u.GetForegroundWindow())))"
+          $compiler = & ./tools/toolchain/install.ps1
+          & ./tools/windows_gui.ps1
+          $old = Join-Path (Split-Path -Parent $PWD.Path) 'SaltyUI-references/salty-020'
+          git clone --depth 1 -b v0.2.0 https://github.com/KVoltNeon/SaltyUI.git $old
+          if ($LASTEXITCODE -or (git -C $old rev-parse HEAD) -ne '0212979927d3555d57737a0125dfdc132e838ab9') { throw 'Wrong Atlas baseline' }
+          Push-Location $old
+          New-Item build -ItemType Directory -Force
+          & $compiler build salty.atlas.main -o build/atlas.exe
           if ($LASTEXITCODE) { exit 1 }
-          "available=$available" >> $env:GITHUB_OUTPUT
-          if ($available -ne '1') { Write-Warning 'Desktop pixel gate still requires a visible 1280x900 or larger 96 DPI host.' }
+          llvm-objcopy --subsystem=windows build/atlas.exe build/atlas-gui.exe
+          if ($LASTEXITCODE) { exit 1 }
+          Pop-Location
+          foreach ($n in 1,2) {
+            python -B tools/premium/compare.py --apps baseline adaptive --allow-fallback --output "build/desktop-$n.json"
+            if ($LASTEXITCODE) { exit 1 }
+            python -c "import json; print('Atlas run',json.dumps(json.load(open('build/desktop-$n.json')),separators=(',',':')))"
+          }
       - name: Exercise native Windows interactions and extracted demos
-        if: steps.display.outputs.available == '1'
+        if: "!cancelled() && steps.display.outputs.available == '1'"
         shell: pwsh
         run: |
           $compiler = & ./tools/toolchain/install.ps1
@@ -152,9 +170,7 @@ jobs:
           Remove-Item Env:SALTY_D2D
           python -B tests/premium/verify.py --compiler $compiler --mode both
           if ($LASTEXITCODE) { exit 1 }
-          python -B tests/native/recovery.py --blood $compiler
-          if ($LASTEXITCODE) { exit 1 }
-          foreach ($script in 'tools/premium/interaction.py', 'tools/premium/lifetime.py', 'tools/prism.py') {
+          foreach ($script in 'tools/premium/interaction.py', 'tools/prism.py') {
             python -B $script
             if ($LASTEXITCODE) { exit 1 }
           }
@@ -162,6 +178,14 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           python -B tools/release/check_demos.py build/release/SaltyUI-Demos-v0.3.0-windows-x64.zip
           if ($LASTEXITCODE) { exit 1 }
+          $gpu = python -c "import json;print(int(all(t['upgraded'] for t in json.load(open('build/desktop-1.json'))['trials'])))"
+          if ($LASTEXITCODE) { exit 1 }
+          if ($gpu -eq '1') {
+            python -B tests/native/recovery.py --blood $compiler
+            if ($LASTEXITCODE) { exit 1 }
+            python -B tools/premium/lifetime.py
+            if ($LASTEXITCODE) { exit 1 }
+          } else { Write-Warning 'Hardware handoff probes require a Direct2D hardware target.' }
   compare-archives:
     runs-on: ubuntu-24.04
     needs: build
