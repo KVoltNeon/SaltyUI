@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -19,7 +20,9 @@ from bench.windows_lights import (ROOT, REF, checked, distance, elapsed, idle_me
 from windows_smoke import click, gdi, post, rect, user, windows
 from capture import capture
 
-NAMES = {"salty": "SaltyUI", "software": "SaltyUI", "rune": "Rune", "gpui": "GPUI"}
+NAMES = {"salty": "SaltyUI", "software": "SaltyUI", "adaptive": "SaltyUI", "rune": "Rune", "gpui": "GPUI"}
+user.GetPropW.argtypes = [w.HWND, w.LPCWSTR]
+user.GetPropW.restype = w.HANDLE
 INK = (28, 36, 32)
 LIME = (214, 248, 106)
 PAPER = (247, 247, 242)
@@ -34,6 +37,31 @@ def rgb(dc, pt, x, y):
     if value == 0xffffffff:
         raise RuntimeError("Desktop read failed")
     return tuple(value >> k & 255 for k in (0, 8, 16))
+
+
+class ClientFrame:
+    """Read all nine markers from one desktop copy, using no saved image."""
+    def __init__(self, dc):
+        self.dc = dc
+        self.pixels = c.c_void_p()
+        self.memory = checked(gdi.CreateCompatibleDC(dc))
+        info = c.create_string_buffer(struct.pack("<IiiHH24x",40,1200,-800,1,32))
+        self.bitmap = checked(gdi.CreateDIBSection(dc, info, 0, c.byref(self.pixels), None, 0))
+        self.old = checked(gdi.SelectObject(self.memory, self.bitmap))
+
+    def sample(self, x, y):
+        b,g,r = c.string_at(self.pixels.value + (y*1200+x)*4, 3)
+        return r,g,b
+
+    def visible(self, pt):
+        checked(gdi.BitBlt(self.memory,0,0,1200,800,self.dc,pt.x,pt.y,0x00cc0020))
+        checked(gdi.GdiFlush())
+        return ready(self.sample)
+
+    def close(self):
+        gdi.SelectObject(self.memory,self.old)
+        gdi.DeleteObject(self.bitmap)
+        gdi.DeleteDC(self.memory)
 
 
 def ready(read):
@@ -56,6 +84,8 @@ def wait(process, start, condition, limit_ms=3000):
 
 
 def place(hwnd):
+    if user.GetSystemMetrics(0) < 1280 or user.GetSystemMetrics(1) < 900:
+        raise RuntimeError("Need an unobstructed primary display of at least 1280 by 900")
     if user.GetDpiForWindow(hwnd) != 96 or rect(hwnd) != (1200, 800):
         raise RuntimeError(f"Need a 1200 by 800 client at 96 DPI. Got {rect(hwnd)}, {user.GetDpiForWindow(hwnd)} DPI")
     checked(user.SetWindowPos(hwnd, -1, 38, 38, 0, 0, 0x1 | 0x10 | 0x40))
@@ -74,8 +104,8 @@ def wheel(hwnd, origin, delta):
 def trial(name, exe, args, take_picture):
     env = dict(os.environ, ATLAS_REDUCED="1")
     env.pop("SALTY_D2D", None)
-    if name == "software":
-        env["SALTY_D2D"] = "software"
+    if name in ("salty", "software"):
+        env["SALTY_D2D"] = "default" if name == "salty" else "software"
     start = time.perf_counter()
     proc = subprocess.Popen([str(exe)], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     dc = None
@@ -93,10 +123,17 @@ def trial(name, exe, args, take_picture):
         def read(x, y):
             return rgb(dc, pt, x, y)
         try:
-            first = wait(proc, start, lambda: ready(read), 12000)
+            probe = ClientFrame(dc)
+            try:
+                first = wait(proc, start, lambda: probe.visible(pt), 12000)
+            finally:
+                probe.close()
         except TimeoutError:
             print(name, read(1059, 36), [read(*coord) for coord in POINTS])
             raise
+        upgrade_ms = None
+        if name == "adaptive":
+            upgrade_ms = wait(proc, start, lambda: user.GetPropW(hwnd, "SaltyUI.Render.Upgraded"))
         time.sleep(.85)
         if not ready(read):
             raise RuntimeError("Lost initial view")
@@ -140,7 +177,7 @@ def trial(name, exe, args, take_picture):
         post(hwnd, 0x10)
         if proc.wait(timeout=6):
             raise RuntimeError(f"{name} failed to exit cleanly")
-        return dict(app=name, window_ms=window_ms, images_ms=first, colors=colors, before=before,
+        return dict(app=name, window_ms=window_ms, images_ms=first, upgraded_ms=upgrade_ms, colors=colors, before=before,
                     idle=idle, clicks_ms=clicks, scroll_ms=scrolls, after=after, close_ms=elapsed(t))
     finally:
         if dc:
@@ -169,7 +206,7 @@ def digest(p):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rounds", type=int, default=6)
+    parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--pairs", type=int, default=6)
     parser.add_argument("--idle", type=float, default=2.0)
     parser.add_argument("--capture", action="store_true")
@@ -182,7 +219,7 @@ def main():
                     else REF/k/"target/release/examples/salty_premium.exe") for k in args.apps}
     trials = []
     data = dict(utc=datetime.now(timezone.utc).isoformat(), machine=machine(), dpi=96,
-                method="fresh processes, warm caches, Win32 posted events and desktop GetPixel",
+                method="fresh processes, warm caches, desktop BitBlt readiness, Win32 posted events and desktop GetPixel",
                 source=json.loads((ROOT/"upstream.lock.json").read_text(encoding="utf8")),
                 git=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
                 exe_sha256={name:digest(p) for name,p in programs.items()},

@@ -2,6 +2,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <windowsx.h>
+#include <dwmapi.h>
 #include <ole2.h>
 #include <imm.h>
 #include <shellapi.h>
@@ -102,6 +103,7 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
     }
     case WM_APP + 51: enqueue(h, ACTIVATE, w); return 0;
     case WM_NCDESTROY:
+        RemovePropW(h, L"SaltyUI.Render.Adaptive");
         sui_accessibility_clear((uint64_t)h);
         SetWindowLongPtrW(h, GWLP_USERDATA, 0);
         free(state);
@@ -230,7 +232,7 @@ extern "C" void sui_stop() {
     ole = false;
 }
 
-extern "C" uint64_t sui_open(const char *title, size_t len, int32_t width, int32_t height) {
+extern "C" uint64_t sui_open_config(const char *title, size_t len, int32_t width, int32_t height, uint32_t flags) {
     if (len > 32767 || width <= 0 || height <= 0) return 0;
     auto buf = (WCHAR *)calloc(len+1, sizeof(WCHAR));
     if (!buf) return 0;
@@ -243,11 +245,20 @@ extern "C" uint64_t sui_open(const char *title, size_t len, int32_t width, int32
         GetModuleHandleW(nullptr), nullptr);
     free(buf);
     if (hwnd) {
+        if (flags & 1) {
+            BOOL instant = TRUE;
+            DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &instant, sizeof(instant));
+        }
+        if (flags & 2) SetPropW(hwnd, L"SaltyUI.Render.Adaptive", (HANDLE)1);
         DragAcceptFiles(hwnd, TRUE);
         ShowWindow(hwnd, SW_SHOWNORMAL);
         UpdateWindow(hwnd);
     }
     return (uint64_t)hwnd;
+}
+
+extern "C" uint64_t sui_open(const char *title, size_t len, int32_t width, int32_t height) {
+    return sui_open_config(title, len, width, height, 0);
 }
 
 extern "C" uint32_t sui_caption(uint64_t hwnd, float height, float left, float right) {

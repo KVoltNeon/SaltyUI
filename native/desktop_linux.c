@@ -234,6 +234,9 @@ uint64_t sui_open(const char *title, size_t len, int width, int height) {
     gtk_widget_grab_focus(w->area);
     return w->id;
 }
+uint64_t sui_open_config(const char *title, size_t len, int32_t width, int32_t height, uint32_t flags) {
+    return sui_open(title, len, width, height);
+}
 uint32_t sui_caption(uint64_t id, float height, float left, float right) { return 0; }
 void sui_window_action(uint64_t id, uint32_t action) {
     Window *w = lookup(id);

@@ -21,7 +21,7 @@ from windows_lights import REF, ROOT, checked, cpu_ticks, machine, snapshot
 from windows_smoke import click, gdi, post, rect, user, wait_for, windows
 
 
-TITLES = {"salty": "Atlas | SaltyUI", "rune": "Atlas | Rune", "gpui": "Atlas | GPUI"}
+TITLES = {"salty": "Atlas | SaltyUI", "adaptive": "Atlas | SaltyUI", "rune": "Atlas | Rune", "gpui": "Atlas | GPUI"}
 EXAMPLE = "target/release/examples/salty_premium.exe"
 CLIENT = (1200, 800)
 BUTTON = (1059, 36)
@@ -63,6 +63,9 @@ def wheel(hwnd, direction, position):
 def exercise(name, exe, pairs):
     env = os.environ.copy()
     env["ATLAS_REDUCED"] = "1"
+    env.pop("SALTY_D2D", None)
+    if name == "salty":
+        env["SALTY_D2D"] = "default"
     proc = subprocess.Popen([str(exe)], cwd=ROOT, env=env)
     dc = None
     try:
@@ -84,6 +87,10 @@ def exercise(name, exe, pairs):
         wait_for(proc, lambda: pixel(*BUTTON) == OFF and PAPER not in tiles(0)
                  and len(set(tiles(0))) == 3 and pixel(*MARKER) != PAPER)
         # The Windows opening animation can briefly resample a ready texture.
+        if name == "adaptive":
+            user.GetPropW.argtypes = [w.HWND, w.LPCWSTR]
+            user.GetPropW.restype = w.HANDLE
+            wait_for(proc, lambda: user.GetPropW(hwnd, "SaltyUI.Render.Upgraded"))
         time.sleep(0.5)
         post(hwnd, 0x200, 0, 1102 | (36 << 16))
         click(hwnd, 1102, 36)
@@ -187,7 +194,7 @@ def summarize(trials):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--apps", nargs="+", choices=TITLES, default=list(TITLES))
+    parser.add_argument("--apps", nargs="+", choices=TITLES, default=['adaptive','rune','gpui'])
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--pairs", type=int, default=40)
     parser.add_argument("--salty", type=Path, default=ROOT / "build/gui/atlas.exe")
@@ -197,7 +204,7 @@ def main():
     args = parser.parse_args()
     if args.rounds < 1 or args.pairs < 1 or len(set(args.apps)) != len(args.apps):
         parser.error("Select distinct applications and positive counts.")
-    programs = {name: getattr(args, name).resolve(strict=True) for name in args.apps}
+    programs = {name: getattr(args, 'salty' if name == 'adaptive' else name).resolve(strict=True) for name in args.apps}
     trials = []
     data = {
         "utc": datetime.now(timezone.utc).isoformat(),
