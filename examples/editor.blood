@@ -1,0 +1,147 @@
+namespace salty.editor
+
+priv struct Editor {
+    priv doc: salty.Document
+    priv scroll: f32 = 0.0
+    priv note: str = "Ready"
+    priv composing: str = ""
+    priv changed: bool = false
+    priv confirm: bool = false
+}
+
+priv const ROW: f32 = 28.0
+priv const TOP: f32 = 78.0
+
+priv fn area(f: salty.Frame) -> salty.Rect {
+    salty.Rect.new(0.0, TOP, f.bounds.w, std.num.max(0.0, f.bounds.h - TOP - 40.0))
+}
+
+priv fn row_view(d: salty.Document, mut scene: salty.Scene, index: u64, y: f32, width: f32, focused: bool) {
+    let line = d.line(index)
+    let active = d.current_line() == index
+    let r = salty.Rect.new(80.0, y, width - 100.0, ROW)
+    let start = d.start(index)
+    let end = start + line.len()
+    if active { scene.fill(salty.Rect.new(0.0, y, width, ROW), 0xf0f5ffff, 0.0) }
+    scene.text(salty.Rect.new(20.0, y, 52.0, ROW), "${index + 1}", 13.0, 0x667695ff, 500)
+    if d.first() < end && d.last() > start {
+        let a = std.num.max(d.first(), start) - start
+        let b = std.num.min(d.last(), end) - start
+        scene.selection(r, line, a, b, 16.0, 0xa5c5ffff, 400)
+    }
+    scene.text(r, line, 16.0, 0x1b2a41ff, 400)
+    if active && focused { scene.caret(r, line, d.caret() - start, 16.0, 0x133bbaff, 400) }
+}
+
+priv fn reveal(mut app: Editor, f: salty.Frame, mut out: salty.Commands) {
+    let row = app.doc.current_line().to_f32() * ROW
+    let height = area(f).h
+    let target = std.num.min(row, std.num.max(app.scroll, row + ROW - height))
+    app.scroll = salty.visible_rows(app.doc.lines(), ROW, target, height, 0).offset
+    out.send(.Ime { x: 80.0, y: TOP + row - app.scroll + ROW })
+}
+
+priv fn request(mut app: Editor, key: u64, mut out: salty.Commands) {
+    match key {
+        1 => out.send(.Open)
+        2 => out.send(.SaveAs(app.doc.text().to_owned()))
+        3 => { app.doc.undo(); app.changed = true }
+        4 => { app.doc.redo(); app.changed = true }
+        _ => {}
+    }
+}
+
+impl salty.Application for Editor {
+    fn view(app: Editor, mut f: salty.Frame) {
+        let width = f.bounds.w
+        let v = area(f)
+        f.scene.fill(salty.Rect.new(0.0, 0.0, width, 60.0), 0x14243dff, 0.0)
+        f.scene.text(salty.Rect.new(20.0, 0.0, 148.0, 60.0), "Field notes", 19.0, 0xffffffff, 650)
+        let labels = ["Open", "Save as", "Undo", "Redo"]
+        for i in 0..4u64 {
+            let r = salty.Rect.new(164.0 + i.to_f32() * 92.0, 13.0, 82.0, 34.0)
+            let _ = f.button(i + 1, r, labels[i], .{ theme: salty.WidgetTheme.dark() })
+        }
+        let _ = f.target(10, v)
+        let _ = f.access.add(10, .Editor, "Document", app.doc.text(), v, .{ focused: f.focused && (f.focus == 10 || f.focus == 0) })
+        let range = salty.visible_rows(app.doc.lines(), ROW, app.scroll, v.h, 1)
+        f.scene.clip(v)
+        for i in range.first..range.end {
+            row_view(app.doc, mut f.scene, i, TOP + i.to_f32() * ROW - range.offset, width, f.focused)
+        }
+        f.scene.unclip()
+        let foot = salty.Rect.new(0.0, f.bounds.h - 36.0, width, 36.0)
+        f.scene.fill(foot, 0xe8edf6ff, 0.0)
+        let line = app.doc.current_line()
+        let status = if app.composing.is_empty() { app.note.clone() } else { "Composing  ${app.composing}" }
+        let mark = if app.changed { "Modified" } else { "UTF-8" }
+        f.scene.text(salty.Rect.new(20.0, foot.y, width - 32.0, foot.h),
+            "$mark      Line ${line + 1} of ${app.doc.lines()}      $status", 13.0, 0x354567ff, 500)
+    }
+
+    fn event(mut app: Editor, e: salty.Event, f: salty.Frame, mut out: salty.Commands) -> salty.Update {
+        let key = e.data.key
+        let v = area(f)
+        if e.kind == .Close && app.changed && !app.confirm {
+            app.confirm = true
+            app.note = "Unsaved changes. Close again to discard."
+            return .Veto
+        }
+        if e.kind == .Activate && key <= 4 { request(mut app, key, mut out); return .Redraw }
+        if e.kind == .KeyDown && e.control() && (key == 79 || key == 83) {
+            request(mut app, if key == 79 { 1 } else { 2 }, mut out)
+            return .Redraw
+        }
+        if e.kind == .Wheel {
+            app.scroll = salty.visible_rows(app.doc.lines(), ROW, app.scroll - e.data.delta * ROW * 3.0, v.h, 0).offset
+            return .Redraw
+        }
+        if e.kind == .Down && key == 2 {
+            out.send(.Menu(["Copy", "Paste", "Select all"]))
+            return .Quiet
+        }
+        if e.kind == .Menu && key > 0 && key <= 3 {
+            let codes: [u64; 3] = [67, 86, 65]
+            let packet = salty.Packet { key: codes[key - 1], modifiers: 2 }
+            let _ = app.doc.edit(salty.Event { kind: .KeyDown, data: packet }, mut out)
+            return .Redraw
+        }
+        if (e.kind == .Down || (e.kind == .Move && f.pressed == 10)) && v.contains(e.data.x, e.data.y) {
+            let offset = salty.visible_rows(app.doc.lines(), ROW, app.scroll, v.h, 0).offset
+            let index = std.num.min(((e.data.y - TOP + offset) / ROW).to_u64(), app.doc.lines() - 1)
+            out.send(.Hit { value: app.doc.line(index).to_owned(), x: e.data.x - 80.0, size: 16.0, weight: 400, start: app.doc.start(index) })
+            return .Quiet
+        }
+        if e.kind == .Composition { app.composing = e.text.clone(); return .Redraw }
+        if e.kind == .DropFile { out.send(.Read(e.text.clone())); return .Quiet }
+        if e.kind == .Opened {
+            app.doc = salty.Document.new(e.text)
+            app.changed = false
+            app.confirm = false
+            app.scroll = 0.0
+            app.note = "Opened"
+            return .Redraw
+        }
+        if e.kind == .Saved { app.changed = false; app.note = "Saved  ${e.text}"; return .Redraw }
+        if e.kind == .Error { app.note = e.text.clone(); return .Redraw }
+        if f.focus > 0 && f.focus < 10 && (e.kind == .KeyDown && !e.control() || e.kind == .Text) { return .Quiet }
+        if app.doc.edit(e, mut out) {
+            if e.kind == .Text || e.kind == .Paste || (e.kind == .KeyDown &&
+                (key == 8 || key == 13 || key == 46 || (e.control() && (key == 88 || key == 89 || key == 90)))) {
+                app.changed = true
+                app.confirm = false
+                app.note = "Editing"
+            }
+            reveal(mut app, f, mut out)
+            return .Redraw
+        }
+        .Quiet
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, salty.Desktop, salty.Graphics, salty.Services } {
+        let app = Editor { doc: salty.Document.new("A notebook for the afternoon\n\nTry editing this line, or drop a UTF-8 file here.\n\nHello  •  世界  •  مرحبا  •  Καλημέρα") }
+        salty.run(mut app, [salty.WindowSpec { title: "SaltyUI Editor", background: 0xffffffff }])
+    }
+}

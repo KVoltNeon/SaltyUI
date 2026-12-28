@@ -8,7 +8,6 @@
 #include <oleacc.h>
 #include <stdint.h>
 #include <limits.h>
-#include <new>
 #include <wchar.h>
 
 namespace {
@@ -203,6 +202,9 @@ class Accessible final : public IAccessible {
         return area;
     }
 public:
+    // Placement construction in storage owned by the COM object. The ABI needs
+    // no C++ standard library, including its compiler-specific <new> header.
+    static void *operator new(size_t, void *storage) noexcept { return storage; }
     explicit Accessible(HWND handle) : hwnd(handle) {}
     void disconnect() {
         hwnd = nullptr;
