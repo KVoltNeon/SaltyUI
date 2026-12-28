@@ -36,4 +36,4 @@ The [consumer manifest](package.blood.in) explicitly grants `.Fs` to the applica
 5. A build links `desk.main` as a native Windows executable, using the library's platform bindings through the package dependency.
 6. The script then replaces the staged application with the [API guide](../../docs/api.md) example and builds it as `documented.exe`.
 
-The integration test passed on Windows 11 x86-64 with BLOOD 0.0.25 in Windows PowerShell 5.1 and PowerShell 7.7. It covers local workspace consumption. Fetching a published package from Git and using the package on other platforms need separate verification.
+The integration test passed on Windows 11 x86-64 with BLOOD 0.0.25 in Windows PowerShell 5.1 and PowerShell 7.7. It covers local workspace consumption. For a cached archive, an explicit GitHub release, a local checkout or an upgrade, see the [BLOOD updater](../../docs/updates.md) and [distribution tests](../../tools/release/README.md).

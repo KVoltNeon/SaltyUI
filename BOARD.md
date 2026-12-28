@@ -4,6 +4,14 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 [Source evidence](inventory/README.md) · [API](docs/api.md) · [Native captures](docs/screens/README.md) · [Platform checks](docs/validation.md) · [Measurements](docs/benchmarks.md) · [Pinned inputs](upstream.lock.json)
 
+## v0.1.0
+
+[Release](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.1.0) · [Using another checkout or release](docs/updates.md) · [Release procedure](tools/release/README.md) · [Animation recordings](tools/showcase/README.md)
+
+The app-facing updater is BLOOD. It keeps an explicit digest in the consuming project, switches between local and published library snapshots and can rebuild offline from a cached package. Windows checks cover a separate Counter app, a simulated upgrade and rollback, edited source protection, malformed packages and corrupted downloads. The independent application is the verification target. No consumer project was changed.
+
+The Windows x64 test host passed 90 framework tests including five Motion cases and 27 Atlas interactions. The release ZIP contains seven unsigned demos. At 96 DPI the extracted programs loaded artwork, responded to input and exited with only System32 on the child PATH. Review [release tests](tools/release/README.md) when changing the archive format. Keep published digests stable. Future work includes simultaneous updater runs, interrupted filesystem operations, signed releases, clean-machine installers and interactive validation on other hosts.
+
 ## Reproducible baseline
 
 At [78db819](https://github.com/KVoltNeon/SaltyUI/commit/78db819) all [desktop CI jobs](https://github.com/KVoltNeon/SaltyUI/actions/runs/52220463973) passed, including 78 tests per host, the native and timer probes, two 2x Linux paths and the iOS Lights simulator check. The Windows [follow-up measurements](benchmarks/windows-lights-78db819.json) cover a small switch. The [source index](inventory/README.md) counts overlapping evidence rows, including unreviewed declarations. Read the scope column before relying on a verification.

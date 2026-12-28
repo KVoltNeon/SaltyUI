@@ -1,66 +1,108 @@
-# SaltyUI
+<h1 align="center">
+  <img src="docs/screens/mark.svg" width="64" alt=""><br>
+  SaltyUI
+</h1>
 
-SaltyUI is an experimental native UI framework written in BLOOD. A desktop application owns its model, describes a view and responds to input. Keyed controls and custom drawing share the same display list, hit targets and accessibility snapshot.
+<p align="center">
+  Build native desktop apps in <a href="https://blood-lang.org/">BLOOD</a>.<br>
+  Compose controls, draw custom views and test interactions without a window.
+</p>
 
-**Status** · The desktop examples run on a common API. [Source coverage](inventory/README.md) is incomplete. No Rune or GPUI compatibility or speed target has been certified. [The handoff board](BOARD.md) tracks the gaps.
+<p align="center">
+  <strong><a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.1.0/SaltyUI-Demos-v0.1.0-windows-x64.zip">Try the Windows demos</a></strong> &nbsp; · &nbsp;
+  <a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.1.0/SaltyUI-Starter-v0.1.0.zip">Download the starter</a> &nbsp; · &nbsp;
+  <a href="docs/api.md">API guide</a> &nbsp; · &nbsp;
+  <a href="https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.1.0">v0.1.0</a>
+</p>
 
-[![Atlas, a native photography browser built in BLOOD](docs/screens/atlas.png)](docs/atlas.md)
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/screens/motion.png">
+    <img src="docs/screens/motion.gif" width="840" alt="A row of colored strokes moves in a wave, curls into an orbit, then opens like a fan.">
+  </picture>
+</p>
 
-[Try Atlas and compare Windows measurements](docs/atlas.md) · [Drawing images, paths, gradients and shadows](docs/premium-api.md)
+**[Motion](examples/motion.blood)** uses 31 springs with a 21 ms delay between strokes. Pause the animation, drag the playhead or step through the three poses with reduced motion. [How it works](docs/motion.md) · [Still frame](docs/screens/motion.png)
 
-[View the other native windows](docs/screens/README.md)
+## A closer look at the UI
 
-## Start on Windows
+[Atlas](examples/atlas.blood) is a photo browser with a responsive grid, keyboard navigation, light and dark themes and a full-size preview. The app draws its icons, shadows, gradients and image crops with [SaltyUI primitives](docs/premium-api.md).
 
-Use Windows x64 with LLVM, lld-link, Visual Studio C++ Build Tools and a Windows SDK. See [the verified BLOOD installation](docs/toolchain.md). Run PowerShell in the checkout.
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/screens/atlas.png">
+    <img src="docs/screens/atlas.gif" width="900" alt="Atlas scrolls through a photo collection, saves a favorite, opens three previews and switches to dark mode.">
+  </picture>
+</p>
+
+[Light](docs/screens/atlas.png) · [Dark](docs/screens/atlas-dark.png) · [Preview](docs/screens/atlas-detail.png) · [Compare with Rune and GPUI](docs/atlas.md)
+
+Both recordings show real Windows clients. Motion plays one nine-second cycle at 30 captured frames per second. Atlas uses selected frames and slows short transitions for readability. [Reproduce the captures](tools/showcase/README.md)
+
+## Try it
+
+**Windows x64** · Extract the [demo ZIP](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.1.0/SaltyUI-Demos-v0.1.0-windows-x64.zip) and open `motion.exe` or `atlas.exe`. Keep the assets folder beside Atlas. These builds are unsigned and may need the [Visual C++ runtime](docs/toolchain.md). Press Ctrl+Shift+I to inspect controls, hit targets and drawing counts.
+
+| [Workspace](examples/workspace.blood) | [Data](examples/data.blood) | [Editor](examples/editor.blood) |
+| --- | --- | --- |
+| [![Two-pane project dashboard](docs/screens/workspace.png)](docs/screens/workspace.png) | [![Table scrolled to row one million](docs/screens/data.png)](docs/screens/data.png) | [![Editor with multilingual text](docs/screens/editor.png)](docs/screens/editor.png) |
+| Open an inspector and change shared state across windows. | Press End to jump to the millionth virtualized row. | Edit Unicode text, undo changes or drop a UTF-8 file. |
+
+[Gallery](examples/gallery.blood) demonstrates interruptible springs and theming. [Lights](examples/hello.blood) shows a small custom switch. [All screenshots](docs/screens/README.md)
+
+## Start an app
+
+Extract the [starter](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.1.0/SaltyUI-Starter-v0.1.0.zip) into an empty folder. With BLOOD 0.0.25 and your [platform tools](#build-from-source) installed, run these commands there.
+
+~~~sh
+blood run salty.blood -- offline
+blood test
+blood build desk.main -o counter.exe
+~~~
+
+Open `counter.exe` on Windows. On macOS or Linux use `-o counter` and run `./counter`. The starter includes its pinned framework archive. Edit `desk/main.blood` to change the button or how it responds to activation.
+
+~~~blood
+fn view(model: Counter, mut frame: salty.Frame) {
+    let area = salty.Rect.new(20.0, 20.0, 180.0, 36.0)
+    let _ = frame.button(10, area, "Count: ${model.count}")
+}
+~~~
+
+The button keeps the same key when the label changes. Its [headless test](tests/consumer/main.blood.in) checks hit testing, accessibility registration and activation by pointer and keyboard.
+
+[Local development, updates and rollback](docs/updates.md) · [Application walkthrough](docs/api.md) · [Moving a feature from Rune or GPUI](docs/migration.md)
+
+## Build from source
+
+The framework and desktop examples use BLOOD 0.0.25. The [native bindings](docs/render.md) call the host windowing, text and graphics APIs. Building an app requires a native toolchain. Rust and Cargo are used only for optional upstream comparisons.
+
+**[Windows](docs/toolchain.md)** · Install LLVM, Visual Studio C++ Build Tools and a Windows SDK. The build script verifies the compiler download and keeps it outside the repository.
 
 ~~~powershell
-.\build.ps1
+.\build.ps1 -Verify
+.\build\motion.exe
 .\build\atlas.exe
 ~~~
 
-For copies that launch from Explorer without a console, run `.\tools\windows_gui.ps1 -Smoke` after building. Then open `build\gui\atlas.exe` or another demo. The optional GUI packaging step needs LLVM objcopy and readobj. Its smoke test needs Python 3.11 or newer and a visible desktop.
-
-The build downloads the pinned BLOOD 0.0.25 Windows archive on first use and verifies its checksum. It installs outside this repository. Pass `-Blood C:\path\to\blood.exe` for your own installation or `-Demos editor,data` for a subset. No Rust, Cargo or reference checkout is required. The native system and graphics bindings do require a C/C++ toolchain at build time.
-
-| Program | What to try |
-| --- | --- |
-| [Atlas](examples/atlas.blood) | Open a photo, use the arrow keys, save favorites and resize the window. Use the moon for dark mode. Keep the bundled assets beside the executable and start in its directory or at the repository root. |
-| [Gallery](examples/gallery.blood) | Toggle dark appearance, retarget a spring and switch on reduced motion. |
-| [Editor](examples/editor.blood) | Type Unicode, select with Shift, undo and redo, paste, drop a UTF-8 file, open with Ctrl+O or save a copy with Ctrl+S. Saving normalizes line breaks to LF. |
-| [Data](examples/data.blood) | Scroll a million generated rows. Home, End, Page Up, Page Down and arrows move selection. Reverse order while retaining the selected record. |
-| [Workspace](examples/workspace.blood) | Change sections, open extra inspectors, adjust the slider and close any window while keeping the others live. |
-| [Lights](examples/hello.blood) | Click the switch or press Tab then Space. Used for small-window measurements. |
-| [Fairness](examples/fairness.blood) | Repeatedly request an immediate timer and check that the host still processes a paint. |
-| [Probe](examples/probe.blood) | Open a window, draw text, publish a semantic node and exit with a status code. |
-
-Use Ctrl+Shift+I to show control bounds, focus, hover, scale and drawing counts. On Windows the optional `SALTY_D2D=software` environment setting requests the software Direct2D target for new processes.
-
-## Build on another platform
-
-On [macOS](docs/macos.md) and [Linux](docs/linux.md) install the same compiler version, Clang and the platform development files. The desktop programs share their BLOOD sources.
+**[macOS](docs/macos.md) and [Linux](docs/linux.md)** · Install BLOOD, Clang and the platform development files. From the repository root run
 
 ~~~sh
-mkdir -p build
 blood check
 blood test
-blood build salty.gallery.main -o build/gallery
-./build/gallery
+blood build salty.motion.main -o motion
+./motion
 ~~~
 
-The [browser](web/README.md) and [mobile](mobile/README.md) experiments share Lights and its event and drawing code. They currently host that example only. Their tooling is independent of the desktop build.
+## Documentation
 
-## Develop and test
+| Area | Guides |
+| --- | --- |
+| Compose | [Views and styles](docs/view.md) · [Layout and events](docs/layout.md) · [Variable-height lists](docs/row_heights.md) |
+| Draw | [Rendering](docs/render.md) · [Images and paths](docs/premium-api.md) · [Motion](docs/motion.md) |
+| Interact | [Controls and system services](docs/services.md) · [Keyboard shortcuts](docs/keymap.md) · [Async work](docs/work.md) |
+| Test | [Platform checks](docs/validation.md) · [Benchmarks](docs/benchmarks.md) · [Atlas measurements](docs/atlas.md) |
 
-- [API and native boundary](docs/api.md) · [Views and styling](docs/view.md) · [Layout and input](docs/layout.md) · [Variable-height lists](docs/row_heights.md) · [Key sequences](docs/keymap.md) · [Rendering](docs/render.md) · [Drawing primitives](docs/premium-api.md) · [Controls and OS services](docs/services.md)
-- [Async work](docs/work.md) · [Motion](docs/motion.md) · [Independent package example](tests/consumer/README.md) · [Migration from Rune or GPUI](docs/migration.md)
-- [Validation](docs/validation.md) · [Measurements and raw trials](docs/benchmarks.md) · [Source pins](upstream.lock.json) · [Licenses and notices](NOTICE.md)
+SaltyUI is **experimental**. APIs may change before 1.0. Windows has the most interactive testing. macOS and Linux have native builds, while [mobile](mobile/README.md) and [web](web/README.md) currently host only the Lights example. [Coverage](inventory/README.md) tracks work toward Rune and GPUI behavior. [Open issues and priorities](BOARD.md) include text input, accessibility and large image collections.
 
-~~~powershell
-.\build.ps1 -Verify -Smoke
-.\tests\consumer\verify.ps1
-.\tests\services\ime.ps1
-python tools/inventory/report.py --check
-~~~
-
-Smoke tests use a visible Windows desktop and Python 3.11 or newer. Keep the test windows unobstructed. They post events only to the launched processes. The separate upstream comparison tools are described in [the measurement guide](docs/benchmarks.md).
+[Contribute](CONTRIBUTING.md) · [MIT license](LICENSE) · [Third-party notices](NOTICE.md)

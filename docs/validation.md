@@ -4,7 +4,7 @@ This is an engineering preview. A successful build, an executed host test, a mod
 
 ## Native Windows
 
-Run from the repository root on a visible Windows desktop. The Windows implementation was tested at 96 DPI on Windows 11 x64 build 26300 with BLOOD 0.0.25, LLVM 23.1.6, Visual Studio 18 Build Tools and SDK 10.0.26100.0. [Compiler setup](toolchain.md) includes archive integrity checks. The six interactive demo executables use the native host without a browser or Rust runtime. The frame profile and external reference builders are separate programs.
+Run from the repository root on a visible Windows desktop. The Windows implementation was tested at 96 DPI on Windows 11 x64 build 26300 with BLOOD 0.0.25, LLVM 23.1.6, Visual Studio 18 Build Tools and SDK 10.0.26100.0. [Compiler setup](toolchain.md) includes archive integrity checks. The seven interactive demo executables use the native host without a browser or Rust runtime. The frame profile and external reference builders are separate programs.
 
 ~~~powershell
 .\build.ps1 -Verify -Smoke

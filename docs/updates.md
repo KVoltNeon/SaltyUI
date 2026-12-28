@@ -1,0 +1,60 @@
+# Using SaltyUI in another project
+
+Download the [v0.1.0 starter](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.1.0/SaltyUI-Starter-v0.1.0.zip). Extract it to an empty directory. Keep the framework repository separate. Install BLOOD 0.0.25 and the native development tools for [Windows](toolchain.md), [macOS](macos.md) or [Linux](linux.md). The updater runs in BLOOD and uses the system `curl` for downloads.
+
+## First build
+
+Run from the directory containing `workspace.blood`. The starter includes a cached copy of the exact framework archive, so this step works offline with the toolchain installed.
+
+~~~sh
+blood run salty.blood -- offline
+blood check
+blood test
+blood build desk.main -o counter.exe
+~~~
+
+On macOS or Linux use `-o counter` and open `./counter`. On Windows open `counter.exe`. Clicking the button increments the count.
+
+Keep these files in your app repository.
+
+| Path | Purpose |
+| --- | --- |
+| [workspace.blood](../tests/consumer/workspace.blood.in) | Lists the app and library and pins BLOOD at the workspace root. |
+| [desk/package.blood](../tests/consumer/package.blood.in) | Depends on `../salty`. The runner needs `.Fs` and the library needs `allow_ffi` for trusted native calls. |
+| [desk/main.blood](../tests/consumer/main.blood.in) | Your application and its first headless test. |
+| [salty.blood](../tools/release/salty.blood.in) | The updater. Review changes to this script separately from dependency updates. |
+| `salty.lock` | A specific release tag and SHA-256 of its library archive. |
+| `.gitignore` | Excludes generated `salty/`, downloaded `.salty-cache/` and build output. |
+
+For an existing workspace, add the `salty` member and reproduce the path dependency relative to your app package. Keep the existing entry point and any other dependencies. Check the [independent client](../tests/consumer/README.md) for capability and entry requirements.
+
+## Switch between releases and local development
+
+| Goal | Run at the app workspace root |
+| --- | --- |
+| Prepare a fresh clone or CI build | `blood run salty.blood -- sync` |
+| Require a cached release | `blood run salty.blood -- offline` |
+| Try changes from a sibling checkout | `blood run salty.blood -- local ../SaltyUI` |
+| Pin a published release | `blood run salty.blood -- update v0.1.0` |
+| Return to the committed version after a local experiment | `blood run salty.blood -- sync` |
+
+Local mode copies the library sources, native bindings, manifest and notices into the generated member. Run it again after editing the checkout, then rebuild the app. The local snapshot remains active until another staging command replaces it. It leaves the pin unchanged. **Run sync before release builds** so local edits cannot leak into the app. Plain `blood build` uses whatever is currently staged.
+
+The updater refuses to replace an unmanaged or locally edited `salty/` directory. Move that directory aside and keep any work you need. Make framework changes in your separate checkout. Use a single updater at a time per workspace.
+
+## Upgrade and roll back
+
+1. Start with the current lock committed. Read the [release notes](https://github.com/KVoltNeon/SaltyUI/releases) and choose an explicit version.
+2. Run `blood run salty.blood -- update v0.1.0` with that tag. Review `git diff -- salty.lock`. An update fetches SHA256SUMS from the selected GitHub release and verifies the archive. A normal sync trusts the committed digest. It never follows main or searches for the newest version.
+3. Run `blood check`, `blood test`, rebuild the app and exercise the changed UI. Commit the lock with any necessary app changes.
+4. To discard **only an uncommitted pin change**, restore the previous `salty.lock` from version control and run sync. For a committed upgrade, revert the upgrade commit, sync and rebuild. Use offline if the previous archive is cached.
+
+An installed application changes when its developer rebuilds and redistributes it. No update agent runs inside the application.
+
+## What the download contains
+
+`SaltyUI-v0.1.0.tar` contains only the BLOOD library, platform bindings, member manifest and attribution files. The starter includes this archive, its digest and the updater. The updater accepts regular files in the release layout and rejects unexpected names, duplicate paths and invalid checksums. New versions are trusted through the GitHub release you select. The checksums are unsigned. Treat the framework and native sources as trusted code.
+
+The package layout works around two observed BLOOD 0.0.25 limitations. Fetching the original repository root as a Git package checked the example and benchmark host providers as dependencies. The Windows linker then refused the external C++ sources because external packages only accepted lowercase `.c` or `.m`. The [workspace dependency](../tests/consumer/README.md) links those bindings directly.
+
+[Reproduce the release tests](../tools/release/README.md) · [API](api.md) · [Licenses](../NOTICE.md)

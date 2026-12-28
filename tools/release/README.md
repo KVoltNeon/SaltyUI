@@ -1,0 +1,29 @@
+# Preparing a release
+
+The app-facing [updater](salty.blood.in) is a BLOOD script. Python 3.11+ is used here to create distribution archives and run maintainer tests. See the [consumer guide](../../docs/updates.md) for normal app builds.
+
+## Verify
+
+~~~sh
+python -B tools/release/verify.py
+~~~
+
+Pass `--blood PATH` to select a compiler. A temporary workspace tests an offline install, headless activation, a pinned binary, a locally modified source tree, a second binary and restoration. It rejects edited managed files, archive corruption, a changed checksum and an unexpected file. For a simulated upgrade and rollback only, a scratch copy of the updater points at a local file mirror. The test tag has no public release. After publication, add `--published` to retrieve and compare the public framework archive and checksum from a cold cache.
+
+## Package on Windows x64
+
+Start with a clean checkout. Update the version in [package.blood](../../package.blood), the docs, examples and release notes together. Run the Desktop workflow on the release revision. Keep the desktop visible and unobstructed for the interactive checks. The ZIP checker currently expects 96 DPI.
+
+~~~powershell
+$env:BLOOD_CPU = 'x86-64'
+$compiler = & ./tools/toolchain/install.ps1
+./build.ps1 -Verify -Smoke -Blood $compiler
+./tools/windows_gui.ps1 -Smoke
+$distribution = Split-Path -Parent (Split-Path -Parent $compiler)
+python -B tools/release/package.py --windows $distribution
+python -B tools/release/check_demos.py build/release/SaltyUI-Demos-v0.1.0-windows-x64.zip
+~~~
+
+The package command writes a deterministic uncompressed USTAR library and a starter ZIP to `build/release`. With `--windows` it also includes the seven GUI executables in a separate ZIP alongside artwork and runtime notices. The demo binaries are unsigned. The checker starts only the named demos from a trusted archive, with System32 as the child PATH. It exercises real input, artwork loading, motion and teardown.
+
+Review the files named in SHA256SUMS. Attach exactly those artifacts and SHA256SUMS to the matching GitHub release. Test the published starter in a fresh directory. Never replace an existing release archive to fix a bug. Publish a new patch version so committed digests remain usable.
