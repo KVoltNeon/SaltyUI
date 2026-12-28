@@ -18,7 +18,7 @@ The machine ran Windows 11 build 26300 on a Ryzen 9 7940HS, 16 logical processor
 - [Rune hello](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/examples/hello/src/main.rs) was built unmodified with Rust 1.99.1. It deliberately animates the knob on a spring. Motion, control sizes and text styles differ. The visual response includes the transition design.
 - Each process starts with the OS, driver and filesystem caches already in use. The harness reads each executable to hash it. Launch time starts immediately before creating the process. It includes finding the visible window and fitting the client to 320 by 200. The observed starting sizes were 320 by 200, 420 by 400 and 318 by 168 respectively. Normalizing the client can add a resize to startup. Launch ends after observing the expected track and knob colors on the desktop.
 - The [sampler](../tools/bench/windows_lights.py) posts mouse down and up at client coordinates (160, 117) and reads a pixel on the exposed end of the track. A channel change of at least 8 counts as a response. Knob arrival requires all channels to reach 240. Timestamping happens after each desktop GetPixel call. The display period was about 6.94 ms, so phase, polling and composition affect the results. This leaves hardware input, physical scanout and presentation timestamps unmeasured.
-- Memory uses GetProcessMemoryInfo. CPU is the difference in process kernel plus user time across a three-second idle interval after two seconds of settling. A zero indicates no reported increment at the available timer resolution. Cycle counters advanced in all processes. System activity varied across samples. The GPUI series includes one 224.10 ms response. No samples were dropped.
+- Memory uses GetProcessMemoryInfo. CPU is the difference in process kernel plus user time across a three-second idle interval after two seconds of settling. A zero indicates no reported increment at the available timer resolution. Median process cycle deltas for those intervals were 8.57 million, 17.67 million and 204.98 million respectively. The whole machine was 18.85% to 54.52% busy across samples. The GPUI series includes one 224.10 ms response. No comparison samples were dropped.
 
 ## Measured allocation change
 
@@ -39,6 +39,22 @@ The [separate target trials](../benchmarks/windows-targets.json) used that same 
 
 The Windows host now honors `SALTY_D2D=software` as an opt-in setting. The default target remains unchanged. The comparison used a compile-time target change before that setting existed. It does not predict throughput for large frames, animation or complex text.
 
+## Bounded window lifetime test
+
+The [resource trace](../benchmarks/windows-soak.json) covers a later SaltyUI Lights build, using the default Direct2D target at 96 DPI. After 32 warmup toggles and two resizes, the [driver](../tools/bench/soak.py) ran for 75.18 seconds. It posted 1,056 clicks and 1,056 Space key presses, checked the expected switch pixel after every activation, and resized the client 66 times between 320 by 200 and 560 by 360. Counts were sampled after each complete group of 64 transitions, at the original size and state. The final reading followed a one-second cooldown.
+
+| Resource | Warm baseline | Observed range | After cooldown |
+| --- | ---: | ---: | ---: |
+| Process handles | 374 | 374 to 380 | 379 |
+| GDI objects | 9 | 9 | 9 |
+| USER objects | 15 | 15 to 16 | 16 |
+| Private bytes | 56,221,696 | 55,967,744 to 56,242,176 | 56,242,176 |
+| Working set bytes | 46,465,024 | 46,350,336 to 46,481,408 | 46,465,024 |
+
+The process exited with status zero 35.28 ms after the close request. The original HWND was gone. Five extra handles, one extra USER object and 20 KiB of additional private memory remained at the final live sample. The trace does not identify their owners. Longer runs and resource attribution are still needed.
+
+An earlier attempt with the window sent to the bottom of the desktop and no pacing timed out while waiting for a pixel change. The completed test keeps the original window order and pauses 25 ms after each verified transition. Input delivery and presentation during heavy occlusion remain open questions.
+
 ## Reproduce
 
 Run in a PowerShell terminal at the checkout root. The framework and its own frame probe require the [BLOOD toolchain](toolchain.md). The comparison scripts use Python 3.11 or later with its standard library. Only the separate reference builds use Rust and Cargo. The [reference build script](../tools/bench/build_references.ps1) requires Git, clean pinned upstream checkouts or a fresh sibling directory, and their respective native toolchains. It adds the GPUI fixture temporarily and removes only the unchanged copy it created.
@@ -52,6 +68,7 @@ $blood = & .\tools\toolchain\install.ps1
 python tools/bench/windows_lights.py
 python tools/bench/compare_frames.py
 python tools/bench/targets.py
+python tools/bench/soak.py --seconds 75
 ~~~
 
 The [frame comparison](../tools/bench/compare_frames.py) and [target comparison](../tools/bench/targets.py) need the pinned revision in local Git history. Both use temporary copies and leave the working tree untouched. Output defaults to the build directory. The cross-framework script also accepts `--salty`, `--rune`, `--gpui`, `--rounds`, `--clicks`, `--idle` and `--output`. Use an unlocked 96 DPI Windows desktop. The harness briefly places its own windows above other applications. Stop competing builds and leave the test windows unobstructed.

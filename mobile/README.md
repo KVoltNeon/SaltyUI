@@ -97,7 +97,7 @@ signature. The [first Linux job](https://github.com/KVoltNeon/SaltyUI/actions/ru
 built an Android shared library and exposed the missing direct JNI export,
 which prompted the switch to `JNI_OnLoad`.
 
-The [Android rerun](https://github.com/KVoltNeon/SaltyUI/actions/runs/52217159701/job/161474374056)
+The [Android rerun](https://github.com/KVoltNeon/SaltyUI/actions/runs/52217738512/job/161476208618)
 confirmed the `JNI_OnLoad` and `sui_web_step` exports, the Java method descriptor and
 the assembled APK's v3 signature. An arm64 Android device or emulator is still
 needed to check installation, rendering, gestures and TalkBack. The
