@@ -1,4 +1,5 @@
 """Black-box native tests. Uses only the Python standard library on Windows."""
+import argparse
 import ctypes as c
 from ctypes import wintypes as w
 from pathlib import Path
@@ -23,6 +24,7 @@ user.MoveWindow.argtypes = [w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.BOOL]
 user.GetWindowTextW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
 enum_handler = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "build"
 
 def windows(pid):
     result = {}
@@ -189,7 +191,7 @@ def gallery(proc, hwnd):
     print("Keyed view, spring timer, appearance switch and reset passed")
 
 def exercise(name, title, check):
-    proc = subprocess.Popen([str(ROOT / "build" / (name + ".exe"))])
+    proc = subprocess.Popen([str(BIN / (name + ".exe"))])
     try:
         hwnd = wait_for(proc, lambda: windows(proc.pid).get(title))
         check(proc, hwnd)
@@ -202,6 +204,10 @@ def exercise(name, title, check):
             proc.wait()
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--gui", action="store_true", help="Check the GUI subsystem copies in build/gui")
+    if parser.parse_args().gui:
+        BIN = BIN / "gui"
     exercise("hello", "SaltyUI Lights", hello)
     exercise("editor", "SaltyUI Editor", editor)
     exercise("data", "SaltyUI Data", data)

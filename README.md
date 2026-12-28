@@ -4,6 +4,10 @@ SaltyUI is an experimental native UI framework written in BLOOD. A desktop appli
 
 **Status** · The desktop examples run on a common API. [Source coverage](inventory/README.md) is incomplete. No Rune or GPUI compatibility or speed target has been certified. [The handoff board](BOARD.md) tracks the gaps.
 
+[![SaltyUI Workspace on Windows](docs/screens/workspace.png)](docs/screens/README.md)
+
+[View the other native windows](docs/screens/README.md)
+
 ## Start on Windows
 
 Use Windows x64 with LLVM, lld-link, Visual Studio C++ Build Tools and a Windows SDK. See [the verified BLOOD installation](docs/toolchain.md). Run PowerShell in the checkout.
@@ -12,6 +16,8 @@ Use Windows x64 with LLVM, lld-link, Visual Studio C++ Build Tools and a Windows
 .\build.ps1
 .\build\gallery.exe
 ~~~
+
+For copies that launch from Explorer without a console, run `.\tools\windows_gui.ps1 -Smoke` after building. Then open `build\gui\gallery.exe` or another demo. The optional GUI packaging step needs LLVM objcopy and readobj. Its smoke test needs Python 3.11 or newer and a visible desktop.
 
 The build downloads the pinned BLOOD 0.0.25 Windows archive on first use and verifies its checksum. It installs outside this repository. Pass `-Blood C:\path\to\blood.exe` for your own installation or `-Demos editor,data` for a subset. No Rust, Cargo or reference checkout is required. The native system and graphics bindings do require a C/C++ toolchain at build time.
 
@@ -22,6 +28,7 @@ The build downloads the pinned BLOOD 0.0.25 Windows archive on first use and ver
 | [Data](examples/data.blood) | Scroll a million generated rows. Home, End, Page Up, Page Down and arrows move selection. Reverse order while retaining the selected record. |
 | [Workspace](examples/workspace.blood) | Change sections, open extra inspectors, adjust the slider and close any window while keeping the others live. |
 | [Lights](examples/hello.blood) | Click the switch or press Tab then Space. Used for small-window measurements. |
+| [Fairness](examples/fairness.blood) | Repeatedly request an immediate timer and check that the host still processes a paint. |
 | [Probe](examples/probe.blood) | Open a window, draw text, publish a semantic node and exit with a status code. |
 
 Use Ctrl+Shift+I to show control bounds, focus, hover, scale and drawing counts. On Windows the optional `SALTY_D2D=software` environment setting requests the software Direct2D target for new processes.
