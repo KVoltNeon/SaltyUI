@@ -41,7 +41,7 @@ The entry grants filesystem access to the desktop runner for open and save comma
 
 ## Lifetime and rendering
 
-1. [run](../src/app.blood) starts one UI thread's desktop session. The caller owns the model across all windows. Supply a nonempty slice of `WindowSpec` values. The spec index is stable even when another window closes. Handles are borrowed, native, thread-affine and invalid after close. A startup failure returns 2 and presentation failure returns 3. Normal termination returns 0.
+1. [run](../src/app.blood) starts one UI thread's desktop session. The caller owns the model across all windows. Supply a nonempty slice of `WindowSpec` values. The spec index is stable even when another window closes. Dynamic windows take the next unused index. When a window closes, the runner drops its frame and cancels its outstanding timers. Handles are borrowed, native, thread-affine and invalid after close. A startup failure returns 2 and presentation failure returns 3. Normal termination returns 0.
 2. [next_event](../src/window.blood) decodes the host packet and transfers owned UTF-8 into an Event. A real event carries monotonic nanoseconds. A timeout token belongs to a window. The event loop waits for the nearest deadline or input.
 3. [dispatch](../src/app.blood) uses the most recently committed hit targets. Later targets win. Tab traverses eligible targets. Shift reverses traversal. A matching primary press and release, Enter or Space produces Activate when the raw event returns Quiet. A control can also be activated by an accessibility adapter. Capture loss or focus loss clears the press. Ctrl+Shift+I toggles the frame inspector.
 4. Return Quiet to leave paint alone, Redraw to request the source window, All to refresh the live windows, Close to close the source or Veto to reject an incoming close. Close requests are accepted unless explicitly vetoed. The shell cancels that window's timers and frees its resources.
@@ -62,6 +62,7 @@ Manual control keys are positive integers below 2^63. Zero means absent. [Frame.
 | Open, Read, SaveAs | Native chooser or explicit path. Opened supplies text, Saved supplies the path, Error supplies a message. Cancel has no reply. Synchronous file access can block. |
 | Menu | Native context menu with one-based result in Menu. Zero means cancelled. |
 | Hit | Measure a single line. Hit returns a UTF-8 byte offset adjusted by start. A failed hit has no reply. |
+| OpenWindow | Open a WindowSpec, then send WindowOpened with the new logical index in data.key to the requesting frame. Failure sends Error. Requests are processed in order and do not run after Close. |
 | Focus | Focus an existing target, or clear focus with zero. |
 | Ime | Set a logical composition position. Native support varies. |
 | After | Request a Timeout with a token and delay in milliseconds. The most recent deadline for the same window and token wins. |
@@ -86,4 +87,4 @@ The browser and mobile probes use a separate, smaller frame ABI. Their current h
 
 [Tape](../src/replay.blood) copies input including timestamps, scrubs the native window value and replays it against one frame. Record explicit Paint events for layout and explicit replies for effects. Replay collects pending commands and a per-event Trace. It never performs the recorded side effects. The trace contains target IDs, command and semantic counts and the invalidation decision. Recordings contain user text. Keep them local unless scrubbed for sharing.
 
-See also [composition](view.md), [layout](layout.md), [native drawing](render.md), [controls](services.md), [animations](motion.md), [tasks](work.md) and [validation](validation.md).
+See also [composition](view.md), [layout](layout.md), [variable-height lists](row_heights.md), [key sequences](keymap.md), [Windows input](ime.md), [native drawing](render.md), [controls](services.md), [animations](motion.md), [tasks](work.md) and [validation](validation.md).

@@ -104,3 +104,7 @@ needed to check installation, rendering, gestures and TalkBack. The
 [initial iPhone simulator run](https://github.com/KVoltNeon/SaltyUI/actions/runs/52217159701/job/161474373753)
 booted an iOS 26.2 simulator but installation exceeded the former 15-second limit.
 The script now records durations and allows up to 120 seconds for installation.
+The [iOS 26.2 rerun](https://github.com/KVoltNeon/SaltyUI/actions/runs/52219016443/job/161480302225)
+installed and launched Lights on an iPhone SE simulator, then verified its in-process
+report of drawing, cancellation and switch activation. Physical touch events, screen
+capture, VoiceOver and real devices remain untested.

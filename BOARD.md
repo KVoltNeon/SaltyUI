@@ -1,16 +1,47 @@
-# Handoff board
+# SaltyUI handoff board
 
-SaltyUI is an independent BLOOD framework. Windows is the first integration target. No upstream parity or performance claim has been established.
+The deliverable is one independent BLOOD desktop framework. The first working desktop milestone is available. Full Rune and GPUI coverage remains open.
 
-## In progress
+[Source evidence](inventory/README.md) · [API](docs/api.md) · [Platform checks](docs/validation.md) · [Measurements](docs/benchmarks.md) · [Pinned inputs](upstream.lock.json)
 
-| Area | Owner | Exit condition |
-| --- | --- | --- |
-| Architecture and native integration | Core | Close, resize, input, repaint, resource teardown and independent examples on real Windows |
-| Rune inventory and drawing | Graphics | Pinned declarations, examples, notices, scene commands and native text |
-| GPUI inventory and input | Interaction | Pinned companion crates, examples, notices, layout and input tests |
-| Toolchain and host services | Platform | Verified download, compiler probes, clipboard, dialogs, accessibility and controls |
+## Milestones
 
-## Pending verification
+| State | Scope | Reproduce or inspect | Next acceptance condition |
+| --- | --- | --- | --- |
+| Verified | BLOOD 0.0.25 on this Windows x64 host | [Compiler and ABI probe](docs/toolchain.md), [external consumer](tests/consumer/README.md) | Keep native imports and dependencies under review when upgrading. |
+| Verified | Windows interaction for the five demos | [Smoke suite](tools/windows_smoke.py), [MSAA client](tests/services/accessibility.ps1) | Repeat on actual 125%, 150%, 200% and mixed-scale displays with a screen reader. |
+| Verified | Headless event paths and fixed-row boundary tests within the current API | [Replay](tests/replay_tests.blood), [table](examples/data.blood), [layout](tests/layout/layout_tests.blood) | Replay matching end-to-end scenarios with both upstream applications and compare outputs. |
+| Verified | Windows x64 reference samples for geometry and motion | [GPUI](tools/comparison/gpui/README.md), [Rune](tools/comparison/rune/README.md) | Extend the 100 rectangle pairs, three ported tests and 114 motion observations to additional types and targets. |
+| Partial | [Variable-height lists](docs/row_heights.md) and [keyboard chords](docs/keymap.md) | [Row and anchor tests](tests/layout/row_heights_tests.blood), [key sequences](tests/keymap_tests.blood) | Compare more upstream cases and integrate pending key replay with platform IME. |
+| Partial | Native macOS, Linux X11 and Wayland | [CI](https://github.com/KVoltNeon/SaltyUI/actions), [Linux](docs/linux.md), [macOS](docs/macos.md) | Run interactive service, resize, IME, drag and accessibility cases on each host. |
+| Partial | WebAssembly, UIKit and Android | [Browser](web/README.md), [mobile](mobile/README.md) | Replace the one-example bridge with a general host, then run more than one view on real devices. |
+| Partial | Parity matrix | [Rune](inventory/rune/README.md), [GPUI](inventory/gpui/README.md), [summary](inventory/README.md) | Resolve parser recovery, macro expansion, visibility and behavioral contracts. A passing demo cannot verify an upstream subsystem. |
+| Partial | Timing and resource measurements | [Benchmark report](docs/benchmarks.md) | Add matched frame and allocator probes to each external build. Explain handle drift and run multi-hour sessions. |
 
-Each backend needs native builds, screenshot and event fixtures, IME sessions, assistive technology checks, DPI and multi-display tests, long sessions, resource counts and same-machine comparisons. The board tracks milestones. Source rows record individual coverage and unresolved gaps separately.
+## Open upstream work
+
+The owner column names a code area. No background worker is implied. Check the per-symbol inventory when selecting a task.
+
+| Priority | Owner | Open scope | Evidence needed to close |
+| --- | --- | --- | --- |
+| 1 | Runtime | Window placement and transfer, typed ownership across stores, weak references, subscriptions, cancellation on drop, foreground scheduling, prepaint, retained damage and incremental updates | Port lifecycle and reentrant dispatch tests. Instrument cancellation, invalidation and teardown. |
+| 1 | Text and input | Full IME marked ranges, precise caret anchoring, native edit semantics, rich text, paragraph shaping, bidi selections, font management, variable fonts, key sequence integration with text input, nested contexts, gesture recognizers and drag-out | Compare mixed-script ranges, composition cancellation and native shortcuts against real platform implementations. |
+| 1 | Rendering | GPU backend families, resource staging, shader validation, texture and glyph atlases, paths, images, SVG, gradients, shadows, layers, transforms, video surfaces, compute and readback | Exercise device loss and fallback. Compare pixels and timings at fixed scale, theme and font inputs. |
+| 1 | Layout and controls | Intrinsic measurement, flex wrapping, multi-track grid, cascade, clipping, overlays, list splicing, deferred measurement, trees, tables, tooltips and the remaining control catalogs | Port [Rune widgets](inventory/rune/widgets.tsv), [GPUI elements](inventory/gpui/gpui-elements.tsv) and [Zed UI](inventory/gpui/zed-ui.tsv) in separately testable groups. |
+| 1 | Services | Full accessibility trees and actions, native UIA, platform menus, rich clipboard formats, file panels, notifications, native views, displays, portals and internationalization | Test with assistive technology and real file and clipboard transactions in isolated user profiles. |
+| 2 | Platforms | Native renderer parity per host, FreeBSD support, Android device behavior, iOS device lifecycle and general web input | Run native CI with a combined platform and capability report. Keep known exclusions in the matrix. |
+| 2 | Companions | Media, spellcheck, highlighting, Mermaid diagrams, effects, preview tooling, registration, scheduler, language bindings, macros, developer overlays and visual-test utilities | Associate each package with a contract and an executable fixture. Verify any asset redistribution separately. |
+| 2 | Examples | Remaining Rune applications and GPUI examples, benchmark and visual scenes | Port sample interactions and failure paths. Compare reference traces and captures, including headless fallbacks. |
+
+## Proposed improvements
+
+These are SaltyUI design ideas. They do not add rows to the upstream denominator.
+
+- Split provider grants by application feature so a counter can run without a filesystem grant.
+- Use typed store tokens to reject handles from a different store at compile time.
+- Add a versioned, opt-in on-disk replay format with text redaction and deterministic clocks.
+- Evaluate a device policy for small windows only after repeatable measurements on other GPUs. Preserve the explicit software setting.
+
+## Working agreement
+
+Read [AGENTS.md](AGENTS.md). Reproduce the baseline first. Branch from a clean working tree. Keep comparison checkouts external. Add tests and a source mapping in the same change. Promote a row only for the contract the test covers. Run the [validation commands](docs/validation.md), regenerate the changed tables and update this board when a milestone changes.
