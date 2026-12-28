@@ -1,0 +1,156 @@
+namespace salty
+
+/// Half-open range of rows to materialize. Offset is the clamped scroll position.
+@derive(Copy)
+pub struct RowRange {
+    pub first: u64
+    pub end: u64
+    pub offset: f32
+}
+
+priv fn positive_size(value: f32) -> f32 {
+    if std.f32.is_finite(value) && value > 0.0 { value } else { 0.0 }
+}
+
+priv fn row_index(value: f64, count: u64) -> u64 {
+    if value >= count.to_f64() { count } else { value.to_u64() }
+}
+
+priv fn padded_rows(first: u64, end: u64, count: u64, overscan: u64, offset: f32) -> RowRange {
+    RowRange {
+        first: first - std.num.min(first, overscan)
+        end: end + std.num.min(count - end, overscan)
+        offset
+    }
+}
+
+/// Constant work independent of item count. Blank viewports materialize no rows.
+pub fn visible_rows(count: u64, row_height: f32, offset: f32, viewport: f32, overscan: u64) -> RowRange {
+    let height = positive_size(row_height).to_f64()
+    let extent = positive_size(viewport).to_f64()
+    if count == 0 || height == 0.0 || extent == 0.0 {
+        return RowRange { first: 0, end: 0, offset: 0.0 }
+    }
+    let limit = std.num.max(0.0, count.to_f64() * height - extent)
+    let top = std.num.min(positive_size(offset).to_f64(), limit)
+    let first = row_index(std.f64.floor(top / height), count)
+    let end = row_index(std.f64.ceil((top + extent) / height), count)
+    padded_rows(first, end, count, overscan, top.to_f32())
+}
+
+/// Keep the inset box inside the parent even if padding consumes all space.
+pub fn inset(bounds: Rect, padding: f32) -> Rect {
+    let p = positive_size(padding)
+    let w = positive_size(bounds.w)
+    let h = positive_size(bounds.h)
+    let dx = std.num.min(p, w * 0.5)
+    let dy = std.num.min(p, h * 0.5)
+    Rect.new(bounds.x + dx, bounds.y + dy, w - dx * 2.0, h - dy * 2.0)
+}
+
+priv fn track_gap(extent: f32, count: u64, gap: f32) -> f32 {
+    if count <= 1 { return 0.0 }
+    std.num.min(positive_size(gap), positive_size(extent) / (count - 1).to_f32())
+}
+
+/// Coordinates start at zero. Missing cells have an empty rectangle.
+pub fn grid_cell(bounds: Rect, columns: u64, rows: u64, column: u64, row: u64, gap: f32) -> Rect {
+    if column >= columns || row >= rows {
+        return Rect.new(bounds.x, bounds.y, 0.0, 0.0)
+    }
+    let gx = track_gap(bounds.w, columns, gap)
+    let gy = track_gap(bounds.h, rows, gap)
+    let w = positive_size(bounds.w - gx * (columns - 1).to_f32()) / columns.to_f32()
+    let h = positive_size(bounds.h - gy * (rows - 1).to_f32()) / rows.to_f32()
+    Rect.new(bounds.x + column.to_f32() * (w + gx), bounds.y + row.to_f32() * (h + gy), w, h)
+}
+
+/// Main-axis measurements in logical pixels. Shrink weight scales with the base size.
+@derive(Copy)
+pub struct FlexItem {
+    pub basis: f32
+    pub grow: f32
+    pub shrink: f32
+    pub min_size: f32
+    pub max_size: f32
+}
+
+pub fn FlexItem.new(basis: f32, grow: f32, min_size: f32, max_size: f32) -> FlexItem {
+    FlexItem { basis, grow, shrink: 1.0, min_size, max_size }
+}
+
+pub fn FlexItem.fixed(length: f32) -> FlexItem {
+    FlexItem.new(length, 0.0, length, length)
+}
+
+priv fn flex_weight(item: FlexItem, size: f32, growing: bool) -> f64 {
+    if growing {
+        if size >= positive_size(item.max_size) { return 0.0 }
+        return positive_size(item.grow).to_f64()
+    }
+    if size <= positive_size(item.min_size) { return 0.0 }
+    positive_size(item.shrink).to_f64() * positive_size(item.basis).to_f64()
+}
+
+priv fn flex_line(bounds: Rect, gap: f32, items: Vec<FlexItem>, vertical: bool) -> Vec<Rect> {
+    let extent = positive_size(if vertical { bounds.h } else { bounds.w })
+    let spacing = track_gap(extent, items.len(), gap)
+    let sizes: Vec<f32> = []
+    let remaining = extent.to_f64()
+    for i in 0..items.len() {
+        let item = items[i]
+        let lower = positive_size(item.min_size)
+        let upper = std.num.max(lower, positive_size(item.max_size))
+        let value = std.num.clamp(positive_size(item.basis), lower, upper)
+        sizes.push(value)
+        remaining -= value.to_f64()
+        if i > 0 { remaining -= spacing.to_f64() }
+    }
+    // Each constrained pass freezes at least one more item. Unconstrained
+    // allocations can leave a tiny rounding residual, so stop after such a pass.
+    let growing = remaining > 0.0
+    for pass in 0..items.len() {
+        if remaining == 0.0 || (remaining > 0.0) != growing { break }
+        let weights: f64 = 0.0
+        for i in 0..items.len() {
+            weights += flex_weight(items[i], sizes[i], growing)
+        }
+        if weights == 0.0 { break }
+        let available = remaining
+        let frozen = false
+        for i in 0..items.len() {
+            let item = items[i]
+            let old = sizes[i]
+            let weight = flex_weight(item, old, growing)
+            if weight > 0.0 {
+                let desired = old.to_f64() + available * (weight / weights)
+                let lower = positive_size(item.min_size)
+                let upper = std.num.max(lower, positive_size(item.max_size))
+                let value = std.num.clamp(desired, lower.to_f64(), upper.to_f64()).to_f32()
+                if value == lower || value == upper { frozen = true }
+                sizes[i] = value
+                remaining -= value.to_f64() - old.to_f64()
+            }
+        }
+        if !frozen { break }
+    }
+    let rects: Vec<Rect> = []
+    let cursor: f32 = 0.0
+    for size in sizes {
+        if vertical {
+            rects.push(Rect.new(bounds.x, bounds.y + cursor, positive_size(bounds.w), size))
+        } else {
+            rects.push(Rect.new(bounds.x + cursor, bounds.y, size, positive_size(bounds.h)))
+        }
+        cursor += size + spacing
+    }
+    rects
+}
+
+pub fn flex_row(bounds: Rect, gap: f32, items: Vec<FlexItem>) -> Vec<Rect> {
+    flex_line(bounds, gap, items, false)
+}
+
+pub fn flex_column(bounds: Rect, gap: f32, items: Vec<FlexItem>) -> Vec<Rect> {
+    flex_line(bounds, gap, items, true)
+}

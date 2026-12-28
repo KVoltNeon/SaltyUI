@@ -1,0 +1,160 @@
+namespace salty
+
+/// All coordinates and sizes are logical DIPs, all colors are 0xRRGGBBAA.
+pub extern service Graphics {
+    fn begin(hwnd: u64, bg: u32) -> u32 = "sui_render_begin"
+    fn end(hwnd: u64) -> u32 = "sui_render_end"
+    fn box(hwnd: u64, x: f32, y: f32, w: f32, h: f32, color: u32, radius: f32, stroke: f32) = "sui_render_box"
+    fn line(hwnd: u64, x: f32, y: f32, x2: f32, y2: f32, color: u32, stroke: f32) = "sui_render_line"
+    fn label(hwnd: u64, x: f32, y: f32, w: f32, h: f32, value: [u8], size: f32, color: u32, weight: u32) = "sui_render_label"
+    fn mark(hwnd: u64, x: f32, y: f32, w: f32, h: f32, value: [u8], first: u64, last: u64, size: f32, color: u32, weight: u32) = "sui_render_mark"
+    fn clip(hwnd: u64, x: f32, y: f32, w: f32, h: f32) = "sui_render_clip"
+    fn unclip(hwnd: u64) = "sui_render_unclip"
+    fn metrics(value: [u8], size: f32, weight: u32, mut out: TextMetrics) -> u32 = "sui_render_metrics"
+    fn hit(value: [u8], size: f32, weight: u32, x: f32) -> u64 = "sui_render_hit"
+}
+
+@repr(C) @derive(Copy)
+pub struct TextMetrics {
+    pub width: f32
+    pub height: f32
+    pub baseline: f32
+}
+
+/// Measures a single line, including trailing spaces. Empty text still has line height.
+pub fn measure_text(value: str, size: f32, weight: u32) -> Option<TextMetrics> needs { Graphics } {
+    let metrics = TextMetrics { width: 0.0, height: 0.0, baseline: 0.0 }
+    if size > 0.0 && Graphics.metrics(value, size, weight, mut metrics) != 0 {
+        .Some(metrics)
+    } else { .None }
+}
+
+/// Returns a UTF-8 byte offset on the nearest shaped cluster edge of a single line.
+pub fn text_hit(value: str, size: f32, weight: u32, x: f32) -> Option<u64> needs { Graphics } {
+    if size <= 0.0 { return .None }
+    let index = Graphics.hit(value, size, weight, x)
+    if index <= value.len() { .Some(index) } else { .None }
+}
+
+@derive(Copy)
+priv enum PaintCommand {
+    Box { rect: Rect, color: u32, radius: f32, stroke: f32 }
+    Line { x: f32, y: f32, x2: f32, y2: f32, color: u32, stroke: f32 }
+    Text { rect: Rect, first: u64, last: u64, size: f32, color: u32, weight: u32 }
+    Mark { rect: Rect, start: u64, end: u64, first: u64, last: u64, size: f32, color: u32, weight: u32 }
+    Clip { rect: Rect }
+    Unclip
+}
+
+/// An ordered, replayable display list. Owns the text bytes until clear.
+pub struct Scene {
+    priv commands: Vec<PaintCommand>
+    priv bytes: Vec<u8>
+    priv depth: u64
+    priv balanced: bool
+}
+
+pub fn Scene.new() -> Scene {
+    Scene { commands: [], bytes: [], depth: 0, balanced: true }
+}
+
+pub fn Scene.clear(mut s: Scene) {
+    s.commands.clear()
+    s.bytes.clear()
+    s.depth = 0
+    s.balanced = true
+}
+
+pub fn Scene.len(s: Scene) -> u64 { s.commands.len() }
+
+pub fn Scene.is_balanced(s: Scene) -> bool { s.balanced && s.depth == 0 }
+
+priv fn Scene.shape(mut s: Scene, rect: Rect, color: u32, radius: f32, stroke: f32) {
+    if rect.w > 0.0 && rect.h > 0.0 && (color & 255) != 0 {
+        let r = std.num.max(0.0, std.num.min(radius, std.num.min(rect.w, rect.h) * 0.5))
+        s.commands.push(.Box { rect, color, radius: r, stroke })
+    }
+}
+
+pub fn Scene.fill(mut s: Scene, rect: Rect, color: u32, radius: f32) {
+    s.shape(rect, color, radius, 0.0)
+}
+
+/// Draws a stroke centered on the edge of the given rounded rectangle.
+pub fn Scene.stroke(mut s: Scene, rect: Rect, color: u32, radius: f32, width: f32) {
+    if width > 0.0 { s.shape(rect, color, radius, width) }
+}
+
+pub fn Scene.line(mut s: Scene, x: f32, y: f32, x2: f32, y2: f32, color: u32, width: f32) {
+    if width > 0.0 && (color & 255) != 0 {
+        s.commands.push(.Line { x, y, x2, y2, color, stroke: width })
+    }
+}
+
+/// Draws text at the left edge, vertically centered and clipped to the rectangle.
+pub fn Scene.text(mut s: Scene, rect: Rect, value: str, size: f32, color: u32, weight: u32) {
+    if rect.w > 0.0 && rect.h > 0.0 && value.len() > 0 && size > 0.0 && (color & 255) != 0 {
+        let first = s.bytes.len()
+        s.bytes.push_bytes(value)
+        s.commands.push(.Text { rect, first, last: s.bytes.len(), size, color, weight })
+    }
+}
+
+priv fn mark_boundary(value: [u8], index: u64) -> bool {
+    index == value.len() || (index < value.len() && (value[index] & 192) != 128)
+}
+
+priv fn Scene.mark(mut s: Scene, rect: Rect, value: str, first: u64, last: u64, size: f32, color: u32, weight: u32) {
+    if rect.w > 0.0 && rect.h > 0.0 && size > 0.0 && (color & 255) != 0 &&
+        mark_boundary(value, first) && mark_boundary(value, last) {
+        let start = s.bytes.len()
+        s.bytes.push_bytes(value)
+        s.commands.push(.Mark { rect, start, end: s.bytes.len(), first, last, size, color, weight })
+    }
+}
+
+/// Paint after the text at a UTF-8 boundary. The backend positions the insertion bar.
+pub fn Scene.caret(mut s: Scene, rect: Rect, value: str, byte: u64, size: f32, color: u32, weight: u32) {
+    s.mark(rect, value, byte, byte, size, color, weight)
+}
+
+/// Paint before the text. Either drag direction is accepted, with an exclusive end.
+pub fn Scene.selection(mut s: Scene, rect: Rect, value: str, first: u64, last: u64, size: f32, color: u32, weight: u32) {
+    if first != last {
+        s.mark(rect, value, std.num.min(first, last), std.num.max(first, last), size, color, weight)
+    }
+}
+
+pub fn Scene.clip(mut s: Scene, rect: Rect) {
+    s.depth += 1
+    s.commands.push(.Clip(rect))
+}
+
+pub fn Scene.unclip(mut s: Scene) {
+    if s.depth == 0 {
+        s.balanced = false
+        return
+    }
+    s.depth -= 1
+    s.commands.push(.Unclip)
+}
+
+/// Replays an intact scene on the window's owning thread. Rejects unbalanced clips.
+pub fn Scene.present(s: Scene, hwnd: u64, bg: u32) -> bool needs { Graphics } {
+    if !s.is_balanced() || Graphics.begin(hwnd, bg) == 0 { return false }
+    for cmd in s.commands {
+        match cmd {
+            .Box { rect, color, radius, stroke } => Graphics.box(hwnd, rect.x, rect.y, rect.w, rect.h, color, radius, stroke),
+            .Line { x, y, x2, y2, color, stroke } => Graphics.line(hwnd, x, y, x2, y2, color, stroke),
+            .Text { rect, first, last, size, color, weight } => {
+                Graphics.label(hwnd, rect.x, rect.y, rect.w, rect.h, s.bytes[first..last], size, color, weight)
+            },
+            .Mark { rect, start, end, first, last, size, color, weight } => {
+                Graphics.mark(hwnd, rect.x, rect.y, rect.w, rect.h, s.bytes[start..end], first, last, size, color, weight)
+            },
+            .Clip(r) => Graphics.clip(hwnd, r.x, r.y, r.w, r.h),
+            .Unclip => Graphics.unclip(hwnd)
+        }
+    }
+    Graphics.end(hwnd) != 0
+}

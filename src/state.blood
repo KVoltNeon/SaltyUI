@@ -1,0 +1,104 @@
+namespace salty
+
+/// An entity key is scoped to its store. Reusing a slot invalidates previous handles.
+@derive(Copy, Eq)
+pub struct Entity {
+    priv slot: u64
+    priv generation: u64
+}
+
+priv struct Slot<T> {
+    priv generation: u64 = 1
+    priv revision: u64 = 1
+    priv item: Option<T>
+}
+
+pub struct Store<T> {
+    priv slots: Vec<Slot<T>>
+    priv free: Vec<u64>
+}
+
+pub fn Store.new<T>() -> Store<T> {
+    Store<T> { slots: [], free: [] }
+}
+
+pub fn Store.insert<T>(mut s: Store<T>, move item: T) -> Entity {
+    if !s.free.is_empty() {
+        let index = s.free.pop() ?? 0
+        s.slots[index].item = .Some(move item)
+        return Entity { slot: index, generation: s.slots[index].generation }
+    }
+    let slot = s.slots.len()
+    s.slots.push(Slot<T> { item: .Some(move item) })
+    Entity { slot, generation: 1 }
+}
+
+pub fn Store.alive<T>(s: Store<T>, e: Entity) -> bool {
+    e.slot < s.slots.len() && s.slots[e.slot].generation == e.generation && s.slots[e.slot].item.is_some()
+}
+
+pub fn Store.revision<T>(s: Store<T>, e: Entity) -> u64 {
+    if s.alive(e) { s.slots[e.slot].revision } else { 0 }
+}
+
+pub fn Store.read<T: std.Clone>(s: Store<T>, e: Entity) -> Option<T> {
+    if s.alive(e) { s.slots[e.slot].item.clone() } else { .None }
+}
+
+pub fn Store.set<T>(mut s: Store<T>, e: Entity, move value: T) -> bool {
+    if !s.alive(e) { return false }
+    s.slots[e.slot].item = .Some(move value)
+    s.slots[e.slot].revision += 1
+    true
+}
+
+pub fn Store.remove<T>(mut s: Store<T>, e: Entity) -> bool {
+    if !s.alive(e) { return false }
+    s.slots[e.slot].item = .None
+    s.slots[e.slot].generation += 1
+    s.free.push(e.slot)
+    true
+}
+
+/// One subscription owns no reference to the subject. Polling after removal
+/// reports a final revision change to zero, then remains quiet.
+pub struct Watch {
+    priv entity: Entity
+    priv seen: u64
+}
+
+pub fn Store.watch<T>(s: Store<T>, e: Entity) -> Watch {
+    Watch { entity: e, seen: s.revision(e) }
+}
+
+pub fn Watch.changed<T>(mut w: Watch, s: Store<T>) -> bool {
+    let next = s.revision(w.entity)
+    let changed = w.seen != next
+    w.seen = next
+    changed
+}
+
+/// Intern exact (parent, local key) paths, retaining only paths declared this frame.
+pub struct Ids {
+    priv keys: Map<str, u64>
+    priv live: Map<str, u64>
+    priv next: u64 = 1
+}
+
+pub fn Ids.new() -> Ids { Ids { keys: Map.new(), live: Map.new() } }
+
+pub fn Ids.claim(mut ids: Ids, parent: u64, key: str) -> Option<u64> {
+    let path = "$parent/$key"
+    if ids.live.contains(path) { return .None }
+    let id = ids.keys.get(path) ?? 0
+    if id == 0 {
+        id = ids.next
+        ids.next += 1
+    }
+    ids.live.insert(move path, id)
+    .Some(id)
+}
+
+pub fn Ids.commit(mut ids: Ids) {
+    ids.keys = std.mem.replace(mut ids.live, Map.new())
+}

@@ -1,0 +1,149 @@
+namespace salty
+
+/// The host must copy every slice it retains. Native reads return the required
+/// UTF-8 byte count and never write partial scalars into short buffers.
+pub extern service Services {
+    fn read_clipboard(hwnd: u64, mut output: [u8]) -> u64 = "sui_clipboard_read"
+    fn write_clipboard(hwnd: u64, text: [u8]) -> u32 = "sui_clipboard_write"
+    fn choose_file(hwnd: u64, save: u32, mut output: [u8]) -> u64 = "sui_file_dialog"
+    fn show_menu(hwnd: u64, labels: [u8]) -> u32 = "sui_context_menu"
+    fn publish(hwnd: u64, nodes: [SemanticEntry], strings: [u8]) -> u32 = "sui_accessibility_publish"
+}
+
+priv fn decoded(output: [u8], count: u64) -> str {
+    if count > output.len() { return "" }
+    std.text.from_utf8_slice(output[..count]) ?? ""
+}
+
+/// Reads plain text. Empty, unavailable and invalid clipboard data return "".
+/// A competing clipboard update may invalidate the size between the two reads.
+pub fn clipboard_read(hwnd: u64) -> str needs { Services } {
+    let output = Vec.filled<u8>(4096, 0)
+    let count = Services.read_clipboard(hwnd, mut output)
+    if count <= output.len() { return decoded(output, count) }
+    if count > 64 * 1024 * 1024 { return "" }
+    let large = Vec.filled<u8>(count, 0)
+    let actual = Services.read_clipboard(hwnd, mut large)
+    decoded(large, actual)
+}
+
+/// Publishes Unicode text. Embedded NUL cannot be represented by CF_UNICODETEXT.
+pub fn clipboard_write(hwnd: u64, value: str) -> bool needs { Services } {
+    if value.contains("\u{0}") { return false }
+    Services.write_clipboard(hwnd, value) != 0
+}
+
+/// Returns an absolute path. Cancellation and OS failure both return "".
+pub fn file_dialog(hwnd: u64, save: bool) -> str needs { Services } {
+    let output = Vec.filled<u8>(32768 * 3, 0)
+    let size = Services.choose_file(hwnd, if save { 1 } else { 0 }, mut output)
+    decoded(output, size)
+}
+
+/// Show at the pointer and return the one-based label index, or zero on cancel.
+/// Empty labels are separators. A literal ampersand must be doubled for Win32.
+pub fn context_menu(hwnd: u64, labels: [str]) -> u32 needs { Services } {
+    let bytes = std.bytes.Bytes.new()
+    for label in labels {
+        if label.contains("\u{0}") { return 0 }
+        bytes.push_str(label)
+        bytes.push_byte(0)
+    }
+    Services.show_menu(hwnd, bytes)
+}
+
+@derive(Copy)
+pub enum AccessibleRole {
+    Button
+    Text
+    Editor
+    CheckBox
+    List
+    ListItem
+    Link
+    Slider
+    Window
+}
+
+priv fn semantic_role(role: AccessibleRole) -> u32 {
+    match role {
+        .Button => 1
+        .Text => 2
+        .Editor => 3
+        .CheckBox => 4
+        .List => 5
+        .ListItem => 6
+        .Link => 7
+        .Slider => 8
+        .Window => 9
+    }
+}
+
+/// C representation for Services.publish. Each node consumes a NUL-terminated
+/// label followed by a NUL-terminated value in the shared UTF-8 byte slice.
+@repr(C)
+@derive(Copy)
+pub struct SemanticEntry {
+    pub key: u64
+    pub role: u32
+    pub state: u32
+    pub x: f32
+    pub y: f32
+    pub width: f32
+    pub height: f32
+}
+
+/// A single frame of accessibility information in paint order for one window.
+pub struct AccessibilityTree {
+    priv entries: Vec<SemanticEntry>
+    priv strings: std.bytes.Bytes
+    priv keys: Set<u64>
+    priv focused: bool
+}
+
+pub fn AccessibilityTree.new() -> AccessibilityTree {
+    AccessibilityTree { entries: [], strings: std.bytes.Bytes.new(), keys: Set.new(), focused: false }
+}
+
+pub fn AccessibilityTree.len(tree: AccessibilityTree) -> u64 {
+    tree.entries.len()
+}
+
+pub fn AccessibilityTree.contains(tree: AccessibilityTree, key: u64) -> bool {
+    tree.keys.contains(key)
+}
+
+@derive(Copy)
+pub struct AccessibleState {
+    pub focused: bool = false
+    pub disabled: bool = false
+    pub checked: bool = false
+}
+
+/// Reject invalid identity and focus without partially mutating the tree.
+pub fn AccessibilityTree.add(mut tree: AccessibilityTree, key: u64, role: AccessibleRole,
+    label: str, value: str, rect: Rect, flags: AccessibleState = .{}) -> bool {
+    if key == 0 || (flags.focused && (tree.focused || flags.disabled)) { return false }
+    if !std.f32.is_finite(rect.x) || !std.f32.is_finite(rect.y) ||
+        !std.f32.is_finite(rect.w) || !std.f32.is_finite(rect.h) || rect.w < 0.0 || rect.h < 0.0 { return false }
+    if label.contains("\u{0}") || value.contains("\u{0}") { return false }
+    if !tree.keys.insert(key) { return false }
+    let state: u32 = if flags.focused { 1 } else { 0 }
+    if flags.disabled { state |= 2 }
+    if flags.checked { state |= 4 }
+    tree.entries.push(SemanticEntry {
+        key, role: semantic_role(role), state, x: rect.x, y: rect.y,
+        width: rect.w, height: rect.h,
+    })
+    tree.strings.push_str(label)
+    tree.strings.push_byte(0)
+    tree.strings.push_str(value)
+    tree.strings.push_byte(0)
+    tree.focused = tree.focused || flags.focused
+    true
+}
+
+/// Replace the whole native snapshot. An empty tree clears all descendants.
+pub fn AccessibilityTree.publish(tree: AccessibilityTree, hwnd: u64) -> bool needs { Services } {
+    Services.publish(hwnd, tree.entries, tree.strings) != 0
+}

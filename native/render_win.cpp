@@ -1,0 +1,288 @@
+// Win32 graphics ABI. The scene, command order and lifetime policy live in render.blood.
+// One Direct2D context is attached to each HWND and released by WM_DESTROY.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <stdint.h>
+
+namespace {
+constexpr WCHAR key[] = L"SaltyUI.Render.Direct2D.v1";
+
+template<class T> void drop(T *&p) {
+    if (p) { p->Release(); p = nullptr; }
+}
+
+struct TextFormat {
+    float size;
+    uint32_t weight;
+    IDWriteTextFormat *font;
+};
+
+struct Surface {
+    ID2D1Factory *d2d;
+    IDWriteFactory *write;
+    ID2D1HwndRenderTarget *target;
+    ID2D1SolidColorBrush *brush;
+    TextFormat formats[8];
+    unsigned next;
+    unsigned depth;
+    bool drawing;
+    bool error;
+};
+
+struct Metrics {
+    float width, height, baseline;
+};
+
+struct Wide {
+    WCHAR stackText[256];
+    WCHAR *ptr;
+    UINT32 len;
+
+    Wide(const char *bytes, size_t n) : ptr(stackText), len(0) {
+        if (!n) { stackText[0] = 0; return; }
+        if (!bytes || n > INT_MAX) { ptr = nullptr; return; }
+        int cap = 256;
+        if (n > 256) {
+            cap = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, (int)n, nullptr, 0);
+            ptr = cap ? (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (size_t)cap * sizeof(WCHAR)) : nullptr;
+            if (!ptr) return;
+        }
+        len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, (int)n, ptr, cap);
+        if (!len) { clear(); ptr = nullptr; }
+    }
+    void clear() { if (ptr && ptr != stackText) HeapFree(GetProcessHeap(), 0, ptr); }
+    ~Wide() { clear(); }
+};
+
+D2D1_COLOR_F rgba(uint32_t color) {
+    return D2D1::ColorF(color >> 8, (color & 255) / 255.0f);
+}
+
+Surface *surface(uint64_t hwnd) {
+    return (Surface *)GetPropW((HWND)(uintptr_t)hwnd, key);
+}
+
+void destroy(Surface *s) {
+    if (!s) return;
+    drop(s->brush);
+    drop(s->target);
+    for (auto &slot : s->formats) drop(slot.font);
+    drop(s->write);
+    drop(s->d2d);
+    HeapFree(GetProcessHeap(), 0, s);
+}
+
+bool create_write(IDWriteFactory **factory) {
+    return SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                        reinterpret_cast<IUnknown **>(factory)));
+}
+
+Surface *create(HWND win, D2D1_SIZE_U size) {
+    auto s = (Surface *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Surface));
+    if (!s) return nullptr;
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &s->d2d)) ||
+        !create_write(&s->write) ||
+        FAILED(s->d2d->CreateHwndRenderTarget(D2D1::RenderTargetProperties(),
+                                              D2D1::HwndRenderTargetProperties(win, size), &s->target)) ||
+        FAILED(s->target->CreateSolidColorBrush(D2D1::ColorF(0u), &s->brush)) ||
+        !SetPropW(win, key, s)) {
+        destroy(s);
+        return nullptr;
+    }
+    return s;
+}
+
+IDWriteTextFormat *make_font(IDWriteFactory *write, float size, uint32_t weight) {
+    IDWriteTextFormat *font = nullptr;
+    if (!(size > 0)) return nullptr;
+    if (weight < 1 || weight > 999) weight = 400;
+    if (FAILED(write->CreateTextFormat(L"Segoe UI", nullptr, (DWRITE_FONT_WEIGHT)weight,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"", &font))) return nullptr;
+    if (FAILED(font->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)) ||
+        FAILED(font->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER))) drop(font);
+    return font;
+}
+
+IDWriteTextFormat *get_font(Surface *s, float size, uint32_t weight) {
+    for (auto &slot : s->formats)
+        if (slot.font && slot.size == size && slot.weight == weight) return slot.font;
+    auto &slot = s->formats[s->next++ % 8];
+    drop(slot.font);
+    slot = {size, weight, make_font(s->write, size, weight)};
+    return slot.font;
+}
+
+struct Measure {
+    IDWriteFactory *write = nullptr;
+    IDWriteTextFormat *font = nullptr;
+    IDWriteTextLayout *layout = nullptr;
+    Measure(const Wide &value, float size, uint32_t weight) {
+        if (!value.ptr || !create_write(&write)) return;
+        font = make_font(write, size, weight);
+        if (!font) return;
+        if (FAILED(write->CreateTextLayout(value.ptr, value.len, font, 1000000.0f, 1000000.0f, &layout))) return;
+        if (FAILED(layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR))) drop(layout);
+    }
+    ~Measure() { drop(layout); drop(font); drop(write); }
+};
+}
+
+extern "C" void sui_render_release(uint64_t hwnd) {
+    destroy((Surface *)RemovePropW((HWND)(uintptr_t)hwnd, key));
+}
+
+extern "C" uint32_t sui_render_begin(uint64_t hwnd, uint32_t bg) {
+    HWND win = (HWND)(uintptr_t)hwnd;
+    RECT r;
+    if (!win || GetWindowThreadProcessId(win, nullptr) != GetCurrentThreadId() ||
+        !GetClientRect(win, &r) || r.right <= 0 || r.bottom <= 0) return 0;
+    auto size = D2D1::SizeU((UINT32)r.right, (UINT32)r.bottom);
+    Surface *s = surface(hwnd);
+    if (!s) s = create(win, size);
+    if (!s || s->drawing) return 0;
+    auto current = s->target->GetPixelSize();
+    if ((current.width != size.width || current.height != size.height) && FAILED(s->target->Resize(size))) {
+        sui_render_release(hwnd);
+        return 0;
+    }
+    const float dpi = (float)GetDpiForWindow(win);
+    s->target->SetDpi(dpi, dpi);
+    s->target->BeginDraw();
+    s->target->Clear(rgba(bg));
+    s->drawing = true;
+    s->error = false;
+    return 1;
+}
+
+extern "C" uint32_t sui_render_end(uint64_t hwnd) {
+    Surface *s = surface(hwnd);
+    if (!s || !s->drawing) return 0;
+    if (s->depth) s->error = true;
+    while (s->depth) { s->target->PopAxisAlignedClip(); --s->depth; }
+    s->drawing = false;
+    if (FAILED(s->target->EndDraw())) { sui_render_release(hwnd); return 0; }
+    return !s->error;
+}
+
+extern "C" void sui_render_box(uint64_t hwnd, float x, float y, float w, float h,
+                               uint32_t color, float radius, float stroke) {
+    Surface *s = surface(hwnd);
+    if (!s || !s->drawing) return;
+    const auto r = D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), radius, radius);
+    s->brush->SetColor(rgba(color));
+    if (stroke > 0) s->target->DrawRoundedRectangle(r, s->brush, stroke);
+    else s->target->FillRoundedRectangle(r, s->brush);
+}
+
+extern "C" void sui_render_line(uint64_t hwnd, float x, float y, float x2, float y2,
+                                uint32_t color, float stroke) {
+    Surface *s = surface(hwnd);
+    if (!s || !s->drawing) return;
+    s->brush->SetColor(rgba(color));
+    s->target->DrawLine(D2D1::Point2F(x,y), D2D1::Point2F(x2,y2), s->brush, stroke);
+}
+
+extern "C" void sui_render_label(uint64_t hwnd, float x, float y, float w, float h,
+        const char *bytes, size_t n, float size, uint32_t color, uint32_t weight) {
+    Surface *s = surface(hwnd);
+    if (!s || !s->drawing || !n) return;
+    Wide value(bytes, n);
+    auto font = get_font(s, size, weight);
+    if (!font || !value.ptr) { s->error = true; return; }
+    s->brush->SetColor(rgba(color));
+    const auto flags = (D2D1_DRAW_TEXT_OPTIONS)(D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    s->target->DrawText(value.ptr, value.len, font, D2D1::RectF(x, y, x + w, y + h), s->brush, flags);
+}
+
+extern "C" void sui_render_clip(uint64_t hwnd, float x, float y, float w, float h) {
+    Surface *s = surface(hwnd);
+    if (!s || !s->drawing) return;
+    auto r = D2D1::RectF(x, y, x + (w > 0 ? w : 0), y + (h > 0 ? h : 0));
+    s->target->PushAxisAlignedClip(r, D2D1_ANTIALIAS_MODE_ALIASED);
+    ++s->depth;
+}
+
+extern "C" void sui_render_unclip(uint64_t hwnd) {
+    Surface *s = surface(hwnd);
+    if (!s || !s->drawing) return;
+    if (!s->depth) { s->error = true; return; }
+    s->target->PopAxisAlignedClip();
+    --s->depth;
+}
+
+extern "C" uint32_t sui_render_metrics(const char *bytes, size_t n, float size, uint32_t weight, Metrics *out) {
+    Wide value(bytes, n);
+    Measure m(value, size, weight);
+    DWRITE_TEXT_METRICS text;
+    DWRITE_LINE_METRICS line;
+    UINT32 count;
+    if (!out || !m.layout || FAILED(m.layout->GetMetrics(&text)) ||
+        FAILED(m.layout->GetLineMetrics(&line, 1, &count)) || count != 1) return 0;
+    *out = {text.widthIncludingTrailingWhitespace, text.height, line.baseline};
+    return 1;
+}
+
+extern "C" uint64_t sui_render_hit(const char *bytes, size_t n, float size, uint32_t weight, float x) {
+    Wide value(bytes, n);
+    Measure m(value, size, weight);
+    DWRITE_HIT_TEST_METRICS hit;
+    DWRITE_TEXT_METRICS text;
+    BOOL trailing, inside;
+    if (!m.layout || FAILED(m.layout->GetMetrics(&text)) || text.lineCount != 1 ||
+        FAILED(m.layout->HitTestPoint(x, 0, &trailing, &inside, &hit))) return UINT64_MAX;
+    UINT32 index = hit.textPosition + (trailing ? hit.length : 0);
+    if (index == 0) return 0;
+    if (index >= value.len) return n;
+    const int offset = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value.ptr, (int)index,
+                                            nullptr, 0, nullptr, nullptr);
+    return offset > 0 ? (uint64_t)offset : UINT64_MAX;
+}
+
+
+extern "C" void sui_render_mark(uint64_t hwnd, float x, float y, float w, float h,
+        const char *bytes, size_t n, uint64_t first, uint64_t last, float size, uint32_t color, uint32_t weight) {
+    Surface *s = surface(hwnd);
+    if (!s || !s->drawing) return;
+    Wide value(bytes, n);
+    auto font = get_font(s, size, weight);
+    IDWriteTextLayout *layout = nullptr;
+    if (!font || !value.ptr || first > last || last > n) { s->error = true; return; }
+    // DirectWrite indexes UTF-16 code units. Convert validated UTF-8 prefix lengths.
+    const UINT32 a = first ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, (int)first, nullptr, 0) : 0;
+    const UINT32 b = last == first ? a : MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, (int)last, nullptr, 0);
+    if ((first && !a) || (last && !b) || FAILED(s->write->CreateTextLayout(value.ptr, value.len, font, w, h, &layout))) {
+        s->error = true;
+        return;
+    }
+    s->brush->SetColor(rgba(color));
+    s->target->PushAxisAlignedClip(D2D1::RectF(x, y, x + w, y + h), D2D1_ANTIALIAS_MODE_ALIASED);
+    if (a == b) {
+        float px = 0, py = 0;
+        DWRITE_HIT_TEST_METRICS hit = {};
+        if (SUCCEEDED(layout->HitTestTextPosition(a, FALSE, &px, &py, &hit))) {
+            float left = x + (px == w ? w - 1.0f : px);
+            s->target->FillRectangle(D2D1::RectF(left, y + py, left + 1.0f, y + py + hit.height), s->brush);
+        } else s->error = true;
+    } else {
+        DWRITE_HIT_TEST_METRICS stackHits[8];
+        DWRITE_HIT_TEST_METRICS *hits = stackHits;
+        UINT32 count = 0;
+        HRESULT hr = layout->HitTestTextRange(a, b - a, x, y, hits, 8, &count);
+        if (hr == E_NOT_SUFFICIENT_BUFFER && count > 8) {
+            hits = (DWRITE_HIT_TEST_METRICS *)HeapAlloc(GetProcessHeap(), 0, (size_t)count * sizeof(*hits));
+            if (hits) hr = layout->HitTestTextRange(a, b - a, x, y, hits, count, &count);
+        }
+        if (SUCCEEDED(hr)) {
+            for (UINT32 i = 0; i < count; ++i) {
+                auto &r = hits[i];
+                s->target->FillRectangle(D2D1::RectF(r.left, r.top, r.left + r.width, r.top + r.height), s->brush);
+            }
+        } else s->error = true;
+        if (hits && hits != stackHits) HeapFree(GetProcessHeap(), 0, hits);
+    }
+    s->target->PopAxisAlignedClip();
+    drop(layout);
+}

@@ -1,0 +1,164 @@
+namespace salty
+
+pub struct WindowSpec {
+    pub title: str
+    pub width: i32 = 880
+    pub height: i32 = 600
+    pub background: u32 = 0xf7f9fcff
+}
+
+@derive(Copy, Eq)
+pub enum Update { Quiet, Redraw, All, Close, Veto }
+
+/// One frame per live window, retained between paints for hit testing.
+pub struct Frame {
+    pub scene: Scene
+    pub access: AccessibilityTree
+    pub bounds: Rect
+    pub index: u64
+    pub handle: u64
+    pub scale: f32 = 1.0
+    pub focused: bool = false
+    pub focus: u64 = 0
+    pub hover: u64 = 0
+    pub pressed: u64 = 0
+    priv order: Vec<u64>
+    priv boxes: Vec<Rect>
+}
+
+pub fn Frame.new(index: u64, handle: u64, bounds: Rect) -> Frame {
+    Frame { scene: Scene.new(), access: AccessibilityTree.new(), index, handle, bounds, order: [], boxes: [] }
+}
+
+/// Register an enabled, focusable region. A later hit target sits above earlier ones.
+pub fn Frame.target(mut f: Frame, key: u64, rect: Rect) -> bool {
+    if key == 0 || f.order.contains(key) { return false }
+    f.order.push(key)
+    f.boxes.push(f.bounds.intersect(rect))
+    true
+}
+
+pub fn Frame.hit(f: Frame, x: f32, y: f32) -> u64 {
+    let i = f.order.len()
+    while i > 0 {
+        i -= 1
+        if f.boxes[i].contains(x, y) { return f.order[i] }
+    }
+    0
+}
+
+pub fn Frame.begin(mut f: Frame, data: Packet) {
+    f.scene.clear()
+    f.access = AccessibilityTree.new()
+    f.order.clear()
+    f.boxes.clear()
+    f.bounds = Rect.new(0.0, 0.0, data.width, data.height)
+    f.scale = data.scale
+}
+
+pub fn Frame.commit(mut f: Frame) {
+    if !f.order.contains(f.focus) { f.focus = 0 }
+    if !f.order.contains(f.hover) { f.hover = 0 }
+    if !f.order.contains(f.pressed) { f.pressed = 0 }
+}
+
+pub trait Application {
+    fn view(app: Self, mut frame: Frame)
+    fn event(mut app: Self, e: Event, frame: Frame) -> Update
+}
+
+/// Apply a single input without touching the native queue. Activation is
+/// synthesized only for a matching press and release, Enter or Space.
+pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event) -> Update {
+    let old_focus = f.focus
+    let old_hover = f.hover
+    let old_press = f.pressed
+    let activate: u64 = 0
+    match e.kind {
+        .Focus => f.focused = true
+        .Blur => { f.focused = false; f.pressed = 0 }
+        .Cancel => f.pressed = 0
+        .Leave => f.hover = 0
+        .Down => {
+            f.hover = f.hit(e.data.x, e.data.y)
+            f.focus = f.hover
+            if e.data.key == 1 { f.pressed = f.hover }
+        }
+        .Move => f.hover = f.hit(e.data.x, e.data.y)
+        .Up => {
+            f.hover = f.hit(e.data.x, e.data.y)
+            if e.data.key == 1 {
+                if f.pressed == f.hover { activate = f.pressed }
+                f.pressed = 0
+            }
+        }
+        .KeyDown => {
+            if e.data.key == 9 { f.focus = focus_next(f.order, f.focus, e.shift()) }
+            if e.data.key == 13 || e.data.key == 32 { activate = f.focus }
+        }
+        _ => {}
+    }
+    let update = app.event(e, f)
+    if e.kind == .Close && update != .Veto { return .Close }
+    if activate != 0 && update == .Quiet {
+        let data = e.data
+        data.key = activate
+        update = app.event(Event { kind: .Activate, data }, f)
+    }
+    if update != .Quiet { return update }
+    if old_focus != f.focus || old_hover != f.hover || old_press != f.pressed ||
+        e.kind == .Blur || e.kind == .Focus { return .Redraw }
+    .Quiet
+}
+
+priv fn close_all(mut frames: Vec<Frame>) needs { Desktop } {
+    for f in mut frames {
+        if f.handle != 0 { Desktop.close(f.handle); f.handle = 0 }
+    }
+}
+
+/// Run one UI thread for all windows. The spec position is the stable index
+/// even after earlier windows close. Return 2 for startup failure, 3 for drawing failure.
+pub fn run<A: Application>(mut app: A, specs: [WindowSpec]) -> u8
+    needs { Graphics, Desktop, Services, std.sys.Fs } {
+    if specs.is_empty() || Desktop.start() == 0 { return 2 }
+    defer Desktop.stop()
+    let frames: Vec<Frame> = []
+    defer close_all(mut frames)
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        let h = Desktop.open(spec.title, spec.width, spec.height)
+        if h == 0 { return 2 }
+        frames.push(Frame.new(i, h, Rect.new(0.0, 0.0, spec.width.to_f32(), spec.height.to_f32())))
+    }
+    let live = frames.len()
+    while live > 0 {
+        let .Some(e) = next_event(std.u32.MAX) else { break }
+        for i in 0..frames.len() {
+            let h = frames[i].handle
+            if h == 0 || e.data.window != h { continue }
+            if e.kind == .Paint {
+                if e.data.width <= 0.0 || e.data.height <= 0.0 { break }
+                frames[i].begin(e.data)
+                app.view(mut frames[i])
+                frames[i].commit()
+                if !frames[i].scene.present(h, specs[i].background) { return 3 }
+                let _ = frames[i].access.publish(h)
+            } else {
+                match dispatch(mut app, mut frames[i], e) {
+                    .Quiet => {}
+                    .Veto => {}
+                    .Close => { Desktop.close(h); frames[i].handle = 0; live -= 1 }
+                    .Redraw => Desktop.redraw(h)
+                    .All => {
+                        for item in frames {
+                            if item.handle != 0 { Desktop.redraw(item.handle) }
+                        }
+                    }
+                }
+            }
+            break
+        }
+    }
+    0
+}
