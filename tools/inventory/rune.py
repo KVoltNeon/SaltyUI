@@ -1,0 +1,192 @@
+"""Build the Rune side of SaltyUI's port matrix without compiling any Rust.
+
+Requires Python >= 3.11, tree-sitter==0.27.0, tree-sitter-rust==0.24.2.
+Reads committed bytes through git archive, independent of worktree and CRLF.
+"""
+import argparse
+from collections import Counter
+import csv
+from hashlib import blake2b
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+import tomllib
+
+from tree_sitter import Language, Parser
+import tree_sitter_rust
+
+REV = "51fd90cb4d27dcfc0317040b0ed0053e9c358b75"
+BASE = f"https://github.com/anomalyco/rune/blob/{REV}/"
+OUT = Path(__file__).resolve().parents[2] / "inventory" / "rune"
+parser = Parser(Language(tree_sitter_rust.language()))
+columns = "id kind name source status replacement tests gaps".split()
+counts, errors, ids = Counter(), [], set()
+writers, handles, overrides = {}, [], {}
+DECL = {"function_item": "fn", "function_signature_item": "fn", "type_item": "type",
+        "struct_item": "struct", "trait_item": "trait", "enum_item": "enum",
+        "associated_type": "associated", "enum_variant": "variant", "field_declaration": "field",
+        "macro_definition": "macro", "mod_item": "mod", "const_item": "const",
+        "static_item": "static", "union_item": "union", "impl_item": "impl"}
+
+
+def row(group, kind, name, path, line):
+    name = " ".join(name.split()).replace("\u2014", "-")
+    key = f"{kind}:{path}:{line}:{name}"
+    idx = "r" + blake2b(key.encode(), digest_size=8).hexdigest()
+    if idx in ids:
+        return
+    ids.add(idx)
+    if group not in writers:
+        f = (OUT / (group + ".tsv")).open("w", newline="", encoding="utf-8")
+        handles.append(f)
+        writers[group] = csv.writer(f, delimiter="\t", lineterminator="\n")
+        writers[group].writerow(columns)
+    state = overrides.pop(idx, ("missing", "-", "-", "Port and test"))
+    writers[group].writerow((idx, kind, name, f"{BASE}{path}#L{line}", *state))
+    counts[group] += 1
+
+
+def label(node):
+    return node.text.decode("utf-8") if node else ""
+
+
+def exports(node, prefix=""):
+    if node.type == "scoped_use_list":
+        yield from exports(node.child_by_field_name("list"), prefix + label(node.child_by_field_name("path")) + "::")
+    elif node.type == "use_list":
+        for n in node.named_children:
+            if n.type not in ("line_comment", "block_comment"):
+                yield from exports(n, prefix)
+    else:
+        yield prefix + label(node)
+
+
+def items(path, body, scope="", implicit=False):
+    attrs = []
+    column = 0
+    visible = False
+    for node in body.named_children:
+        t = node.type
+        if t in ("line_comment", "block_comment"):
+            continue
+        if t == "attribute_item":
+            attrs.append(label(node))
+            continue
+        if t == "visibility_modifier":
+            visible = label(node) == "pub"
+            continue
+        line = node.start_point.row + 1
+        if body.type == "ordered_field_declaration_list":
+            row("members" if visible or implicit else "internal-fields", "tuple", scope + str(column), path, line)
+            column += 1
+            visible = False
+            attrs.clear()
+            continue
+        first = node.named_child(0) if node.named_child_count else None
+        public = implicit or (first and first.type == "visibility_modifier" and label(first) == "pub")
+        if t == "use_declaration" and public:
+            for name in exports(node.child_by_field_name("argument")):
+                row("exports", "reexport", scope + name, path, line)
+        elif t == "foreign_mod_item":
+            block = node.child_by_field_name("body")
+            if block:
+                items(path, block, scope)
+        elif t == "expression_statement" and first and first.type == "macro_invocation":
+            row("macros", "call", scope + label(first.child_by_field_name("macro")) + "!", path, line)
+        elif t == "macro_invocation":
+            row("macros", "call", scope + label(node.child_by_field_name("macro")) + "!", path, line)
+        elif t in DECL:
+            kind = DECL[t]
+            name = label(node.child_by_field_name("name"))
+            trait = node.child_by_field_name("trait") if t == "impl_item" else None
+            if t == "impl_item":
+                name = label(node.child_by_field_name("type"))
+                if trait:
+                    name = f"<{name} as {label(trait)}>"
+            if kind == "macro":
+                public = any("macro_export" in a for a in attrs)
+            if kind == "fn" and any(re.search(r"(?:\[|::)(?:test|bench)\b", a) for a in attrs):
+                group, kind = "behaviors", "test"
+            elif t == "impl_item":
+                group = "implementations"
+            elif kind in ("field", "variant"):
+                group = "members" if public else "internal-fields"
+            elif public:
+                group = "widgets" if path.startswith("crates/rune-kit") else "public"
+            else:
+                group = "internal"
+            row(group, kind, scope + name, path, line)
+            block = node.child_by_field_name("body")
+            if block and kind in ("mod", "impl", "trait", "struct", "enum", "variant", "union"):
+                inherit = bool(trait) or (public and kind in ("trait", "enum", "variant"))
+                items(path, block, scope + name + "::", inherit)
+        attrs.clear()
+
+
+def collect(path, src):
+    if path == "LICENSE":
+        (OUT / "LICENSE").write_bytes(src)
+    if path.endswith(".rs"):
+        tree = parser.parse(src)
+        if tree.root_node.has_error:
+            errors.append(BASE + path)
+        items(path, tree.root_node)
+    elif path.endswith("/Cargo.toml"):
+        txt = src.decode()
+        manifest = tomllib.loads(txt)
+        name = manifest.get("package", {}).get("name")
+        if name:
+            kind = "example" if path.startswith("examples/") else "crate"
+            row("packages", kind, name, path, 1)
+            for feature in manifest.get("features", {}):
+                key = re.compile(r'^\s*["\']?' + re.escape(feature) + r'["\']?\s*=')
+                line = next((i for i, s in enumerate(txt.splitlines(), 1) if key.match(s)), 1)
+                row("features", "feature", name + "/" + feature, path, line)
+    elif path == "docs/api-index.md":
+        for line in src.decode().splitlines():
+            match = re.search(r"^- `([^`]+)`.*\[([^\]]+\.rs):(\d+)\]", line)
+            if match:
+                sig, file, num = match.groups()
+                row("builders", "api", sig, file, num)
+        assert counts["builders"] == 2111, counts
+    elif path.startswith("changelog/unreleased/") and path.endswith(".md"):
+        row("changes", "change", Path(path).stem, path, 1)
+    elif path.endswith((".kt", ".m", ".swift", ".js", ".ts", ".tsx", ".wgsl", ".inc", ".h", ".java")):
+        row("bindings", "file", path, path, 1)
+        rx = r"^\s*(?:(?:export|public|private|internal|override|open|async|suspend|static|final|external|@\w+)\s+)*(?:fun|class|enum|func|protocol|interface|function|struct|fn|type|object)\s+(\w+)"
+        for line, s in enumerate(src.decode().splitlines(), 1):
+            m = re.match(rx, s)
+            if m:
+                row("bindings", "symbol", m[1], path, line)
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument("checkout", type=Path)
+    ref = args.parse_args().checkout.resolve()
+    OUT.mkdir(parents=True, exist_ok=True)
+    if (OUT / "progress.tsv").exists():
+        with (OUT / "progress.tsv").open(encoding="utf-8") as f:
+            for r in csv.DictReader(f, delimiter="\t"):
+                assert r["status"] in ("partial", "implemented", "verified")
+                overrides[r["id"]] = tuple(r[c] for c in columns[4:])
+    cmd = ["git", "-C", str(ref), "archive", "--format=tar", REV]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+        with tarfile.open(mode="r|", fileobj=proc.stdout, bufsize=2**20) as tf:
+            for member in tf:
+                if member.isfile() and member.name.endswith((".rs", ".toml", ".md", "LICENSE", ".kt",
+                        ".m", ".swift", ".js", ".ts", ".tsx", ".wgsl", ".inc", ".h", ".java")):
+                    collect(member.name, tf.extractfile(member).read())
+        if proc.wait():
+            raise SystemExit("git archive failed")
+    assert not overrides, f"Unknown matrix IDs: {list(overrides)}"
+    for f in handles:
+        f.close()
+    (OUT / "syntax-review.txt").write_text("".join(p + "\n" for p in errors), encoding="utf8", newline="\n")
+    print(counts, "total", len(ids), "source files with syntax recovery", len(errors))
+
+
+if __name__ == "__main__":
+    main()
+
