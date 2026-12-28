@@ -2,6 +2,23 @@
 
 This is an engineering preview. A successful build, an executed host test, a model assertion and an upstream comparison answer different questions. This document records each separately.
 
+## Published v0.2.0
+
+The [Desktop workflow](https://github.com/KVoltNeon/SaltyUI/actions/runs/52255677709) at [0212979](https://github.com/KVoltNeon/SaltyUI/commit/0212979927d3555d57737a0125dfdc132e838ab9) ran all 148 framework tests and built eight demos on each of Windows, Ubuntu and macOS with BLOOD 0.0.25. All three hosts produced the same [library and starter checksums](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.2.0/SHA256SUMS). The iOS 26.2 simulator reported drawing, cancellation and switch activation. Ubuntu verified the Android APK signature and ran the WebAssembly checks. These mobile and web checks cover Lights only.
+
+On Windows 11 x64 build 26200 at 96 DPI with LLVM 23.1.6, all 21 local integration steps passed. The four [public downloads](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.2.0) matched the staged files. The starter installed offline, passed its headless test and built a Counter that responded to a click. All eight downloaded demos passed. An earlier draft check timed out waiting for an inspector in Workspace. Six isolated repeats passed, as did the full public ZIP check.
+
+To reproduce, check out `v0.2.0` and run `python -B tools/release/verify.py --published` with the pinned compiler on PATH. Follow the [demo ZIP checks](../tools/release/README.md) using the downloaded ZIP. In a separate fresh copy of the [v0.1.0 starter](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.1.0/SaltyUI-Starter-v0.1.0.zip), run the commands below. The upgrade staged all 38 library files, and rollback restored all 34 files from v0.1.0. Both versions passed the Counter test.
+
+~~~sh
+blood run salty.blood -- offline
+blood run salty.blood -- update v0.2.0
+blood test
+blood build desk.main --release -o counter.exe
+blood run salty.blood -- update v0.1.0
+blood test
+~~~
+
 ## 0.2.0 reproduction
 
 With the pinned compiler on PATH, run `python -B tools/check_changed.py --all --plan` and then `python -B tools/check_changed.py --all --run`. On Windows this includes rebuilding the WebAssembly and Windows mobile bridges, testing both release paths and exercising the interactive programs serially. Keep the desktop visible at 96 DPI. [Prism](prism.md) has a separate capture option. [Atlas measurements](atlas-0.2.md) require additional pinned executables.

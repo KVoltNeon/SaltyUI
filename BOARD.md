@@ -4,7 +4,7 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 [Source evidence](inventory/README.md) · [API](docs/api.md) · [Native captures](docs/screens/README.md) · [Platform checks](docs/validation.md) · [Measurements](docs/benchmarks.md) · [Pinned inputs](upstream.lock.json)
 
-## 0.2.0
+## v0.2.0
 
 [Release](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.2.0) · [Starter and upgrades](docs/updates.md) · [Release procedure](tools/release/README.md)
 
@@ -12,7 +12,9 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 The three-pass work starts at `1caddd1`. Routing and focused checks landed at `b8f5e9f`, rendering and input at `c164fc6`, and the original 21 Pass 3 edits at `56adb66`. The 0.2 implementation at `acb9d80` includes follow-up fixes for renderer teardown and handoff, watched-directory replacement, deadline starvation, shaped IME caret placement, accessibility actions, shortcut handling and misleading validation results. The [consumer lock](tools/release/salty.lock) remains on v0.1.0.
 
-On Windows x64 at 96 DPI, BLOOD 0.0.25 executed all 148 framework tests. The 24 checker tests also passed. Use [validation](docs/validation.md) for reproduction. Open checks include live CJK composition, mixed-monitor DPI transitions, actual driver loss and visual comparisons of gradients on macOS and Linux. Future work includes compositing layers, path clipping and richer text layout. Mobile paint support is still limited.
+The [release build](https://github.com/KVoltNeon/SaltyUI/actions/runs/52255677709) at `0212979` passed all 148 framework tests on Windows, Ubuntu and macOS with BLOOD 0.0.25. All three produced identical library and starter archives. On Windows x64 at 96 DPI, all eight public demos passed their interaction checks. The v0.1.0 starter upgraded to v0.2.0 and rolled back successfully. See the [verification record](docs/validation.md#published-v020) for reproduction.
+
+Open checks include live CJK composition, mixed-monitor DPI transitions, actual driver loss and visual comparisons of gradients on macOS and Linux. Future work includes compositing layers, path clipping and richer text layout. Mobile paint support is still limited.
 
 ## v0.1.0
 
