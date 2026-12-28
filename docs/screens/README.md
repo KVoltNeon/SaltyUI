@@ -2,6 +2,16 @@
 
 These are client-area captures from the BLOOD executables on Windows 11 x64, using Direct2D and DirectWrite at 96 DPI. Each view uses the same [desktop API](../api.md). The examples ship with generated or embedded data.
 
+## Atlas
+
+[Atlas](../atlas.md) renders a responsive photo grid. The hero, gallery, vector shapes, typography, window controls and preview are live drawing commands. The source photos are synthetic assets.
+
+![Windows light mode](atlas.png)
+
+![Windows dark mode](atlas-dark.png)
+
+![Preview layer](atlas-detail.png)
+
 ## Workspace
 
 The [workspace](../../examples/workspace.blood) shares selection and chart state across windows. Open additional inspectors, switch sections or drag a slider. Each window has an independent focus order and lifetime.
@@ -30,4 +40,4 @@ The [gallery](../../examples/gallery.blood) combines a keyed column and row with
 
 ## Reproduce
 
-Run `./build.ps1` and `python tools/capture.py` in the repository root. Keep the Windows desktop visible and the test windows unobstructed. The [script](../../tools/capture.py) captures only the launched processes' client areas. It writes PNG files under build. Review each frame before replacing a reference. Fonts, display scaling and hover state can change pixels. These captures are for inspection and do not prove rendering equivalence to the upstream applications.
+Run `./build.ps1` and `python tools/capture.py` in the repository root. Keep the Windows desktop visible and the test windows unobstructed. Use `python tools/premium/screens.py` for the three interactive Atlas captures. The [original script](../../tools/capture.py) captures only the launched processes' client areas. It writes PNG files under build. Review each frame before replacing a reference. Fonts, display scaling and hover state can change pixels. These captures are for inspection and do not prove rendering equivalence to the upstream applications.

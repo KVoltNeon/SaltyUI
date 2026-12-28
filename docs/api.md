@@ -39,6 +39,14 @@ pub fn main() -> u8 needs { std.sys.Fs } {
 
 The entry grants filesystem access to the desktop runner for open and save commands. Native calls are trusted. See the [workspace manifest](../tests/consumer/README.md) for dependency grants, installation and the root-only toolchain field.
 
+## Images, overlays and window controls
+
+Use [Frame.image, gradient, icon, vector and shadow](premium-api.md) alongside the standard text and geometry commands. When opening a blocking overlay, `frame.begin_modal()` clears the current pointer targets, focus order and semantic nodes while retaining the painted scene. Register the overlay's targets after that call. Store the invoker's key and restore focus when returning to the main view. See [Atlas](../examples/atlas.blood) for a working implementation.
+
+On Windows, `WindowSpec.caption` accepts a `Caption` with a positive logical height. Its left and right insets exclude the title bar's controls from native dragging. Draw your minimize, maximize and close controls only when `frame.custom_caption` is true. Use `out.send(.Minimize)`, `out.send(.ToggleMaximize)` and the normal close update. The native system frame is the fallback on macOS and Linux. Windows custom chrome still needs testing with snap layouts, high contrast, taskbar placement and multiple monitors.
+
+The optional Windows flags `instant` and `adaptive` are independent and default to false. The former skips system window transitions. The latter paints in software while preparing the hardware target. See [renderer lifetime](render.md) for caveats.
+
 ## Lifetime and rendering
 
 1. [run](../src/app.blood) starts one UI thread's desktop session. The caller owns the model across all windows. Supply a nonempty slice of `WindowSpec` values. The spec index is stable even when another window closes. Dynamic windows take the next unused index. When a window closes, the runner drops its frame and cancels its outstanding timers. Handles are borrowed, native, thread-affine and invalid after close. A startup failure returns 2 and presentation failure returns 3. Normal termination returns 0.

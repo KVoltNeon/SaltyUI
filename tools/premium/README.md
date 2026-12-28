@@ -35,6 +35,8 @@ Each run checks an initial client size of 1200 by 800. Launch starts before proc
 
 Once the window settles, the probe reads private memory and working set, samples CPU for two seconds and posts 12 button clicks and 12 alternating wheel changes. Every action has a 61 to 67 ms pause before timing. Input timing includes message dispatch and desktop GetPixel polling. The click sample at (1059,36) accepts a dark or lime button. The scroll sample at (580,656) alternates between arch and paper. The wheel trace includes a one-pixel horizontal pointer movement and return before every notch for all three applications. This was necessary for repeated messages in Rune. Hover styles may change. A final readiness check precedes close.
 
+Completed trials are saved progressively. A failed precondition or timeout stops that trial. The harness records its reason in `aborts` and retries a fresh process at most twice. The data from an aborted trial is excluded from the summaries. The [report checker](report.py) recalculates the tables with `python tools/premium/report.py --check`. Use the default counts for all three probes and run `python tools/premium/report.py --directory build` to summarize new output without checking against the published text.
+
 The JSON contains every discrete observation, per-launch counters, binary and asset digests and host details. CPU measures kernel and user time as a percentage of one logical processor. Zero can mean below accounting resolution. Window and application startup values are separate. The optional capture adds work after idle and before the input trace of the first round only.
 
 ## Continuous scroll and rendering

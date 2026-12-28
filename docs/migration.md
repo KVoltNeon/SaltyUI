@@ -13,6 +13,7 @@ The upstream [switch](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc031
 | on_press and live values | Activate, Store, Watch | Match the target ID. Schedule redraw explicitly. Port observed dependencies by hand. |
 | Role, label, checked | Frame.checkbox, Frame.switch_control or AccessibilityTree.add | Register a single semantic node per control. Cross-platform roles and actions need independent testing. |
 | Spring or tween | Motion.to, Motion.tick, After | Pass a monotonic timestamp and handle interruption. Geometry matching, animation groups and exit presence remain open. |
+| ImageCache, pixels_fit, linear_gradient and canvas | Frame.image, gradient and vector | Pass stable local paths. The current cache decodes at presentation. There is no asynchronous loader, arbitrary SVG document support or shader equivalence. See the [matched fixture](../tools/premium/rune/README.md). |
 | Runtime scene tests | Tape.run and draw | Record paints and replies. Compare your model, target and trace assertions before introducing a platform window. |
 
 ## From GPUI
@@ -26,6 +27,7 @@ The pinned [Zed dependency](https://github.com/zed-industries/zed/blob/653d9b9fb
 | App, Window, WindowHandle | run, WindowSpec, Frame.index | Supply initial windows or request more with OpenWindow. Share the model and use All for cross-window changes. No automatic entity transfer. |
 | div, Style and layout helpers | View.row, View.column, Style, grid_cell, flex_row | Map dimensions in DIPs and use RRGGBBAA. Verify text sizing, shrink rules and clipping before migrating complex layouts. |
 | FocusHandle, actions, key contexts | Frame.target, dispatch, InputTree, KeyBinding | Flat Tab traversal is automatic. Build nested routing explicitly. Use [Keymap](keymap.md) for timed chords. Predicate evaluation and text replay integration remain open. |
+| img, ObjectFit::Cover, PathBuilder, shadow | Frame.image, vector and shadow | Give the image a logical rectangle and corner radius. Preload large content separately. Use SVG path data for shapes. [Atlas in GPUI](../tools/premium/gpui/README.md) covers the comparison scene. |
 | uniform_list | visible_rows_at | Retain stable data keys. Render only the half-open interval. Use [RowHeights](row_heights.md) for measurements and anchors in a fixed order. Splices need an index rebuild. |
 | TextInput and native input handler | Document, Command.Hit, Kind.Text, Kind.Composition | Convert positions to UTF-8 offsets at the boundary. Validate each input method's preedit and selection behavior. |
 | BackgroundExecutor and Task | with_work, Work.poll, Work.cancel | The consumer owns cancellation inside a structured scope. Use a timer to check completion while a window is idle. |

@@ -1,6 +1,10 @@
 # Windows measurements
 
-These measurements cover a small Lights window on one Windows machine. They are a starting point for regressions. They cannot establish parity, performance on another GPU, or suitability for a large application.
+For the native photography browser, see [Atlas results, comparison images and limits](atlas.md). The [reproduction guide](../tools/premium/README.md) covers whole-frame startup checks, input, process resources, repeated wheel steps and the paired DirectWrite experiment.
+
+## Lights workload
+
+The earlier measurements below cover a small Lights window on one Windows machine. They are a starting point for regressions. They cannot establish parity, performance on another GPU, or suitability for a large application.
 
 ## Switch comparison at 78db819
 

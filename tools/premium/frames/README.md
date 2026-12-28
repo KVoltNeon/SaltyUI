@@ -18,7 +18,7 @@ benchmark window and avoid other screen capture or benchmark jobs.
 python -B tools/premium/frames/scroll.py --output build/atlas-scroll.json
 ~~~
 
-The default binary paths are `build/gui/atlas.exe` and the sibling checkouts'
+The default three configurations are the adaptive Atlas application, Rune and GPUI. The optional `--apps salty` override requests the non-adaptive default Direct2D target. The default binary paths are `build/gui/atlas.exe` and the sibling checkouts'
 `target/release/examples/salty_premium.exe` files. Override the paths with
 `--salty`, `--rune` and `--gpui`. To exercise a single binary use, for example,
 `--apps salty --rounds 1 --pairs 3`. Inputs are posted only to the window

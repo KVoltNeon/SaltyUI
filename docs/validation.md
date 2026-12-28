@@ -4,7 +4,7 @@ This is an engineering preview. A successful build, an executed host test, a mod
 
 ## Native Windows
 
-Run from the repository root on a visible Windows desktop. The Windows implementation was tested at 96 DPI on Windows 11 x64 build 26300 with BLOOD 0.0.25, LLVM 23.1.6, Visual Studio 18 Build Tools and SDK 10.0.26100.0. [Compiler setup](toolchain.md) includes archive integrity checks. The five interactive demo executables use the native host without a browser or Rust runtime. The frame profile and external reference builders are separate programs.
+Run from the repository root on a visible Windows desktop. The Windows implementation was tested at 96 DPI on Windows 11 x64 build 26300 with BLOOD 0.0.25, LLVM 23.1.6, Visual Studio 18 Build Tools and SDK 10.0.26100.0. [Compiler setup](toolchain.md) includes archive integrity checks. The six interactive demo executables use the native host without a browser or Rust runtime. The frame profile and external reference builders are separate programs.
 
 ~~~powershell
 .\build.ps1 -Verify -Smoke
@@ -29,11 +29,17 @@ Remove-Item Env:SALTY_D2D
 | [Table](../examples/data.blood) | End, Home, pointer selection and wheel input changed observed pixels. The stress path repeated 250 trips in an earlier build and 100 after the precision fix. The model test checks the last visible DIP. | Generated fixed-height records. No variable-height or asynchronous loading claim. |
 | [Workspace](../examples/workspace.blood) | A click in the inspector changed the other window's pixels. After four inspector open and close cycles, the fifth new inspector updated the first window and responded after both original windows closed. | Placement and display migration remain open. |
 | [Gallery](../examples/gallery.blood) | Verified the spring reached its target, the appearance switch changed the background and reset restored both. | Bounds and colors in the test are specific to the example. |
+| [Atlas](atlas.md) | 27 Windows interaction checks cover custom title bar hit tests, save, filtering, dark mode, sorting, the preview, key navigation, scrolling, column changes and close. [Lifetime checks](../tools/premium/lifetime.py) observed six closes with a pending upgrade and six resizes followed by a successful upgrade and close. | 96 DPI on a single Windows system. These bounded process exits do not prove that all workers finish during in-process teardown. |
+| [Image and path primitives](premium-api.md) | Synthetic JPEG and PNG, crop, cache, missing source, path, shadow and gradient pixel checks on Windows in default and software modes. | Other desktop apps exercise command submission. No cross-platform screenshot equivalence. |
 | [Resource trace](benchmarks.md) | 2,112 transitions and 66 resizes with exit code zero and window destruction. Five additional process handles and one USER object remained at the final pre-exit sample. | 75 seconds. Attribution of that drift, longer tests and heavily occluded rendering remain open. |
 
 An unpaced occlusion experiment did not observe the next pixel in time. The paced run kept the tested client visible. A separate race in the workspace test was fixed by waiting for presentation before moving both windows. Pixel polling has limits on occluded and composited surfaces.
 
 On the software target, rapid inspector creation sometimes left wallpaper pixels visible after two successful EndDraw calls. The immediate Direct2D window state was normal. A manual invalidation made the pixels appear. The software backend now requests one additional paint after 50 ms on a new surface and cancels the timer on teardown. Five consecutive workspace runs passed per mode, each with five new windows, without test-driven invalidation. The cause of the lost initial presentation is still uncertain. This mitigation changes the early software frame count and needs checking on other hardware.
+
+## Atlas build matrix
+
+[Run 52225021901](https://github.com/KVoltNeon/SaltyUI/actions/runs/52225021901) at `1994a4b` passed on Windows, macOS and Linux with Atlas included in the build. The native probe submits a JPEG request, two-stop gradient, path, shadow and mixed-script text. It checks command count and presentation success. Missing images silently leave their placeholder, so cross-host image pixel tests are still needed. The [Windows comparison and checks](atlas.md) use real screens. The iOS, Android and WebAssembly checks on this run cover the smaller Lights hosts. Mobile rejects the new drawing command. The browser supports gradients and vector paths, and refuses local-file images.
 
 ## Other hosts
 
@@ -66,6 +72,6 @@ The [Rune motion comparison](../tools/comparison/rune/README.md) passed 114 of 1
 
 The compiler database must live outside the checkout. A database explicitly bound to a different workspace may cause BLOOD to select that workspace. The ABI and independent consumer probes clear the inherited database during their temporary builds. The Windows script leaves the caller's PATH unchanged after completion. On this host, inspection of the final executable imports showed system libraries, Direct2D, DirectWrite and the Microsoft C runtime. A fresh Windows machine still needs the appropriate runtime.
 
-The five [GUI subsystem copies](../tools/windows_gui.ps1) passed the same native pixel and interaction checks. They are unsigned, local build products. The [benchmark runs](benchmarks.md) used the regular BLOOD output. The [background work example](work.md) also compiled and exited successfully using Ready to schedule the first poll.
+The [GUI subsystem copies](../tools/windows_gui.ps1) use the original smoke checks for five demos and [a separate Windows interaction suite for Atlas](../tools/premium/interaction.py). They are unsigned, local build products. The [benchmark runs](benchmarks.md) used the regular BLOOD output. The [background work example](work.md) also compiled and exited successfully using Ready to schedule the first poll.
 
 The first macOS check exposed inconsistent handling of line breaks. Single-line APIs now reject CR and LF before entering the platform. The Windows CI image paired Clang 20 with an STL expecting Clang 22. Class-local placement construction removed the STL header dependency. The Android ABI export restriction is documented in the [mobile notes](../mobile/README.md).

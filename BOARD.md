@@ -8,16 +8,19 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 At [78db819](https://github.com/KVoltNeon/SaltyUI/commit/78db819) all [desktop CI jobs](https://github.com/KVoltNeon/SaltyUI/actions/runs/52220463973) passed, including 78 tests per host, the native and timer probes, two 2x Linux paths and the iOS Lights simulator check. The Windows [follow-up measurements](benchmarks/windows-lights-78db819.json) cover a small switch. The [source index](inventory/README.md) counts overlapping evidence rows, including unreviewed declarations. Read the scope column before relying on a verification.
 
-## Atlas in progress
+## Atlas milestone
 
-Building the desktop image browser and matched fixtures for Rune and GPUI. Work is isolated on the showcase branch. Measurements will use the same assets, client area and input trace. No consumer integration is in scope.
+At [1994a4b](https://github.com/KVoltNeon/SaltyUI/commit/1994a4b) the [desktop matrix](https://github.com/KVoltNeon/SaltyUI/actions/runs/52225021901) passed all 85 tests per host and built Atlas on each. The [image browser](docs/atlas.md) is an independent native example. Windows checks cover 27 interactions, 12 renderer lifetime trials and the [drawing probes](docs/premium-api.md). [Matched Windows runs](tools/premium/README.md) used the pinned references, 25 completed process launches, 600 discrete inputs and 720 additional wheel changes.
+
+Next work should stress a working set larger than the 96 MiB Windows image budget, measure stalls on the hardware handoff, verify file changes and eviction, test monitor transfers and compare accessibility and IME behavior on each platform. These results do not establish general superiority. No consumer project has been migrated.
 
 ## Milestones
 
 | State | Scope | Reproduce or inspect | Next acceptance condition |
 | --- | --- | --- | --- |
 | Verified | BLOOD 0.0.25 on this Windows x64 host | [Compiler and ABI probe](docs/toolchain.md), [external consumer](tests/consumer/README.md) | Keep native imports and dependencies under review when upgrading. |
-| Verified | Windows interaction for the five demos | [Smoke suite](tools/windows_smoke.py), [MSAA client](tests/services/accessibility.ps1) | Repeat on actual 125%, 150%, 200% and mixed-scale displays with a screen reader. |
+| Partial | [Raster images, vector paths and soft shadows](docs/premium-api.md) | [Atlas](examples/atlas.blood), [Windows probes](tests/premium/verify.py), [layout cache profile](benchmarks/atlas-profile.json) | Match larger workloads, eviction, decoding, device loss and visual baselines on all desktop hosts. |
+| Verified | Windows interaction for the five original demos | [Smoke suite](tools/windows_smoke.py), [MSAA client](tests/services/accessibility.ps1) | Repeat on actual 125%, 150%, 200% and mixed-scale displays with a screen reader. |
 | Verified | Headless event paths and fixed-row boundary tests within the current API | [Replay](tests/replay_tests.blood), [table](examples/data.blood), [layout](tests/layout/layout_tests.blood) | Replay matching end-to-end scenarios with both upstream applications and compare outputs. |
 | Verified | Windows x64 reference samples for geometry and motion | [GPUI](tools/comparison/gpui/README.md), [Rune](tools/comparison/rune/README.md) | Extend the 100 rectangle pairs, three ported tests and 114 motion observations to additional types and targets. |
 | Partial | [Variable-height lists](docs/row_heights.md) and [keyboard chords](docs/keymap.md) | [Row and anchor tests](tests/layout/row_heights_tests.blood), [key sequences](tests/keymap_tests.blood) | Compare more upstream cases and integrate pending key replay with platform IME. |
@@ -34,7 +37,7 @@ The owner column names a code area. No background worker is implied. Check the p
 | --- | --- | --- | --- |
 | 1 | Runtime | Window placement and transfer, typed ownership across stores, weak references, subscriptions, cancellation on drop, foreground scheduling, prepaint, retained damage and incremental updates | Port lifecycle and reentrant dispatch tests. Instrument cancellation, invalidation and teardown. |
 | 1 | Text and input | Full IME marked ranges, precise caret anchoring, native edit semantics, rich text, paragraph shaping, bidi selections, font management, variable fonts, key sequence integration with text input, nested contexts, gesture recognizers and drag-out | Compare mixed-script ranges, composition cancellation and native shortcuts against real platform implementations. |
-| 1 | Rendering | GPU backend families, resource staging, shader validation, texture and glyph atlases, paths, images, SVG, gradients, shadows, layers, transforms, video surfaces, compute and readback | Exercise device loss and fallback. Compare pixels and timings at fixed scale, theme and font inputs. |
+| 1 | Rendering | GPU backend families, resource staging, shader validation, texture and glyph atlases, asynchronous images and eviction, full SVG documents, gradient stops, blur, retained layers, transforms, video surfaces, compute and readback | Exercise device loss and fallback. Compare pixels and timings at fixed scale, theme and font inputs. |
 | 1 | Layout and controls | Intrinsic measurement, flex wrapping, multi-track grid, cascade, clipping, overlays, list splicing, deferred measurement, trees, tables, tooltips and the remaining control catalogs | Port [Rune widgets](inventory/rune/widgets.tsv), [GPUI elements](inventory/gpui/gpui-elements.tsv) and [Zed UI](inventory/gpui/zed-ui.tsv) in separately testable groups. |
 | 1 | Services | Full accessibility trees and actions, native UIA, platform menus, rich clipboard formats, file panels, notifications, native views, displays, portals and internationalization | Test with assistive technology and real file and clipboard transactions in isolated user profiles. |
 | 2 | Platforms | Native renderer parity per host, FreeBSD support, Android device behavior, iOS device lifecycle and general web input | Run native CI with a combined platform and capability report. Keep known exclusions in the matrix. |
