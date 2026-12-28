@@ -2,6 +2,10 @@
 
 This is an engineering preview. A successful build, an executed host test, a model assertion and an upstream comparison answer different questions. This document records each separately.
 
+## 0.3.0 release validation
+
+The [release record](release-candidate-0.3.0.md) identifies the tested source, distributions, host results, current test counts and remaining manual checks. See the [wheel investigation](wheel-latency.md) and [recording procedure](appearance-0.3.md) for raw data and reproduction. The two sections immediately below are historical.
+
 ## Refined 0.3.0 build
 
 See [focused commands, environment, test scope and archive digests](refinement-0.3.md#validation-and-artifacts). The [wheel report](wheel-latency.md) distinguishes CPU measurements, bitmap checks and desktop observations. The original integration run below predates these changes.

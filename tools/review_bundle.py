@@ -1,4 +1,5 @@
 """Assemble the local Windows review ZIP from verified captures and recorded data."""
+import argparse
 import json
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
@@ -18,7 +19,7 @@ def media(name, label):
     return f'<figure>{tag}<figcaption>{label}</figcaption></figure>'
 
 
-def render():
+def render(release=False):
     yield """<!doctype html>
 <html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -41,19 +42,49 @@ figcaption{padding:12px 16px;font-size:14px;color:#354f73}
 <nav><a href="#motion">Recordings</a><a href="#compare">Before and after</a>
 <a href="#screens">Layout tests</a><a href="#starter">Independent starter</a>
 <a href="#results">Measurements</a></nav></div></header>
-<main><h2 id="motion">Interaction recordings</h2>
-<p>Six seconds each, captured at 30 fps from Windows clients at 96 DPI. Both modes receive
+<main><h2 id="motion">Interaction recordings</h2>"""
+    if release:
+        yield """<p>Windows Direct2D and DirectWrite at 96 DPI, rendered offscreen at 1280 × 800.
+Each sequence shows the same input over 195 scripted frames at 60 fps.
+The native timing measurements below come from a separate live window test.</p>"""
+    else:
+        yield """<p>Six seconds each, captured at 30 fps from Windows clients at 96 DPI. Both modes receive
 the same input sequence. Native timings were collected separately on the 60 Hz display.</p>"""
+    base = "docs/screens/030/" if release else ""
+    capture = base+"release/" if release else ""
     for app in ("gallery", "atlas"):
         yield f"<h3>{app.title()}</h3><section>"
-        yield media(app+"-normal.mp4", "Normal motion")
-        yield media(app+"-reduced.mp4", "Reduced motion")
+        yield media(capture+app+"-normal.mp4", "Normal motion")
+        yield media(capture+app+"-reduced.mp4", "Reduced motion")
         yield "</section>"
     yield '<h2 id="compare">Before and after</h2><p>Open any image for the native resolution.</p>'
     for app in ("gallery", "atlas", "workspace", "editor"):
         yield f"<h3>{app.title()}</h3><section>"
-        yield media(app+"-before.png", "0.2.0 · Tagged build")
-        yield media(app+"-after.png", "0.3.0 · Local candidate")
+        yield media(base+app+"-before.png", "0.2.0 · Tagged build")
+        if release and app in ("atlas", "gallery"):
+            yield media(capture+app+"-1280-light.png", "0.3.0 · Release candidate, offscreen")
+        elif release:
+            yield media(base+app+".png", "0.3.0 · Earlier native capture")
+        else:
+            yield media(app+"-after.png", "0.3.0 · Local candidate")
+    if release:
+        yield '<h2 id="screens">Layout and interaction states</h2>'
+        for width in (360, 768, 1280):
+            yield f"<h3>{width} DIPs</h3><section>"
+            for pose, label in (("light", "Light focus"), ("dark", "Dark focus"),
+                                ("picker", "Open picker"), ("empty", "Empty search"),
+                                ("motion", "In motion"), ("reduced", "Reduced endpoint")):
+                for app in ("gallery", "atlas"):
+                    yield media(f"{capture}{app}-{width}-{pose}.png", app.title()+" · "+label)
+            yield "</section>"
+        yield '<h3>Other demos · Earlier native captures</h3><section>'
+        for app in ("hello", "data", "motion", "prism"):
+            yield media(base+app+".png", "Lights" if app == "hello" else app.title())
+        yield '</section><h2 id="starter">Independent starter · Earlier native captures</h2><section>'
+        yield media(base+"starter-search.png", "Filtered picker")
+        yield media(base+"starter-narrow.png", "Wrapped toolbar")
+        yield from results("animation-turn", "release-candidate-0.3.0")
+        return
         yield "</section>"
     yield '<h2 id="screens">Layout and interaction states</h2><section>'
     for name, label in (("gallery-motion", "Easing and spring comparison"),
@@ -81,43 +112,57 @@ the same input sequence. Native timings were collected separately on the 60 Hz d
     for state, label in (("initial", "Initial appearance"), ("search", "Filtered picker"),
                          ("selected", "Committed photo"), ("narrow", "Wrapped toolbar")):
         yield media("starter-"+state+".png", label)
+    yield from results("animation-package", "candidate-0.3")
+
+
+def results(name, report):
     yield """</section><h2 id="results">Native paint intervals</h2>
 <p>Intervals start at a paint that requested another frame. The two reduced-motion runs
 settled with no active intervals. These timestamps exclude recording and do not measure scanout.</p>"""
-    timing = json.loads((ROOT/"benchmarks/030/animation-package.json").read_text(encoding="utf8"))
+    timing = json.loads((ROOT/f"benchmarks/030/{name}.json").read_text(encoding="utf8"))
     for trial in timing["trials"]:
         if not trial["reduced"]:
             stats = trial["paint_interval_ms"]
             yield (f'<p><b>{trial["name"].title()}</b> &nbsp; {stats["n"]} intervals · '
                    f'p50 {stats["p50"]} ms · p95 {stats["p95"]} ms · p99 {stats["p99"]} ms · '
                    f'{trial["stalls_50ms"]} stalls of 50 ms or more</p>')
-    yield """<p>See the Markdown report in docs/candidate-0.3.md for the separate input measurements,
+    yield f"""<p>See the Markdown report in <a href="docs/{report}.md">docs/{report}.md</a> for the separate input measurements,
 including variable wheel latency. The benchmarks folder contains the recorded samples.
 Source links in the report refer to the matching local repository.</p></main></html>"""
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--release", action="store_true", help="Bundle the release validation captures")
+    release = parser.parse_args().release
+    source = ROOT if release else REVIEW
+    package = PACKAGE.with_stem(PACKAGE.stem+"-final") if release else PACKAGE
+    candidate = "rc-0.3.0-final" if release else "rc-0.3.0"
     ART.clear()
-    page = "\n".join(render())
+    page = "\n".join(render(release))
     for name in ART:
-        if (REVIEW/name).stat().st_size < 256:
+        if (source/name).stat().st_size < 256:
             raise ValueError(name)
-    index = REVIEW/"index.html"
-    index.write_text(page, encoding="utf-8")
-    with ZipFile(PACKAGE, "w", compression=ZIP_DEFLATED, compresslevel=5) as bundle:
-        bundle.write(index, "index.html")
+    if not release:
+        (REVIEW/"index.html").write_text(page, encoding="utf-8")
+    with ZipFile(package, "w", compression=ZIP_DEFLATED, compresslevel=5) as bundle:
+        bundle.writestr("index.html", page)
         for name in sorted(ART):
-            bundle.write(REVIEW/name, name)
+            bundle.write(source/name, name)
+        if release:
+            for name in ("release-candidate-0.3.0", "wheel-latency", "appearance-0.3", "refinement-0.3",
+                         "notes-0.3.0", "release-0.3.0"):
+                bundle.write(ROOT/f"docs/{name}.md", f"docs/{name}.md")
         for name in ("candidate-0.3.md", "pickers.md", "motion.md", "view.md", "validation.md"):
             bundle.write(ROOT/"docs"/name, "docs/"+name)
         for path in sorted((ROOT/"benchmarks/030").glob("*.json")):
             bundle.write(path, "benchmarks/030/"+path.name)
         bundle.write(ROOT/"benchmarks/animation-lifecycle.json", "benchmarks/animation-lifecycle.json")
-        bundle.write(ROOT/"build/rc-0.3.0/SHA256SUMS", "SHA256SUMS")
-    with ZipFile(PACKAGE) as bundle:
+        bundle.write(ROOT/"build"/candidate/"SHA256SUMS", "SHA256SUMS")
+    with ZipFile(package) as bundle:
         if bundle.testzip() is not None:
             raise RuntimeError("Review ZIP verification failed")
-    print(PACKAGE, len(ART), "captures")
+    print(package, len(ART), "captures")
 
 
 if __name__ == "__main__":

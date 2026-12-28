@@ -4,17 +4,17 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 [Source evidence](inventory/README.md) · [API](docs/api.md) · [Native captures](docs/screens/README.md) · [Platform checks](docs/validation.md) · [Measurements](docs/benchmarks.md) · [Pinned inputs](upstream.lock.json)
 
-## v0.3.0 local candidate
+## v0.3.0 release candidate
 
-**Latest working build** · [Refined controls and motion](docs/refinement-0.3.md) · [Wheel investigation](docs/wheel-latency.md) · [Rendered examples](docs/screens/030/refined/gallery-940x700-1.png)
+[Release record](docs/release-candidate-0.3.0.md) · [Release notes](docs/notes-0.3.0.md) · [Wheel investigation](docs/wheel-latency.md) · [Screens and recordings](docs/appearance-0.3.md)
 
-Use `build/rc-0.3.0-refined` for the current unsigned archives. The focused pass covered 139 BLOOD tests, ten wheel tooling tests, all eight demo builds and the independent starter. Atlas passed its 11 cases again after the final focus change. The desktop wheel gate remains open. The 198-test integration record below belongs to the earlier candidate. No new parity claim, release tag or publication.
+Use `build/rc-0.3.0-final` for the unsigned release files. All 13 window-free integration steps passed locally, including 241 BLOOD tests, 37 Python tests, the independent consumer, all eight demos and both distribution paths. The separate private desktop checks include 40 Atlas interactions, host reduction, resize, multiple windows and graphics recovery. The first wheel paint now moves even at the event timestamp. The timing report keeps hosted observations, local instrumented results and the historical 27.2% regression separate.
 
-[Candidate and evidence](docs/candidate-0.3.md) · [Public controls](docs/view.md) · [Motion](docs/motion.md) · [Fields and popups](docs/pickers.md) · [Windows checks](docs/validation.md#local-030-candidate)
+[Public controls](docs/view.md) · [Motion](docs/motion.md) · [Fields and popups](docs/pickers.md) · [First candidate](docs/candidate-0.3.md) · [Intermediate build](docs/refinement-0.3.md)
 
-The local working tree on `plan/0.3.0` implements the first five work items below. The original proposal remains as the acceptance baseline. Start with the [packaged photo counter](tests/consumer/starter.blood.in) to test the public API. On Windows 11 build 26200 at 96 DPI, 198 framework tests passed, including the two sort regressions, 100 picker cycles in each motion setting, narrow reordering and hidden-row rejection. The candidate is unsigned and unpublished.
+The original proposal below remains the acceptance baseline on `plan/0.3.0`. Start with the [packaged photo counter](tests/consumer/starter.blood.in) to exercise the public API. The separate `validation/0.3.0` branch is for CI.
 
-The last item remains partial. Review the [matched workload and timing limits](docs/candidate-0.3.md#performance) before release. Desktop CI, matching cross-host archives, live CJK and screen-reader tests, physical high-refresh and mixed-DPI displays, ATK and AppKit interaction, and a published upgrade round trip remain open. No new upstream subsystem is marked verified.
+Live CJK composition, screen-reader sessions, original-laptop foreground measurements, physical high-refresh and mixed-DPI displays and a fully public upgrade round trip remain unverified. No new upstream subsystem is marked verified.
 
 ## v0.3.0 proposal · Responsive controls and motion
 

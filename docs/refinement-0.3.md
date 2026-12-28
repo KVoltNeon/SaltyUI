@@ -1,6 +1,6 @@
 # SaltyUI 0.3.0 control and motion refinements
 
-The current unsigned build is in `build/rc-0.3.0-refined`. The [first candidate](candidate-0.3.md) and its native desktop results remain separate. This build adds several behaviors to ordinary controls without asking an application to run timers. [Wheel results and limitations](wheel-latency.md) · [Public controls](view.md) · [Fields and lists](pickers.md) · [Animation](motion.md)
+This intermediate unsigned build in `build/rc-0.3.0-refined` predates the [release validation](release-candidate-0.3.0.md). The [first candidate](candidate-0.3.md) and its native desktop results remain separate. This build adds several behaviors to ordinary controls without asking an application to run timers. [Wheel results and limitations](wheel-latency.md) · [Public controls](view.md) · [Fields and lists](pickers.md) · [Animation](motion.md)
 
 ![Gallery with the measured search action, appearance switches, pin, slider and spring preview](screens/030/refined/gallery-940x700-1.png)
 

@@ -1,5 +1,21 @@
 # Reproducing the Atlas comparison
 
+For the [release measurements](../../docs/wheel-latency.md) use `python -B tools/premium/candidate.py --release`. It reads archived samples without opening a window. The default command audits the historical first candidate. For the release review ZIP use `python -B tools/review_bundle.py --release` after packaging in `build/rc-0.3.0-final`.
+
+For fresh measurements the [Desktop workflow](../../.github/workflows/desktop.yml) runs the paired pixel tests serially on a disposable Windows runner when dispatched manually. It checks the desktop size and DPI and requires both builds to have the same render target status. Keep each JSON printed after `Atlas run` in the job log. Source and executable digests belong to that run. Do not combine samples from different jobs.
+
+For local testing on Windows with pywin32, [isolated_windows.py](../isolated_windows.py) verifies a private desktop and child inheritance without switching desktops. The following commands run independently with BLOOD 0.0.25 and LLVM on PATH and the v0.2.0 checkout in the sibling reference directory.
+
+~~~powershell
+python -B tools/isolated_windows.py --timeout 300 python -B -u tools/premium/private_suite.py
+python -B tools/isolated_windows.py --timeout 165 python -B -u tools/premium/private_suite.py --reduce --parts prism motion hello workspace gallery
+python -B tools/isolated_windows.py --timeout 155 python -B tools/premium/private_latency.py
+python -B tools/isolated_windows.py --timeout 250 python -B tools/premium/private_latency.py --rounds 12 --output build/private-extended.json
+python -B tools/isolated_windows.py --timeout 155 python -B tools/premium/animation.py --output build/animation-release.json
+~~~
+
+The suite instruments a scratch copy to read HWND pixels through Direct2D before presentation. The reduction option replaces the OS preference query in that copy. Both latency commands time posted messages without polling pixels. The last command records live paint and draw timestamps. These methods cannot measure the delay until scanout. A hidden desktop cannot supply meaningful desktop GetPixel observations.
+
 For window-free checks use `python -B tools/premium/wheel_report.py` for saved samples and `python -B tools/premium/headless_wheel.py` for the Atlas CPU path. See the [method and results](../../docs/wheel-latency.md). On Windows, `python -B tools/premium/offscreen.py` renders Gallery into a WIC bitmap with the Direct2D and DirectWrite operations from this checkout. Supply `--width 360`, `--width 768`, or `--width 1280`. Use `--atlas` for the fixed wheel markers, or add `--movie` to either demo for 195 synthetic frames at 60 fps. FFmpeg is required. Output goes to `build/offscreen`.
 
 The following diagnostics **open real windows**. `python -B tools/premium/wheel_phase.py` requests a single nonactivating Atlas window, checks the foreground and alternates four blocks of posted wheels. For full fresh-process measurements, `--diagnose-wheel` on `compare.py` or `wheel.py` changes the position of the precondition pixel read relative to sleep. Diagnostic outputs use a separate name by default. The usual serial, unobstructed desktop requirements apply.

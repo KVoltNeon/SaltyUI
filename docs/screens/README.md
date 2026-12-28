@@ -4,6 +4,8 @@ These are client-area captures from the BLOOD executables on Windows 11 x64, usi
 
 ## 0.3.0 candidate
 
+See the [release review](../appearance-0.3.md) for all 36 stills and four silent recordings of Gallery and Atlas. These use the Windows renderer offscreen with a scripted clock. [Separate native timing results](../release-candidate-0.3.0.md) cover real window paints.
+
 The [subsequent review](../refinement-0.3.md) uses a separate [set of offscreen renders](030/refined/gallery-940x700-1.png) from Windows Direct2D and DirectWrite. The table below preserves the first candidate's desktop captures.
 
 Use the [capture commands](../candidate-0.3.md#reproduce) on a 96 DPI desktop. The before images come from the v0.2.0 tag built on the same computer. The full local review includes 360, 768 and 1280 DIP clients plus four six-second recordings. These stills preserve the original client sizes.

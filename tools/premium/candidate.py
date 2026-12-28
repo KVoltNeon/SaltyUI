@@ -85,8 +85,6 @@ def paint(name, machine):
 def release():
     """Audit archived hosted pixel pairs separately from local diagnostic traces."""
     for prefix in ("hosted", "hosted-final", "hosted-controls", "hosted-release"):
-        if prefix == "hosted-release" and not (DATA/(prefix+"-1.json")).exists():
-            continue
         first = read(prefix+"-1")
         for number in (1, 2):
             name = f"{prefix}-{number}"
@@ -102,8 +100,7 @@ def release():
     trace = read("private-latency")
     private(trace, 5)
     private(read("private-turn"), 5)
-    if (DATA/"private-extended.json").exists():
-        private(read("private-extended"), 12)
+    private(read("private-extended"), 12)
     paint("animation-release", trace["machine"])
     paint("animation-turn", trace["machine"])
 

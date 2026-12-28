@@ -2,6 +2,7 @@
 
 With --candidate DIR --sha256 HEX, use the public v0.2.0 starter and a specific
 local distribution, then fetch the published v0.2.0 rollback from a cold cache.
+With --published, keep the original updater and fetch both releases from GitHub.
 Without arguments, rebuild both ends and run entirely on a local file mirror.
 """
 import argparse
@@ -84,7 +85,9 @@ def verify_install(work, version, digest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--candidate", type=Path, metavar="DIR", help="Local v0.3.0 distribution")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--candidate", type=Path, metavar="DIR", help="Local v0.3.0 distribution")
+    source.add_argument("--published", action="store_true", help="Test both public release downloads")
     parser.add_argument("--sha256", metavar="HEX", help="Expected v0.3.0 library SHA-256")
     parser.add_argument("--blood", default="blood")
     args = parser.parse_args()
@@ -97,7 +100,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="rollback-", dir=scratch) as folder:
         root = Path(folder).resolve()
         mirror = root / "mirror"
-        if args.candidate:
+        if args.published:
+            starter = published_starter(root)
+            current = CURRENT
+            digest = sha256(package.runtime(package.local_files(package.ROOT))).hexdigest()
+        elif args.candidate:
             current, digest = CURRENT, args.sha256
             stage_candidate(args.candidate, digest, mirror)
             starter = published_starter(root)
@@ -127,7 +134,8 @@ def main():
         before = verify_install(work, OLD, OLD_SHA)
         run("test")
         # Only the throwaway updater uses file:// to fetch the unpublished TAR.
-        script.write_bytes(local)
+        if not args.published:
+            script.write_bytes(local)
         run("run", "salty.blood", "--", "update", current)
         verify_install(work, current, digest)
         run("run", "salty.blood", "--", "offline")
@@ -144,7 +152,10 @@ def main():
         check(app.read_bytes() == counter, "Counter source changed during update")
         run("test")
         route = "public starter and public rollback" if args.candidate else "local mirror"
-        print(f"PASS {OLD} -> local {current} -> {OLD} ({route}), restored {len(before)} files including manifest")
+        if args.published:
+            check(script.read_bytes() == updater, "Published updater changed")
+            route = "both public releases"
+        print(f"PASS {OLD} -> {current} -> {OLD} ({route}), restored {len(before)} files including manifest")
 
 
 if __name__ == "__main__":

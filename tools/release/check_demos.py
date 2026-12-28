@@ -11,7 +11,7 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import windows_smoke as smoke
 import prism
-from windows_smoke import click, pixel, post, wait_for, windows
+from windows_smoke import click, visible_pixel as pixel, post, wait_for, windows
 
 
 def atlas(proc, hwnd):
@@ -128,7 +128,7 @@ def check(archive, folder, *, isolated=False):
                 if name == "atlas":
                     wait_for(proc, lambda: prop(hwnd, "SaltyUI.Render.Upgraded"))
             else:
-                smoke.place_client(hwnd)
+                smoke.place_client(proc, hwnd)
                 test(proc, hwnd)
             for window in windows(proc.pid).values():
                 post(window, 0x10)

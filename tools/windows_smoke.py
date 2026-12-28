@@ -98,9 +98,10 @@ def reduced_motion():
     return bool(user.SystemParametersInfoW(0x1042, 0, c.byref(enabled), 0) and not enabled.value)
 
 
-def place_client(hwnd):
+def place_client(proc, hwnd):
     # CW_USEDEFAULT can cascade a new client outside the desktop after
     # many launches. Preserve the client size and do not activate it.
+    wait_for(proc, lambda: user.GetPropW(hwnd, "SaltyUI.Render.Direct2D.v1"))
     user.SetWindowPos.argtypes = [w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT]
     if not user.SetWindowPos(hwnd, w.HWND(-1), 38, 38, 0, 0, 0x51):
         raise c.WinError(c.get_last_error())
@@ -108,7 +109,6 @@ def place_client(hwnd):
 def hello(proc, hwnd):
     # A visible HWND can precede both the first paint and the final client
     # size. Match the composited pixel, as in the target recovery test.
-    wait_for(proc, lambda: user.GetPropW(hwnd, "SaltyUI.Render.Direct2D.v1"))
     scale = user.GetDpiForWindow(hwnd) / 96
     def expect(color):
         def sample():
@@ -139,7 +139,7 @@ def editor(proc, hwnd):
     # The active line fill moves after Enter. Supplementary characters
     # arrive as a UTF-16 pair on Windows.
     def active(row):
-        return pixel(hwnd, int(60*s), int((92+28*row)*s)) == 0xfff5f0
+        return visible_pixel(hwnd, int(60*s), int((92+28*row)*s)) == 0xfff5f0
     wait_for(proc, lambda: active(0))
     for unit in (0x754c, 0xd83e, 0xdd8a, 0x61, 0x301):
         post(hwnd, 0x102, unit)
@@ -158,7 +158,7 @@ def editor(proc, hwnd):
 def data(proc, hwnd):
     s = user.GetDpiForWindow(hwnd) / 96
     def selected(y):
-        return pixel(hwnd, int(20*s), int(y*s)) == 0xffe4d4
+        return visible_pixel(hwnd, int(20*s), int(y*s)) == 0xffe4d4
     wait_for(proc, lambda: selected(122))
     post(hwnd, 0x20a, (0x10000 - 120) << 16)
     wait_for(proc, lambda: not selected(122))
@@ -189,17 +189,17 @@ def place_workspace_window(hwnd, x, width, height):
 def workspace(proc, hwnd):
     other = wait_for(proc, lambda: windows(proc.pid).get("SaltyUI Inspector"))
     s = user.GetDpiForWindow(hwnd) / 96
-    place_client(other)
+    place_client(proc, other)
     # Wait for the initial paint before resizing both windows. Startup may
     # still be inside ShowWindow on the second HWND.
-    wait_for(proc, lambda: pixel(other, int(35*s), int(260*s)) in (0xbc5826, 0xa44919))
+    wait_for(proc, lambda: visible_pixel(other, int(35*s), int(260*s)) in (0xbc5826, 0xa44919))
     place_workspace_window(hwnd, 130, int(600*s), int(460*s))
     place_workspace_window(other, 130 + int(620*s), int(370*s), int(365*s))
     post(hwnd, 0x2a3)
     def selected(index):
         # Read the animated underline at the center of the selected label.
         x = 26*s + (rect(hwnd)[0] - 52*s) * (index + .5) / 3
-        return pixel(hwnd, round(x), round(122*s)) == 0xbc5826
+        return visible_pixel(hwnd, round(x), round(122*s)) == 0xbc5826
     wait_for(proc, lambda: selected(0))
     click(other, int(60*s), int(265*s))
     wait_for(proc, lambda: selected(1) and not selected(0))
@@ -208,7 +208,7 @@ def workspace(proc, hwnd):
         click(hwnd, width - round(75*s), round(45*s))
         added = wait_for(proc, lambda: windows(proc.pid).get(f"SaltyUI Inspector {n}"))
         place_workspace_window(added, 130 + int(620*s), int(370*s), int(365*s))
-        wait_for(proc, lambda: pixel(added, int(35*s), int(260*s)) in (0xbc5826, 0xa44919))
+        wait_for(proc, lambda: visible_pixel(added, int(35*s), int(260*s)) in (0xbc5826, 0xa44919))
         return added
     for index in range(2, 6):
         instance = spawn(index)
@@ -224,19 +224,22 @@ def workspace(proc, hwnd):
     wait_for(proc, lambda: len(windows(proc.pid)) == 1)
     assert added in windows(proc.pid).values()
     # The final dynamic window retains live input after both initial windows close.
-    before = pixel(added, int(39*s), int(130*s))
+    before = visible_pixel(added, int(39*s), int(130*s))
     click(added, int(40*s), int(130*s))
-    wait_for(proc, lambda: pixel(added, int(39*s), int(130*s)) != before)
+    wait_for(proc, lambda: visible_pixel(added, int(39*s), int(130*s)) != before)
     print("Cross-window update, dynamic creation and independent close passed")
 
 def gallery(proc, hwnd):
     s = user.GetDpiForWindow(hwnd) / 96
     def at(x, y):
-        return pixel(hwnd, round(x*s), round(y*s))
+        return visible_pixel(hwnd, round(x*s), round(y*s))
     def press(x, y):
         click(hwnd, round(x*s), round(y*s))
     # Sample the canvas above the selected tab's background.
-    wait_for(proc, lambda: at(42, 151) == 0xfbf6f3 and at(600, 353) == 0xf8f0ea)
+    try:
+        wait_for(proc, lambda: at(42, 151) == 0xfbf6f3 and at(600, 353) == 0xf8f0ea)
+    except TimeoutError as err:
+        raise RuntimeError(f"Gallery at {rect(hwnd)} saw {at(42,151):#x} and {at(600,353):#x}") from err
     left = at(536, 351)
     press(590, 552)
     wait_for(proc, lambda: at(854, 351) == left)
@@ -254,7 +257,7 @@ def exercise(name, title, check):
     proc = subprocess.Popen([str(BIN / (name + ".exe"))])
     try:
         hwnd = wait_for(proc, lambda: windows(proc.pid).get(title))
-        place_client(hwnd)
+        place_client(proc, hwnd)
         check(proc, hwnd)
         for h in windows(proc.pid).values():
             post(h, 0x10)

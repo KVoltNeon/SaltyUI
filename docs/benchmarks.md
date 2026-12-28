@@ -1,6 +1,6 @@
 # Windows measurements
 
-The [wheel follow-up](wheel-latency.md) separates the original pixel observations, the new headless CPU benchmark and deterministic first-paint movement. The desktop regression remains open.
+The [wheel follow-up](wheel-latency.md) separates hosted desktop pixels, local timing through EndDraw, CPU replay and deterministic first-paint movement. The [release record](release-candidate-0.3.0.md) covers native frame intervals and the limits of the measurements.
 
 The [0.3.0 candidate report](candidate-0.3.md#performance) compares the tagged 0.2.0 build, local changes and pinned clients on one 60 Hz laptop. It separates native paint intervals from desktop pixel observations, renderer submission, memory and [large-list filtering](pickers.md#large-list-measurements).
 

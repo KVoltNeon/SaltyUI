@@ -3,13 +3,13 @@
   SaltyUI
 </h1>
 
-**0.3.0 candidate** · [Changes and validation](docs/candidate-0.3.md) · [Managed motion](docs/motion.md) · [Controls](docs/view.md) · [Searchable picker](docs/pickers.md)
+**SaltyUI 0.3.0** · [Release checks](docs/release-candidate-0.3.0.md) · [Screens and recordings](docs/appearance-0.3.md) · [Managed motion](docs/motion.md) · [Controls](docs/view.md) · [Searchable picker](docs/pickers.md)
 
 <p align="center">
-  <a href="examples/gallery.blood"><img src="docs/screens/030/gallery.png" width="900" alt="Native Gallery with appearance controls, a preset editor, adjustable spring preview and component search"></a>
+  <a href="examples/gallery.blood"><img src="docs/screens/030/release/gallery-1280-light.png" width="900" alt="Gallery with appearance controls, a preset editor, adjustable spring preview and component search"></a>
 </p>
 
-Build this branch with BLOOD 0.0.25. Run Gallery to reverse a spring, try the compact dark theme, or filter 10,000 samples. Atlas now expands thumbnails into reversible previews and searches by title or location. The download links below still point to the published 0.2.0 release.
+Build this branch with BLOOD 0.0.25. Run Gallery to reverse a spring, try the compact dark theme, or filter 10,000 samples. Atlas now expands thumbnails into reversible previews and searches by title or location.
 
 <p align="center">
   Build native desktop apps in <a href="https://blood-lang.org/">BLOOD</a>.<br>
@@ -17,17 +17,17 @@ Build this branch with BLOOD 0.0.25. Run Gallery to reverse a spring, try the co
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.2.0/SaltyUI-Demos-v0.2.0-windows-x64.zip">Try the Windows demos</a></strong> &nbsp; · &nbsp;
-  <a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.2.0/SaltyUI-Starter-v0.2.0.zip">Download the starter</a> &nbsp; · &nbsp;
+  <strong><a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.3.0/SaltyUI-Demos-v0.3.0-windows-x64.zip">Try the Windows demos</a></strong> &nbsp; · &nbsp;
+  <a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.3.0/SaltyUI-Starter-v0.3.0.zip">Download the starter</a> &nbsp; · &nbsp;
   <a href="docs/api.md">API guide</a> &nbsp; · &nbsp;
-  <a href="https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.2.0">v0.2.0</a>
+  <a href="https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.3.0">v0.3.0</a>
 </p>
 
 <p align="center">
   <a href="docs/prism.md"><img src="docs/screens/prism.png" width="900" alt="Prism renders a luminous knot of blue, pink and gold rings. The side panel adjusts its shape, palette and playback."></a>
 </p>
 
-**[Prism](docs/prism.md)** is a motion studio built with SaltyUI. Drag the shape to rotate it, change the light and geometry, or scrub through a loop. [Build from source](examples/prism.blood) with `blood build salty.prism.main --release -o build/prism.exe`. [Windows input measurements](docs/atlas-0.2.md)
+**[Prism](docs/prism.md)** is a motion studio built with SaltyUI. Drag the shape to rotate it, change the light and geometry, or scrub through a loop. [Build from source](examples/prism.blood) with `blood build salty.prism.main --release -o build/prism.exe`. [Windows input measurements](docs/wheel-latency.md)
 
 <p align="center">
   <picture>
@@ -55,7 +55,7 @@ Both recordings show real Windows clients. Motion plays one nine-second cycle at
 
 ## Try it
 
-**Windows x64** · Extract the [demo ZIP](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.2.0/SaltyUI-Demos-v0.2.0-windows-x64.zip) and open `prism.exe`, `motion.exe` or `atlas.exe`. Keep the assets folder beside Atlas. These builds are unsigned and may need the [Visual C++ runtime](docs/toolchain.md). Press Ctrl+Shift+I to inspect controls, hit targets and drawing counts.
+**Windows x64** · Extract the [demo ZIP](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.3.0/SaltyUI-Demos-v0.3.0-windows-x64.zip) and open `gallery.exe`, `prism.exe`, `motion.exe` or `atlas.exe`. Keep the assets folder beside Atlas. These builds are unsigned and may need the [Visual C++ runtime](docs/toolchain.md). Press Ctrl+Shift+I to inspect controls, hit targets and drawing counts.
 
 | [Workspace](examples/workspace.blood) | [Data](examples/data.blood) | [Editor](examples/editor.blood) |
 | --- | --- | --- |
@@ -66,7 +66,7 @@ Both recordings show real Windows clients. Motion plays one nine-second cycle at
 
 ## Start an app
 
-Extract the [starter](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.2.0/SaltyUI-Starter-v0.2.0.zip) into an empty folder. With BLOOD 0.0.25 and your [platform tools](#build-from-source) installed, run these commands there.
+Extract the [starter](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.3.0/SaltyUI-Starter-v0.3.0.zip) into an empty folder. With BLOOD 0.0.25 and your [platform tools](#build-from-source) installed, run these commands there.
 
 ~~~sh
 blood run salty.blood -- offline
@@ -77,13 +77,16 @@ blood build desk.main -o counter.exe
 Open `counter.exe` on Windows. On macOS or Linux use `-o counter` and run `./counter`. The starter includes its pinned framework archive. Edit `desk/main.blood` to change the button or how it responds to activation.
 
 ~~~blood
-fn view(model: Counter, mut frame: salty.Frame) {
-    let area = salty.Rect.new(20.0, 20.0, 180.0, 36.0)
-    let _ = frame.button(10, area, "Count: ${model.count}")
-}
+let bar = salty.View.toolbar("tools",[
+    salty.View.button("count","Count: ${app.count}"),
+    salty.View.switch_control("theme","Dark appearance",app.dark),
+    salty.View.button("clear","Reset",.{ intent: .Secondary })
+],.{ gap: 12.0 })
+let h = f.toolbar_height(bar,width,t)
+let _ = f.mount_at(bar,salty.Rect.new(20.0,20.0,width,h),t)
 ~~~
 
-The button keeps the same key when the label changes. Its [headless test](tests/consumer/main.blood.in) checks hit testing, accessibility registration and activation by pointer and keyboard.
+The [starter](tests/consumer/starter.blood.in) keeps the same control keys when the toolbar wraps. Its headless test reverses the theme switch, filters the photo picker and checks that the animation clock settles.
 
 [Local development, updates and rollback](docs/updates.md) · [Application walkthrough](docs/api.md) · [Moving a feature from Rune or GPUI](docs/migration.md)
 
