@@ -2,7 +2,7 @@ name: Desktop
 on:
   workflow_dispatch:
   pull_request:
-    paths: ['src/**', 'native/**', 'tests/**', 'examples/**', 'package.blood', 'mobile/**', 'web/**', 'docs/api.md', 'benchmarks/*.json', 'tools/toolchain/**', '.github/workflows/desktop.yml']
+    paths: ['src/**', 'native/**', 'tests/**', 'examples/**', 'package.blood', 'mobile/**', 'web/**', 'docs/api.md', 'benchmarks/*.json', 'tools/toolchain/**', 'tools/wayland.sh', '.github/workflows/desktop.yml']
 permissions:
   contents: read
 jobs:
@@ -19,7 +19,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y clang lld libgtk-3-dev libpango1.0-dev libcairo2-dev xvfb xauth weston
+          sudo apt-get install -y clang lld libgtk-3-dev libpango1.0-dev libcairo2-dev xvfb xauth weston at-spi2-core dbus-x11
       - name: Verify BLOOD and exercise native backend
         if: runner.os != 'Windows'
         shell: bash
@@ -42,11 +42,16 @@ jobs:
           blood check
           blood lint
           blood build salty.probe.main -o build/probe
+          blood build salty.fairness.main -o build/fairness
           if [[ "$RUNNER_OS" == Linux ]]; then
-            xvfb-run -a ./build/probe
+            blood build salty.scale2.main -o build/scale2
+            xvfb-run -a dbus-run-session -- ./build/probe
+            GDK_SCALE=2 xvfb-run -a dbus-run-session -- timeout 20s ./build/scale2
+            xvfb-run -a timeout 20s ./build/fairness
             xvfb-run -a blood test
           else
             ./build/probe
+            python3 -c 'import subprocess; subprocess.run(["./build/fairness"], timeout=20, check=True)'
             blood test
           fi
           for demo in hello editor workspace data gallery; do
@@ -57,16 +62,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export XDG_RUNTIME_DIR="$(mktemp -d)"
-          export WAYLAND_DISPLAY=salty-ui-test
-          weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --idle-time=0 --scale=2 > build/weston.log 2>&1 &
-          compositor=$!
-          trap 'kill "$compositor" || true; cat build/weston.log' EXIT
-          for _ in {1..100}; do
-            if test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"; then break; fi
-            sleep 0.1
-          done
-          GDK_BACKEND=wayland timeout 20s ./build/probe
+          xvfb-run -a -s "-screen 0 2048x1280x24" dbus-run-session -- bash tools/wayland.sh
       - name: Build and check the mobile host
         if: "!cancelled() && runner.os != 'Windows'"
         shell: bash
@@ -100,6 +96,10 @@ jobs:
           & $compiler build salty.probe.main -o build/probe.exe
           if ($LASTEXITCODE) { exit 1 }
           ./build/probe.exe
+          if ($LASTEXITCODE) { exit 1 }
+          & $compiler build salty.fairness.main -o build/fairness.exe
+          if ($LASTEXITCODE) { exit 1 }
+          python -c 'import subprocess; subprocess.run(["./build/fairness.exe"], timeout=20, check=True)'
           if ($LASTEXITCODE) { exit 1 }
           foreach ($demo in 'hello', 'editor', 'workspace', 'data', 'gallery') {
             & $compiler build "salty.$demo.main" -o "build/$demo.exe"
