@@ -1,6 +1,6 @@
 # SaltyUI desktop starter
 
-Open a terminal in this folder. You need BLOOD 0.0.25 on PATH and the [native tools for your platform](https://github.com/KVoltNeon/SaltyUI#build-from-source). The included counter has one button and a headless event test.
+Open a terminal in this folder. You need BLOOD 0.0.25 on PATH and the [native tools for your platform](https://github.com/KVoltNeon/SaltyUI#build-from-source). The photo counter uses a measured toolbar, an animated appearance switch and a searchable picker. Resize to see wrapping, reverse the switch mid-slide or type "coast" and press Enter. Its headless test uses a controlled clock.
 
 ~~~sh
 blood run salty.blood -- offline

@@ -238,6 +238,19 @@ uint64_t sui_open_config(const char *title, size_t len, int32_t width, int32_t h
     return sui_open(title, len, width, height);
 }
 uint32_t sui_caption(uint64_t id, float height, float left, float right) { return 0; }
+uint32_t sui_reduced_motion(void) {
+    gboolean enabled = TRUE;
+    GtkSettings *settings = gtk_settings_get_default();
+    if (settings) g_object_get(settings, "gtk-enable-animations", &enabled, NULL);
+    return !enabled;
+}
+uint32_t sui_refresh_hz(uint64_t id) {
+    Window *w = lookup(id);
+    GdkWindow *window = w ? gtk_widget_get_window(w->area) : NULL;
+    if (!window) return 0;
+    GdkMonitor *monitor = gdk_display_get_monitor_at_window(gdk_window_get_display(window), window);
+    return monitor ? (gdk_monitor_get_refresh_rate(monitor) + 500) / 1000 : 0;
+}
 void sui_window_action(uint64_t id, uint32_t action) {
     Window *w = lookup(id);
     if (!w) return;
@@ -601,6 +614,10 @@ static AtkStateSet *states(AtkObject *obj) {
     }
     if (node->data.state & 1) atk_state_set_add_state(s, ATK_STATE_FOCUSED);
     if (node->data.state & 4) atk_state_set_add_state(s, ATK_STATE_CHECKED);
+    if (node->data.state & 8) atk_state_set_add_state(s, ATK_STATE_SELECTED);
+    if (node->data.state & 48) atk_state_set_add_state(s, ATK_STATE_EXPANDABLE);
+    if (node->data.state & 16) atk_state_set_add_state(s, ATK_STATE_EXPANDED);
+    if (node->data.role == 6 && !(node->data.state & 2)) atk_state_set_add_state(s, ATK_STATE_SELECTABLE);
     return s;
 }
 static gint node_index(AtkObject *obj) { return ((SuiNode *)obj)->index; }
@@ -685,6 +702,8 @@ uint32_t sui_accessibility_publish(uint64_t id, const Semantic *items, size_t co
         if (changed & 1) atk_object_notify_state_change(a, ATK_STATE_FOCUSED, !!(items[i].state & 1));
         if (changed & 2) atk_object_notify_state_change(a, ATK_STATE_ENABLED, !(items[i].state & 2));
         if (changed & 4) atk_object_notify_state_change(a, ATK_STATE_CHECKED, !!(items[i].state & 4));
+        if (changed & 8) atk_object_notify_state_change(a, ATK_STATE_SELECTED, !!(items[i].state & 8));
+        if (changed & 16) atk_object_notify_state_change(a, ATK_STATE_EXPANDED, !!(items[i].state & 16));
     }
     return 1;
 }

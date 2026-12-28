@@ -15,6 +15,7 @@ pub enum Command {
     Hit { value: str, x: f32, size: f32, weight: u32, start: u64 }
     Ime { x: f32, y: f32 }
     Focus { key: u64 }
+    ReduceMotion { reduced: bool }
     After { token: u64, ms: u32 }
 }
 
@@ -103,7 +104,7 @@ priv fn perform(mut timers: Timers, mut windows: WindowSet, data: Packet, comman
     match command {
         .Minimize => Desktop.window_action(h, 1)
         .ToggleMaximize => Desktop.window_action(h, 2)
-        .Focus(_) => {}
+        .Focus(_) | .ReduceMotion(_) => {}
         .After { token, ms } => timers.set(h, token, std.perf.now_ns() + ms.to_u64() * 1000000)
         .Ime { x, y } => Desktop.ime(h, x, y)
         .Copy(value) => {
@@ -164,6 +165,14 @@ priv fn handle<A: Application>(mut app: A, mut windows: WindowSet, i: u64, e: Ev
     let update = dispatch(mut app, mut windows.frames[i], e, mut out)
     let cursor: u64 = 0
     while cursor < out.items.len() && update != .Close {
+        if out.items[cursor] is .ReduceMotion(reduced) {
+            if windows.frames[i].force_reduced != reduced {
+                windows.frames[i].force_reduced = reduced
+                if update == .Quiet { update = .Redraw }
+            }
+            cursor += 1
+            continue
+        }
         if out.items[cursor] is .Focus(key) {
             if Frame.request_focus(mut windows.frames[i], key) && update == .Quiet {
                 update = .Redraw
@@ -181,9 +190,19 @@ priv fn handle<A: Application>(mut app: A, mut windows: WindowSet, i: u64, e: Ev
     update
 }
 
-priv fn upcoming(mut timers: Timers) -> Option<Event> needs { Desktop } {
+priv fn upcoming(mut timers: Timers, mut windows: WindowSet) -> Option<Event> needs { Desktop } {
     loop {
         let now = std.perf.now_ns()
+        // Each frame owns its deadline. Detaching the window drops the wake
+        // without exposing internal tokens or posting events to the app.
+        let delay = timers.delay(now)
+        for f in mut windows.frames {
+            if f.take_animation_wake(now) {
+                Desktop.redraw(f.handle)
+            } else if f.animation_deadline() is .Some(due) {
+                delay = std.num.min(delay, std.num.min((due - now - 1) / 1000000 + 1, 4294967294).to_u32())
+            }
+        }
         // Yield one native turn between due timers, even if a callback
         // continuously reschedules itself for the current instant.
         if !timers.native_turn {
@@ -193,7 +212,7 @@ priv fn upcoming(mut timers: Timers) -> Option<Event> needs { Desktop } {
             }
         }
         timers.native_turn = false
-        let .Some(event) = next_event(timers.delay(now)) else { return .None }
+        let .Some(event) = next_event(delay) else { return .None }
         if event.kind != .Timeout { return .Some(move event) }
     }
 }

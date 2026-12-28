@@ -2,6 +2,27 @@
 
 These are client-area captures from the BLOOD executables on Windows 11 x64, using Direct2D and DirectWrite at 96 DPI. Each view uses the same [desktop API](../api.md). The examples ship with generated or embedded data.
 
+## 0.3.0 candidate
+
+The [subsequent review](../refinement-0.3.md) uses a separate [set of offscreen renders](030/refined/gallery-940x700-1.png) from Windows Direct2D and DirectWrite. The table below preserves the first candidate's desktop captures.
+
+Use the [capture commands](../candidate-0.3.md#reproduce) on a 96 DPI desktop. The before images come from the v0.2.0 tag built on the same computer. The full local review includes 360, 768 and 1280 DIP clients plus four six-second recordings. These stills preserve the original client sizes.
+
+| Example | v0.2.0 | Candidate | Interaction |
+| --- | --- | --- | --- |
+| Gallery | [Motion preview](030/gallery-before.png) | [Controls](030/gallery.png) | [Dark](030/gallery-dark.png) · [No results](030/gallery-360-empty.png) · [Curves](030/gallery-motion.png) · [10,000 items](030/gallery-list.png) |
+| Atlas | [Original](030/atlas-before.png) | [Search and sort](030/atlas.png) | [Picker](030/atlas-picker.png) · [Preview](030/atlas-preview.png) |
+| Workspace | [Buttons](030/workspace-before.png) | [Tabs and chart](030/workspace.png) | Switch sections or open a second inspector. |
+| Editor | [Toolbar](030/editor-before.png) | [Measured actions](030/editor.png) | [360 DIP client](030/editor-360.png) |
+
+[Independent starter search](030/starter-search.png) · [Committed at 300 DIPs](030/starter-narrow.png) · [Prism](030/prism.png) · [Motion](030/motion.png) · [Data](030/data.png) · [Lights](030/hello.png)
+
+![Searchable component gallery with a spring preview and editable preset](030/gallery.png)
+
+## Earlier releases
+
+The following images remain available as historical references for the original release plans.
+
 ## Prism
 
 [Prism](../prism.md) at the beginning of the loop, with the Iris palette. Reproduce the three preset captures with `python -B tools/prism.py --capture` after building the GUI demos.

@@ -1,0 +1,185 @@
+namespace salty
+
+@derive(Copy)
+priv struct HintStudy {
+    priv shifted: bool = false
+    priv modal: bool = false
+    priv activations: u64 = 0
+}
+
+impl Application for HintStudy {
+    fn view(app: HintStudy, mut f: Frame) {
+        for key in [11u64,12u64] {
+            let left = (key == 11) != app.shifted
+            let rect = Rect.new(if left { 0.0 } else { 120.0 },0.0,40.0,38.0)
+            let _ = f.icon_button(key,rect,"Pin","M1 4 L23 4")
+            f.tooltip(key,rect,"Pin preset")
+            if f.hover == key { f.scene.fill(rect,0xdeadbeff,0.0) }
+        }
+        f.scene.fill(Rect.new(0.0,40.0,160.0,12.0),0x008800ff,0.0)
+        if app.modal {
+            let panel = f.dialog(11,41,130.0,80.0)
+            let _ = f.button(41,inset(panel,12.0),"Confirm")
+        }
+    }
+    fn event(mut app: HintStudy, e: Event, _f: Frame, mut _out: Commands) -> Update {
+        if e.kind == .Wheel { app.shifted = !app.shifted; return .Redraw }
+        if e.kind == .Activate { app.activations += 1 }
+        .Quiet
+    }
+}
+
+priv fn hint_frame() -> Frame {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,150.0))
+    f.focused = true
+    f.set_reduced_motion(true)
+    f
+}
+
+priv fn hint_packet() -> Packet { Packet { width: 160.0, height: 150.0 } }
+
+test "hover waits without refreshes then paints one measured tooltip last and warms its neighbor" {
+    let f = hint_frame()
+    let app = HintStudy {}
+    let out = Commands.new()
+    draw_at(app,mut f,hint_packet(),0)
+    f.set_label_width("Pin preset",12.0,500,60.0)
+    let count = f.scene.len()
+    let enter = Event { kind: .Move, data: .{ x: 20.0, y: 20.0 } }
+    let _ = dispatch(mut app,mut f,enter,mut out)
+    draw_at(app,mut f,hint_packet(),100)
+    assert f.scene.len() == count+1 && f.animation_deadline() == .Some(500000100)
+    assert !f.take_animation_wake(500000099) && f.take_animation_wake(500000100)
+    draw_at(app,mut f,hint_packet(),500000100)
+    assert f.scene.commands[f.scene.len()-1] is .Text { rect, .. } && rect.w == 61.0 && rect.y > 38.0
+    assert f.access.len() == 2 && f.hit(10.0,55.0) == 0 && !f.animating()
+    let other = Event { kind: .Move, data: .{ x: 130.0, y: 20.0 } }
+    let _ = dispatch(mut app,mut f,other,mut out)
+    draw_at(app,mut f,hint_packet(),600000000)
+    assert f.scene.commands[f.scene.len()-1] is .Text { rect, .. } && rect.right() <= f.bounds.right()
+    assert !f.animating() && out.items.is_empty()
+}
+
+test "tooltip cancellation and keyboard dismissal persist through unrelated paints" {
+    let f = hint_frame()
+    let app = HintStudy {}
+    let out = Commands.new()
+    draw(app,mut f,hint_packet())
+    let enter = Event { kind: .Move, data: .{ x: 20.0, y: 20.0 } }
+    let _ = dispatch(mut app,mut f,enter,mut out)
+    draw_at(app,mut f,hint_packet(),50)
+    let _ = dispatch(mut app,mut f,Event { kind: .Leave, data: .{} },mut out)
+    draw_at(app,mut f,hint_packet(),100)
+    assert !f.animating() && f.animation_deadline().is_none()
+    let _ = dispatch(mut app,mut f,Event { kind: .KeyDown, data: .{ key: 9 } },mut out)
+    draw_at(app,mut f,hint_packet(),150)
+    assert f.focus == 11 && f.hint.visible && !f.animating()
+    assert dispatch(mut app,mut f,Event { kind: .KeyDown, data: .{ key: 27 } },mut out) == .Redraw
+    draw_at(app,mut f,hint_packet(),200)
+    draw_at(app,mut f,hint_packet(),800000000)
+    assert f.focus == 11 && !f.hint.visible && f.animation_deadline().is_none()
+    let _ = dispatch(mut app,mut f,enter,mut out)
+    let _ = dispatch(mut app,mut f,Event { kind: .Down, data: .{ x: 20.0, y: 20.0, key: 1 } },mut out)
+    draw_at(app,mut f,hint_packet(),900000000)
+    assert !f.hint.visible && !f.animating()
+}
+
+test "wheel and reflow retest stationary pointer against current boxes without transferring capture" {
+    let app = HintStudy {}
+    let f = hint_frame()
+    let out = Commands.new()
+    draw(app,mut f,hint_packet())
+    let point = Packet { x: 20.0, y: 20.0, key: 1, delta: -1.0 }
+    let _ = dispatch(mut app,mut f,Event { kind: .Down, data: point },mut out)
+    let _ = dispatch(mut app,mut f,Event { kind: .Wheel, data: point },mut out)
+    draw_at(app,mut f,hint_packet(),120)
+    assert f.hover == 12 && f.pressed == 11 && f.focus == 11
+    let paints = 0u64
+    for cmd in f.scene.commands {
+        if cmd is .Box { rect, color, .. } && color == 0xdeadbeff {
+            paints += 1
+            assert rect.x == 0.0
+        }
+    }
+    assert paints == 1 && f.access.len() == 2
+    let _ = dispatch(mut app,mut f,Event { kind: .Up, data: point },mut out)
+    assert app.activations == 0 && f.pressed == 0
+    app.shifted = false
+    draw_at(app,mut f,hint_packet(),140)
+    assert f.hover == 11
+    let _ = dispatch(mut app,mut f,Event { kind: .Leave, data: .{} },mut out)
+    draw_at(app,mut f,hint_packet(),160)
+    assert f.hover == 0 && !f.animating()
+}
+
+test "dialog entry moves its hit box and only the top layer paints keyboard focus" {
+    let app = HintStudy {}
+    let f = hint_frame()
+    f.focus = 11
+    f.set_reduced_motion(false)
+    draw(app,mut f,hint_packet())
+    app.modal = true
+    draw_at(app,mut f,hint_packet(),100)
+    assert f.focus == 41 && f.animating()
+    let .Some(start) = f.target_bounds(41) else { assert false; return }
+    for now in [100u64,80000100,160000100] {
+        draw_at(app,mut f,hint_packet(),now)
+        let rings = 0u64
+        for cmd in f.scene.commands {
+            if cmd is .Box { color, .. } && color == WidgetTheme.light().focus { rings += 1 }
+        }
+        assert rings == 1 && f.access.len() == 1 && !f.hint.visible
+    }
+    let .Some(end) = f.target_bounds(41) else { assert false; return }
+    assert start.y > end.y && !f.animating()
+    app.modal = false
+    draw_at(app,mut f,hint_packet(),200000100)
+    assert f.focus == 11 && f.access.len() == 2 && !f.animating()
+}
+
+test "keyed icon buttons collapse with stable identity and an accessible selected state" {
+    let f = hint_frame()
+    let key = 0u64
+    for width in [230.0f32,36.0,230.0] {
+        f.begin(Packet { width, height: 48.0 })
+        let action = View.button_with_icon("save","Save preset","M1 2L3 4",.{ selected: true })
+        assert f.mount(action)
+        f.commit()
+        if key == 0 { key = f.path(["save"]) }
+        assert key == f.path(["save"]) && f.hit(10.0,10.0) == key
+        assert f.access.entry(key) is .Some(node) && (node.state & 8) != 0
+        let captions = 0u64
+        for command in f.scene.commands { if command is .Text { .. } { captions += 1 } }
+        assert captions == (if width == 36.0 { 0 } else { 1 })
+    }
+}
+
+test "replacing an unrelated popup keeps one live layer and its initial focus" {
+    let f = hint_frame()
+    let choices = Picker.new(70,71,73)
+    assert choices.add(72,"Sky") && choices.add(73,"Rain")
+    choices.search("Sky")
+    let button = Rect.new(6.0,4.0,148.0,36.0)
+    f.begin(hint_packet())
+    assert f.dropdown(choices,button,"Theme")
+    f.commit()
+    assert f.hit(140.0,15.0) == 70
+    assert f.access.entry(70) is .Some(node) && node.state & 32 != 0
+    let seen = false
+    for command in f.scene.commands {
+        if command is .Text { first, last, rect, .. } {
+            assert last-first == "Theme: Rain".len() && rect.right() < button.right()-20.0
+            seen = true
+        }
+    }
+    assert seen
+    choices.show()
+    f.begin(hint_packet())
+    assert f.dropdown(choices,button,"Theme")
+    f.commit()
+    assert f.popup_trigger() == 70 && f.focus == 71
+    let app = HintStudy { modal: true }
+    draw(app,mut f,hint_packet())
+    assert f.popup_trigger() == 11 && f.focus == 41 && f.has_focus(41)
+    assert f.access.len() == 1 && f.access.entry(41) is .Some(action) && action.state & 1 != 0
+}

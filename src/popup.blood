@@ -1,0 +1,158 @@
+namespace salty
+
+/// One topmost interaction scope. Earlier layers keep their scene commands
+/// but neither their hit targets nor their semantic children.
+@derive(Copy)
+priv struct PopupScope {
+    priv trigger: u64
+    priv parent: u64
+    priv bounds: Rect
+    priv modal: bool
+    priv before: u64
+    priv after: u64
+    priv restore: u64
+}
+
+/// Composite controls can keep pointer targets while sharing one Tab stop.
+pub fn Frame.skip_tab(mut f: Frame, key: u64) {
+    if key != 0 && !f.tab_exclusions.contains(key) { f.tab_exclusions.push(key) }
+}
+
+pub fn Frame.tab_order(f: Frame) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    for key in f.order { if !f.tab_exclusions.contains(key) { keys.push(key) } }
+    move keys
+}
+
+priv fn next_tab(f: Frame, key: u64, reverse: bool) -> u64 {
+    if f.tab_exclusions.is_empty() { return focus_next(f.order, key, reverse) }
+    focus_next(f.tab_order(), key, reverse)
+}
+
+pub fn Frame.popup_trigger(f: Frame) -> u64 {
+    if f.popup is .Some(layer) { return layer.trigger }
+    0
+}
+
+/// Only the top layer should paint a focus cue, even while the background
+/// controls are being rebuilt before their popup is declared.
+pub fn Frame.has_focus(f: Frame, key: u64) -> bool {
+    key != 0 && f.focused && f.focus == key && (f.focus_scope == 0 || f.focus_scope == f.popup_trigger())
+}
+
+priv fn reset_popup(mut f: Frame) {
+    f.last_popup = .None
+    if f.popup is .Some(layer) {
+        f.last_popup_focus = f.focus
+        f.last_popup = .Some(layer)
+        f.focus = layer.restore
+    }
+    f.popup = .None
+}
+
+/// Begin after painting the background. For nested layers call this once per
+/// layer, back to front. Escape or outside press dismisses just the front one.
+pub fn Frame.begin_popup(mut f: Frame, trigger: u64, bounds: Rect, initial: u64, modal: bool = false) {
+    let layer = PopupScope {
+        trigger, parent: f.popup_trigger(), bounds: f.bounds.intersect(bounds), modal, restore: trigger,
+        before: next_tab(f, trigger, true), after: next_tab(f, trigger, false)
+    }
+    f.begin_modal()
+    f.popup = .Some(layer)
+    f.focus = initial
+    if f.last_popup is .Some(old) {
+        if old.trigger == trigger && f.last_popup_focus != 0 { f.focus = f.last_popup_focus }
+        // A child popup restores a target inside its parent. An unrelated
+        // replacement has its own initial focus, outside the old layer.
+        if old.parent == trigger { f.focus = old.restore }
+    }
+}
+
+priv fn commit_popup(mut f: Frame) {
+    if f.last_popup is .Some(old) && old.trigger != f.popup_trigger() {
+        if !f.order.contains(f.focus) {
+            f.focus = if f.order.contains(old.after) { old.after } else { next_tab(f, 0, false) }
+            if f.focused {
+                for node in mut f.access.entries {
+                    if node.key == f.focus && (node.state & 2) == 0 {
+                        node.state |= 1
+                        f.access.focused = true
+                    }
+                }
+            }
+        }
+        f.pressed = 0
+    }
+}
+
+/// Ask the top layer first. Choice popups close on Tab and transfer focus,
+/// while dialogs contain Tab and stay open when the window loses focus.
+pub fn Frame.dismiss_popup(f: Frame, trigger: u64, e: Event) -> bool {
+    let .Some(layer) = f.popup else { return false }
+    if layer.trigger != trigger { return false }
+    if e.kind == .Down { return !layer.bounds.contains(e.data.x, e.data.y) }
+    if e.kind == .Blur || e.kind == .Cancel { return !layer.modal }
+    if e.kind != .KeyDown || e.control() || e.alt() { return false }
+    e.data.key == 27 || (e.data.key == 9 && !layer.modal)
+}
+
+/// Center and paint a modal surface. Place its children in the returned rect.
+/// Handle dismiss_popup before routing events to background controls.
+pub fn Frame.dialog(mut f: Frame, trigger: u64, initial: u64, width: f32, height: f32,
+    theme: WidgetTheme = .{}) -> Rect {
+    let area = inset(f.bounds, 12.0)
+    let w = std.num.min(area.w, positive_size(width))
+    let h = std.num.min(area.h, positive_size(height))
+    let t = f.presence(trigger,551,true,160,100)
+    let lift = std.num.min(8.0,(area.h-h)*0.5)*(1.0-t)
+    let box = Rect.new(area.x + (area.w-w)*0.5, area.y + (area.h-h)*0.5 + lift, w, h)
+    f.begin_popup(trigger, box, initial, true)
+    f.scene.fill(f.bounds, 0x07122c00 | (42.0+70.0*t).round().to_u32(), 0.0)
+    let radius = theme.card_radius + 2.0
+    f.shadow(box, theme.shadow, radius, 22.0, 7.0)
+    f.scene.fill(box, theme.surface, radius)
+    f.scene.stroke(box, theme.divider, radius, 1.0)
+    box
+}
+
+priv fn snap_menu(origin: f32, size: f32, low: f32, high: f32, margin: f32) -> f32 {
+    let room = std.num.max(0.0,high-low-size)
+    if origin < low { return low+std.num.min(margin,room) }
+    if origin+size > high { return low+room-std.num.min(margin,room) }
+    origin
+}
+
+/// Keep a fixed-size panel when there is enough space in the window but
+/// neither side of the anchor fits. Unlike popover this may cover its anchor.
+/// Flip the main-axis offset together with the attachment. Apply the margin
+/// only when moving an overflowing edge back into the window.
+pub fn attached_popover(bounds: Rect, anchor: Rect, width: f32, height: f32,
+    preferred: PopoverSide, offset: Point, align: Alignment = .Start, margin: f32 = 0.0) -> Popover {
+    let area = layout_box(bounds)
+    let w = std.num.min(area.w,positive_size(width))
+    let h = std.num.min(area.h,positive_size(height))
+    if w == 0.0 || h == 0.0 || !finite_rect(anchor) || !offset.x.is_finite() || !offset.y.is_finite() {
+        return Popover { rect: Rect.new(area.x,area.y,0.0,0.0), side: preferred }
+    }
+    let horizontal = preferred == .Left || preferred == .Right
+    let first = preferred == .Above || preferred == .Left
+    let delta = if horizontal { offset.x } else { offset.y }
+    let gap = if first { -delta } else { delta }
+    let near = if horizontal { anchor.x-w-gap } else { anchor.y-h-gap }
+    let far = if horizontal { anchor.right()+gap } else { anchor.bottom()+gap }
+    let min = if horizontal { area.x } else { area.y }
+    let max = if horizontal { area.right()-w } else { area.bottom()-h }
+    let head = (near-std.num.clamp(near,min,max)).abs()
+    let tail = (far-std.num.clamp(far,min,max)).abs()
+    if head != tail { first = head < tail }
+    let scale: f32 = if align == .Center { 0.5 } else if align == .End { 1.0 } else { 0.0 }
+    let start = if first { near } else { far }
+    let x = if horizontal { start } else { anchor.x+(anchor.w-w)*scale+offset.x }
+    let y = if horizontal { anchor.y+(anchor.h-h)*scale+offset.y } else { start }
+    let side = if horizontal {
+        if first { PopoverSide.Left } else { PopoverSide.Right }
+    } else if first { PopoverSide.Above } else { PopoverSide.Below }
+    let pad = positive_size(margin)
+    Popover { side, rect: Rect.new(snap_menu(x,w,area.x,area.right(),pad),
+        snap_menu(y,h,area.y,area.bottom(),pad),w,h) }
+}

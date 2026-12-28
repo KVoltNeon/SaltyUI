@@ -32,6 +32,8 @@ struct Local {
     bool has_ime;
     bool releasing_capture;
     uint32_t buttons;
+    HMONITOR monitor;
+    uint32_t refresh_hz;
     float caption, left, right;
     float ime_x, ime_y;
 };
@@ -180,12 +182,17 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
         InvalidateRect(h, nullptr, FALSE);
         return 0;
     case WM_SETTINGCHANGE:
+        if (w == SPI_SETCLIENTAREAANIMATION) InvalidateRect(h, nullptr, FALSE);
         if (!w || w == SPI_SETFONTSMOOTHING || w == SPI_SETFONTSMOOTHINGTYPE ||
             w == SPI_SETFONTSMOOTHINGCONTRAST || w == SPI_SETFONTSMOOTHINGORIENTATION ||
             w == SPI_SETNONCLIENTMETRICS || w == SPI_SETHIGHCONTRAST) {
             sui_render_invalidate_text((uint64_t)(uintptr_t)h);
             InvalidateRect(h, nullptr, FALSE);
         }
+        break;
+    case WM_DISPLAYCHANGE:
+        if (state) state->monitor = nullptr;
+        InvalidateRect(h, nullptr, FALSE);
         break;
     case WM_PAINT: {
         PAINTSTRUCT ps;
@@ -460,6 +467,26 @@ extern "C" void sui_close(uint64_t hwnd) {
     }
 }
 extern "C" void sui_redraw(uint64_t hwnd) { InvalidateRect((HWND)hwnd, nullptr, FALSE); }
+extern "C" uint32_t sui_reduced_motion() {
+    BOOL enabled = TRUE;
+    return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) && !enabled;
+}
+extern "C" uint32_t sui_refresh_hz(uint64_t hwnd) {
+    HWND h = (HWND)hwnd;
+    auto state = (Local *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (!state) return 0;
+    HMONITOR monitor = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+    if (monitor != state->monitor) {
+        state->monitor = monitor;
+        MONITORINFOEXW info = {};
+        info.cbSize = sizeof(info);
+        DEVMODEW mode = {};
+        mode.dmSize = sizeof(mode);
+        state->refresh_hz = GetMonitorInfoW(monitor, &info) &&
+            EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) ? mode.dmDisplayFrequency : 0;
+    }
+    return state->refresh_hz;
+}
 extern "C" void sui_ime(uint64_t hwnd, float x, float y) {
     HWND h = (HWND)(uintptr_t)hwnd;
     if (!h || GetWindowThreadProcessId(h, nullptr) != GetCurrentThreadId()) return;

@@ -19,8 +19,10 @@ from bench.windows_lights import (ROOT, REF, checked, distance, elapsed, idle_me
                                   machine, snapshot)
 from windows_smoke import click, gdi, post, rect, user, windows
 from capture import capture
+from premium import wheel_observer
 
-NAMES = {"salty": "SaltyUI", "software": "SaltyUI", "adaptive": "SaltyUI", "rune": "Rune", "gpui": "GPUI"}
+NAMES = {"salty": "SaltyUI", "software": "SaltyUI", "adaptive": "SaltyUI", "rune": "Rune", "gpui": "GPUI",
+         "baseline": "SaltyUI"}
 user.GetPropW.argtypes = [w.HWND, w.LPCWSTR]
 user.GetPropW.restype = w.HANDLE
 INK = (28, 36, 32)
@@ -101,13 +103,13 @@ def wheel(hwnd, origin, delta):
     post(hwnd, 0x20a, (delta & 65535) << 16, (x & 65535) | ((y & 65535) << 16))
 
 
-def trial(name, exe, args, take_picture):
+def trial(name, exe, args, take_picture, *, stdout=subprocess.DEVNULL, observer=None):
     env = dict(os.environ, ATLAS_REDUCED="1")
     env.pop("SALTY_D2D", None)
     if name in ("salty", "software"):
         env["SALTY_D2D"] = "default" if name == "salty" else "software"
     start = time.perf_counter()
-    proc = subprocess.Popen([str(exe)], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen([str(exe)], cwd=ROOT, env=env, stdout=stdout, stderr=subprocess.DEVNULL)
     dc = None
     try:
         while elapsed(start) < 12000 and proc.poll() is None:
@@ -132,7 +134,7 @@ def trial(name, exe, args, take_picture):
             print(name, read(1059, 36), [read(*coord) for coord in POINTS])
             raise
         upgrade_ms = None
-        if name == "adaptive":
+        if name in ("adaptive", "baseline"):
             upgrade_ms = wait(proc, start, lambda: user.GetPropW(hwnd, "SaltyUI.Render.Upgraded"))
         time.sleep(.85)
         if not ready(read):
@@ -163,6 +165,11 @@ def trial(name, exe, args, take_picture):
         for i in range(2*args.pairs):
             down = i%2 == 0
             expected = PAPER if down else arch
+            if observer is not None:
+                scrolls.append(observer.observe(
+                    arch if down else PAPER, expected, -120 if down else 120,
+                    read=read, post=lambda delta: wheel(hwnd, pt, delta), poll=proc.poll, distance=distance))
+                continue
             time.sleep(.061 + (i%7)*.001)
             previous = arch if down else PAPER
             observed = read(580, 656)
@@ -212,12 +219,12 @@ def main():
     parser.add_argument("--pairs", type=int, default=6)
     parser.add_argument("--idle", type=float, default=2.0)
     parser.add_argument("--capture", action="store_true")
-    parser.add_argument("--apps", nargs="+", choices=NAMES, default=list(NAMES))
-    parser.add_argument("--output", type=Path, default=ROOT/"build"/"atlas.json")
-    args = parser.parse_args()
+    parser.add_argument("--apps", nargs="+", choices=NAMES, default=[k for k in NAMES if k != "baseline"])
+    parser.add_argument("--baseline", type=Path, default=REF/"salty-020/build/atlas-gui.exe")
+    args = wheel_observer.parse_options(parser, ROOT/"build"/"atlas.json")
     if min(args.pairs, args.rounds, args.idle) <= 0:
         parser.error("Need positive durations and counts")
-    programs = {k: (ROOT/"build/gui/atlas.exe" if NAMES[k]=="SaltyUI"
+    programs = {k: (args.baseline if k == "baseline" else ROOT/"build/gui/atlas.exe" if NAMES[k]=="SaltyUI"
                     else REF/k/"target/release/examples/salty_premium.exe") for k in args.apps}
     trials = []
     data = dict(utc=datetime.now(timezone.utc).isoformat(), machine=machine(), dpi=96,
@@ -227,16 +234,25 @@ def main():
                 exe_sha256={name:digest(p) for name,p in programs.items()},
                 assets={p.name:digest(p) for p in sorted((ROOT/"assets/atlas").glob("*.jpg"))},
                 sample_points=POINTS, trials=trials)
+    if args.diagnose_wheel:
+        data["diagnostic"] = wheel_observer.metadata(time.perf_counter_ns())
     for i in range(args.rounds):
         j = i % len(args.apps)
-        for name in args.apps[j:]+args.apps[:j]:
+        launches = ((app, phase) for phase in wheel_observer.variants(args.diagnose_wheel, i)
+                    for app in args.apps[j:]+args.apps[:j])
+        for name, variant in launches:
             for attempt in range(3):
                 try:
-                    result = trial(name, programs[name], args, args.capture and i == 0)
+                    observer = wheel_observer.WheelObserver(variant, data["diagnostic"]["origin_ns"]) if variant else None
+                    result = trial(name, programs[name], args, args.capture and i == 0, observer=observer)
+                    if observer:
+                        result.update(round=i+1, variant=variant, observer=observer.samples)
                     break
                 except (TimeoutError, RuntimeError) as error:
                     print(f"Aborted trial {i+1} {name}: {error}", flush=True)
                     data.setdefault("aborts",[]).append(dict(round=i+1,app=name,error=str(error)))
+                    if variant:
+                        data["aborts"][-1]["variant"] = variant
                     if attempt == 2:
                         args.output.write_text(json.dumps(data,indent=2)+"\n",encoding="utf8")
                         raise
@@ -245,7 +261,14 @@ def main():
             args.output.write_text(json.dumps(data,indent=2)+"\n",encoding="utf8")
             print(i+1, name, " ".join(f"{k}={s['median']}" for k,s in summary([result],name).items()), flush=True)
             time.sleep(.3)
-    data["summary"] = {name:summary(trials,name) for name in programs}
+    if args.diagnose_wheel:
+        data["differences"] = wheel_observer.paired_differences(trials)
+        data["summary"] = {
+            name: {v: summary([t for t in trials if t["variant"] == v], name)
+                   for v in data["diagnostic"]["variants"]} for name in programs
+        }
+    else:
+        data["summary"] = {name:summary(trials,name) for name in programs}
     args.output.write_text(json.dumps(data, indent=2)+"\n", encoding="utf8")
     print(json.dumps(data["summary"],indent=2))
 

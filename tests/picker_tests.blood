@@ -1,0 +1,711 @@
+namespace salty
+
+priv struct PickerProbe {
+    priv picker: Picker
+    priv actions: u64 = 0
+    priv leaks: u64 = 0
+    priv dark: bool = false
+    priv removed: bool = false
+}
+
+priv fn picker_probe(searchable: bool) -> PickerProbe {
+    let picker = Picker.new(2, if searchable { 4 } else { 0 }, 10)
+    let _ = picker.add(10,"Legacy",true)
+    let _ = picker.add(11,"Alpha")
+    let _ = picker.add(12,"Beta",true)
+    let _ = picker.add(13,"Berry")
+    let _ = picker.add(14,"Retired",true)
+    PickerProbe { picker: move picker }
+}
+
+impl Application for PickerProbe {
+    fn view(app: PickerProbe, mut f: Frame) {
+        let anchor = Rect.new(40.0,10.0,200.0,32.0)
+        let _ = f.button(1,Rect.new(0.0,0.0,32.0,32.0),"A")
+        if !app.removed { let _ = f.button(2,anchor,"Tier") }
+        let _ = f.button(3,Rect.new(260.0,10.0,40.0,32.0),"B")
+        let theme = if app.dark { WidgetTheme.dark() } else { WidgetTheme.light() }
+        f.picker(app.picker,anchor,200.0,"Tier",theme)
+    }
+    fn event(mut app: PickerProbe, e: Event, f: Frame, mut out: Commands) -> Update {
+        match app.picker.handle(e,f,mut out) {
+            .Changed => return .Redraw
+            .Consumed => return .Quiet
+            .Chosen(_) => { app.actions += 1; return .Redraw }
+            .Ignored => {}
+        }
+        if e.kind == .Activate || e.kind == .Wheel || e.kind == .KeyDown { app.leaks += 1 }
+        .Quiet
+    }
+}
+
+priv fn picker_packet() -> Packet { Packet { width: 400.0, height: 360.0 } }
+
+priv fn picker_frame(index: u64 = 0) -> Frame {
+    let f = Frame.new(index,0,Rect.new(0.0,0.0,400.0,360.0))
+    f.focused = true
+    move f
+}
+
+priv fn picker_input(mut app: PickerProbe, mut f: Frame, kind: Kind, key: u64, text: str = "", mods: u32 = 0) {
+    let out = Commands.new()
+    let e = Event { kind, data: Packet { key, modifiers: mods }, text: text.clone() }
+    let _ = dispatch(mut app,mut f,e,mut out)
+    draw_at(app,mut f,picker_packet(),f.time_ns + 200000000)
+}
+
+// Rune tier fixture with a disabled selected item and a disabled row in the middle.
+test "picker skips disabled choices and rejects masked or disabled accessible actions in both themes" {
+    for dark in [false,true] {
+        let app = picker_probe(false)
+        app.dark = dark
+        let f = picker_frame()
+        draw(app,mut f,picker_packet())
+        assert f.access.entry(2) is .Some(trigger) && (trigger.state & 32) != 0
+        picker_input(mut app,mut f,.Activate,2)
+        assert f.focus == 11 && f.scene.is_balanced() && f.popup_trigger() == 2
+        assert f.access.entry(2) is .Some(list) && list.role == 5 && list.state == 16
+        assert f.access.entry(10) is .Some(row) && row.role == 6 && row.state == 10
+        assert !f.access.contains(1) && !f.access.actionable(12)
+        for key in [1u64,3,10,12,14] { picker_input(mut app,mut f,.Activate,key) }
+        assert app.actions == 0 && app.leaks == 0
+        picker_input(mut app,mut f,.KeyDown,40)
+        assert f.focus == 13 && app.picker.selected == 10
+        picker_input(mut app,mut f,.KeyDown,38)
+        assert f.focus == 11
+        picker_input(mut app,mut f,.KeyDown,35)
+        assert f.focus == 13
+        picker_input(mut app,mut f,.KeyDown,36)
+        assert f.focus == 11
+        picker_input(mut app,mut f,.Activate,13)
+        assert app.actions == 1 && app.picker.selected == 13 && f.focus == 2
+        picker_input(mut app,mut f,.Activate,13)
+        assert app.actions == 1 && app.leaks == 0
+    }
+}
+
+test "choice tab moves out in both directions and falls forward when the trigger vanishes" {
+    let app = picker_probe(true)
+    let f = picker_frame()
+    draw(app,mut f,picker_packet())
+    picker_input(mut app,mut f,.Activate,2)
+    assert f.focus == 4
+    picker_input(mut app,mut f,.KeyDown,9)
+    assert !app.picker.open && f.focus == 3
+    picker_input(mut app,mut f,.Activate,2)
+    picker_input(mut app,mut f,.KeyDown,9,"",1)
+    assert f.focus == 1
+    picker_input(mut app,mut f,.Activate,2)
+    app.removed = true
+    picker_input(mut app,mut f,.KeyDown,27)
+    assert f.focus == 3 && f.access.entry(3) is .Some(last) && (last.state & 1) != 0
+    assert app.actions == 0 && app.leaks == 0
+}
+
+test "a new row at the pressed position cannot inherit a pointer release" {
+    let app = picker_probe(false)
+    let f = picker_frame()
+    let out = Commands.new()
+    f.set_reduced_motion(true)
+    app.picker.show()
+    draw(app,mut f,picker_packet())
+    let point = Packet { x: 60.0, y: 100.0, key: 1 }
+    let _ = dispatch(mut app,mut f,Event { kind: .Down, data: point },mut out)
+    assert f.pressed == 11
+    assert !app.picker.reorder([10u64,11,11,13,14])
+    assert app.picker.reorder([10u64,13,12,11,14])
+    draw(app,mut f,picker_packet())
+    assert f.hit(60.0,100.0) == 13 && f.pressed == 11
+    let _ = dispatch(mut app,mut f,Event { kind: .Up, data: point },mut out)
+    assert app.actions == 0 && app.picker.active() == 11
+    let _ = dispatch(mut app,mut f,Event { kind: .Down, data: point },mut out)
+    assert app.picker.remove(13)
+    draw(app,mut f,picker_packet())
+    assert f.pressed == 0 && !f.access.contains(13)
+    let _ = dispatch(mut app,mut f,Event { kind: .Up, data: point },mut out)
+    picker_input(mut app,mut f,.Activate,13)
+    assert app.actions == 0 && app.picker.selected == 10
+    assert app.picker.remove(10) && app.picker.selected == 0
+}
+
+test "picker reveal exit and reversal preserve scope per window and retire all wakes" {
+    let app = picker_probe(true)
+    let other = picker_probe(true)
+    let f = picker_frame()
+    let g = picker_frame(1)
+    draw(app,mut f,picker_packet())
+    draw(other,mut g,picker_packet())
+    app.picker.show()
+    draw_at(app,mut f,picker_packet(),1000000)
+    assert f.access.entry(2) is .Some(start) && start.y == 38.0
+    assert f.focus == 4 && f.hit(55.0,57.0) == 4 && f.animating()
+    assert g.popup_trigger() == 0 && g.access.contains(1)
+    draw_at(app,mut f,picker_packet(),81000000)
+    assert f.access.entry(2) is .Some(mid) && mid.y > 38.0 && mid.y < 44.0
+    app.picker.close()
+    draw_at(app,mut f,picker_packet(),81000000)
+    assert f.focus == 2 && f.animating() && !f.access.contains(4) && f.hit(55.0,57.0) == 0
+    draw_at(app,mut f,picker_packet(),131000000)
+    app.picker.show()
+    draw_at(app,mut f,picker_packet(),131000000)
+    assert f.focus == 4 && f.access.entry(2) is .Some(reopen) && reopen.y > 38.0 && reopen.y < 44.0
+    draw_at(app,mut f,picker_packet(),301000000)
+    assert f.access.entry(2) is .Some(end) && end.y == 44.0
+    assert !f.animating()
+    picker_input(mut app,mut f,.Blur,0)
+    draw_at(app,mut f,picker_packet(),801000000)
+    assert !app.picker.open && f.pressed == 0 && f.popup_trigger() == 0 && f.animation_deadline().is_none()
+}
+
+test "picker composition replaces a grapheme only on commit and cannot select while composing" {
+    let app = picker_probe(true)
+    let f = picker_frame()
+    app.picker.show()
+    draw(app,mut f,picker_packet())
+    picker_input(mut app,mut f,.Text,0,"Ae\u{301}B")
+    picker_input(mut app,mut f,.KeyDown,37)
+    picker_input(mut app,mut f,.KeyDown,37,"",1)
+    picker_input(mut app,mut f,.Composition,0,"仮")
+    assert app.picker.field.document.selected() == "e\u{301}"
+    picker_input(mut app,mut f,.KeyDown,13)
+    picker_input(mut app,mut f,.KeyDown,65,"",2)
+    assert app.picker.open && app.actions == 0 && app.picker.query() == "Ae\u{301}B"
+    picker_input(mut app,mut f,.Composition,0,"")
+    assert app.picker.field.document.selected() == "e\u{301}"
+    picker_input(mut app,mut f,.Composition,0,"仮名")
+    picker_input(mut app,mut f,.Text,0,"字")
+    assert app.picker.query() == "A字B" && !app.picker.field.composing()
+    picker_input(mut app,mut f,.KeyDown,90,"",2)
+    assert app.picker.query() == "Ae\u{301}B"
+    picker_input(mut app,mut f,.KeyDown,8)
+    assert app.picker.query() == "AB"
+    picker_input(mut app,mut f,.KeyDown,65,"",2)
+    picker_input(mut app,mut f,.Paste,0,"a\r\nb\rc\nd")
+    assert app.picker.query() == "a b c d" && app.picker.len() == 0
+    picker_input(mut app,mut f,.KeyDown,90,"",2)
+    assert app.picker.query() == "AB"
+    picker_input(mut app,mut f,.KeyDown,89,"",2)
+    assert app.picker.query() == "a b c d" && app.leaks == 0
+}
+
+test "single-line fields reveal a shaped caret and align selection hits with the shifted line" {
+    let field = Field.new(1,"abcdefghijklmnopqrstuvwxyz")
+    let f = picker_frame()
+    f.focus = 1
+    f.set_label_width(field.document.text().to_owned(),14.0,400,220.0)
+    assert f.text_field(field,Rect.new(0.0,0.0,100.0,36.0),"Name")
+    assert f.scene.ime_target > 0 && f.scene.is_balanced()
+    f.pressed = 1
+    let out = Commands.new()
+    let down = Event { kind: .Down, data: Packet { x: 11.0, key: 1 } }
+    assert field.handle(down,f,mut out)
+    assert out.items.len() == 1 && out.items[0] is .Hit { x, .. } && x == 144.0
+    assert field.handle(Event { kind: .Hit, data: Packet { key: 5 } },f,mut out)
+    assert field.document.caret() == 5
+    assert field.handle(Event { kind: .KeyDown, data: Packet { key: 13 } },f,mut out)
+    assert field.document.lines() == 1
+}
+
+test "ten thousand choices build paint and expose only visible IDs before and after filtering" {
+    let app = PickerProbe { picker: Picker.new(2,4) }
+    for i in 0..10000u64 { assert app.picker.add(i+100,"Row $i") }
+    let f = picker_frame()
+    f.set_reduced_motion(true)
+    app.picker.show()
+    draw(app,mut f,picker_packet())
+    let labels: u64 = 0
+    for command in f.scene.commands { if command is .Text { .. } { labels += 1 } }
+    // Three background buttons, one search placeholder and exactly six row labels.
+    assert f.access.len() == 8 && f.order.len() == 7 && labels == 10
+    for i in 0..6u64 {
+        assert f.access.contains(100+i)
+        assert f.hit(72.0,105.0+i.to_f32()*41.0) == 100+i
+    }
+    assert !f.access.contains(106)
+    picker_input(mut app,mut f,.KeyDown,35)
+    assert app.picker.active() == 10099 && f.access.len() == 8
+    assert f.access.contains(10094) && !f.access.contains(10093) && f.access.contains(10099)
+    picker_input(mut app,mut f,.Text,0,"row 999")
+    assert app.picker.len() == 11 && f.access.contains(10099) && f.access.len() == 8
+    picker_input(mut app,mut f,.KeyDown,36)
+    assert f.access.contains(1099) && f.access.contains(10090) && !f.access.contains(10099)
+    picker_input(mut app,mut f,.Activate,10099)
+    assert app.actions == 0
+    picker_input(mut app,mut f,.Text,0,"xyz")
+    assert f.access.len() == 2 && f.order.len() == 1 && app.picker.active() == 0
+    picker_input(mut app,mut f,.KeyDown,13)
+    assert app.picker.open && app.actions == 0
+    draw(app,mut f,Packet { width: 400.0, height: 10.0 })
+    assert f.order.is_empty() && f.scene.is_balanced()
+}
+
+test "one hundred search choose cancel cycles leave one focus and no outstanding commands" {
+    for reduced in [false,true] {
+        let app = picker_probe(true)
+        let f = picker_frame()
+        f.set_reduced_motion(reduced)
+        draw(app,mut f,picker_packet())
+        for i in 0..100u64 {
+            picker_input(mut app,mut f,.Activate,2)
+            picker_input(mut app,mut f,.Text,0,"be")
+            assert f.access.len() == 4 && !f.access.actionable(12) && app.picker.active() == 13
+            picker_input(mut app,mut f,.KeyDown,if i%2 == 0 { 13 } else { 27 })
+            draw_at(app,mut f,picker_packet(),f.time_ns+250000000)
+            assert !app.picker.open && f.popup_trigger() == 0 && f.focus == 2 && f.pressed == 0
+            assert f.access.len() == 3 && f.order.len() == 3 && f.animation_deadline().is_none()
+            assert app.actions == (i+2)/2 && app.leaks == 0
+        }
+    }
+}
+
+
+@derive(Copy)
+priv struct DialogProbe {
+    priv level: u64 = 1
+}
+
+impl Application for DialogProbe {
+    fn view(app: DialogProbe, mut f: Frame) {
+        let _ = f.button(1,Rect.new(4.0,4.0,80.0,32.0),"Other")
+        let _ = f.button(2,Rect.new(88.0,4.0,80.0,32.0),"Launch")
+        if app.level > 0 {
+            let _ = f.dialog(2,11,300.0,240.0)
+            let _ = f.button(11,Rect.new(70.0,90.0,80.0,32.0),"Save")
+            let _ = f.button(12,Rect.new(158.0,90.0,80.0,32.0),"More")
+        }
+        if app.level > 1 {
+            let _ = f.dialog(12,22,240.0,150.0)
+            let _ = f.button(21,Rect.new(100.0,140.0,80.0,32.0),"Cancel")
+            let _ = f.button(22,Rect.new(184.0,140.0,80.0,32.0),"OK")
+        }
+    }
+    fn event(mut app: DialogProbe, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if f.dismiss_popup(12,e) || f.dismiss_popup(2,e) {
+            app.level -= 1
+            return .Redraw
+        }
+        .Quiet
+    }
+}
+
+test "dialog escape restores an explicit trigger one layer at a time and confines Tab" {
+    let app = DialogProbe { level: 0 }
+    let f = picker_frame()
+    let out = Commands.new()
+    let tab = Event { kind: .KeyDown, data: Packet { key: 9 } }
+    let escape = Event { kind: .KeyDown, data: Packet { key: 27 } }
+    draw(app,mut f,picker_packet())
+    let _ = dispatch(mut app,mut f,tab,mut out)
+    assert f.focus == 1
+    app.level = 1
+    draw(app,mut f,picker_packet())
+    assert f.focus == 11 && f.access.len() == 2
+    app.level = 2
+    draw(app,mut f,picker_packet())
+    assert f.focus == 22 && f.hit(90.0,98.0) == 0 && !f.access.contains(12)
+    let _ = dispatch(mut app,mut f,tab,mut out)
+    draw(app,mut f,picker_packet())
+    assert f.focus == 21
+    let _ = dispatch(mut app,mut f,escape,mut out)
+    draw(app,mut f,picker_packet())
+    assert f.focus == 12 && app.level == 1 && f.popup_trigger() == 2
+    let _ = dispatch(mut app,mut f,escape,mut out)
+    draw(app,mut f,picker_packet())
+    assert f.focus == 2 && app.level == 0 && f.popup_trigger() == 0
+    let _ = dispatch(mut app,mut f,tab,mut out)
+    assert f.focus == 1
+}
+
+test "the first frame after selection honors an explicit focus request over the trigger" {
+    let app = picker_probe(true)
+    let out = Commands.new()
+    let f = picker_frame()
+    app.picker.show()
+    draw(app,mut f,picker_packet())
+    let choose = Event { kind: .Activate, data: Packet { key: 11 } }
+    assert dispatch(mut app,mut f,choose,mut out) == .Redraw
+    assert f.request_focus(3)
+    let _ = dispatch(mut app,mut f,choose,mut out)
+    assert app.actions == 1 && app.leaks == 0
+    draw(app,mut f,picker_packet())
+    assert f.focus == 3 && f.access.entry(3) is .Some(item) && item.state == 1
+    draw(app,mut f,picker_packet())
+    assert f.focus == 3
+}
+
+test "inline selection list clamps hit bounds and scrolls without exposing offscreen actions" {
+    let p = Picker.new(1,0)
+    for i in 0..24u64 { assert p.add(i+10,"Item $i",i == 1) }
+    let f = picker_frame()
+    f.focus = 1
+    let box = Rect.new(5.0,10.0,200.0,82.0)
+    assert f.selection_list(p,box,"Choices")
+    f.commit()
+    assert f.hit(10.0,20.0) == 10 && f.hit(10.0,92.0) == 0 && f.tab_order().len() == 1
+    let wheel = Event { kind: .Wheel, data: Packet { x: 20.0, y: 32.0, delta: -1.0 } }
+    assert p.handle_list(wheel,f) == .Changed
+    f.begin(picker_packet())
+    assert f.selection_list(p,box,"Choices")
+    f.commit()
+    assert !f.access.contains(10) && f.hit(10.0,20.0) == 13 && f.hit(10.0,53.0) == 14
+    assert p.handle_list(Event { kind: .Activate, data: Packet { key: 10 } },f) == .Ignored
+    assert p.handle_list(Event { kind: .Activate, data: Packet { key: 14 } },f) == .Chosen(14)
+    assert p.selected == 14 && p.active() == 14
+    assert p.handle_list(Event { kind: .KeyDown, data: Packet { key: 35 } },f) == .Changed
+    assert p.active() == 33
+    f.begin(picker_packet())
+    assert !f.selection_list(p,Rect.new(0.0,0.0,200.0,0.0),"Choices")
+    assert f.access.len() == 0 && f.scene.len() == 0
+}
+
+test "picker wheel boundaries stay local and keyboard reveal continues from the painted offset" {
+    let app = PickerProbe { picker: Picker.new(2,4) }
+    for i in 0..12u64 { assert app.picker.add(i+100,"Item $i") }
+    app.picker.max_rows = 3
+    app.picker.show()
+    let f = picker_frame()
+    f.set_reduced_motion(true)
+    let out = Commands.new()
+    draw(app,mut f,picker_packet())
+    let up = Event { kind: .Wheel, data: Packet { x: 8.0, y: 8.0, delta: 1.0 } }
+    let down = Event { kind: .Wheel, data: Packet { x: 8.0, y: 8.0, delta: -1.0 } }
+    assert app.picker.handle(up,f,mut out) == .Consumed
+    assert app.picker.handle(down,f,mut out) == .Changed
+    draw(app,mut f,picker_packet())
+    assert f.access.contains(103) && !f.access.contains(102)
+    picker_input(mut app,mut f,.KeyDown,36)
+    picker_input(mut app,mut f,.KeyDown,40)
+    assert app.picker.active() == 101 && f.access.contains(100) && !f.access.contains(103)
+    picker_input(mut app,mut f,.KeyDown,35)
+    picker_input(mut app,mut f,.KeyDown,38)
+    assert app.picker.active() == 110 && f.access.contains(111) && !f.access.contains(108)
+    assert app.picker.handle(down,f,mut out) == .Consumed
+    let _ = dispatch(mut app,mut f,down,mut out)
+    assert app.picker.open && app.leaks == 0
+    app.picker.search("Item 11")
+    draw(app,mut f,picker_packet())
+    assert app.picker.handle(down,f,mut out) == .Consumed
+    assert app.picker.handle(up,f,mut out) == .Consumed
+    assert app.picker.active() == 111 && out.items.is_empty()
+}
+
+test "inline wheels preserve fractional motion and pass boundaries back to the parent" {
+    let p = Picker.new(1,0)
+    for i in 0..9u64 { assert p.add(i+10,"Item $i") }
+    let f = picker_frame()
+    f.focus = 1
+    let box = Rect.new(0.0,0.0,160.0,123.0)
+    assert f.selection_list(p,box,"Samples")
+    f.commit()
+    let up = Event { kind: .Wheel, data: Packet { x: 10.0, y: 20.0, delta: 1.0 } }
+    let down = Event { kind: .Wheel, data: Packet { x: 10.0, y: 20.0, delta: -0.5 } }
+    assert p.handle_list(up,f) == .Ignored
+    assert p.handle_list(down,f) == .Changed
+    f.begin(picker_packet())
+    assert f.selection_list(p,box,"Samples")
+    f.commit()
+    assert f.access.entry(12) is .Some(row) && row.y == 20.5
+    let end = Event { kind: .KeyDown, data: Packet { key: 35 } }
+    assert p.handle_list(end,f) == .Changed
+    f.begin(picker_packet())
+    assert f.selection_list(p,box,"Samples")
+    f.commit()
+    assert p.handle_list(down,f) == .Ignored
+    assert p.handle_list(up,f) == .Changed
+    assert p.handle_list(Event { kind: .KeyDown, data: Packet { key: 36 } },f) == .Changed
+    assert p.handle_list(Event { kind: .KeyDown, data: Packet { key: 40 } },f) == .Changed
+    f.begin(picker_packet())
+    assert f.selection_list(p,box,"Samples")
+    f.commit()
+    assert f.access.contains(10) && !f.access.contains(13) && p.active() == 11
+}
+
+// Inputs from GPUI's test_anchored_attach_moves_to_the_side_with_room at
+// ae352876, reproduced with SaltyUI coordinates and independent placement.
+test "attached popover compares overflow mirrors the offset and respects fitting edges" {
+    let area = Rect.new(0.0,0.0,800.0,600.0)
+    let offset = Point { x: -2.0, y: 4.0 }
+    for i in 0..8u64 {
+        let xs: Vec<f32> = [550.0,100.0,498.0,150.0,180.0,50.0,700.0,100.0]
+        let widths: Vec<f32> = [100.0,100.0,100.0,500.0,500.0,650.0,100.0,100.0]
+        let expected: Vec<f32> = [352.0,98.0,596.0,592.0,8.0,592.0,592.0,48.0]
+        let top = i == 1 || i == 7
+        let target = Rect.new(xs[i],if top { 400.0 } else { 100.0 },widths[i],20.0)
+        let side = if top || i == 6 { PopoverSide.Below } else { PopoverSide.Right }
+        let result = attached_popover(area,target,200.0,300.0,side,offset,if i == 7 { .Center } else { .Start },8.0)
+        let y: f32 = if top { 96.0 } else if i == 6 { 124.0 } else { 104.0 }
+        assert result.rect.x == expected[i] && result.rect.y == y
+        assert result.rect.w == 200.0 && result.rect.h == 300.0
+        if top { assert result.side == .Above }
+        else if i == 0 || i == 4 { assert result.side == .Left }
+        else { assert result.side == side }
+    }
+}
+
+// GPUI's scroll_handle_reveals_or_aligns_and_clamps_after_removal uses
+// negative content translations. RowHeights uses positive viewport offsets.
+test "variable-height reveal and clamp after removal preserve the expected visible range" {
+    let rows = RowHeights.from_heights([10.0,30.0,20.0,45.0,25.0])
+    let first = rows.reveal(2,0.0,40.0)
+    assert first == 20.0 && rows.reveal(2,first,40.0) == first
+    assert rows.top(2) == 40.0 && rows.reveal(1,rows.top(2),40.0) == 10.0
+    assert rows.splice(4,1,[])
+    let bottom = rows.visible(1000.0,40.0,0)
+    assert bottom.origin == 65.0 && bottom.first == 3 && bottom.end == 4
+    assert rows.splice(4,0,[25.0])
+    assert rows.visible(bottom.origin,40.0,0).origin == 65.0
+    assert rows.splice(3,2,[])
+    let clamped = rows.visible(bottom.origin,40.0,0)
+    assert clamped.origin == 20.0 && clamped.first == 1 && clamped.end == 3
+}
+
+test "IME Enter with a live choice does not commit or dispatch application shortcuts" {
+    let app = picker_probe(true)
+    let f = picker_frame()
+    app.picker.show()
+    draw(app,mut f,picker_packet())
+    picker_input(mut app,mut f,.Composition,0,"仮")
+    picker_input(mut app,mut f,.KeyDown,13)
+    assert app.actions == 0 && app.picker.open && app.picker.active() == 11
+    picker_input(mut app,mut f,.KeyDown,73,"",3)
+    assert !f.inspect && app.leaks == 0
+    picker_input(mut app,mut f,.Cancel,0)
+    assert !app.picker.open && !app.picker.field.composing() && f.focus == 2
+}
+
+test "disabled or obscured fields cannot receive a stale clipboard reply" {
+    let field = Field.new(1,"Keep")
+    let f = picker_frame()
+    let out = Commands.new()
+    let paste = Event { kind: .Paste, data: Packet {}, text: " stale" }
+    let box = Rect.new(10.0,10.0,250.0,32.0)
+    f.focus = 1
+    assert f.text_field(field,box,"Name",.{ disabled: true })
+    assert !field.handle(paste,f,mut out)
+    f.begin(picker_packet())
+    assert f.text_field(field,box,"Name")
+    f.begin_modal()
+    assert !field.handle(paste,f,mut out)
+    assert field.document.text() == "Keep" && out.items.is_empty()
+}
+
+test "replayed rapid sort input keeps the page still and an outside release cannot leak" {
+    let tape = Tape.new()
+    let paint = Event { kind: .Paint, data: picker_packet(), time_ns: 200000000 }
+    let open = Event { kind: .Activate, data: Packet { key: 2 } }
+    tape.record(paint)
+    tape.record(open)
+    tape.record(paint)
+    tape.record(Event { kind: .KeyDown, data: Packet { key: 40 } })
+    tape.record(Event { kind: .Wheel, data: Packet { delta: -1.0 } })
+    tape.record(paint)
+    let mouse = Packet { x: 16.0, y: 15.0, key: 1 }
+    tape.record(Event { kind: .Down, data: mouse })
+    tape.record(paint)
+    tape.record(Event { kind: .Up, data: mouse })
+    tape.record(paint)
+    let app = picker_probe(false)
+    let replay = tape.run(mut app,0,Rect.new(0.0,0.0,400.0,360.0))
+    assert replay.trace[5].focus == 13 && replay.trace[7].focus == 2
+    assert replay.frame.popup_trigger() == 0 && replay.frame.pressed == 0
+    assert app.actions == 0 && app.leaks == 0 && replay.effects.items.is_empty()
+}
+
+test "typing immediately after opening a searchable picker survives the first paint" {
+    let app = picker_probe(true)
+    let f = picker_frame()
+    let out = Commands.new()
+    draw(app,mut f,picker_packet())
+    let mouse = Packet { key: 1, x: 120.0, y: 24.0 }
+    let _ = dispatch(mut app,mut f,Event { kind: .Down, data: mouse },mut out)
+    let _ = dispatch(mut app,mut f,Event { kind: .Up, data: mouse },mut out)
+    assert app.picker.open && f.focus == 2 && f.popup_trigger() == 0
+    let _ = dispatch(mut app,mut f,Event { kind: .Paste, data: .{}, text: "stale" },mut out)
+    for part in ["B","er","ry"] {
+        let _ = dispatch(mut app,mut f,Event { kind: .Text, data: .{}, text: part.clone() },mut out)
+    }
+    draw_at(app,mut f,picker_packet(),1000000)
+    assert f.focus == 4 && app.picker.query() == "Berry"
+    assert app.picker.len() == 1 && f.access.actionable(13) && !f.access.contains(11)
+    picker_input(mut app,mut f,.KeyDown,13)
+    assert app.actions == 1 && app.picker.selected == 13 && f.focus == 2
+}
+
+test "Enter cannot commit a choice after a resize leaves no row viewport" {
+    let app = picker_probe(true)
+    let f = picker_frame()
+    let out = Commands.new()
+    app.picker.show()
+    draw(app,mut f,picker_packet())
+    assert f.access.actionable(11)
+    draw(app,mut f,Packet { width: 400.0, height: 94.0 })
+    assert app.picker.active() == 11 && !f.access.contains(11)
+    let enter = Event { kind: .KeyDown, data: Packet { key: 13 } }
+    let _ = dispatch(mut app,mut f,enter,mut out)
+    assert app.actions == 0 && app.picker.open
+    draw(app,mut f,picker_packet())
+    let _ = dispatch(mut app,mut f,enter,mut out)
+    assert app.actions == 1 && app.picker.selected == 11
+}
+
+priv struct StandaloneFieldProbe { priv field: Field }
+
+impl Application for StandaloneFieldProbe {
+    fn view(app: StandaloneFieldProbe, mut f: Frame) {
+        let _ = f.text_field(app.field,Rect.new(10.0,10.0,240.0,40.0),"Name")
+    }
+    fn event(mut app: StandaloneFieldProbe, e: Event, f: Frame, mut out: Commands) -> Update {
+        if app.field.handle(e,f,mut out) { return .Redraw }
+        .Quiet
+    }
+}
+
+test "a standalone composing field suppresses the inspector shortcut before and after paint" {
+    let app = StandaloneFieldProbe { field: Field.new(1) }
+    let f = picker_frame()
+    f.focus = 1
+    let out = Commands.new()
+    draw(app,mut f,picker_packet())
+    let preedit = Event { kind: .Composition, data: Packet {}, text: "仮" }
+    let shortcut = Event { kind: .KeyDown, data: Packet { key: 73, modifiers: 3 } }
+    let _ = dispatch(mut app,mut f,preedit,mut out)
+    let _ = dispatch(mut app,mut f,shortcut,mut out)
+    assert !f.inspect && app.field.composing()
+    draw(app,mut f,picker_packet())
+    let _ = dispatch(mut app,mut f,shortcut,mut out)
+    assert !f.inspect && app.field.composing()
+    let _ = dispatch(mut app,mut f,Event { kind: .Composition, data: Packet {} },mut out)
+    let _ = dispatch(mut app,mut f,shortcut,mut out)
+    assert f.inspect && !app.field.composing()
+}
+
+test "Page keys advance a viewport and skip disabled destinations without committing" {
+    let app = PickerProbe { picker: Picker.new(2,4,100) }
+    for i in 0..12u64 { assert app.picker.add(i+100,"Item $i",i == 3 || i == 4 || i == 11) }
+    app.picker.max_rows = 3
+    app.picker.show()
+    let f = picker_frame()
+    f.set_reduced_motion(true)
+    draw(app,mut f,picker_packet())
+    picker_input(mut app,mut f,.KeyDown,34)
+    assert app.picker.active() == 105 && f.access.actionable(105) && !f.access.contains(102)
+    picker_input(mut app,mut f,.KeyDown,33)
+    assert app.picker.active() == 102 && f.access.actionable(102)
+    picker_input(mut app,mut f,.KeyDown,33)
+    assert app.picker.active() == 100 && f.access.actionable(100)
+    for i in 0..5u64 { picker_input(mut app,mut f,.KeyDown,34) }
+    assert app.picker.active() == 110 && f.access.actionable(110)
+    assert app.picker.selected == 100 && app.actions == 0 && app.leaks == 0 && f.focus == 4
+    app.picker.close()
+    f.begin(picker_packet())
+    f.focus = 2
+    assert f.selection_list(app.picker,Rect.new(0.0,0.0,200.0,82.0),"Choices")
+    f.commit()
+    let up = Event { kind: .KeyDown, data: Packet { key: 33 } }
+    assert app.picker.handle_list(up,f) == .Changed
+    assert app.picker.active() == 108 && app.picker.selected == 100
+}
+
+test "a small fractional wheel delta moves distant virtual rows in local coordinates" {
+    let p = Picker.new(1,0,10099)
+    for i in 0..10000u64 { assert p.add(i+100,"Row $i") }
+    let f = picker_frame()
+    let area = Rect.new(0.0,0.0,180.0,123.0)
+    assert f.selection_list(p,area,"Rows")
+    f.commit()
+    assert f.access.entry(10097) is .Some(first) && first.y == 0.0
+    let up = Event { kind: .Wheel, data: Packet { x: 15.0, y: 32.0, delta: 0.00001 } }
+    assert p.handle_list(up,f) == .Changed
+    f.begin(picker_packet())
+    assert f.selection_list(p,area,"Rows")
+    f.commit()
+    assert f.access.entry(10097) is .Some(row) && row.y > 0.001 && row.y < 0.002
+    assert f.access.len() == 4 && f.hit(10.0,10.0) == 10097
+    assert !f.animating() && f.scene.is_balanced()
+}
+
+priv fn paint_choices(mut f: Frame, p: Picker, time: u64, height: f32 = 123.0) {
+    f.begin_at(picker_packet(),time)
+    assert f.selection_list(p,Rect.new(0.0,0.0,180.0,height),"Rows",WidgetTheme.dark())
+    f.commit()
+    assert f.scene.is_balanced()
+}
+
+test "list pointer and selection motion keeps hits stable and cancels wakes on reduced motion" {
+    let p = Picker.new(1,0,11)
+    assert p.add(11,"First") && p.add(12,"Second") && p.add(13,"Retired",true)
+    let f = picker_frame()
+    paint_choices(mut f,p,0)
+    assert !f.animating() && f.hit(22.0,62.0) == 12
+    f.hover = 12
+    paint_choices(mut f,p,1000000)
+    paint_choices(mut f,p,51000000)
+    assert f.animated_value(12,503) is .Some(tint) && tint > 0.0 && tint < 0.44
+    assert f.animating() && f.hit(22.0,62.0) == 12 && p.selected == 11 && p.active() == 11
+    f.pressed = 12
+    paint_choices(mut f,p,52000000)
+    assert f.animated_value(12,503) is .Some(press) && press == 1.0
+    f.pressed = 0
+    assert p.handle_list(Event { kind: .Activate, data: Packet { key: 12 } },f) == .Chosen(12)
+    paint_choices(mut f,p,53000000)
+    paint_choices(mut f,p,103000000)
+    assert f.access.entry(12) is .Some(item) && (item.state & 8) != 0
+    assert f.animated_value(12,504) is .Some(tick) && tick > 0.0 && tick < 1.0
+    f.set_reduced_motion(true)
+    f.hover = 13
+    paint_choices(mut f,p,104000000)
+    assert !f.access.actionable(13) && f.animated_value(13,503).is_none()
+    assert f.animated_value(12,504) is .Some(done) && done == 1.0
+    assert !f.animating() && f.animation_deadline().is_none()
+    f.begin(picker_packet())
+    f.commit()
+    assert f.animation_count() == 0 && !f.animating()
+}
+
+test "scroll thumb and directional fades only appear for overflowing lists" {
+    let p = Picker.new(1,0)
+    for i in 0..3u64 { assert p.add(i+10,"Row $i") }
+    let f = picker_frame()
+    for i in 0..3u64 {
+        if i == 2 { p.search("missing") }
+        paint_choices(mut f,p,i,if i == 0 { 123.0 } else { 82.0 })
+        let thumb = false
+        let fade = false
+        for command in f.scene.commands {
+            if command is .Box { rect, .. } && rect.w == 3.0 && rect.x == 177.0 { thumb = true }
+            if command is .Premium { kind, .. } && kind == 3 { fade = true }
+        }
+        assert thumb == (i == 1) && fade == (i == 1)
+        assert !f.animating() && f.animation_deadline().is_none()
+    }
+}
+
+test "invalid field keeps an immediate outline and underlines measured IME text without committing" {
+    let field = Field.new(1,"ab")
+    let f = picker_frame()
+    let box = Rect.new(10.0,10.0,200.0,40.0)
+    let t = WidgetTheme.dark()
+    let out = Commands.new()
+    assert f.text_field(field,box,"Name",.{ theme: t })
+    f.commit()
+    field.invalid = true
+    f.focus = 1
+    assert field.handle(Event { kind: .Composition, data: Packet {}, text: "仮" },f,mut out)
+    f.begin_at(picker_packet(),1000000)
+    f.set_label_width("ab",t.size,400,14.0)
+    f.set_label_width("ab仮",t.size,400,29.0)
+    assert f.text_field(field,box,"Name",.{ theme: t })
+    f.commit()
+    let danger = false
+    let underline = false
+    for command in f.scene.commands {
+        if command is .Box { color, stroke, .. } && stroke == 2.0 && color == t.danger { danger = true }
+        if command is .Line { x, x2, color, .. } && x == 35.0 && x2 == 50.0 && color == t.accent { underline = true }
+    }
+    assert danger && underline && field.document.text() == "ab" && field.composing()
+    assert f.hit(14.0,20.0) == 1 && f.animating()
+    f.begin_at(picker_packet(),201000000)
+    assert f.text_field(field,box,"Name",.{ theme: t })
+    f.commit()
+    assert !f.animating() && f.scene.is_balanced() && out.items.is_empty()
+}

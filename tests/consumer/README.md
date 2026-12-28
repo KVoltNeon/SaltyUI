@@ -1,5 +1,7 @@
 # Independent BLOOD consumer
 
+The 0.3.0 [photo counter](starter.blood.in) is compiled from the packaged starter by `python -B tools/release/verify.py`. Its test reverses a switch, filters photos, commits a choice and checks focus and the final wake deadline. The separate `--pinned` verification still uses [the original Counter](main.blood.in) against the v0.1.0 library. The check below continues to verify the minimal Counter and the API guide as local consumers.
+
 This test creates a temporary two-package workspace. The `desk` application uses a local path dependency on `salty`. The only framework inputs are the library declaration, `src/` and `native/`. No example code, test sources, upstream checkouts or Rust tools are required.
 
 From the repository root, run the following in Windows PowerShell 5.1 or PowerShell 7.

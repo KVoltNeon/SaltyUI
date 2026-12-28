@@ -1,5 +1,7 @@
 # Using SaltyUI in another project
 
+For the unpublished 0.3.0 candidate, build the [starter archive](../tools/release/README.md) locally. Extract it and use the offline commands below. The [photo counter](../tests/consumer/starter.blood.in) demonstrates a wrapping toolbar, reversible appearance switch and searchable selection. Keep its generated lock and cache together. A cold sync of v0.3.0 requires publication.
+
 Download the [v0.2.0 starter](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.2.0/SaltyUI-Starter-v0.2.0.zip). Extract it to an empty directory. Keep the framework repository separate. Install BLOOD 0.0.25 and the native development tools for [Windows](toolchain.md), [macOS](macos.md) or [Linux](linux.md). The updater runs in BLOOD and uses the system `curl` for downloads.
 
 ## First build

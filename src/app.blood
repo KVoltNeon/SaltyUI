@@ -14,6 +14,8 @@ pub struct WindowSpec {
     pub instant: bool = false
     /// Windows only. Paint with software and prepare the hardware target concurrently.
     pub adaptive: bool = false
+    /// Force transitions to settle, in addition to the desktop preference.
+    pub reduced_motion: bool = false
     pub title: str
     pub width: i32 = 880
     pub height: i32 = 600
@@ -30,24 +32,48 @@ pub struct Frame {
     pub bounds: Rect
     pub index: u64
     pub handle: u64
+    /// One monotonic timestamp for all declarations in this paint.
+    pub time_ns: u64 = 0
+    pub reduced_motion: bool = false
+    priv force_reduced: bool = false
+    priv desktop_reduced: bool = false
+    priv animation: FrameAnimation
+    priv metrics: LabelMetrics
+    priv sliders: Vec<Slider>
     priv ready: bool = false
     priv space_activation: bool = false
     priv background: u32 = 0xf7f9fcff
     pub scale: f32 = 1.0
     pub custom_caption: bool = false
     pub focused: bool = false
+    priv focus_scope: u64 = 0
     pub inspect: bool = false
     pub focus: u64 = 0
     priv pending_focus: Option<u64> = .None
     pub hover: u64 = 0
     pub pressed: u64 = 0
+    priv pointer: Option<Point> = .None
+    priv keyboard: bool = false
+    priv hint: HintState = .{}
+    priv hint_request: Option<HintRequest> = .None
     priv ids: Ids
     priv order: Vec<u64>
     priv boxes: Vec<Rect>
+    priv tab_exclusions: Vec<u64>
+    priv fields: Vec<FieldHit>
+    priv composing_field: u64 = 0
+    priv popup: Option<PopupScope> = .None
+    priv last_popup: Option<PopupScope> = .None
+    priv last_popup_focus: u64 = 0
+    priv swallow_button: u64 = 0
 }
 
 pub fn Frame.new(index: u64, handle: u64, bounds: Rect) -> Frame {
-    Frame { scene: Scene.new(), access: AccessibilityTree.new(), index, handle, bounds, ids: Ids.new(), order: [], boxes: [] }
+    Frame {
+        scene: Scene.new(), access: AccessibilityTree.new(), index, handle, bounds,
+        animation: new_animation(), metrics: new_label_metrics(), sliders: [],
+        ids: Ids.new(), order: [], boxes: [], tab_exclusions: [], fields: []
+    }
 }
 
 /// Automatic keys use the upper half of u64. Reserve smaller positive
@@ -81,12 +107,27 @@ pub fn Frame.hit(f: Frame, x: f32, y: f32) -> u64 {
 }
 
 pub fn Frame.begin(mut f: Frame, data: Packet) {
+    f.begin_at(data, f.time_ns)
+}
+
+pub fn Frame.begin_at(mut f: Frame, data: Packet, time_ns: u64) {
+    f.time_ns = std.num.max(f.time_ns, time_ns)
+    f.reduced_motion = f.prefers_reduced_motion()
+    begin_animation(mut f.animation)
+    f.hint_request = .None
+    f.focus_scope = 0
+    reset_popup(mut f)
+    f.fields.clear()
+    f.composing_field = 0
+    f.tab_exclusions.clear()
+    f.sliders.clear()
     f.scene.clear()
     f.access.clear()
     f.order.clear()
     f.boxes.clear()
     f.bounds = Rect.new(0.0, 0.0, data.width, data.height)
     f.scale = data.scale
+    begin_label_metrics(mut f.metrics, f.scale)
     if f.pending_focus is .Some(key) {
         f.focus = key
         f.pending_focus = .None
@@ -114,14 +155,23 @@ pub fn Frame.request_focus(mut f: Frame, key: u64) -> bool {
 /// A modal layer keeps the painted background but replaces its tab order,
 /// pointer targets and accessibility snapshot for the rest of this frame.
 pub fn Frame.begin_modal(mut f: Frame) {
+    f.hint_request = .None
     f.scene.ime_target = 0
+    f.fields.clear()
+    f.composing_field = 0
+    f.sliders.clear()
+    f.tab_exclusions.clear()
+    f.popup = .None
     f.order.clear()
     f.boxes.clear()
     f.access.clear()
 }
 
 pub fn Frame.commit(mut f: Frame) {
+    commit_hint(mut f)
+    commit_animation(mut f.animation, f.time_ns)
     f.ids.commit()
+    commit_popup(mut f)
     if !f.order.contains(f.focus) { f.focus = 0 }
     if !f.order.contains(f.hover) { f.hover = 0 }
     if !f.order.contains(f.pressed) { f.pressed = 0 }
@@ -148,6 +198,27 @@ pub trait Application {
 /// Apply a single input without touching the native queue. Activation is
 /// synthesized only for a matching press and release, Enter or Space.
 pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Commands) -> Update {
+    let hint_changed = track_pointer(mut f,e)
+    // The closing paint can expose a new target between a press and its release.
+    if e.kind == .Cancel || e.kind == .Blur {
+        f.swallow_button = 0
+        f.space_activation = false
+    }
+    if e.kind == .Up && f.swallow_button != 0 && e.data.key == f.swallow_button {
+        f.swallow_button = 0
+        f.pressed = 0
+        return .Quiet
+    }
+    if e.kind == .Down {
+        f.swallow_button = 0
+        if f.popup is .Some(layer) && !layer.bounds.contains(e.data.x, e.data.y) {
+            f.swallow_button = e.data.key
+            f.pressed = 0
+            f.hover = 0
+            f.space_activation = false
+            return app.event(e, f, mut out)
+        }
+    }
     // A button action may transfer focus before the host commits the same
     // Space keystroke as text. Never filter a new key or a composition.
     if f.space_activation {
@@ -158,7 +229,15 @@ pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Com
         }
         if paired { return .Quiet }
     }
-    if e.kind == .KeyDown && e.control() && e.shift() && !e.alt() && e.data.key == 73 {
+    // Several keystrokes can arrive before the composing field is repainted.
+    if e.kind == .Composition {
+        f.composing_field = if !e.text.is_empty() && field_hit(f,f.focus).is_some() { f.focus } else { 0 }
+    } else if e.kind == .Text || e.kind == .Paste || e.kind == .Blur || e.kind == .Cancel ||
+        e.kind == .Down || e.kind == .KeyDown && e.data.key == 27 {
+        f.composing_field = 0
+    }
+    if f.popup.is_none() && (f.composing_field == 0 || f.focus != f.composing_field) &&
+        e.kind == .KeyDown && e.control() && e.shift() && !e.alt() && e.data.key == 73 {
         f.inspect = !f.inspect
         return .Redraw
     }
@@ -181,7 +260,7 @@ pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Com
                 f.pending_focus = .None
             }
         }
-        .Blur => { f.focused = false; f.pressed = 0 }
+        .Blur => { f.focused = false; f.pressed = 0; f.hover = 0 }
         .Cancel => f.pressed = 0
         .Leave => f.hover = 0
         .Down => {
@@ -201,7 +280,11 @@ pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Com
         .KeyDown => {
             if !e.control() && !e.alt() {
                 if e.data.key == 9 {
-                    f.focus = focus_next(f.order, f.focus, e.shift())
+                    if f.popup is .Some(layer) && !layer.modal {
+                        let closing = layer
+                        closing.restore = if e.shift() { layer.before } else { layer.after }
+                        f.popup = .Some(closing)
+                    } else { f.focus = next_tab(f, f.focus, e.shift()) }
                     f.pending_focus = .None
                 }
                 if !e.shift() && f.pending_focus.is_none() && (e.data.key == 13 || e.data.key == 32) {
@@ -222,7 +305,7 @@ pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Com
         update = app.event(Event { kind: .Activate, data, time_ns: e.time_ns }, f, mut out)
     }
     if update != .Quiet { return update }
-    if old_focus != f.focus || old_hover != f.hover || old_press != f.pressed ||
+    if hint_changed || old_focus != f.focus || old_hover != f.hover || old_press != f.pressed ||
         e.kind == .Blur || e.kind == .Focus { return .Redraw }
     .Quiet
 }
@@ -238,6 +321,7 @@ priv fn WindowSet.attach(mut windows: WindowSet, h: u64, spec: WindowSpec) -> u6
     windows.next += 1
     let f = Frame.new(id, h, Rect.new(0.0, 0.0, spec.width.to_f32(), spec.height.to_f32()))
     f.background = spec.background
+    f.force_reduced = spec.reduced_motion
     windows.frames.push(move f)
     id
 }
@@ -270,6 +354,25 @@ priv fn close_all(mut windows: WindowSet) needs { Desktop } {
     }
 }
 
+priv fn draw_native<A: Application>(app: A, mut f: Frame, packet: Packet, time_ns: u64)
+    needs { Graphics, Desktop } {
+    // Forced reduction overrides the host and never needs a motion deadline.
+    // Resume sampling both preferences on the first non-forced paint.
+    if !f.force_reduced {
+        f.desktop_reduced = Desktop.reduced_motion() != 0
+        if !f.desktop_reduced { f.set_refresh_rate(Desktop.refresh_hz(f.handle)) }
+    }
+    let input = saved_input(f)
+    layout_at(app,mut f,packet,time_ns,input)
+    if resolve_labels(mut f) {
+        // Keep the provisional path ids. Discard its motion targets so a new
+        // element mounts at the measured rectangle, never the estimate.
+        restore_input(mut f,input)
+        layout_at(app,mut f,packet,time_ns,input)
+    }
+    f.commit()
+}
+
 /// Run one UI thread for all windows. The spec position is the stable index
 /// even after earlier windows close. Return 2 for startup failure, 3 for drawing failure.
 pub fn run<A: Application>(mut app: A, specs: [WindowSpec]) -> u8
@@ -283,13 +386,13 @@ pub fn run<A: Application>(mut app: A, specs: [WindowSpec]) -> u8
     }
     let timers = Timers.new()
     while !windows.frames.is_empty() {
-        let .Some(e) = upcoming(mut timers) else { break }
+        let .Some(e) = upcoming(mut timers, mut windows) else { break }
         for i in 0..windows.frames.len() {
             let h = windows.frames[i].handle
             if h == 0 || e.data.window != h { continue }
             if e.kind == .Paint {
                 if e.data.width <= 0.0 || e.data.height <= 0.0 { break }
-                draw(app, mut windows.frames[i], e.data)
+                draw_native(app, mut windows.frames[i], e.data, e.time_ns)
                 if !windows.frames[i].scene.present(h, windows.frames[i].background) { return 3 }
                 if windows.frames[i].focused && windows.frames[i].scene.ime_bounds() is .Some(caret) {
                     Desktop.ime(h, caret.x, caret.bottom())

@@ -33,8 +33,54 @@ pub struct Replay {
 }
 
 pub fn draw<A: Application>(app: A, mut frame: Frame, packet: Packet) {
-    frame.begin(packet)
+    let now = frame.time_ns
+    draw_at(app, mut frame, packet, now)
+}
+
+priv struct PaintInput {
+    priv popup: Option<PopupScope>
+    priv pending: Option<u64>
+    priv focus: u64
+    priv hover: u64
+    priv pressed: u64
+}
+
+priv fn saved_input(f: Frame) -> PaintInput {
+    PaintInput { popup: f.popup, pending: f.pending_focus, focus: f.focus, hover: f.hover, pressed: f.pressed }
+}
+
+priv fn restore_input(mut f: Frame, input: PaintInput) {
+    f.ids.commit()
+    f.popup = input.popup
+    f.pending_focus = input.pending
+    f.focus = input.focus
+    f.hover = input.hover
+    f.pressed = input.pressed
+}
+
+// A stationary pointer may be over a different target after a scroll or
+// reflow. Rebuild only on crossing, before publishing any motion or effects.
+// Cap the correction at one pass even for hover-dependent layout.
+priv fn layout_at<A: Application>(app: A, mut frame: Frame, packet: Packet, time_ns: u64, input: PaintInput) {
+    frame.begin_at(packet, time_ns)
+    let scope = if input.popup is .Some(layer) { layer.trigger } else { 0 }
+    frame.focus_scope = scope
     app.view(mut frame)
+    let hit = if frame.pointer is .Some(point) { frame.hit(point.x,point.y) } else { frame.hover }
+    let top = frame.popup_trigger()
+    if hit != frame.hover || (frame.focused && top != scope) {
+        restore_input(mut frame,input)
+        frame.hover = hit
+        frame.begin_at(packet,time_ns)
+        frame.focus_scope = top
+        app.view(mut frame)
+    }
+}
+
+/// Deterministic paint. The clock can be held still but never rewound.
+pub fn draw_at<A: Application>(app: A, mut frame: Frame, packet: Packet, time_ns: u64) {
+    let input = saved_input(frame)
+    layout_at(app,mut frame,packet,time_ns,input)
     frame.commit()
 }
 
@@ -47,12 +93,15 @@ pub fn Tape.run<A: Application>(tape: Tape, mut app: A, index: u64, bounds: Rect
     for i in 0..tape.events.len() {
         let update = Update.Quiet
         if tape.events[i].kind == .Paint {
-            draw(app, mut f, tape.events[i].data)
+            draw_at(app, mut f, tape.events[i].data, tape.events[i].time_ns)
         } else {
             update = dispatch(mut app, mut f, tape.events[i], mut effects)
         }
         trace.push(Trace { index: i, focus: f.focus, hover: f.hover, commands: f.scene.len(), nodes: f.access.len(), update })
-        if update == .Close { break }
+        if update == .Close {
+            f.animation = new_animation()
+            break
+        }
     }
     Replay { frame: move f, effects: move effects, trace: move trace }
 }

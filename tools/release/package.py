@@ -69,7 +69,7 @@ def starter(version, data):
     digest = sha256(data).hexdigest()
     return archive({
         "workspace.blood": source_bytes(TEMPLATES / "workspace.blood.in"),
-        "desk/main.blood": source_bytes(TEMPLATES / "main.blood.in"),
+        "desk/main.blood": source_bytes(TEMPLATES / "starter.blood.in"),
         "desk/package.blood": source_bytes(TEMPLATES / "package.blood.in"),
         "salty.blood": source_bytes(ROOT / "tools/release/salty.blood.in"),
         "salty.lock": f"{version} {digest}\n".encode(),

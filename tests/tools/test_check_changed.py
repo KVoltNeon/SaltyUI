@@ -263,6 +263,7 @@ class CheckChangedMappingTests(unittest.TestCase):
             "consumer-verify",
             "software-smoke",
             "ime-probe",
+            "picker-probe",
             "premium-pixels",
             "native-recovery",
             "prism-interaction",

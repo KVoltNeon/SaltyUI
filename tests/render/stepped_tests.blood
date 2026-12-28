@@ -1,0 +1,89 @@
+namespace salty
+
+priv fn step_paint(mut f: Frame, now: u64, clock: Timeline, index: u64 = 0, revision: u64 = 1) -> TimelineSample {
+    f.begin_at(Packet {}, now)
+    let sample = f.play(7, 2, revision, clock, index)
+    f.commit()
+    sample
+}
+
+test "step holds use the first whole nanosecond at or after each boundary" {
+    let clock = Timeline { duration_ns: 10, steps: 3 }
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 20.0, 20.0))
+    for t in 0..10 {
+        let s = step_paint(mut f, t, clock)
+        let edge: u64 = if t < 4 { 4 } else if t < 7 { 7 } else { 10 }
+        let value: f32 = if t < 4 { 0.0 } else if t < 7 { 1.0 / 3.0 } else { 2.0 / 3.0 }
+        assert s.active && !s.waiting && s.progress == value && s.step_in_ns == edge - t
+        assert f.animation_deadline() == .Some(edge) && !f.take_animation_wake(edge - 1)
+    }
+    let end = step_paint(mut f, 10, clock)
+    assert end.progress == 1.0 && !end.active && end.step_in_ns == 0 && !f.animating()
+    assert f.animation_deadline().is_none()
+}
+
+test "delayed staggered steps sleep through refresh ticks and skip missed intervals" {
+    let clock = Timeline { duration_ns: 600000000, steps: 4, delay_ns: 50000000, stagger_ns: 100000000 }
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 20.0, 20.0))
+    f.set_refresh_rate(144)
+    assert step_paint(mut f, 100, clock, 2).waiting
+    assert f.animation_deadline() == .Some(250000100)
+    assert f.take_animation_wake(250000100)
+    assert step_paint(mut f, 250000100, clock, 2).progress == 0.0
+    assert f.animation_deadline() == .Some(400000100) && !f.take_animation_wake(399999999)
+    let late = step_paint(mut f, 700000101, clock, 2)
+    assert late.progress == 0.75 && f.animation_deadline() == .Some(850000100)
+    f.set_reduced_motion(true)
+    assert step_paint(mut f, 700000102, clock, 2).progress == 1.0 && !f.animating()
+    f.set_reduced_motion(false)
+    assert !step_paint(mut f, 700000103, clock, 2).active
+    assert step_paint(mut f, 700000104, clock, 2, 2).waiting
+    assert f.animation_deadline() == .Some(950000104)
+}
+
+test "step direction mirrors on alternating cycles without accumulating rounding drift" {
+    let clock = Timeline { duration_ns: 7, steps: 4, cycles: 2, reverse: true, yoyo: true }
+    assert clock.at(0).progress == 1.0 && clock.at(2).progress == 0.75
+    assert clock.at(6).progress == 0.25 && clock.at(6).step_in_ns == 1
+    assert clock.at(7).cycle == 1 && clock.at(7).progress == 0.0
+    assert clock.at(7).step_in_ns == 2 && clock.at(9).progress == 0.25
+    assert clock.at(14).progress == 1.0 && !clock.at(14).active
+    let looped = Timeline { duration_ns: 7, steps: 4, cycles: 0 }
+    assert looped.at(7000000006).progress == 0.75 && looped.at(7000000007).progress == 0.0
+    assert looped.at(7000000007).step_in_ns == 2
+    assert !looped.at(0, 0, true).active && looped.at(0, 0, true).step_in_ns == 0
+    assert Timeline { duration_ns: 0, steps: 6 }.at(0).step_in_ns == 0
+}
+
+test "multiple step clocks choose the earliest boundary and cancel removed deadlines" {
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 20.0, 20.0))
+    let slow = Timeline { duration_ns: 900000000, steps: 3 }
+    let fast = Timeline { duration_ns: 600000000, steps: 6 }
+    f.begin_at(Packet {}, 0)
+    let _ = f.play(7, 2, 1, slow)
+    let _ = f.play(8, 2, 1, fast)
+    f.commit()
+    assert f.animation_deadline() == .Some(100000000)
+    let _ = step_paint(mut f, 50000000, slow)
+    assert f.animation_deadline() == .Some(300000000)
+    f.begin_at(Packet {}, 60000000)
+    f.commit()
+    assert !f.animating() && !f.take_animation_wake(300000000)
+}
+
+test "step arithmetic stays exact for wide products and never schedules a wrapped deadline" {
+    let max = std.u64.MAX
+    let long = Timeline { duration_ns: max - 2, steps: 3 }
+    let before = 2 * ((max - 2) / 3)
+    assert long.at(before).step_in_ns == 1 && long.at(before).progress < 0.5
+    assert long.at(before + 1).progress > 0.5 && long.at(before + 1).step_in_ns == max - 3 - before
+    let huge = Timeline { duration_ns: max, steps: std.u32.MAX }
+    assert huge.at(max - 1).step_in_ns == 1 && !huge.at(max).active
+    let tiny = Timeline { duration_ns: 2, steps: 8 }
+    assert tiny.at(0).step_in_ns == 1 && tiny.at(1).progress == 0.5 && tiny.at(1).step_in_ns == 1
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 20.0, 20.0))
+    let _ = step_paint(mut f, max - 2, huge)
+    assert f.animation_deadline() == .Some(max)
+    let _ = step_paint(mut f, max, huge)
+    assert f.animation_deadline().is_none()
+}

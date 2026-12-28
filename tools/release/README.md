@@ -16,6 +16,10 @@ Pass `--blood PATH` to select a compiler. A temporary workspace tests an offline
 
 ## Package on Windows x64
 
+For the unpublished 0.3.0 candidate use `--output build/rc-0.3.0` with the package command and run the ZIP check from that directory. Run `python -B tools/release/upgrade.py` with BLOOD on PATH and the v0.2.0 Git tag available. It reconstructs the historical starter from the tag, checks the old library against its published digest and uses a local file mirror for upgrade and rollback. The script changes only a temporary copy of the client. Use the real download route after publication.
+
+The Desktop workflow compares SHA-256 of the two-file portable manifest across its Windows, Ubuntu and macOS jobs. The Windows demo archive is intentionally outside that comparison. Inspect the individual printed SHA-256 values if the manifests differ.
+
 Start with a clean checkout. Update the version in [package.blood](../../package.blood), the docs, examples and release notes together. Run the Desktop workflow on the release revision. Keep the desktop visible and unobstructed for the interactive checks. The ZIP checker currently expects 96 DPI.
 
 ~~~powershell
@@ -25,7 +29,7 @@ $compiler = & ./tools/toolchain/install.ps1
 ./tools/windows_gui.ps1 -Smoke
 $distribution = Split-Path -Parent (Split-Path -Parent $compiler)
 python -B tools/release/package.py --windows $distribution
-python -B tools/release/check_demos.py build/release/SaltyUI-Demos-v0.2.0-windows-x64.zip
+python -B tools/release/check_demos.py build/release/SaltyUI-Demos-v0.3.0-windows-x64.zip
 ~~~
 
 The package command writes a deterministic uncompressed USTAR library and a starter ZIP to `build/release`. With `--windows` it also includes the eight GUI executables in a separate ZIP alongside artwork and runtime notices. The demo binaries are unsigned. The checker starts only the named demos from a trusted archive, with System32 as the child PATH. It exercises real input, artwork loading, motion and teardown.

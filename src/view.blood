@@ -19,16 +19,24 @@ pub struct Style {
     pub weight: u32 = 0
     pub clip: bool = false
     pub disabled: bool = false
+    pub selected: bool = false
+    pub hide_label: bool = false
+    pub intent: ButtonIntent = .Primary
+    pub animate_layout: bool = false
 }
 
 @derive(Copy)
-priv enum ViewKind { Row, Column, Space, Text, Button, Checkbox { on: bool }, Switch { on: bool } }
+priv enum ViewKind {
+    Row, Column, Toolbar, Space, Text, Button, Icon, Checkbox { on: bool }, Switch { on: bool },
+    Slider { value: f32, min: f32, max: f32, step: f32 }
+}
 
 /// Owned description. No native resources or stateful event closures.
 pub struct View {
     priv name: str
     priv kind: ViewKind
     priv caption: str = ""
+    priv path: str = ""
     priv children: Vec<View>
     pub style: Style
 }
@@ -39,6 +47,12 @@ pub fn View.row(name: str, move children: Vec<View>, style: Style = .{}) -> View
 
 pub fn View.column(name: str, move children: Vec<View>, style: Style = .{}) -> View {
     View { name: name.clone(), kind: .Column, children: move children, style }
+}
+
+/// A wrapping row of measured controls. Names are local to the toolbar,
+/// independent of the row chosen by layout.
+pub fn View.toolbar(name: str, move children: Vec<View>, style: Style = .{}) -> View {
+    View { name: name.clone(), kind: .Toolbar, children: move children, style }
 }
 
 pub fn View.space(name: str, style: Style = .{}) -> View {
@@ -53,6 +67,21 @@ pub fn View.button(name: str, caption: str, style: Style = .{}) -> View {
     View { name: name.clone(), kind: .Button, caption: caption.clone(), children: [], style }
 }
 
+pub fn View.icon_button(name: str, label: str, path: str, style: Style = .{}) -> View {
+    View { name: name.clone(), kind: .Icon, caption: label.clone(), path: path.clone(), children: [], style }
+}
+
+/// Measured caption and leading icon. Narrow cells retain the accessible
+/// name, show just the icon and offer the name as a tooltip.
+pub fn View.button_with_icon(name: str, label: str, path: str, style: Style = .{}) -> View {
+    View { name: name.clone(), kind: .Button, caption: label.clone(), path: path.clone(), children: [], style }
+}
+
+pub fn View.slider(name: str, caption: str, value: f32, style: Style = .{},
+    min: f32 = 0.0, max: f32 = 1.0, step: f32 = 0.01) -> View {
+    View { name: name.clone(), kind: .Slider { value, min, max, step }, caption: caption.clone(), children: [], style }
+}
+
 pub fn View.checkbox(name: str, caption: str, on: bool, style: Style = .{}) -> View {
     View { name: name.clone(), kind: .Checkbox(on), caption: caption.clone(), children: [], style }
 }
@@ -63,6 +92,7 @@ pub fn View.switch_control(name: str, caption: str, on: bool, style: Style = .{}
 
 priv fn View.valid(v: View) -> bool {
     if v.name.is_empty() || v.name.contains("\u{0}") || v.caption.contains("\u{0}") { return false }
+    if v.kind is .Icon && (v.path.is_empty() || v.caption.is_empty()) { return false }
     if v.children.is_empty() { return true }
     let names = Set.new<str>()
     for child in v.children {
@@ -81,13 +111,54 @@ priv fn Style.resolve(s: Style, inherited: WidgetStyle) -> WidgetStyle {
     if s.color != 0 { theme.text = s.color; theme.on_accent = s.color }
     if s.size > 0.0 && s.size.is_finite() { theme.size = s.size }
     if s.radius >= 0.0 { theme.radius = s.radius }
-    WidgetStyle { theme, disabled: inherited.disabled || s.disabled }
+    WidgetStyle { theme, intent: s.intent, disabled: inherited.disabled || s.disabled,
+        selected: s.selected, hide_label: s.hide_label }
 }
 
-priv fn render_view(mut f: Frame, v: View, parent: u64, rect: Rect, inherited: WidgetStyle, weight: u32) -> bool {
+priv fn toolbar_rows(mut f: Frame, v: View, bounds: Rect, style: WidgetStyle, weight: u32) -> WrappedRows {
+    let items: Vec<WrapItem> = []
+    for child in v.children {
+        let s = child.style
+        let t = s.resolve(style).theme
+        let h = std.num.max(t.height, t.size * 1.5)
+        let w = s.length
+        if w < 0.0 {
+            let bold = if s.weight > 0 { s.weight } else { weight }
+            w = match child.kind {
+                .Button => f.label_width(child.caption, t.size, 600).ceil() + t.padding * 2.0 +
+                    (if child.path.is_empty() { 0.0 } else { t.size + 4.0 + t.gap })
+                .Icon => h
+                .Text => f.label_width(child.caption, t.size, bold).ceil() + 2.0
+                .Checkbox(_) => if s.hide_label { h } else { f.label_width(child.caption, t.size, 500).ceil() + t.size + t.gap + 8.0 }
+                .Switch(_) => if s.hide_label { h * 1.2 } else { f.label_width(child.caption, t.size, 500).ceil() + t.height * 1.2 + t.gap + 4.0 }
+                .Slider { .. } => 140.0
+                .Space | .Row | .Column | .Toolbar => t.gap
+            }
+            w = std.num.min(s.max_size, std.num.max(s.min_size, w + s.padding * 2.0))
+        }
+        items.push(WrapItem.new(w, h + s.padding * 2.0))
+    }
+    let gap = if v.style.gap > 0.0 { v.style.gap } else { style.theme.gap }
+    wrap_rows(bounds, items, gap, gap, .Start, .Center)
+}
+
+/// Use the same measured layout for a direct document region below a toolbar.
+pub fn Frame.toolbar_height(mut f: Frame, toolbar: View, width: f32, theme: WidgetTheme = .{}) -> f32 {
+    if !(toolbar.kind is .Toolbar) { return 0.0 }
+    let s = toolbar.style
+    let area = inset(Rect.new(0.0, 0.0, width, 0.0), s.padding)
+    let weight = if s.weight > 0 { s.weight } else { 400 }
+    let rows = toolbar_rows(mut f, toolbar, area, s.resolve(.{ theme }), weight)
+    rows.height + s.padding * 2.0
+}
+
+priv fn render_view(mut f: Frame, v: View, parent: u64, target: Rect, inherited: WidgetStyle, weight: u32) -> bool {
     let .Some(key) = f.key(parent, v.name) else { return false }
     let s = v.style
     let widget = s.resolve(inherited)
+    let rect = if s.animate_layout {
+        f.animate_rect(key, 314, target, .Tween { seconds: widget.theme.motion.layout, easing: .Enter })
+    } else { target }
     let resolved_weight = if s.weight > 0 { s.weight } else { weight }
     let original = f.bounds
     let radius = std.num.max(0.0, s.radius)
@@ -99,9 +170,24 @@ priv fn render_view(mut f: Frame, v: View, parent: u64, rect: Rect, inherited: W
     let bounds = inset(rect, s.padding)
     let visible = f.bounds.intersect(bounds)
     let ok = true
-    if v.kind is .Row | .Column {
-        let tracks = [child.style.item() for child in v.children]
-        let boxes = if v.kind is .Row { flex_row(bounds, s.gap, tracks) } else { flex_column(bounds, s.gap, tracks) }
+    if v.kind is .Row | .Column | .Toolbar {
+        let boxes: Vec<Rect> = []
+        if v.kind is .Toolbar {
+            let rows = toolbar_rows(mut f, v, bounds, widget, resolved_weight)
+            boxes = move rows.items
+        } else {
+            let tracks: Vec<FlexItem> = []
+            for child in v.children {
+                if v.kind is .Column && child.kind is .Toolbar && child.style.length < 0.0 {
+                    let inner = inset(bounds, child.style.padding)
+                    let bar = child.style.resolve(widget)
+                    let font = if child.style.weight > 0 { child.style.weight } else { resolved_weight }
+                    let rows = toolbar_rows(mut f, child, inner, bar, font)
+                    tracks.push(FlexItem.fixed(rows.height + child.style.padding * 2.0))
+                } else { tracks.push(child.style.item()) }
+            }
+            boxes = if v.kind is .Row { flex_row(bounds, s.gap, tracks) } else { flex_column(bounds, s.gap, tracks) }
+        }
         for i in 0..v.children.len() {
             if !render_view(mut f, v.children[i], key, boxes[i], widget, resolved_weight) {
                 ok = false
@@ -115,10 +201,19 @@ priv fn render_view(mut f: Frame, v: View, parent: u64, rect: Rect, inherited: W
                 f.scene.text(bounds, v.caption, widget.theme.size, fg, resolved_weight)
                 ok = f.access.add(key, .Text, v.caption, "", visible, .{ disabled: widget.disabled })
             }
-            .Button => ok = f.button(key, bounds, v.caption, widget)
+            .Button => {
+                if v.path.is_empty() { ok = f.button(key, bounds, v.caption, widget) }
+                else { ok = f.button_with_icon(key, bounds, v.caption, v.path, widget) }
+            }
+            .Icon => ok = f.icon_button(key, bounds, v.caption, v.path, widget)
+            .Slider { value, min, max, step } => {
+                let slider = Slider { key, rect: bounds, min, max, step, style: widget }
+                ok = f.slider(slider, v.caption, value)
+                if ok && !widget.disabled { f.sliders.push(slider) }
+            }
             .Checkbox(on) => ok = f.checkbox(key, bounds, v.caption, on, widget)
             .Switch(on) => ok = f.switch_control(key, bounds, v.caption, on, widget)
-            .Space | .Row | .Column => {}
+            .Space | .Row | .Column | .Toolbar => {}
         }
     }
     if s.clip {
@@ -149,4 +244,21 @@ pub fn Frame.path(f: Frame, names: [str]) -> u64 {
         parent = id
     }
     parent
+}
+
+
+/// Use committed geometry for a keyed slider, including after a responsive reflow.
+pub fn Frame.slider_change(f: Frame, key: u64, e: Event, value: f32) -> Option<f32> {
+    for s in f.sliders {
+        if s.key == key { return s.change(f, e, value) }
+    }
+    .None
+}
+
+/// Read the clipped target used by pointer dispatch.
+pub fn Frame.target_bounds(f: Frame, key: u64) -> Option<Rect> {
+    for i in 0..f.order.len() {
+        if f.order[i] == key { return .Some(f.boxes[i]) }
+    }
+    .None
 }

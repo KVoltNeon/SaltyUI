@@ -1,0 +1,210 @@
+namespace salty
+
+priv fn check_button_style(t: WidgetTheme, intent: ButtonIntent, background: u32, foreground: u32) {
+    let bounds = Rect.new(0.0, 0.0, 300.0, 80.0)
+    let f = Frame.new(0, 0, bounds)
+    let r = Rect.new(8.0, 8.0, 120.0, t.height)
+    f.set_label_width("Action", t.size, 600, 50.0)
+    let style = WidgetStyle { theme: t, intent }
+    assert f.button(9, r, "Action", style)
+    assert f.mount_at(View.button("peer", "Action", .{ intent }), Rect.new(160.0, 8.0, 120.0, t.height), t)
+    f.commit()
+    let fills = 0u64
+    let captions = 0u64
+    for command in f.scene.commands {
+        if command is .Box { color, stroke, .. } && stroke == 0.0 && color == background { fills += 1 }
+        if command is .Text { rect, color, size, weight, .. } {
+            assert color == foreground && size == t.size && weight == 600
+            assert (rect.x == 43.0 || rect.x == 195.0) && rect.h == t.height
+            captions += 1
+        }
+    }
+    assert fills == (if background == 0 { 0 } else { 2 }) && captions == 2
+    assert f.hit(15.0, 15.0) == 9 && f.hit(175.0, 15.0) == f.path(["peer"])
+    assert f.scene.is_balanced() && !f.animating()
+}
+
+test "both APIs resolve button intent independently of palette and density" {
+    for t in [WidgetTheme.light(), WidgetTheme.dark(), WidgetTheme.light().compact(), WidgetTheme.dark().compact()] {
+        check_button_style(t, .Primary, t.accent, t.on_accent)
+        check_button_style(t, .Secondary, t.surface, t.text)
+        check_button_style(t, .Quiet, 0, t.accent)
+        check_button_style(t, .Destructive, t.danger, t.on_danger)
+    }
+}
+
+test "icon names and disabled state apply to visible controls, pointer edges and actions" {
+    let r = Rect.new(8.0, 8.0, 38.0, 38.0)
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 128.0, 64.0))
+    let path = "M12 3 V21 M3 12 H21"
+    assert !f.icon_button(9, r, "", path)
+    assert f.icon_button(9, r, "Add", path, .{ disabled: true, intent: .Secondary })
+    let icon = View.icon_button("icon", "Create", path, .{ intent: .Quiet })
+    assert f.mount_at(icon, Rect.new(64.0, 8.0, 38.0, 38.0))
+    f.commit()
+    let key = f.path(["icon"])
+    assert f.access.contains(9) && !f.access.actionable(9)
+    assert f.access.actionable(key)
+    assert f.hit(10.0, 10.0) == 0 && f.hit(64.0, 8.0) == key && f.hit(102.0, 8.0) == 0
+    assert f.tab_order().len() == 1
+    let paths = 0u64
+    for command in f.scene.commands { if command is .Premium { kind, .. } && kind == 4 { paths += 1 } }
+    assert paths == 2
+}
+
+test "hover fades, press is immediate and a release outside cancels the tint" {
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 180.0, 60.0))
+    let t = WidgetTheme.light()
+    let times: [u64; 6] = [0, 1, 50000001, 60000001, 70000001, 190000001]
+    for i in 0..times.len() {
+        f.begin_at(.{ width: 180.0, height: 60.0 }, times[i])
+        f.hover = if i >= 1 && i <= 3 { 5 } else { 0 }
+        f.pressed = if i == 3 || i == 4 { 5 } else { 0 }
+        assert f.button(5, Rect.new(10.0, 10.0, 100.0, 36.0), "Select")
+        f.commit()
+        let tint: u32 = 0
+        for command in f.scene.commands {
+            if command is .Box { color, rect, .. } && rect.y == 10.0 { tint = color }
+        }
+        if i < 2 || i == 5 { assert tint == t.accent }
+        if i == 2 { assert tint != t.accent && tint != t.hovered }
+        if i == 3 || i == 4 { assert tint == t.pressed }
+    }
+    assert !f.animating() && f.animation_deadline().is_none()
+}
+
+test "tabs share one stop, skip disabled items and slide from the current underline" {
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 320.0, 200.0))
+    let tabs = [Tab { key: 10, label: "A" }, Tab { key: 11, label: "Locked", disabled: true },
+        Tab { key: 12, label: "Last" }]
+    let strip = Rect.new(0.0, 0.0, 320.0, 44.0)
+    f.focused = true
+    f.focus = 10
+    let selected: u64 = 10
+    let start: f32 = 0.0
+    let midway: f32 = 0.0
+    let times: [u64; 5] = [0, 1, 90000001, 90000001, 270000001]
+    for i in 0..times.len() {
+        f.begin_at(.{ width: 320.0, height: 200.0 }, times[i])
+        f.set_label_width("A", 14.0, 600, 10.0)
+        f.set_label_width("Last", 14.0, 600, 32.0)
+        assert f.tabs(1, strip, tabs, selected)
+        assert f.tab_panel(100 + selected, Rect.new(0.0, 48.0, 320.0, 120.0), "Active section")
+        f.commit()
+        assert f.tab_order().len() == 1 && f.tab_order()[0] == selected
+        assert f.focus == selected && f.access.len() == 4
+        assert !f.access.actionable(11) && !f.access.contains(if selected == 10 { 112 } else { 110 })
+        for node in f.access.entries {
+            if node.key == selected { assert node.state == 9 }
+            if node.key == 11 { assert node.state == 2 }
+        }
+        let .Some(line) = f.animated_rect(1, 312) else { assert false; return }
+        if i == 0 {
+            assert line.w == 14.0
+            start = line.x
+            assert tab_change(f, Event { kind: .Activate, data: .{ key: 11 } }, tabs, selected).is_none()
+            assert tab_change(f, Event { kind: .KeyDown, data: .{ key: 35 } }, tabs, selected) == .Some(12)
+            selected = tab_change(f, Event { kind: .KeyDown, data: .{ key: 39 } }, tabs, selected) ?? 0
+            assert selected == 12
+        }
+        if i == 1 { assert line.x == start && f.animating() }
+        if i == 2 {
+            midway = line.x
+            assert midway > start && line.w > 14.0 && line.w < 36.0
+            assert tab_change(f, Event { kind: .KeyDown, data: .{ key: 36 } }, tabs, selected) == .Some(10)
+            selected = tab_change(f, Event { kind: .KeyDown, data: .{ key: 37 } }, tabs, selected) ?? 0
+            assert selected == 10
+        }
+        if i == 3 { assert line.x == midway }
+        if i == 4 { assert line.x == start && !f.animating() }
+    }
+}
+
+test "keyed slider follows its committed track through resizing and rejects stale changes" {
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 116.0, 32.0))
+    let view = View.slider("gain", "Gain", 0.25, .{}, 0.0, 1.0, 0.125)
+    assert f.mount(view)
+    f.commit()
+    let key = f.path(["gain"])
+    f.focus = key
+    let right = Event { kind: .KeyDown, data: .{ key: 39 } }
+    assert f.slider_change(key, right, 0.25) == .Some(0.375)
+    f.pressed = key
+    let drag = Event { kind: .Move, data: .{ x: 58.0 } }
+    assert f.slider_change(key, drag, 0.25) == .Some(0.5)
+    f.begin(.{ width: 216.0, height: 32.0 })
+    assert f.mount(view)
+    f.commit()
+    assert f.path(["gain"]) == key && f.slider_change(key, drag, 0.0) == .Some(0.25)
+    f.begin(.{ width: 216.0, height: 32.0 })
+    assert f.mount(View.slider("gain", "Gain", 0.25, .{ disabled: true }))
+    f.commit()
+    assert f.pressed == 0 && f.focus == 0 && f.slider_change(key, drag, 0.0).is_none()
+}
+
+test "measured toolbar reflows inside a column and retains focus by logical name" {
+    let toolbar = View.toolbar("bar", [
+        View.button("a", "First"), View.button("b", "Second"), View.button("c", "Third")
+    ], .{ padding: 10.0 })
+    let root = View.column("screen", [move toolbar, View.button("body", "Body")], .{ gap: 6.0 })
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 640.0, 400.0))
+    for label in ["First", "Second", "Third"] { f.set_label_width(label, 14.0, 600, 95.0) }
+    assert f.mount(root)
+    f.commit()
+    let key = f.path(["screen", "bar", "c"])
+    assert f.hit(290.0, 20.0) == key && f.hit(290.0, 63.0) == f.path(["screen", "body"])
+    f.focus = key
+    f.begin(.{ width: 360.0, height: 400.0 })
+    assert f.mount(root)
+    f.commit()
+    assert f.focus == key && f.hit(20.0, 60.0) == key
+    assert f.hit(20.0, 100.0) == 0 && f.hit(20.0, 106.0) == f.path(["screen", "body"])
+    assert f.tab_order()[2] == key && f.access.len() == 4
+}
+
+test "metrics use text size weight and scale as independent inputs" {
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 160.0, 120.0))
+    f.set_label_width("Text", 14.0, 600, 77.0)
+    assert f.label_width("Text", 14.0, 600) == 77.0
+    assert f.label_width("Text", 16.0, 600) != 77.0
+    assert f.label_width("Text", 14.0, 400) != 77.0
+    assert f.label_width("Edit", 14.0, 600) != 77.0
+    f.begin(.{ width: 160.0, height: 120.0, scale: 2.0 })
+    assert f.label_width("Text", 14.0, 600) != 77.0
+}
+
+test "animated reorder follows visible rectangles for hit testing and semantic bounds" {
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 300.0, 40.0))
+    let style = Style { animate_layout: true }
+    let a = View.row("actions", [View.button("one", "One", style), View.button("two", "Two", style)])
+    let b = View.row("actions", [View.button("two", "Two", style), View.button("one", "One", style)])
+    assert f.mount(a)
+    f.commit()
+    let key = f.path(["actions", "one"])
+    let packet = Packet { width: 300.0, height: 40.0 }
+    f.begin_at(packet, 1)
+    assert f.mount(b)
+    f.commit()
+    f.begin_at(packet, 110000001)
+    assert f.mount(b)
+    f.commit()
+    let .Some(r) = f.target_bounds(key) else { assert false; return }
+    assert r.x > 0.0 && r.x < 150.0 && f.hit(r.x + 120.0, 20.0) == key
+    assert f.access.entries[1].x == r.x
+    f.set_reduced_motion(true)
+    f.begin_at(packet, 120000001)
+    assert f.mount(a)
+    f.commit()
+    assert f.hit(10.0, 20.0) == key && !f.animating()
+}
+
+test "word wrapping measures tokens, honors manual breaks and retains an oversize word" {
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 160.0, 120.0))
+    f.set_label_width("A", 14.0, 400, 10.0)
+    f.set_label_width("B", 14.0, 400, 15.0)
+    f.set_label_width(" ", 14.0, 400, 5.0)
+    let lines = f.wrap_text("A  B A\r\n\nExtended", 30.0, 14.0)
+    assert lines.len() == 4 && lines[0] == "A B" && lines[1] == "A"
+    assert lines[2].is_empty() && lines[3] == "Extended"
+    assert f.wrap_text("A B", 29.0, 14.0).len() == 2
+}

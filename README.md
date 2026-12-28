@@ -3,6 +3,14 @@
   SaltyUI
 </h1>
 
+**0.3.0 candidate** · [Changes and validation](docs/candidate-0.3.md) · [Managed motion](docs/motion.md) · [Controls](docs/view.md) · [Searchable picker](docs/pickers.md)
+
+<p align="center">
+  <a href="examples/gallery.blood"><img src="docs/screens/030/gallery.png" width="900" alt="Native Gallery with appearance controls, a preset editor, adjustable spring preview and component search"></a>
+</p>
+
+Build this branch with BLOOD 0.0.25. Run Gallery to reverse a spring, try the compact dark theme, or filter 10,000 samples. Atlas now expands thumbnails into reversible previews and searches by title or location. The download links below still point to the published 0.2.0 release.
+
 <p align="center">
   Build native desktop apps in <a href="https://blood-lang.org/">BLOOD</a>.<br>
   Compose controls, draw custom views and test interactions without a window.

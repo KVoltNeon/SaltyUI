@@ -1,0 +1,164 @@
+namespace salty
+
+@derive(Copy)
+priv struct FieldHit {
+    priv key: u64
+    priv x: f32
+    priv size: f32
+}
+
+/// Single-line, plain-text editor. Composing text is never part of history.
+pub struct Field {
+    pub key: u64
+    pub document: Document
+    /// Application-owned validation state. Editing remains available.
+    pub invalid: bool = false
+    priv preedit: str = ""
+}
+
+priv fn single_line(text: str) -> str {
+    normalize_text(text).replace("\n", " ").replace("\t", " ").replace("\u{0}", "")
+        .replace("\u{2028}", " ").replace("\u{2029}", " ")
+}
+
+pub fn Field.new(key: u64, value: str = "") -> Field {
+    let document = Document.new(single_line(value))
+    document.select(document.text().len(), false)
+    Field { key, document: move document }
+}
+
+pub fn Field.composing(field: Field) -> bool { !field.preedit.is_empty() }
+
+priv fn field_hit(f: Frame, key: u64) -> Option<FieldHit> {
+    for hit in f.fields { if hit.key == key { return .Some(hit) } }
+    .None
+}
+
+/// Return true for consumed input, including keys reserved by a live IME.
+/// Call before application shortcuts. Document handles history and clipboard.
+pub fn Field.handle(mut field: Field, e: Event, f: Frame, mut out: Commands) -> bool {
+    if e.kind == .Blur || e.kind == .Cancel || f.focus != field.key {
+        field.preedit = ""
+        return false
+    }
+    let .Some(hit) = field_hit(f,field.key) else { field.preedit = ""; return false }
+    if e.kind == .Composition {
+        field.preedit = single_line(e.text)
+        return true
+    }
+    if e.kind == .Text || e.kind == .Paste {
+        field.preedit = ""
+        let value = single_line(e.text)
+        if !value.is_empty() { field.document.replace(value) }
+        return true
+    }
+    if e.kind == .KeyDown {
+        if field.composing() {
+            if e.data.key == 27 { field.preedit = "" }
+            return true
+        }
+        if e.data.key == 13 || e.data.key == 32 { return true }
+    }
+    if (e.kind == .Down || e.kind == .Move) && f.pressed == field.key {
+        field.preedit = ""
+        out.send(.Hit { value: field.document.text().to_owned(), x: e.data.x - hit.x,
+            size: hit.size, weight: 400, start: 0 })
+        return true
+    }
+    field.document.edit(e, mut out)
+}
+
+priv fn Field.display(field: Field) -> str {
+    let text = field.document.text()
+    if !field.composing() { return text.to_owned() }
+    let result = text[..field.document.first()]
+    result.push(field.preedit)
+    result.push(text[field.document.last()..text.len()])
+    move result
+}
+
+// The edge responds immediately to focus. Only the ambient tint eases in.
+priv fn field_halo(mut f: Frame, key: u64, rect: Rect, t: WidgetTheme, color: u32, focused: bool) {
+    let opacity = f.animate(key,501,if focused { 1.0 } else { 0.0 },
+        .Tween { seconds: t.motion.release, easing: .EaseOut })
+    if opacity <= 0.0 { return }
+    let glow = (color & 0xffffff00) | (opacity*0.16*(color & 255).to_f32()).to_u32()
+    let ring = Rect.new(rect.x-2.0,rect.y-2.0,rect.w+4.0,rect.h+4.0)
+    f.scene.stroke(ring,glow,t.radius+2.0,3.0)
+}
+
+priv fn draw_field(mut f: Frame, field: Field, rect: Rect, label: str, style: WidgetStyle,
+    search: bool, live: bool) -> bool {
+    let key = field.key
+    let focused = live && f.has_focus(key) && !style.disabled
+    if live {
+        let visible = rect.intersect(f.bounds)
+        if visible.is_empty() || key == 0 || f.access.contains(key) { return false }
+        if !style.disabled && !f.target(key, visible) { return false }
+        let state = AccessibleState { focused, disabled: style.disabled }
+        if field.invalid {
+            let _ = f.access.add(key,.Editor,"$label (invalid)",field.document.text(),visible,state)
+        } else {
+            let _ = f.access.add(key,.Editor,label,field.document.text(),visible,state)
+        }
+    }
+    let t = style.theme
+    let focus_color = if field.invalid { t.danger } else { t.focus }
+    let hover = live && !style.disabled && f.hover == key
+    let goal = if field.invalid || focused { focus_color } else if style.disabled { t.divider }
+        else if hover { t.accent } else { t.border }
+    let instant = focused || field.invalid || style.disabled || f.pressed == key
+    let seconds = if instant { 0.0 } else if hover { t.motion.hover } else { t.motion.release }
+    let edge = if live { palette_tint(mut f,key,502,goal,.Tween { seconds, easing: .EaseOut },t.surface) } else { goal }
+    if live { field_halo(mut f,key,rect,t,focus_color,focused) }
+    f.scene.fill(rect, if style.disabled { t.subtle } else { t.surface }, t.radius)
+    f.scene.stroke(rect, edge, t.radius, if focused { 2.0 } else { 1.0 })
+    let pad = if search { 36.0 } else { 11.0 }
+    let warning = field.invalid && rect.w >= pad+54.0 && rect.h >= 20.0
+    let trailing = if warning { 36.0 } else { 10.0 }
+    let area = Rect.new(rect.x+pad, rect.y, rect.w-pad-trailing, rect.h)
+    if area.is_empty() { return true }
+    if warning {
+        let badge = Rect.new(rect.right()-26.0,rect.center().y-8.0,16.0,16.0)
+        f.scene.fill(badge,t.danger,8.0)
+        f.icon(badge,"M12 5 L12 13 M12 16 L12 19",t.on_danger,2.5)
+    }
+    if search && rect.h >= 18.0 {
+        let glyph = Rect.new(rect.x+10.0, rect.center().y-9.0, 18.0, 18.0)
+        f.icon(glyph, "M17 17 L22 22 M18 10 A8 8 0 1 1 2 10 A8 8 0 1 1 18 10 Z",
+            if focused { t.accent } else { t.muted }, 1.8)
+    }
+    let text = field.display()
+    let first = field.document.first()
+    let caret = if field.composing() { first+field.preedit.len() } else { field.document.caret() }
+    let reveal = if caret == 0 { 0.0 } else { f.label_width(text[..caret].clone(),t.size,400) }
+    let shift = std.num.max(0.0, reveal - area.w + 3.0)
+    let line = Rect.new(area.x-shift, area.y, std.num.max(area.w, reveal + 16.0 + text.len().to_f32()*t.size), area.h)
+    if live && !style.disabled {
+        f.fields.push(FieldHit { key, x: line.x, size: t.size })
+        if field.composing() { f.composing_field = key }
+    }
+    f.scene.clip(area)
+    if focused {
+        let last = if field.composing() { caret } else { field.document.last() }
+        f.scene.selection(line, text, first, last, t.size, t.selection, 400)
+    }
+    if text.is_empty() { f.scene.text(area, label, t.size, t.muted, 400) }
+    else { f.scene.text(line, text, t.size, if style.disabled { t.disabled } else { t.text }, 400) }
+    if focused {
+        if field.composing() {
+            let start = if first == 0 { 0.0 } else { f.label_width(text[..first].clone(),t.size,400) }
+            let y = std.num.min(area.bottom()-1.0,area.center().y+t.size*0.62)
+            f.scene.line(line.x+start,y,line.x+reveal,y,t.accent,1.5)
+        }
+        f.scene.ime_caret(line, text, caret, t.size, t.accent, 400)
+    }
+    f.scene.unclip()
+    true
+}
+
+/// Draw an editable field and register its shaped hit origin for Field.handle.
+pub fn Frame.text_field(mut f: Frame, field: Field, rect: Rect, label: str,
+    style: WidgetStyle = .{}, search: bool = false) -> bool {
+    draw_field(mut f,field, rect, label, style, search, true)
+}

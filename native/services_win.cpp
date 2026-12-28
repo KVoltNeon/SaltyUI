@@ -346,6 +346,11 @@ public:
             if (item.state & 2) state |= STATE_SYSTEM_UNAVAILABLE;
             else if (roles[item.role] != ROLE_SYSTEM_STATICTEXT) state |= STATE_SYSTEM_FOCUSABLE;
             if (item.state & 4) state |= STATE_SYSTEM_CHECKED;
+            if (item.state & 8) state |= STATE_SYSTEM_SELECTED;
+            if (item.state & 16) state |= STATE_SYSTEM_EXPANDED;
+            if (item.state & 32) state |= STATE_SYSTEM_COLLAPSED;
+            if (roles[item.role] == ROLE_SYSTEM_LISTITEM && !(item.state & 2))
+                state |= STATE_SYSTEM_SELECTABLE;
         }
         if (focused == id.lVal && GetFocus() == hwnd) state |= STATE_SYSTEM_FOCUSED;
         return number(out, state);

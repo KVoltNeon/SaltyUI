@@ -37,7 +37,7 @@ LAYOUT_NATIVE_RELEASE_TESTS = {
     "tests/layout/input_tests.blood",
 }
 GUI_ORDER = (
-    "windows-smoke", "windows-gui-smoke", "accessibility-probe",
+    "windows-smoke", "windows-gui-smoke", "accessibility-probe", "picker-probe",
     "ime-probe", "premium-pixels", "native-recovery", *GUI_COPY_CHECKS,
 )
 
@@ -70,6 +70,13 @@ PURE_DOC_FILES = {
 
 # Subsystem-local BLOOD modules -> (tests, demos, gui checks).
 FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
+    "src/animation.blood": (("tests/render/animation_tests.blood", "tests/render/stepped_tests.blood", "tests/render/motion_tests.blood", "examples/atlas.blood", "examples/gallery.blood"), ("gallery", "atlas", "workspace"), ("atlas-interaction", "windows-smoke")),
+    **{f"src/{module}.blood": (("tests/picker_tests.blood", "tests/dispatch_tests.blood", "examples/atlas.blood", "examples/gallery.blood"),
+                              ("gallery", "atlas"), ("atlas-interaction", "picker-probe", "ime-probe"))
+       for module in ("popup", "picker", "field")},
+    **{f"src/{module}.blood": (("tests/design_tests.blood", "tests/view_tests.blood", "tests/feedback_tests.blood", "tests/tab_motion_tests.blood", "examples/gallery.blood"),
+                              ("workspace", "gallery", "editor"), ("windows-smoke",))
+       for module in ("label_metrics", "tabs", "feedback", "surfaces")},
     "src/row_heights.blood": (("tests/layout/row_heights_tests.blood",), (), ()),
     "src/layout.blood": (("tests/layout/layout_tests.blood", "tests/layout/composition_tests.blood", "tests/layout/row_heights_tests.blood", "tests/view_tests.blood"), ("data",), ("windows-smoke",)),
     "src/composition.blood": (("tests/layout/composition_tests.blood", "examples/prism.blood"), ("prism",), ("prism-interaction",)),
@@ -77,13 +84,13 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
     "src/input.blood": (("tests/layout/input_tests.blood", "tests/keymap_tests.blood", "tests/dispatch_tests.blood"), ("workspace",), ("windows-smoke",)),
     "src/keymap.blood": (("tests/keymap_tests.blood",), (), ()),
     "src/motion.blood": (("tests/render/motion_tests.blood", "tests/render/timeline_tests.blood", "tests/motion_showcase_tests.blood", "tests/rune_parity_tests.blood"), ("motion", "gallery", "prism"), ("windows-smoke", "prism-interaction")),
-    "src/timeline.blood": (("tests/render/timeline_tests.blood", "examples/prism.blood"), ("prism",), ("prism-interaction",)),
+    "src/timeline.blood": (("tests/render/timeline_tests.blood", "tests/render/stepped_tests.blood", "examples/prism.blood"), ("prism",), ("prism-interaction",)),
     "src/path.blood": (("tests/render/path_tests.blood", "tests/premium_tests.blood", "examples/prism.blood"), ("prism", "probe"), ("premium-pixels", "prism-interaction")),
     "src/premium.blood": (("tests/premium_tests.blood", "tests/render/path_tests.blood"), ("atlas", "prism", "probe"), ("premium-pixels", "atlas-interaction", "prism-interaction")),
     "src/document.blood": (("tests/document_tests.blood", "tests/navigation_tests.blood", "tests/clipboard_tests.blood"), ("editor",), ("windows-smoke",)),
     "src/state.blood": (("tests/state_tests.blood", "tests/view_tests.blood"), ("workspace",), ("windows-smoke",)),
     "src/view.blood": (("tests/view_tests.blood", "tests/dispatch_tests.blood"), ("gallery", "workspace"), ("windows-smoke",)),
-    "src/widgets.blood": (("tests/services/widgets_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood"), ("hello", "gallery", "workspace"), ("accessibility-probe", "windows-smoke")),
+    "src/widgets.blood": (("tests/services/widgets_tests.blood", "tests/control_polish_tests.blood", "tests/feedback_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood"), ("hello", "gallery", "workspace"), ("accessibility-probe", "windows-smoke")),
     "src/services.blood": (("tests/services/services_tests.blood", "tests/services/widgets_tests.blood", "tests/clipboard_tests.blood"), ("hello", "editor", "probe"), ("accessibility-probe", "windows-smoke")),
     "src/replay.blood": (("tests/replay_tests.blood", "tests/dispatch_tests.blood"), (), ()),
     "src/work.blood": (("tests/work_tests.blood",), (), ()),
@@ -231,18 +238,19 @@ def _gui_check_spec(name: str, blood: str, py: str, triggers: list[str], *, full
         "software-smoke": ([py, "-B", "tools/windows_smoke.py"], "Windows software-renderer smoke checks for core demos"),
         "windows-gui-smoke": (_ps_cmd("tools/windows_gui.ps1", "-Smoke"), "build GUI subsystem copies and run GUI smoke"),
         "accessibility-probe": (_ps_cmd("tests/services/accessibility.ps1"), "Windows MSAA accessibility client verification"),
+        "picker-probe": (_ps_cmd("tests/services/picker.ps1"), "Windows MSAA picker expansion, disabled rows and selection"),
         "ime-probe": (_ps_cmd("tests/services/ime.ps1", "-Blood", blood), "Windows IME and surrogate input probe"),
         "premium-pixels": ([py, "-B", "tests/premium/verify.py", "--compiler", blood, "--mode", "both" if full else "pixels"], "Windows Direct2D pixel, image cache eviction/reload, and minimize/restore probes"),
         "native-recovery": ([py, "-B", "tests/native/recovery.py", "--blood", blood], "isolated Direct2D target recovery probe"),
         "prism-interaction": ([py, "-B", "tools/prism.py"], "Windows Prism showcase interaction and visual checks"),
-        "atlas-interaction": ([py, "-B", "tools/premium/interaction.py"], "27-check Windows Atlas desktop interaction suite"),
+        "atlas-interaction": ([py, "-B", "tools/premium/interaction.py"], "Atlas gallery, sort, search and preview input"),
         "atlas-lifetime": ([py, "-B", "tools/premium/lifetime.py"], "Atlas adaptive renderer handoff and early-close lifetime trials"),
     }
     argv, reason = specs[name]
     requires = None
     if name in GUI_COPY_CHECKS:
         requires = copied_by
-    elif name in ("build-gui-copies", "windows-gui-smoke", "windows-smoke", "software-smoke", "accessibility-probe"):
+    elif name in ("build-gui-copies", "windows-gui-smoke", "windows-smoke", "software-smoke", "accessibility-probe", "picker-probe"):
         requires = "build-verify-smoke" if full else "build-demos"
     overrides = {"SALTY_D2D": "software"} if name == "software-smoke" else None
     return Check(name, argv, reason, triggers, gui=True, requires=requires, env=overrides)
@@ -269,7 +277,7 @@ def build_all_plan(blood: str, py: str, include_gui: bool, is_windows: bool, cha
     ]
     skipped: list[SkippedCheck] = []
     notes: list[str] = []
-    gui_names = ("build-verify-smoke", "windows-gui-smoke", "software-smoke", "ime-probe",
+    gui_names = ("build-verify-smoke", "windows-gui-smoke", "software-smoke", "ime-probe", "picker-probe",
                  "premium-pixels", "native-recovery", *GUI_COPY_CHECKS)
     if is_windows:
         checks.append(Check("consumer-verify", _ps_cmd("tests/consumer/verify.ps1", "-Blood", blood),
@@ -435,6 +443,9 @@ def build_plan(
             _add(gui, "premium-pixels", [path])
         elif path.startswith("tests/services/ime"):
             _add(gui, "ime-probe", [path])
+        elif path == "tests/services/picker.ps1":
+            _add(gui, "picker-probe", [path])
+            _add(demos, "gallery", [path])
         elif path == "tests/services/accessibility.ps1":
             _add(demos, "hello", [path])
             _add(gui, "accessibility-probe", [path])

@@ -1,5 +1,9 @@
 # Windows measurements
 
+The [wheel follow-up](wheel-latency.md) separates the original pixel observations, the new headless CPU benchmark and deterministic first-paint movement. The desktop regression remains open.
+
+The [0.3.0 candidate report](candidate-0.3.md#performance) compares the tagged 0.2.0 build, local changes and pinned clients on one 60 Hz laptop. It separates native paint intervals from desktop pixel observations, renderer submission, memory and [large-list filtering](pickers.md#large-list-measurements).
+
 For the native photography browser, see [Atlas results, comparison images and limits](atlas.md). The [reproduction guide](../tools/premium/README.md) covers whole-frame startup checks, input, process resources, repeated wheel steps and the paired DirectWrite experiment.
 
 ## Lights workload

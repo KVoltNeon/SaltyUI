@@ -2,6 +2,18 @@
 
 This is an engineering preview. A successful build, an executed host test, a model assertion and an upstream comparison answer different questions. This document records each separately.
 
+## Refined 0.3.0 build
+
+See [focused commands, environment, test scope and archive digests](refinement-0.3.md#validation-and-artifacts). The [wheel report](wheel-latency.md) distinguishes CPU measurements, bitmap checks and desktop observations. The original integration run below predates these changes.
+
+## Local 0.3.0 candidate
+
+The [candidate report](candidate-0.3.md) separates native timings, captures and the earlier paired comparisons. On Windows 11 x64 build 26200, 96 DPI and BLOOD 0.0.25, the framework suite passed 198 of 198 with zero skips or refusals. All 24 runner tests passed. Lint reported four advisory large copies and one manual loop suggestion. No lint errors blocked the build.
+
+Run `python -B tools/check_changed.py --plan` and `python -B tools/check_changed.py --run` for focused changes. Use `--all --plan` and `--all --run` for integration. Keep the desktop unobstructed. Run the [archive and consumer checks](../tools/release/README.md) and [capture commands](candidate-0.3.md#reproduce) separately.
+
+The Windows probes cover Lights MSAA, Gallery picker expansion, disabled rows, selected-state flags and default actions, UTF-16 input, cancellation, focus, capture, IME message routing, simulated target recovery, cache churn and hardware handoff. The IME probe explicitly skipped nonempty preedit and result strings. Synthetic composition tests include graphemes and suppress inspector shortcuts while composing. These tests do not establish live CJK input or screen-reader behavior. The Linux, macOS and device results below pertain to earlier revisions.
+
 ## Published v0.2.0
 
 The [Desktop workflow](https://github.com/KVoltNeon/SaltyUI/actions/runs/52255677709) at [0212979](https://github.com/KVoltNeon/SaltyUI/commit/0212979927d3555d57737a0125dfdc132e838ab9) ran all 148 framework tests and built eight demos on each of Windows, Ubuntu and macOS with BLOOD 0.0.25. All three hosts produced the same [library and starter checksums](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.2.0/SHA256SUMS). The iOS 26.2 simulator reported drawing, cancellation and switch activation. Ubuntu verified the Android APK signature and ran the WebAssembly checks. These mobile and web checks cover Lights only.

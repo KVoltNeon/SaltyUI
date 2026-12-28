@@ -1,0 +1,133 @@
+namespace salty
+
+pub struct Tab {
+    pub key: u64
+    pub label: str
+    pub disabled: bool = false
+}
+
+/// Return a new selected ID. The value lives in the application and panel
+/// replacement is synchronous. Handle changes before window-wide shortcuts.
+pub fn tab_change(f: Frame, e: Event, tabs: [Tab], selected: u64) -> Option<u64> {
+    if e.kind == .Activate {
+        for tab in tabs {
+            if tab.key == e.data.key && !tab.disabled && tab.key != selected && f.access.actionable(tab.key) {
+                return .Some(tab.key)
+            }
+        }
+        return .None
+    }
+    if e.kind != .KeyDown || e.alt() || e.control() || e.shift() { return .None }
+    let code = e.data.key
+    if code != 35 && code != 36 && code != 37 && code != 39 { return .None }
+    let order: Vec<u64> = []
+    for tab in tabs {
+        if !tab.disabled && f.access.actionable(tab.key) { order.push(tab.key) }
+    }
+    if order.is_empty() || !order.contains(f.focus) { return .None }
+    let anchor = if order.contains(selected) { selected } else { f.focus }
+    let target = if code == 36 { order[0] } else if code == 35 { order[order.len() - 1] }
+        else { focus_next(order, anchor, code == 37) }
+    if target == selected { .None } else { .Some(target) }
+}
+
+// Travel in tab coordinates. Projecting into this paint's boxes keeps the
+// indicator attached when a parent moves or the strip resizes mid-flight.
+priv fn tab_slot(boxes: Vec<Rect>, position: f32) -> Rect {
+    let last = boxes.len() - 1
+    let i = std.num.min(position.to_u64(), last)
+    let a = boxes[i]
+    if i == last || position == i.to_f32() { return a }
+    let b = boxes[i + 1]
+    let t = position - i.to_f32()
+    Rect.new(a.x + (b.x - a.x) * t, a.y, a.w + (b.w - a.w) * t, a.h)
+}
+
+priv fn tab_indicator(mut f: Frame, key: u64, strip: Rect, boxes: Vec<Rect>, index: u64,
+    label: f32, theme: WidgetTheme) {
+    let seconds = theme.motion.tabs
+    let head = f.animate(key, 313, index.to_f32(), .Tween { seconds, easing: .Enter })
+    let tail = f.animate(key, 314, index.to_f32(), .Tween { seconds, easing: .EaseOut })
+    let ideal = f.animate(key, 315, label + 4.0, .Tween { seconds, easing: .EaseInOut })
+    let slot = tab_slot(boxes, head)
+    let width = std.num.min(slot.w, ideal)
+    let x = slot.center().x
+    // A quicker front edge stretches the capsule toward its previous position.
+    // Limit the stretch on long jumps. Both ends settle on the same frame.
+    let extra: f32 = 0.0
+    if head != tail && width > 0.0 {
+        let distance = tab_slot(boxes, tail).center().x - x
+        let limit = std.num.min(24.0, width * 0.4)
+        extra = distance * limit / (distance.abs() + limit)
+    }
+    let line = Rect.new(x - width * 0.5 + std.num.min(0.0, extra), strip.bottom() - 3.0,
+        width + extra.abs(), 3.0)
+    // Publish the projected pose for replay without adding another easing pass.
+    let pose = f.animate_rect(key, 312, line, .Tween { seconds: 0.0, easing: .Linear })
+    f.scene.fill(pose.intersect(strip), theme.accent, 1.5)
+}
+
+priv fn tab_tint(theme: WidgetTheme, active: bool, hover: bool, pressed: bool) -> u32 {
+    if hover && pressed { return theme.selection }
+    if !active { return if hover { theme.subtle } else { 0 } }
+    let opacity: u32 = if hover { 80 } else { 52 }
+    (theme.selection & 0xffffff00) | ((theme.selection & 255) * opacity / 100)
+}
+
+/// One stop in the Tab sequence. Label widths determine the active underline.
+/// Use distinct stable IDs for the strip, each tab, and its panel.
+pub fn Frame.tabs(mut f: Frame, key: u64, rect: Rect, tabs: [Tab], selected: u64,
+    theme: WidgetTheme = .{}) -> bool {
+    if key == 0 || tabs.is_empty() || f.bounds.intersect(rect).is_empty() { return false }
+    let tracks: Vec<FlexItem> = []
+    let seen = Set.new<u64>()
+    let index = tabs.len()
+    let owns_focus = false
+    for tab in tabs {
+        if tab.key == 0 || tab.key == key || f.access.contains(tab.key) || f.order.contains(tab.key) ||
+            tab.label.is_empty() || tab.label.contains("\u{0}") || !seen.insert(tab.key) { return false }
+        if tab.key == selected && !tab.disabled { index = tracks.len() }
+        if tab.key == f.focus { owns_focus = true }
+        let w = f.label_width(tab.label, theme.size, 600)
+        tracks.push(FlexItem.new(w + theme.padding * 2.0, 1.0, 0.0, rect.w))
+    }
+    if index == tabs.len() { return false }
+    if owns_focus && f.pressed == 0 { f.focus = selected }
+    let boxes = flex_row(rect, 0.0, tracks)
+    f.scene.fill(Rect.new(rect.x, rect.bottom() - 1.0, rect.w, 1.0), theme.divider, 0.0)
+    for i in 0..tabs.len() {
+        let id = tabs[i].key
+        let active = id == selected
+        let disabled = tabs[i].disabled
+        let box = boxes[i]
+        let visible = f.bounds.intersect(box)
+        if visible.is_empty() { continue }
+        if !disabled && !f.target(id, visible) { return false }
+        if !active && !disabled { f.skip_tab(id) }
+        let focused = f.has_focus(id) && !disabled
+        if !f.access.add(id, .Button, tabs[i].label, "", visible, .{ focused, disabled, selected: active }) {
+            return false
+        }
+        let ink = if disabled { theme.disabled } else if active { theme.accent } else { theme.muted }
+        let hover = !disabled && f.hover == id
+        let goal = tab_tint(theme, active, hover, f.pressed == id)
+        let curve = tint_curve(f, id, theme)
+        let tint = palette_tint(mut f, id, 310, goal, curve, theme.surface)
+        let caption = palette_tint(mut f, id, 311, ink, curve, theme.surface)
+        let face = Rect.new(box.x, box.y, box.w, box.h - 3.0)
+        f.scene.fill(inset(face, 3.0), tint, theme.radius)
+        let measured = tracks[i].basis - 2.0 * theme.padding
+        let pad = std.num.max(0.0, (face.w - measured) * 0.5)
+        f.scene.text(Rect.new(face.x + pad, face.y, face.w - pad, face.h), tabs[i].label, theme.size, caption, 600)
+        if focused { f.focus_ring(id, inset(face, 5.0), .{ theme }) }
+    }
+    tab_indicator(mut f, key, rect, boxes, index, tracks[index].basis - 2.0 * theme.padding, theme)
+    true
+}
+
+/// Expose the active panel name. Mount only the selected content after this call.
+pub fn Frame.tab_panel(mut f: Frame, key: u64, rect: Rect, label: str) -> bool {
+    let visible = f.bounds.intersect(rect)
+    if label.is_empty() || visible.is_empty() { return false }
+    f.access.add(key, .Text, label, "", visible)
+}

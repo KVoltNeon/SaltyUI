@@ -10,6 +10,8 @@ pub struct Timeline {
     pub cycles: u64 = 1
     pub yoyo: bool = false
     pub reverse: bool = false
+    /// Divide each traversal into equal holds. Zero samples continuously.
+    pub steps: u32 = 0
 }
 
 @derive(Copy)
@@ -18,10 +20,31 @@ pub struct TimelineSample {
     pub cycle: u64
     pub active: bool
     pub waiting: bool = false
+    /// Relative time until the next step or cycle edge. Zero outside a stepped traversal.
+    pub step_in_ns: u64 = 0
 }
 
 priv fn Timeline.backwards(clock: Timeline, cycle: u64) -> bool {
     clock.reverse != (clock.yoyo && cycle % 2 == 1)
+}
+
+// ceil(length * step / count), split before multiplying. The remainder
+// and step are both bounded by a u32 so the rounding term fits in u64.
+priv fn step_boundary(length: u64, count: u64, step: u64) -> u64 {
+    (length / count) * step + ((length % count) * step + count - 1) / count
+}
+
+priv fn step_index(offset: u64, length: u64, count: u64) -> u64 {
+    if offset <= std.u64.MAX / count { return offset * count / length }
+    // Only very long clocks need this fallback. Find the last elapsed
+    // boundary in at most 32 comparisons, including sub-nanosecond holds.
+    let low = 0u64
+    let high = count
+    while high - low > 1 {
+        let mid = (high + low) / 2
+        if step_boundary(length, count, mid) <= offset { low = mid } else { high = mid }
+    }
+    low
 }
 
 /// Sample any timestamp, including an earlier one when scrubbing. A reduced
@@ -48,6 +71,15 @@ pub fn Timeline.at(clock: Timeline, elapsed_ns: u64, index: u64 = 0, reduced: bo
         return TimelineSample { progress: end, cycle: last, active: false }
     }
     let offset = local % length
+    if clock.steps > 0 {
+        let count = clock.steps.to_u64()
+        let step = step_index(offset, length, count)
+        let shown = if clock.backwards(cycle) { count - step } else { step }
+        return TimelineSample {
+            progress: (shown.to_f64() / count.to_f64()).to_f32(), cycle, active: true
+            step_in_ns: step_boundary(length, count, step + 1) - offset
+        }
+    }
     let position = if clock.backwards(cycle) { length - offset } else { offset }
     TimelineSample { progress: (position.to_f64() / length.to_f64()).to_f32(), cycle, active: true }
 }
@@ -191,7 +223,7 @@ priv fn encode_srgb(linear: f32) -> u32 {
     (encoded * 255.0).round().to_u32()
 }
 
-priv fn LinearColor.new(rgba: u32) -> LinearColor {
+priv fn linear_color(rgba: u32) -> LinearColor {
     let a = (rgba & 255).to_f32()
     LinearColor {
         rgba, a
@@ -218,7 +250,7 @@ priv fn interpolate_color(a: LinearColor, b: LinearColor, t: f32) -> u32 {
 pub fn mix_color(a: u32, b: u32, progress: f32) -> u32 {
     if !(progress > 0.0) || a == b { return a }
     if progress >= 1.0 { return b }
-    interpolate_color(LinearColor.new(a), LinearColor.new(b), progress)
+    interpolate_color(linear_color(a), linear_color(b), progress)
 }
 
 /// A palette or animated color track. Decode each sRGB stop once on insertion.
@@ -227,7 +259,7 @@ pub struct ColorTrack {
 }
 
 pub fn ColorTrack.new(rgba: u32) -> ColorTrack {
-    ColorTrack { keys: [AnimationKey<LinearColor> { at: 0.0, value: LinearColor.new(rgba) }] }
+    ColorTrack { keys: [AnimationKey<LinearColor> { at: 0.0, value: linear_color(rgba) }] }
 }
 
 pub fn ColorTrack.key(mut track: ColorTrack, at: f32, rgba: u32, easing: Easing = .Linear) -> bool {
@@ -236,7 +268,7 @@ pub fn ColorTrack.key(mut track: ColorTrack, at: f32, rgba: u32, easing: Easing 
 
 pub fn ColorTrack.key_with(mut track: ColorTrack, at: f32, rgba: u32, timing: TimingFunction) -> bool {
     if !timing.valid() || !(at > track.keys[track.keys.len() - 1].at && at <= 1.0) { return false }
-    track.keys.push(AnimationKey<LinearColor> { at, value: LinearColor.new(rgba), timing })
+    track.keys.push(AnimationKey<LinearColor> { at, value: linear_color(rgba), timing })
     true
 }
 

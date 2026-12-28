@@ -1,0 +1,485 @@
+namespace salty
+
+priv struct Choice {
+    priv id: u64
+    priv label: str
+    priv search: str
+    priv artwork: str
+    priv disabled: bool
+}
+
+/// Keep stable, globally unique keys for choices, including disabled choices.
+/// Set field_key to zero for a non-searchable menu.
+pub struct Picker {
+    pub trigger: u64
+    pub selected: u64
+    pub open: bool = false
+    pub anchor_left: bool = false
+    pub max_rows: u64 = 6
+    priv field: Field
+    priv choices: Vec<Choice>
+    priv positions: Map<u64,u64>
+    priv matches: Vec<u64>
+    priv cursor: u64 = 0
+    priv offset: f64 = 0.0
+    priv reveal: bool = true
+}
+
+@derive(Copy, Eq)
+pub enum PickerReply { Ignored, Consumed, Changed, Chosen { id: u64 } }
+
+pub fn Picker.new(trigger: u64, field_key: u64, selected: u64 = 0) -> Picker {
+    Picker { trigger, selected, field: Field.new(field_key), choices: [], positions: Map.new(), matches: [] }
+}
+
+priv fn fold_choice(text: str) -> str {
+    let bytes: Vec<u8> = []
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        bytes.push(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    std.text.from_utf8(bytes) ?? ""
+}
+
+pub fn Picker.add(mut p: Picker, id: u64, label: str, disabled: bool = false, artwork: str = "") -> bool {
+    if id == 0 || id == p.trigger || id == p.field.key || p.positions.contains(id) ||
+        label.contains("\u{0}") || artwork.contains("\u{0}") { return false }
+    let index = p.choices.len()
+    p.positions.insert(id,index)
+    let search = fold_choice(label)
+    if p.field.document.text().is_empty() || search.contains(fold_choice(p.field.document.text())) {
+        if !disabled && (id == p.selected || p.cursor >= p.matches.len() || p.choices[p.matches[p.cursor]].disabled) {
+            p.cursor = p.matches.len()
+        }
+        p.matches.push(index)
+    }
+    p.choices.push(Choice { id, label: label.clone(), disabled, artwork: artwork.clone(), search: move search })
+    true
+}
+
+pub fn Picker.len(p: Picker) -> u64 { p.matches.len() }
+pub fn Picker.query(p: Picker) -> view str { p.field.document.text() }
+
+pub fn Picker.active(p: Picker) -> u64 {
+    if p.cursor >= p.matches.len() { return 0 }
+    let row = p.matches[p.cursor]
+    if p.choices[row].disabled { 0 } else { p.choices[row].id }
+}
+
+priv fn Picker.filter(mut p: Picker, preferred: u64) {
+    let query = fold_choice(p.query())
+    p.matches.clear()
+    p.cursor = p.choices.len()
+    p.offset = 0.0
+    p.reveal = true
+    for i in 0..p.choices.len() {
+        if !query.is_empty() && !p.choices[i].search.contains(query) { continue }
+        if !p.choices[i].disabled && (p.choices[i].id == preferred || p.cursor == p.choices.len()) {
+            p.cursor = p.matches.len()
+        }
+        p.matches.push(i)
+    }
+}
+
+/// Replace the query programmatically, preserving the active identity if possible.
+pub fn Picker.search(mut p: Picker, query: str) {
+    p.field = Field.new(p.field.key,query)
+    p.filter(p.active())
+}
+
+pub fn Picker.show(mut p: Picker) {
+    p.open = true
+    p.field = Field.new(p.field.key)
+    p.filter(p.selected)
+}
+
+pub fn Picker.close(mut p: Picker) {
+    p.open = false
+    p.field.preedit = ""
+}
+
+pub fn Picker.remove(mut p: Picker, id: u64) -> bool {
+    let .Some(index) = p.positions.lookup(id) else { return false }
+    let active = p.active()
+    if p.selected == id { p.selected = 0 }
+    let _ = p.choices.try_remove(index)
+    p.positions = Map.new()
+    for i in 0..p.choices.len() { p.positions.insert(p.choices[i].id, i) }
+    p.filter(active)
+    true
+}
+
+/// Reorder by a complete permutation of IDs. Rejection leaves the list intact.
+pub fn Picker.reorder(mut p: Picker, ids: [u64]) -> bool {
+    if ids.len() != p.choices.len() { return false }
+    let seen: Set<u64> = Set.new()
+    for id in ids { if !p.positions.contains(id) || !seen.insert(id) { return false } }
+    let active = p.active()
+    for i in 0..ids.len() {
+        let j = p.positions.lookup(ids[i]) ?? i
+        if j == i { continue }
+        p.choices.swap(i,j)
+        p.positions.insert(p.choices[i].id,i)
+        p.positions.insert(p.choices[j].id,j)
+    }
+    p.filter(active)
+    true
+}
+
+priv fn choice_navigation(key: u64) -> bool {
+    key == 38 || key == 40 || key == 36 || key == 35 || key == 33 || key == 34
+}
+
+priv fn Picker.navigate(mut p: Picker, key: u64, height: f32) {
+    let count = p.matches.len()
+    if count == 0 || p.active() == 0 { return }
+    // Start from the visible viewport, including any reveal on mount or resize.
+    if height > 0.0 { p.offset = p.rows(height).origin }
+    let index = if key == 36 { 0 } else if key == 35 { count-1 } else { p.cursor }
+    let backward = key == 38 || key == 33 || key == 35
+    // Page navigation advances by whole rows. Skip disabled destinations in
+    // the direction of travel, falling back to the last enabled row at an edge.
+    let step = if key == 33 || key == 34 { std.num.max(1,(positive_size(height)/ROW_HEIGHT).floor().to_u64()) }
+        else if key == 35 || key == 36 { 0 } else { 1 }
+    let distance: u64 = 0
+    loop {
+        if (!p.choices[p.matches[index]].disabled) {
+            p.cursor = index
+            if distance >= step { break }
+        }
+        if backward {
+            if index == 0 { break }
+            index -= 1
+        } else {
+            if index+1 >= count { break }
+            index += 1
+        }
+        distance += 1
+    }
+    p.reveal = true
+    if height > 0.0 { p.offset = p.rows(height).origin }
+}
+
+priv fn Picker.choose(mut p: Picker, id: u64) -> PickerReply {
+    let .Some(index) = p.positions.lookup(id) else { return .Consumed }
+    if p.choices[index].disabled { return .Consumed }
+    if p.active() != id {
+        let found = for i in 0..p.matches.len() {
+            if p.matches[i] == index { p.cursor = i; break true }
+        } else { false }
+        if !found { return .Consumed }
+    }
+    p.selected = id
+    p.close()
+    .Chosen(id)
+}
+
+priv const ROW_HEIGHT: f32 = 41.0
+
+priv fn Picker.rows(p: Picker, height: f32) -> RowRange {
+    let offset = p.offset
+    if p.reveal && p.active() != 0 {
+        let top = p.cursor.to_f64()*ROW_HEIGHT.to_f64()
+        offset = std.num.min(top,std.num.max(offset,top+ROW_HEIGHT.to_f64()-height.to_f64()))
+    }
+    visible_rows_at(p.matches.len(), ROW_HEIGHT, offset, height, 0)
+}
+
+priv fn Picker.search_height(p: Picker) -> f32 { if p.field.key == 0 { 0.0 } else { 48.0 } }
+
+priv fn Picker.scroll(mut p: Picker, height: f32, delta: f32) -> bool {
+    if height <= 0.0 || delta == 0.0 || !delta.is_finite() { return false }
+    let current = p.rows(height).origin
+    let offset = current - delta.to_f64() * ROW_HEIGHT.to_f64() * 3.0
+    if !offset.is_finite() { return false }
+    let rows = visible_rows_at(p.matches.len(), ROW_HEIGHT, offset, height, 0)
+    if rows.origin == current { return false }
+    p.offset = rows.origin
+    p.reveal = false
+    if p.cursor >= rows.first && p.cursor < rows.end { return true }
+    for i in 0..rows.end-rows.first {
+        let index = if p.cursor < rows.first { rows.first+i } else { rows.end-1-i }
+        if !p.choices[p.matches[index]].disabled { p.cursor = index; break }
+    }
+    true
+}
+
+// Check both the dispatched frame and the latest data. A queued default
+// action can arrive after a query or reorder but before the next paint.
+priv fn Picker.visible_action(p: Picker, f: Frame, key: u64, height: f32) -> bool {
+    if !f.access.actionable(key) { return false }
+    let rows = p.rows(height)
+    for i in rows.first..rows.end {
+        if p.choices[p.matches[i]].id == key { return true }
+    }
+    false
+}
+
+/// Route this result before page-level actions. Only Chosen commits a value.
+pub fn Picker.handle(mut p: Picker, e: Event, f: Frame, mut out: Commands) -> PickerReply {
+    let key = e.data.key
+    if !p.open {
+        if f.popup_trigger() == p.trigger && (e.kind == .Activate || e.kind == .KeyDown || e.kind == .Wheel) {
+            return .Consumed
+        }
+        if e.kind == .Activate && key == p.trigger && f.popup_trigger() != p.trigger {
+            p.show()
+            return .Changed
+        }
+        return .Ignored
+    }
+    if f.popup_trigger() != 0 && f.popup_trigger() != p.trigger { return .Ignored }
+    // A burst of typing may follow trigger activation before the first paint.
+    // Only accept committed text while this window still owns the live trigger.
+    // Clipboard replies and row actions require their actual mounted targets.
+    if e.kind == .Text && p.field.key != 0 && f.popup.is_none() && f.focused &&
+        f.focus == p.trigger && f.access.actionable(p.trigger) {
+        let value = single_line(e.text)
+        if !value.is_empty() {
+            p.field.document.replace(value)
+            p.filter(p.active())
+        }
+        return .Changed
+    }
+    if p.field.composing() && e.kind == .KeyDown {
+        let _ = p.field.handle(e,f,mut out)
+        return .Changed
+    }
+    if f.dismiss_popup(p.trigger,e) || (e.kind == .KeyDown && key == 27) {
+        p.close()
+        return .Changed
+    }
+    if e.kind == .KeyDown && !e.alt() && !e.control() && !e.shift() {
+        if choice_navigation(key) {
+            let height: f32 = 0.0
+            if f.popup is .Some(layer) { height = layer.bounds.h-12.0-p.search_height() }
+            p.navigate(key,height)
+            return .Changed
+        }
+        if key == 13 || (p.field.key == 0 && key == 32) {
+            let .Some(layer) = f.popup else { return .Changed }
+            if !p.visible_action(f,p.active(),layer.bounds.h-12.0-p.search_height()) { return .Changed }
+            return p.choose(p.active())
+        }
+    }
+    if e.kind == .Wheel {
+        if f.popup is .Some(layer) {
+            let height = std.num.max(0.0, layer.bounds.h - 12.0 - p.search_height())
+            if p.scroll(height,e.data.delta) { return .Changed }
+        }
+        // A popup owns the wheel even at the beginning or end of its list.
+        return .Consumed
+    }
+    if e.kind == .Activate && f.popup is .Some(layer) &&
+        p.visible_action(f,key,layer.bounds.h-12.0-p.search_height()) { return p.choose(key) }
+    if p.field.key != 0 && (e.kind != .Move || f.pressed == p.field.key) {
+        let old = p.query().to_owned()
+        if p.field.handle(e,f,mut out) {
+            if old != p.query() { p.filter(p.active()) }
+            return .Changed
+        }
+    }
+    match e.kind {
+        .KeyDown | .KeyUp | .Activate | .Down | .Move | .Up | .Text | .Composition | .Hit | .Paste | .Copied => .Consumed
+        _ => .Ignored
+    }
+}
+
+// Pointer feedback, keyboard cursor and committed value are separate states.
+// All motion is paint-only so row geometry and target bounds stay identical.
+priv fn choice_background(mut f: Frame, key: u64, row: Rect, t: WidgetTheme, active: bool, enabled: bool) {
+    if active { f.scene.fill(row,t.selection,t.radius) }
+    if enabled {
+        let hover = f.hover == key
+        let held = hover && f.pressed == key
+        let target = if held { 1.0 } else if hover { 0.44 } else { 0.0 }
+        let seconds = if held { 0.0 } else if hover { t.motion.hover } else { t.motion.release }
+        let ink = f.animate(key,503,target,.Tween { seconds, easing: .EaseOut })
+        if ink > 0.0 {
+            let color = (t.accent & 0xffffff00) | (ink*0.17*(t.accent & 255).to_f32()).to_u32()
+            f.scene.fill(row,color,t.radius)
+        }
+    }
+    if active {
+        f.scene.fill(Rect.new(row.x+3.0,row.center().y-9.0,2.5,18.0),t.accent,1.25)
+    }
+}
+
+priv fn choice_badge(mut f: Frame, key: u64, row: Rect, t: WidgetTheme, selected: bool, disabled: bool, animate: bool) {
+    if row.w < 46.0 { return }
+    let goal = if selected { 1.0 } else { 0.0 }
+    let amount = if animate { f.animate(key,504,goal,.Tween { seconds: t.motion.check, easing: .EaseOut }) } else { goal }
+    let x = row.right()-19.0
+    let y = row.center().y
+    if amount > 0.0 {
+        let radius = amount*8.5
+        let box = Rect.new(x-radius,y-radius,2.0*radius,2.0*radius)
+        f.scene.fill(box,if disabled { t.disabled } else { t.accent },radius)
+        if amount > 0.4 {
+            f.icon(box,"M5 12 L10 17 L19 7",if disabled { t.surface } else { t.on_accent },2.2)
+        }
+    } else if disabled {
+        let lock = Rect.new(x-7.5,y-7.5,15.0,15.0)
+        f.icon(lock,"M5 10 H19 V21 H5 Z M8 10 V7 A4 4 0 0 1 16 7 V10",t.disabled,1.8)
+    }
+}
+
+priv fn Frame.choice_rows(mut f: Frame, p: Picker, area: Rect, t: WidgetTheme, live: bool, inline: bool = false) {
+    if area.is_empty() { return }
+    f.scene.clip(area)
+    let rows = p.rows(area.h)
+    for i in rows.first..rows.end {
+        let choice = p.choices[p.matches[i]]
+        let key = choice.id
+        let local = (i.to_f64()*ROW_HEIGHT.to_f64() - rows.origin).to_f32()
+        let row = Rect.new(area.x, area.y + local, area.w, ROW_HEIGHT-1.0)
+        let clipped = row.intersect(area)
+        if clipped.is_empty() { continue }
+        let selected = key == p.selected
+        let active = key == p.active()
+        if live {
+            if !choice.disabled {
+                let _ = f.target(key,clipped)
+                if inline { f.skip_tab(key) }
+            }
+            let _ = f.access.add(key,.ListItem,choice.label,"",clipped,
+                .{ disabled: choice.disabled, selected, focused: f.has_focus(key) })
+        }
+        choice_background(mut f,key,row,t,active,live && !choice.disabled)
+        let color = if choice.disabled { t.disabled } else if active { t.accent } else { t.text }
+        let left = row.x+11.0
+        if !choice.artwork.is_empty() {
+            f.image(Rect.new(left,row.y+5.0,30.0,30.0),choice.artwork,6.0)
+            left += 40.0
+        }
+        let line = Rect.new(left,row.y,row.right()-left-30.0,row.h)
+        f.scene.text(line,choice.label,t.size,color,if active || selected { 600 } else { 400 })
+        choice_badge(mut f,key,row,t,selected,choice.disabled,inline && live)
+    }
+    if p.matches.is_empty() {
+        let show_icon = area.w >= 144.0 && area.h >= 24.0
+        let pad: f32 = if show_icon { 36.0 } else { 10.0 }
+        if show_icon {
+            let icon = Rect.new(area.x+10.0,area.center().y-9.0,18.0,18.0)
+            f.icon(icon,"M17 17 L22 22 M18 10 A8 8 0 1 1 2 10 A8 8 0 1 1 18 10 Z M6 10 H14",t.muted,1.8)
+        }
+        f.scene.text(Rect.new(area.x+pad,area.y,area.w-pad-10.0,area.h),"No results",t.size,t.muted,400)
+    }
+    let full = p.matches.len().to_f64()*ROW_HEIGHT.to_f64()
+    let travel = full-area.h.to_f64()
+    if travel > 0.0 {
+        let depth = std.num.min(6.0,area.h*0.15)
+        let transparent = t.surface & 0xffffff00
+        if rows.origin > 0.0 {
+            f.gradient(Rect.new(area.x,area.y,area.w,depth),t.surface,transparent,0.0,true)
+        }
+        if rows.origin < travel {
+            f.gradient(Rect.new(area.x,area.bottom()-depth,area.w,depth),transparent,t.surface,0.0,true)
+        }
+        let h = std.num.min(area.h, std.num.max(12.0, area.h*area.h/full.to_f32()))
+        let y = area.y+(area.h-h)*(rows.origin/travel).to_f32()
+        f.scene.fill(Rect.new(area.right()-3.0,y,3.0,h),t.border,1.5)
+    }
+    f.scene.unclip()
+}
+
+/// An always-visible single-select list with one Tab stop. Use handle_list
+/// instead of handle and retain the same picker model between frames.
+pub fn Frame.selection_list(mut f: Frame, p: Picker, bounds: Rect, label: str, theme: WidgetTheme = .{}) -> bool {
+    let area = f.bounds.intersect(bounds)
+    if area.is_empty() || f.access.contains(p.trigger) || !f.target(p.trigger,area) { return false }
+    if p.positions.contains(f.focus) { f.focus = p.trigger }
+    let focused = f.has_focus(p.trigger)
+    let _ = f.access.add(p.trigger,.List,label,if p.len() == 0 { "No results" } else { "" },area,.{ focused })
+    field_halo(mut f,p.trigger,area,theme,theme.focus,focused)
+    f.scene.fill(area,theme.surface,theme.radius)
+    f.choice_rows(p,area,theme,true,true)
+    f.scene.stroke(area,if focused { theme.focus } else { theme.divider },theme.radius,if focused { 2.0 } else { 1.0 })
+    true
+}
+
+pub fn Picker.handle_list(mut p: Picker, e: Event, f: Frame) -> PickerReply {
+    let .Some(list) = f.access.entry(p.trigger) else { return .Ignored }
+    if list.role != 5 { return .Ignored }
+    if e.kind == .Wheel && Rect.new(list.x,list.y,list.width,list.height).contains(e.data.x,e.data.y) {
+        // Inline lists can hand a boundary scroll to their enclosing page.
+        return if p.scroll(list.height,e.data.delta) { .Changed } else { .Ignored }
+    }
+    let key = e.data.key
+    if e.kind == .Activate && p.positions.contains(key) && p.visible_action(f,key,list.height) {
+        return p.choose(key)
+    }
+    if e.kind == .KeyDown && !e.alt() && !e.control() && !e.shift() && f.focus == p.trigger {
+        if choice_navigation(key) {
+            p.navigate(key,list.height)
+            return .Changed
+        }
+        if key == 13 || key == 32 {
+            if !p.visible_action(f,p.active(),list.height) { return .Changed }
+            return p.choose(p.active())
+        }
+    }
+    .Ignored
+}
+
+/// Draw a complete field-style trigger and the last overlay in a form. Read
+/// the selected label by identity even if the current filter hides its row.
+pub fn Frame.dropdown(mut f: Frame, p: Picker, anchor: Rect, label: str,
+    theme: WidgetTheme = .{}, search_label: str = "", width: f32 = 0.0) -> bool {
+    let key = p.trigger
+    let style = WidgetStyle { theme, intent: .Secondary }
+    let caption = label.clone()
+    if p.positions.lookup(p.selected) is .Some(i) { caption = "$label: ${p.choices[i].label}" }
+    if label.is_empty() || !register_widget(mut f,key,anchor,.Button,caption,"",style,false) { return false }
+    let (ink,rect) = button_face(mut f,key,anchor,style)
+    let pad = std.num.min(theme.padding,rect.w*0.15)
+    let x = rect.right()-pad-7.0
+    let y = rect.center().y
+    let direction = f.animate(key,519,if p.open { -1.0 } else { 1.0 },
+        .Tween { seconds: theme.motion.check, easing: .EaseInOut })
+    if rect.w > 24.0 && rect.h >= 12.0 {
+        f.scene.line(x-5.5,y-2.5*direction,x,y+2.5*direction,ink,1.75)
+        f.scene.line(x,y+2.5*direction,x+5.5,y-2.5*direction,ink,1.75)
+    }
+    let text = Rect.new(rect.x+pad,rect.y,rect.w-pad*2.0-22.0,rect.h)
+    if !text.is_empty() { f.scene.text(text,caption,theme.size,ink,500) }
+    if !p.open { f.focus_ring(key,anchor,style) }
+    f.picker(p,anchor,if width > 0.0 { width } else { anchor.w },
+        if search_label.is_empty() { label } else { search_label },theme)
+    true
+}
+
+/// Paint after the trigger. Closing layers have no input or accessibility.
+pub fn Frame.picker(mut f: Frame, p: Picker, anchor: Rect, width: f32, label: str, theme: WidgetTheme = .{}) {
+    let progress = f.presence(p.trigger,500,p.open)
+    if !p.open {
+        disclosure(mut f.access,p.trigger,false)
+        if progress <= 0.0 { return }
+    }
+    let rows = std.num.max(1,std.num.min(p.max_rows,p.matches.len()))
+    let height = 12.0 + p.search_height() + rows.to_f32()*ROW_HEIGHT
+    let placed = popover(f.bounds,anchor,width,height,.Below,2.0,if p.anchor_left { .Start } else { .End })
+    let box = placed.rect
+    box.y += (1.0-progress) * if placed.side == .Below { -6.0 } else { 6.0 }
+    box.y = std.num.clamp(box.y,f.bounds.y,f.bounds.bottom()-box.h)
+    let area = inset(box,6.0)
+    let search = p.field.key != 0
+    if p.open {
+        let focus = if search { p.field.key } else { p.active() }
+        f.begin_popup(p.trigger,box,focus)
+        f.focus = focus
+        let _ = f.access.add(p.trigger,.List,label,if p.len() == 0 { "No results" } else { "" },
+            box,.{ expanded: true })
+    }
+    f.shadow(box,theme.shadow,14.0,18.0,6.0)
+    f.scene.fill(box,theme.surface,14.0)
+    f.scene.stroke(box,theme.divider,14.0,1.0)
+    if area.is_empty() { return }
+    if search {
+        let r = Rect.new(area.x,area.y,area.w,std.num.min(area.h,39.0))
+        let _ = draw_field(mut f,p.field,r,label,.{ theme },true,p.open)
+        area.y += p.search_height()
+        area.h -= p.search_height()
+    }
+    f.choice_rows(p,area,theme,p.open)
+}

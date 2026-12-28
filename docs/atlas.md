@@ -6,6 +6,12 @@ Atlas is a native photography browser built with the [SaltyUI desktop API](api.m
 
 ## Try it
 
+Wheel notches use a 180 ms ease-out from the input timestamp. Sub-notch deltas track the pointer directly. This is a delta-size heuristic because the portable packet carries no device identity. Scroll limits ignore idle wheel packets. The grid keeps exact content coordinates through fractional movement. See [wheel timing and remaining uncertainty](wheel-latency.md).
+
+On the 0.3.0 branch, use the magnifier to filter by photograph or location. Try `Morocco`, press Enter, then Escape. The sort menu shares the same selection model without a field. Down moves its highlight. An outside click dismisses the menu and consumes the release. Sorting and filtering animate visible cards by photo ID. Opening a thumbnail uses its displayed bounds, including in the middle of a reorder.
+
+Set `SALTY_REDUCED_MOTION=1` for the same six-photo client without motion. Keep `ATLAS_REDUCED=1` for [matched benchmarks](atlas-0.2.md) only. The latter also changes the data size, title bar and controls.
+
 On Windows, run `./build.ps1 -Demos atlas` and then `./build/atlas.exe` from the repository root. For a console-free local ZIP use `./tools/premium/package.ps1`. Extract it and start Atlas.exe from the folder containing its assets. The binary is unsigned. On the measurement host, the executable inside the ZIP had the same SHA-256 digest as the benchmark executable. An unpacked run with only Windows system directories on PATH loaded the images and exited cleanly. The [toolchain guide](toolchain.md) lists prerequisites.
 
 - Select the heart to save an image, or save the entire series. Open **Saved** to filter the grid. Picks last until exit.

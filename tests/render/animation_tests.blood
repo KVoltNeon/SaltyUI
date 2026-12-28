@@ -1,0 +1,337 @@
+namespace salty
+
+priv fn animation_frame(index: u64 = 0) -> Frame {
+    Frame.new(index, index + 1, Rect.new(0.0, 0.0, 320.0, 200.0))
+}
+
+priv fn animate_at(mut f: Frame, now: u64, target: f32) -> f32 {
+    f.begin_at(Packet { width: 320.0, height: 200.0 }, now)
+    let x = f.animate(7, 8, target, .Spring { seconds: 0.4, bounce: 0.1 })
+    f.commit()
+    x
+}
+
+test "managed spring mounts once and preserves velocity on two rapid reversals" {
+    let f = animation_frame()
+    assert animate_at(mut f, 10, 0.0) == 0.0
+    assert !f.animating() && f.animation_deadline().is_none()
+    assert animate_at(mut f, 100, 100.0) == 0.0
+    let mid = animate_at(mut f, 100000100, 100.0)
+    let v = f.animated_velocity(7, 8) ?? 0.0
+    assert v > 0.0 && mid > 0.0 && mid < 100.0
+    assert animate_at(mut f, 100000100, 20.0) == mid
+    assert f.animated_velocity(7, 8) == .Some(v)
+    let next = animate_at(mut f, 101000100, 20.0)
+    assert next > mid
+    assert animate_at(mut f, 0, 80.0) == next
+    assert f.time_ns == 101000100
+    assert animate_at(mut f, 5000000000, 80.0) == 80.0
+    assert !f.animating() && f.animated_velocity(7, 8) == .Some(0.0)
+    assert f.animation_deadline().is_none() && f.animation_count() == 1
+    f.begin_at(Packet {}, 6000000000)
+    f.commit()
+    assert f.animation_count() == 0 && f.animated_value(7, 8).is_none()
+    assert animate_at(mut f, 6000000000, 180.0) == 180.0
+    assert !f.animating()
+}
+
+test "one wake per active window survives intervening input without consuming timer tokens" {
+    let a = animation_frame()
+    let b = animation_frame(1)
+    let timers = Timers.new()
+    timers.set(a.handle, std.u64.MAX, 30000000)
+    timers.set(b.handle, 0, 30000000)
+    a.set_refresh_rate(60)
+    b.set_refresh_rate(120)
+    assert animate_at(mut a, 0, 0.0) == 0.0
+    assert animate_at(mut b, 0, 1.0) == 1.0
+    assert animate_at(mut a, 1, 1.0) == 0.0
+    assert animate_at(mut b, 1, 0.0) == 1.0
+    assert a.animation_deadline() == .Some(16666668)
+    assert b.animation_deadline() == .Some(8333334)
+    let _ = animate_at(mut b, 8000000, 0.2)
+    assert !b.take_animation_wake(8333333)
+    assert b.take_animation_wake(8333334)
+    assert !b.take_animation_wake(8333334)
+    assert a.animation_deadline() == .Some(16666668)
+    assert timers.poll(29999999).is_none()
+    assert timers.poll(30000000) is .Some(x) && x.data.window == a.handle && x.data.key == std.u64.MAX
+    assert timers.poll(30000000) is .Some(y) && y.data.window == b.handle && y.data.key == 0
+    assert timers.poll(30000000).is_none()
+    a.set_reduced_motion(true)
+    assert animate_at(mut a, 11000000, 1.0) == 1.0
+    assert !a.animating() && a.animation_deadline().is_none()
+    assert animate_at(mut b, 13000000, 0.2) > 0.2
+    b.begin_at(Packet {}, 14000000)
+    b.commit()
+    assert b.animation_count() == 0 && b.animation_deadline().is_none()
+}
+
+test "60 Hz 120 Hz and a hundred millisecond stall reach the same pose" {
+    let sixty = animation_frame()
+    let fast = animation_frame()
+    let stalled = animation_frame()
+    for i in 0..=36u64 {
+        let t = i * 1000000000 / 120
+        let goal: f32 = if i < 2 || i >= 26 { 0.0 } else { 1.0 }
+        let expected = animate_at(mut fast, t, goal)
+        if i % 2 == 0 { assert animate_at(mut sixty, t, goal) == expected }
+        if i <= 4 || i >= 16 { assert animate_at(mut stalled, t, goal) == expected }
+    }
+    assert animate_at(mut fast, 4000000000, 0.0) == 0.0
+    assert animate_at(mut sixty, 4000000000, 0.0) == 0.0
+    assert animate_at(mut stalled, 4000000000, 0.0) == 0.0
+    assert !sixty.animating() && !fast.animating() && !stalled.animating()
+}
+
+test "reordered rectangles colors and radius share one clock and hit the painted target" {
+    let f = animation_frame()
+    let packet = Packet { width: 320.0, height: 200.0 }
+    let curve = Curve.Tween { seconds: 0.2, easing: .Linear }
+    let a = Rect.new(10.0, 20.0, 50.0, 40.0)
+    let b = Rect.new(120.0, 40.0, 150.0, 80.0)
+    f.begin_at(packet, 0)
+    let _ = f.animate_rect(1, 2, a, curve)
+    let _ = f.animate_rect(2, 2, b, curve)
+    assert f.animate(1, 2, 4.0, curve) == 4.0
+    assert f.animate_color(1, 2, 0xff000000, curve) == 0xff000000
+    f.commit()
+    for now in [100000000u64, 200000000, 300000000] {
+        f.begin_at(packet, now)
+        let other = f.animate_rect(2, 2, a, curve)
+        let box = f.animate_rect(1, 2, b, curve)
+        let radius = f.animate(1, 2, 12.0, curve)
+        let color = f.animate_color(1, 2, 0x00ffffff, curve)
+        assert f.target(1, box)
+        assert f.access.add(1, .Button, "Card", "", box)
+        f.scene.fill(box, color, radius)
+        f.commit()
+        assert f.animation_count() == 4
+        if now == 100000000 {
+            assert box.x == a.x && other.x == b.x && radius == 4.0
+        } else if now == 200000000 {
+            assert box.x == 65.0 && box.y == 30.0 && box.w == 100.0 && box.h == 60.0
+            assert f.hit(68.0, 44.0) == 1 && f.hit(20.0, 44.0) == 0
+            assert f.access.entries[0].x == box.x && f.access.entries[0].width == box.w
+            assert radius == 8.0 && color == mix_color(0xff000000, 0x00ffffff, 0.5)
+            assert f.scene.commands[0] is .Box { rect, .. } && rect.x == box.x
+        } else {
+            assert box.x == b.x && other.x == a.x && radius == 12.0 && color == 0x00ffffff
+            assert !f.animating() && f.animation_deadline().is_none()
+        }
+    }
+}
+
+priv fn layer_at(mut f: Frame, time: u64, open: bool) -> f32 {
+    f.begin_at(Packet { width: 240.0, height: 210.0 }, time)
+    let p = f.presence(9, 0, open)
+    let rect = Rect.new(30.0, 20.0 + 6.0 * (1.0-p), 120.0, 70.0)
+    if open { let _ = f.target(9, rect) }
+    if open || p > 0.0 { f.scene.fill(rect, mix_color(0, 0x224466ff, p), 10.0) }
+    f.commit()
+    p
+}
+
+test "presence reverses during entry and exit then disposes the painted layer" {
+    let f = animation_frame()
+    assert layer_at(mut f, 0, false) == 0.0 && f.animation_count() == 0
+    assert layer_at(mut f, 0, true) == 0.0 && f.hit(50.0, 30.0) == 9
+    let mid = layer_at(mut f, 80000000, true)
+    assert mid > 0.0 && mid < 1.0 && f.hit(50.0, 22.0) == 9
+    assert f.scene.commands[0] is .Box { rect, color, .. } && rect.y > 20.0 && (color & 255) < 255
+    assert layer_at(mut f, 80000000, false) == mid && f.hit(50.0, 30.0) == 0
+    let exit = layer_at(mut f, 135000000, false)
+    assert exit < mid && exit > 0.0
+    assert layer_at(mut f, 135000000, true) == exit
+    assert layer_at(mut f, 295000000, true) == 1.0 && !f.animating()
+    assert layer_at(mut f, 295000000, false) == 1.0
+    assert layer_at(mut f, 404000000, false) > 0.0
+    assert layer_at(mut f, 405000000, false) == 0.0 && f.scene.len() == 0
+    assert f.animation_count() == 0 && f.animation_deadline().is_none()
+    f.set_reduced_motion(true)
+    assert layer_at(mut f, 406000000, true) == 1.0 && !f.animating()
+    assert layer_at(mut f, 407000000, false) == 0.0 && !f.animating()
+}
+
+test "timeline sleeps through stagger then snaps on reduce and restarts only for new revision" {
+    let f = animation_frame()
+    let clock = Timeline { duration_ns: 200000000, delay_ns: 10000000, stagger_ns: 50000000 }
+    let values = Keyframes.new(10.0)
+    assert values.key(0.5, 15.0) && values.key(1.0, 10.0)
+    for now in [0u64, 100000000, 110000000, 210000000, 211000000, 212000000] {
+        f.begin_at(Packet {}, now)
+        if now == 211000000 { f.reduced_motion = true }
+        let sample = f.play(90, 0, 1, clock, 2)
+        f.commit()
+        if now < 110000000 {
+            assert sample.waiting && f.animation_deadline() == .Some(110000000)
+        } else if now == 110000000 {
+            assert !sample.waiting && sample.progress == 0.0
+        } else if now == 210000000 {
+            assert values.sample(sample.progress) == 15.0
+        } else {
+            assert sample.progress == 1.0 && !sample.active && f.animation_deadline().is_none()
+        }
+    }
+    f.begin_at(Packet {}, 300000000)
+    assert f.play(90, 0, 2, clock, 2).waiting
+    f.commit()
+    assert f.animation_deadline() == .Some(410000000)
+}
+
+test "a new delayed timeline drops the obsolete wake of a removed scalar" {
+    let f = animation_frame()
+    let _ = animate_at(mut f, 0, 8.0)
+    let _ = animate_at(mut f, 1, 12.0)
+    assert f.animation_deadline() == .Some(16666668)
+    f.begin_at(Packet {}, 1000)
+    assert f.play(22, 10, 0, Timeline { duration_ns: 30000000, delay_ns: 100000000 }).waiting
+    f.commit()
+    assert f.animation_count() == 1 && f.animation_deadline() == .Some(100001000)
+    assert !f.take_animation_wake(16666668)
+}
+
+@derive(Copy)
+priv struct SwitchStudy {
+    priv on: bool = false
+    priv keyed: bool = false
+    priv visible: bool = true
+    priv actions: u64 = 0
+}
+
+impl Application for SwitchStudy {
+    fn view(app: SwitchStudy, mut f: Frame) {
+        if !app.visible { return }
+        if app.keyed {
+            let _ = f.mount(View.switch_control("sound", "Sound", app.on))
+        } else {
+            let box = f.bounds
+            let _ = f.switch_control(1, box, "Sound", app.on)
+        }
+    }
+
+    fn event(mut app: SwitchStudy, e: Event, _f: Frame, mut out: Commands) -> Update {
+        if e.kind != .Activate { return .Quiet }
+        app.on = !app.on
+        app.actions += 1
+        out.send(.After { token: 0, ms: 30 })
+        .Redraw
+    }
+}
+
+priv fn thumb_x(f: Frame) -> f32 {
+    for cmd in f.scene.commands {
+        if cmd is .Box { rect, color, .. } && color == 0xffffffff { return rect.x }
+    }
+    -1.0
+}
+
+test "direct and keyed switches move separately from checked state, activation and lifetime" {
+    let packet = Packet { width: 180.0, height: 38.0 }
+    for keyed in [true, false] {
+        for reduced in [true, false] {
+            let app = SwitchStudy { keyed }
+            let f = animation_frame()
+            let out = Commands.new()
+            f.set_reduced_motion(reduced)
+            draw_at(app, mut f, packet, 0)
+            let off = thumb_x(f)
+            let key = f.hit(20.0, 18.0)
+            assert off > 0.0 && key != 0 && !f.animating()
+            let press = Event { kind: .Activate, data: Packet { key } }
+            assert dispatch(mut app, mut f, press, mut out) == .Redraw
+            draw_at(app, mut f, packet, 100)
+            assert (f.access.entries[0].state & 4) == 4
+            draw_at(app, mut f, packet, 60000100)
+            let mid = thumb_x(f)
+            assert mid > off && f.animating() != reduced
+            assert dispatch(mut app, mut f, press, mut out) == .Redraw
+            draw_at(app, mut f, packet, 60000100)
+            assert (f.access.entries[0].state & 4) == 0
+            if reduced { assert thumb_x(f) == off } else { assert thumb_x(f) == mid }
+            assert app.actions == 2 && out.items.len() == 2
+            app.visible = false
+            draw_at(app, mut f, packet, 70000100)
+            assert f.animation_count() == 0 && f.animation_deadline().is_none()
+            assert f.access.len() == 0 && f.hit(20.0, 18.0) == 0
+        }
+    }
+}
+
+test "replay uses paint timestamps and closing cancels the pending animation" {
+    let app = SwitchStudy {}
+    let tape = Tape.new()
+    let packet = Packet { width: 180.0, height: 38.0 }
+    tape.record(Event { kind: .Paint, data: packet })
+    tape.record(Event { kind: .Activate, data: Packet { key: 1 } })
+    tape.record(Event { kind: .Paint, data: packet, time_ns: 100000000 })
+    tape.record(Event { kind: .Paint, data: packet, time_ns: 160000000 })
+    let a = tape.run(mut app, 0, Rect.new(0.0, 0.0, 180.0, 38.0))
+    assert a.frame.time_ns == 160000000 && a.frame.animating() && app.on
+    let mid = thumb_x(a.frame)
+    tape.record(Event { kind: .Close, data: packet, time_ns: 161000000 })
+    let other = SwitchStudy {}
+    let b = tape.run(mut other, 0, Rect.new(0.0, 0.0, 180.0, 38.0))
+    assert thumb_x(b.frame) == mid && b.frame.animation_count() == 0
+    assert !b.frame.animating() && b.frame.animation_deadline().is_none()
+}
+
+test "steady declarations reuse buffers through successive target changes" {
+    let f = animation_frame()
+    let curve = Curve.Spring { seconds: 0.3, bounce: 0.2 }
+    let before = 0u64
+    for i in 0..256u64 {
+        if i == 10 { before = std.perf.heap_allocs() }
+        f.begin_at(Packet {}, i * 2000000)
+        let _ = f.animate(1, 1, i.to_f32(), curve)
+        let _ = f.animate_rect(1, 2, Rect.new(i.to_f32(), 10.0, 240.0, 38.0), curve)
+        let _ = f.animate_color(1, 3, 0x317efbff, curve)
+        let _ = f.play(1, 4, 0, Timeline { duration_ns: 1000000000 })
+        f.commit()
+    }
+    let after = std.perf.heap_allocs()
+    assert f.animation_count() == 4 && f.animating()
+    assert after == before
+}
+
+priv fn sampled_at(mut f: Frame, paint: u64, input: u64, target: f32, curve: Curve) -> f32 {
+    f.begin_at(Packet {},paint)
+    let value = f.animate_since(11,30,target,curve,input)
+    f.commit()
+    assert f.animated_target(11,30) == .Some(target)
+    value
+}
+
+test "input-relative transitions use elapsed time once and clamp stale and future clocks" {
+    let curve = Curve.Tween { seconds: 0.1, easing: .Linear }
+    for hz in [60u32,120u32] {
+        let f = animation_frame()
+        f.set_refresh_rate(hz)
+        assert sampled_at(mut f,1000000000,0,0.0,curve) == 0.0
+        assert (sampled_at(mut f,1040000000,1020000000,100.0,curve)-20.0).abs() < 0.001
+        assert (sampled_at(mut f,1060000000,1050000000,100.0,curve)-40.0).abs() < 0.001
+        assert (sampled_at(mut f,1080000000,1,0.0,curve)-32.0).abs() < 0.001
+        let prior = sampled_at(mut f,1100000000,std.u64.MAX,80.0,curve)
+        assert (prior-24.0).abs() < 0.001
+        assert sampled_at(mut f,1100000000,0,0.0,curve) == prior
+        assert sampled_at(mut f,1400000000,1200000000,50.0,curve) == 50.0
+        assert !f.animating() && f.animation_deadline().is_none()
+        f.set_reduced_motion(true)
+        assert sampled_at(mut f,1430000000,1410000000,60.0,curve) == 60.0
+        assert !f.animating()
+    }
+}
+
+test "a spring retarget between paints matches a clock that painted exactly at the event" {
+    let a = animation_frame()
+    let b = animation_frame()
+    let curve = Curve.Spring { seconds: 0.35, bounce: 0.22 }
+    let _ = sampled_at(mut a,0,0,0.0,curve)
+    let _ = sampled_at(mut b,0,0,0.0,curve)
+    let _ = sampled_at(mut a,45000000,18000000,125.0,curve)
+    let _ = sampled_at(mut b,18000000,0,125.0,curve)
+    let _ = sampled_at(mut b,60000000,0,5.0,curve)
+    let x = sampled_at(mut a,78000000,60000000,5.0,curve)
+    assert sampled_at(mut b,78000000,0,5.0,curve) == x
+    assert a.animated_velocity(11,30) == b.animated_velocity(11,30)
+}

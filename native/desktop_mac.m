@@ -312,6 +312,15 @@ uint64_t sui_open_config(const char *title, size_t len, int32_t width, int32_t h
     return sui_open(title, len, width, height);
 }
 uint32_t sui_caption(uint64_t token, float height, float left, float right) { return 0; }
+uint32_t sui_reduced_motion(void) {
+    @autoreleasepool { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 1 : 0; }
+}
+uint32_t sui_refresh_hz(uint64_t token) {
+    @autoreleasepool {
+        if (@available(macOS 12.0, *)) return (uint32_t)windows[@(token)].screen.maximumFramesPerSecond;
+        return 0;
+    }
+}
 void sui_window_action(uint64_t token, uint32_t action) {
     @autoreleasepool {
         NSWindow *window = windows[@(token)];
@@ -754,6 +763,9 @@ uint32_t sui_accessibility_publish(uint64_t token, const SemanticEntry *entries,
             if (entry->role == 4) [node setAccessibilityValue:@((entry->state & 4) != 0)];
             else [node setAccessibilityValue:strings[i * 2 + 1]];
             [node setAccessibilityEnabled:!(entry->state & 2)];
+            [node setAccessibilitySelected:(entry->state & 8) != 0];
+            if ((entry->state & 48) || node.isAccessibilityExpanded)
+                [node setAccessibilityExpanded:(entry->state & 16) != 0];
             [node setAccessibilityFocused:(entry->state & 1) != 0];
             [node setAccessibilityFrameInParentSpace:NSMakeRect(entry->x, entry->y, entry->width, entry->height)];
             if (entry->state & 1) focused = entry->key;

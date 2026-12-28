@@ -21,7 +21,8 @@ from windows_lights import REF, ROOT, checked, cpu_ticks, machine, snapshot
 from windows_smoke import click, gdi, post, rect, user, wait_for, windows
 
 
-TITLES = {"salty": "Atlas | SaltyUI", "adaptive": "Atlas | SaltyUI", "rune": "Atlas | Rune", "gpui": "Atlas | GPUI"}
+TITLES = {"salty": "Atlas | SaltyUI", "adaptive": "Atlas | SaltyUI", "rune": "Atlas | Rune", "gpui": "Atlas | GPUI",
+          "baseline": "Atlas | SaltyUI"}
 EXAMPLE = "target/release/examples/salty_premium.exe"
 CLIENT = (1200, 800)
 BUTTON = (1059, 36)
@@ -87,7 +88,7 @@ def exercise(name, exe, pairs):
         wait_for(proc, lambda: pixel(*BUTTON) == OFF and PAPER not in tiles(0)
                  and len(set(tiles(0))) == 3 and pixel(*MARKER) != PAPER)
         # The Windows opening animation can briefly resample a ready texture.
-        if name == "adaptive":
+        if name in ("adaptive", "baseline"):
             user.GetPropW.argtypes = [w.HWND, w.LPCWSTR]
             user.GetPropW.restype = w.HANDLE
             wait_for(proc, lambda: user.GetPropW(hwnd, "SaltyUI.Render.Upgraded"))
@@ -198,6 +199,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--pairs", type=int, default=40)
     parser.add_argument("--salty", type=Path, default=ROOT / "build/gui/atlas.exe")
+    parser.add_argument("--baseline", type=Path, default=REF / "salty-020/build/atlas-gui.exe")
     parser.add_argument("--rune", type=Path, default=REF / "rune" / EXAMPLE)
     parser.add_argument("--gpui", type=Path, default=REF / "gpui" / EXAMPLE)
     parser.add_argument("--output", type=Path, default=ROOT / "build/atlas-scroll.json")

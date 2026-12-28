@@ -72,7 +72,7 @@ def demo(name, expected, sample):
 def workspace(proc, window):
     inspector = wait_for(proc, lambda: windows(proc.pid).get("SaltyUI Inspector"))
     s = user.GetDpiForWindow(window) / 96
-    wait_for(proc, lambda: pixel(inspector, round(35*s), round(260*s)) in (0xbc5922, 0xa74b17))
+    wait_for(proc, lambda: pixel(inspector, round(35*s), round(260*s)) in (0xbc5826, 0xa44919))
     if not user.MoveWindow(window, 30, 30, int(636*s), int(509*s), True):
         raise c.WinError()
     if not user.MoveWindow(inspector, int(700*s), 30, int(366*s), int(361*s), True):
@@ -86,4 +86,4 @@ if __name__ == "__main__":
     exercise("editor", "SaltyUI Editor", demo("editor", 0xfff5f0, (60, 92)))
     exercise("data", "SaltyUI Data", demo("data", 0xffe4d4, (20, 122)))
     exercise("workspace", "SaltyUI Workspace", workspace)
-    exercise("gallery", "SaltyUI Gallery", demo("gallery", 0xbc5922, (51, 179)))
+    exercise("gallery", "SaltyUI Gallery", demo("gallery", 0xfbf6f3, (42, 160)))

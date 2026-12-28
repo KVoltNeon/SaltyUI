@@ -4,6 +4,7 @@ import ctypes as c
 from ctypes import wintypes as w
 import os
 import subprocess
+import time
 
 from compare import INK, LIME, PAPER, ROOT, checked, gdi, place, rgb, user, windows
 from windows_smoke import click, post, rect, send_key, wait_for
@@ -64,7 +65,7 @@ def run():
 
         check("three-column gallery", lambda: at(966, 36) == INK and warm(850, 194)
               and cool(231, 584) and warm(580, 656) and cool(897, 580))
-        for x, y, expected in [(600, 36, 2), (365, 36, 1), (1000, 36, 1), (1174, 36, 1), (600, 90, 1)]:
+        for x, y, expected in [(600, 36, 2), (365, 36, 1), (872, 36, 1), (1000, 36, 1), (1174, 36, 1), (600, 90, 1)]:
             hit = c.c_size_t()
             checked(user.SendMessageTimeoutW(hwnd, 0x84, 0, point(origin.x + x, origin.y + y),
                                              2, 1000, c.byref(hit)))
@@ -75,12 +76,55 @@ def run():
         check("dark mode", lambda: at(10, 35) == (20,24,23) and at(20, 470) == (20,24,23))
         press(920, 36)
         check("light mode", lambda: at(10, 35) == PAPER and at(20, 470) == PAPER)
+        press(872, 36)
+        check("photo picker", lambda: at(568, 162) == (255, 255, 255))
+        for ch in "morocco":
+            post(hwnd, 0x102, ord(ch))
+        time.sleep(.22)
+        send_key(hwnd, 13)
+        check("search by location opens Monolith", lambda: warm(306, 320) and at(10, 400)[0] < 90)
+        send_key(hwnd, 27)
+        check("dismiss picked photo", lambda: at(10, 400) == PAPER and warm(580, 656))
+        reference = at(580, 656)
         press(1102, 435)
-        check("sort overlay", lambda: at(1000, 470) == (255,255,255))
+        check("sort opened for keyboard", lambda: at(989, 484) == (255,255,255))
+        time.sleep(0.25)
+        resting = at(1141, 525)
+        send_key(hwnd, 40)
+        time.sleep(0.25)
+        moved = at(580, 656) != reference or at(1141, 525) == resting
+        send_key(hwnd, 27)
+        send_key(hwnd, 36)
+        check("Home after Escape", lambda: at(580, 656) == reference)
+        time.sleep(0.2)
+        press(1102, 435)
+        check("sort opened for outside click", lambda: at(989, 484) == (255,255,255))
+        press(367, 509)
+        time.sleep(0.25)
+        saved = at(354, 509) == LIME
+        if moved or saved:
+            raise RuntimeError(f"Atlas sort Down failed: {moved}, outside press saved: {saved}")
+        print("PASS sort Down highlights without scrolling, outside click dismisses only")
+        press(367, 509)
+        check("second press saves", lambda: at(354, 509) == LIME)
+        press(367, 509)
+        check("restore first heart", lambda: at(354, 509) != LIME)
+        press(1102, 435)
+        check("reopen for keyboard commit", lambda: at(989, 484) == (255,255,255))
+        send_key(hwnd, 40)
+        send_key(hwnd, 13)
+        check("sort Enter commits", lambda: warm(605, 532))
+        press(1102, 435)
+        check("reopen for keyboard restore", lambda: at(989, 484) == (255,255,255))
+        send_key(hwnd, 38)
+        send_key(hwnd, 13)
+        check("restore via keyboard", lambda: cool(605, 532))
+        press(1102, 435)
+        check("sort overlay", lambda: at(989, 484) == (255,255,255))
         press(1055, 524)
         check("reverse order", lambda: warm(605, 532))
         press(1102, 435)
-        check("reopen sort", lambda: at(1000, 470) == (255,255,255))
+        check("reopen sort", lambda: at(989, 484) == (255,255,255))
         press(1055, 482)
         check("restore order", lambda: cool(605, 532))
         press(1000, 36)

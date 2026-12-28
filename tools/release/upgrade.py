@@ -1,0 +1,151 @@
+"""Exercise a v0.2.0 Counter upgrade and byte-for-byte rollback before publication.
+
+With --candidate DIR --sha256 HEX, use the public v0.2.0 starter and a specific
+local distribution, then fetch the published v0.2.0 rollback from a cold cache.
+Without arguments, rebuild both ends and run entirely on a local file mirror.
+"""
+import argparse
+from hashlib import sha256
+import io
+import os
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+import zipfile
+
+import package
+from verify import BASE, check
+
+OLD = "v0.2.0"
+OLD_SHA = "bcd44ae712d423aa05168259ecbea20dc69470378a9d6c75ca539ed4ab5d2446"
+STARTER_SHA = "906298075327581edffa59b48121f2f608eddc67551d79558a50fbad363ab1a2"
+CURRENT = "v0.3.0"
+
+
+def stage_candidate(directory, digest, mirror):
+    """Copy just the verified TAR and its manifest, leaving the distribution alone."""
+    name = f"SaltyUI-{CURRENT}.tar"
+    data = (directory / name).read_bytes()
+    check(sha256(data).hexdigest() == digest, f"Wrong local digest for {name}")
+    sums = (directory / "SHA256SUMS").read_bytes()
+    entries = [line.split() for line in sums.decode("ascii").splitlines()]
+    check([e for e in entries if e and e[-1] == name] == [[digest, name]],
+          f"Missing, ambiguous or inconsistent SHA256SUMS entry for {name}")
+    target = mirror / CURRENT
+    target.mkdir(parents=True)
+    (target / name).write_bytes(data)
+    (target / "SHA256SUMS").write_bytes(sums)
+    print(f"Verified local {name} {digest}", flush=True)
+
+
+def published_starter(root):
+    name = f"SaltyUI-Starter-{OLD}.zip"
+    path = root / name
+    subprocess.run(["curl", "-q", "--proto", "=https", "--proto-redir", "=https",
+                    "-fsSL", "--max-time", "90", "-o", str(path), f"{BASE}/{OLD}/{name}"],
+                   check=True, timeout=100)
+    check(sha256(path.read_bytes()).hexdigest() == STARTER_SHA, "Unexpected published starter")
+    print(f"Verified published {name} {STARTER_SHA}", flush=True)
+    return path
+
+
+def historical_starter(root, mirror):
+    prior = root / "source"
+    archive = root / "tag.zip"
+    subprocess.run(["git", "archive", "--format=zip", "-o", str(archive), OLD, "--",
+                    "tools/release", "tests/consumer", "tools/toolchain/BLOOD-LICENSE",
+                    "inventory/rune/LICENSE", "inventory/gpui/notices/LICENSE-APACHE",
+                    "package.blood", "src", "native", "LICENSE", "NOTICE.md"], cwd=package.ROOT, check=True)
+    with zipfile.ZipFile(archive) as z:
+        z.extractall(prior)
+    subprocess.run([os.sys.executable, "-B", "tools/release/package.py", "--output", str(mirror / OLD)],
+                   cwd=prior, check=True)
+    old_tar = mirror / OLD / f"SaltyUI-{OLD}.tar"
+    check(sha256(old_tar.read_bytes()).hexdigest() == OLD_SHA, "Unexpected historical package")
+    return mirror / OLD / f"SaltyUI-Starter-{OLD}.zip"
+
+
+def verify_install(work, version, digest):
+    lock = (work / "salty.lock").read_bytes()
+    check(lock == f"{version} {digest}\n".encode(), f"Unexpected lock for {version}")
+    data = (work / ".salty-cache" / f"{digest}.tar").read_bytes()
+    check(sha256(data).hexdigest() == digest, f"Unexpected cached library for {version}")
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as bundle:
+        expected = {entry.name: sha256(bundle.extractfile(entry).read()).digest() for entry in bundle}
+    library = work / "salty"
+    files = {p.relative_to(library).as_posix(): sha256(p.read_bytes()).digest()
+             for p in library.rglob("*") if p.is_file()}
+    check(".salty-managed" in files and {k: v for k, v in files.items() if k != ".salty-managed"} == expected,
+          f"Staged contents differ from {version} package")
+    print(f"Verified {len(expected)} staged files for {version} {digest}", flush=True)
+    return files
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--candidate", type=Path, metavar="DIR", help="Local v0.3.0 distribution")
+    parser.add_argument("--sha256", metavar="HEX", help="Expected v0.3.0 library SHA-256")
+    parser.add_argument("--blood", default="blood")
+    args = parser.parse_args()
+    if (args.candidate is None) != (args.sha256 is None):
+        parser.error("--candidate and --sha256 must be supplied together")
+    env = dict(os.environ)
+    env.pop("BLOOD_DB", None)
+    scratch = package.ROOT / "build/upgrade-030"
+    scratch.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="rollback-", dir=scratch) as folder:
+        root = Path(folder).resolve()
+        mirror = root / "mirror"
+        if args.candidate:
+            current, digest = CURRENT, args.sha256
+            stage_candidate(args.candidate, digest, mirror)
+            starter = published_starter(root)
+        else:
+            starter = historical_starter(root, mirror)
+            current, assets = package.make(mirror / "candidate")
+            (mirror / "candidate").rename(mirror / current)
+            digest = sha256(assets[f"SaltyUI-{current}.tar"]).hexdigest()
+        work = root / "counter"
+        with zipfile.ZipFile(starter) as z:
+            z.extractall(work)
+        script = work / "salty.blood"
+        updater = script.read_bytes()
+        text = updater.decode("utf8")
+        check(BASE in text and '"=https"' in text, "Unexpected updater")
+        local = text.replace(BASE, mirror.as_uri()).replace('"=https"', '"=file"').encode()
+        lock = work / "salty.lock"
+        original = lock.read_bytes()
+        check(original == f"{OLD} {OLD_SHA}\n".encode(), "Unexpected starter lock")
+        app = work / "desk/main.blood"
+        counter = app.read_bytes()
+
+        def run(*command):
+            subprocess.run([args.blood, *command], cwd=work, env=env, timeout=180, check=True)
+
+        run("run", "salty.blood", "--", "offline")
+        before = verify_install(work, OLD, OLD_SHA)
+        run("test")
+        # Only the throwaway updater uses file:// to fetch the unpublished TAR.
+        script.write_bytes(local)
+        run("run", "salty.blood", "--", "update", current)
+        verify_install(work, current, digest)
+        run("run", "salty.blood", "--", "offline")
+        verify_install(work, current, digest)
+        run("test")
+        run("build", "desk.main", "--release", "-o", "updated.exe")
+        if args.candidate:
+            script.write_bytes(updater)
+        # Force update to actually retrieve the old TAR, even on a local mirror.
+        (work / ".salty-cache" / f"{OLD_SHA}.tar").unlink()
+        run("run", "salty.blood", "--", "update", OLD)
+        after = verify_install(work, OLD, OLD_SHA)
+        check(original == lock.read_bytes() and before == after, "Rollback did not restore all files")
+        check(app.read_bytes() == counter, "Counter source changed during update")
+        run("test")
+        route = "public starter and public rollback" if args.candidate else "local mirror"
+        print(f"PASS {OLD} -> local {current} -> {OLD} ({route}), restored {len(before)} files including manifest")
+
+
+if __name__ == "__main__":
+    main()

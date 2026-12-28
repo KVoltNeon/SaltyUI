@@ -1,0 +1,290 @@
+namespace salty
+
+// Two reusable buffers keep presentation state transactional. The measurement
+// pass can be discarded, and undeclared tracks disappear at the next commit.
+@derive(Copy)
+priv struct Property<T> {
+    priv key: u64
+    priv id: u64
+    priv value: T
+}
+
+priv struct Properties<T> {
+    priv live: Vec<Property<T>>
+    priv next: Vec<Property<T>>
+}
+
+priv fn Properties.new<T>() -> Properties<T> { Properties<T> { live: [], next: [] } }
+
+priv fn Properties.commit<T: std.Storable>(mut p: Properties<T>) {
+    let prior = std.mem.replace(mut p.live, [])
+    prior.clear()
+    p.live = std.mem.replace(mut p.next, move prior)
+}
+
+// Stable declarations normally hit the next slot. During reorder look up by
+// identity, independent of draw position or the current pointer location.
+priv fn Properties.find<T>(p: Properties<T>, key: u64, id: u64) -> Option<u64> {
+    let slot = p.next.len()
+    if slot < p.live.len() && p.live[slot].key == key && p.live[slot].id == id { return .Some(slot) }
+    for i in 0..p.live.len() {
+        if p.live[i].key == key && p.live[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct BoxMotion { priv x: Motion, priv y: Motion, priv w: Motion, priv h: Motion }
+
+priv fn BoxMotion.rect(m: BoxMotion) -> Rect {
+    Rect.new(m.x.value(), m.y.value(), std.num.max(0.0, m.w.value()), std.num.max(0.0, m.h.value()))
+}
+
+@derive(Copy)
+priv struct TintMotion {
+    priv surface: u32
+    priv target: LinearColor
+    priv r: Motion
+    priv g: Motion
+    priv b: Motion
+    priv a: Motion
+}
+
+@derive(Copy)
+priv struct Playback {
+    priv revision: u64
+    priv start: u64
+    priv settled: bool = false
+}
+
+priv struct FrameAnimation {
+    priv scalars: Properties<Motion>
+    priv boxes: Properties<BoxMotion>
+    priv colors: Properties<TintMotion>
+    priv layers: Properties<Motion>
+    priv clocks: Properties<Playback>
+    priv interval: u64 = 16666667
+    priv painted_ns: u64 = 0
+    priv due: Option<u64> = .None
+    priv served: Option<u64> = .None
+    priv playing: bool = false
+    priv waiting: Option<u64> = .None
+}
+
+priv fn new_animation() -> FrameAnimation {
+    FrameAnimation {
+        scalars: Properties.new(), boxes: Properties.new(), colors: Properties.new(),
+        layers: Properties.new(), clocks: Properties.new()
+    }
+}
+
+priv fn begin_animation(mut a: FrameAnimation) {
+    a.scalars.next.clear()
+    a.boxes.next.clear()
+    a.colors.next.clear()
+    a.layers.next.clear()
+    a.clocks.next.clear()
+    a.playing = false
+    a.waiting = .None
+}
+
+priv fn commit_animation(mut a: FrameAnimation, now: u64) {
+    a.painted_ns = now
+    a.scalars.commit()
+    a.boxes.commit()
+    a.colors.commit()
+    a.layers.commit()
+    a.clocks.commit()
+    let next = a.waiting
+    if a.playing {
+        // Carry the cadence across sub-frame host jitter. After a stall
+        // sample real elapsed time and resume without a burst of catch-up paints.
+        let base = now
+        if a.served is .Some(due) && due <= now && now - due < a.interval / 2 { base = due }
+        let wake = base + std.num.min(a.interval, std.u64.MAX - base)
+        next = .Some(std.num.min(wake, next ?? wake))
+    }
+    a.served = .None
+    if a.playing && a.due is .Some(earlier) && now < earlier && next is .Some(later) && earlier < later {
+        next = .Some(earlier)
+    }
+    a.due = next
+}
+
+/// Set the app preference. Passing false returns control to the desktop.
+pub fn Frame.set_reduced_motion(mut f: Frame, reduced: bool) {
+    f.force_reduced = reduced
+    f.reduced_motion = f.prefers_reduced_motion()
+}
+
+/// Window and OS preference, independent of a local override in view.
+pub fn Frame.prefers_reduced_motion(f: Frame) -> bool { f.force_reduced || f.desktop_reduced }
+
+/// Supply a nominal monitor frequency. Unknown or invalid rates use 60 Hz.
+pub fn Frame.set_refresh_rate(mut f: Frame, hz: u32) {
+    let rate = if hz >= 24 && hz <= 1000 { hz.to_u64() } else { 60u64 }
+    f.animation.interval = (1000000000 + rate / 2) / rate
+}
+
+/// Deadline for the next paint. No token from the application's timer space.
+pub fn Frame.animation_deadline(f: Frame) -> Option<u64> { f.animation.due }
+
+/// True while at least one committed property needs another paint.
+pub fn Frame.animating(f: Frame) -> bool { f.animation.playing || f.animation.waiting.is_some() }
+
+/// Number of committed properties, including resting targets of mounted controls.
+pub fn Frame.animation_count(f: Frame) -> u64 {
+    f.animation.scalars.live.len() + f.animation.boxes.live.len() + f.animation.colors.live.len() +
+        f.animation.layers.live.len() + f.animation.clocks.live.len()
+}
+
+/// For custom event loops. Invalidate once, then wait for the next commit.
+pub fn Frame.take_animation_wake(mut f: Frame, time_ns: u64) -> bool {
+    let .Some(due) = f.animation.due else { return false }
+    if time_ns < due { return false }
+    f.animation.served = .Some(due)
+    f.animation.due = .None
+    true
+}
+
+priv fn Frame.sample_motion(mut f: Frame, m: Motion, target: f32, curve: Curve, changed_ns: u64 = 0) -> Motion {
+    let value = m
+    if target.is_finite() && target != value.target {
+        let start = if changed_ns == 0 { f.time_ns }
+            else { std.num.clamp(changed_ns,f.animation.painted_ns,f.time_ns) }
+        value.to(target, curve, start, f.reduced_motion)
+        if start < f.time_ns && value.active() { let _ = value.tick(f.time_ns) }
+    } else if value.active() {
+        if f.reduced_motion { value.finish() } else { let _ = value.tick(f.time_ns) }
+    }
+    if value.active() { f.animation.playing = true }
+    value
+}
+
+/// Declare once per paint. Mounts at target, then keeps spring velocity on retarget.
+pub fn Frame.animate(mut f: Frame, key: u64, property: u64, target: f32, curve: Curve) -> f32 {
+    f.animate_since(key,property,target,curve,0)
+}
+
+/// Use the input timestamp for a retarget between the last and current paint.
+/// Zero means this paint. Repeated targets and initial mounts ignore the timestamp.
+pub fn Frame.animate_since(mut f: Frame, key: u64, property: u64, target: f32, curve: Curve, changed_ns: u64) -> f32 {
+    let m = Motion.new(target)
+    if f.animation.scalars.find(key, property) is .Some(i) {
+        let old = f.animation.scalars.live[i].value
+        m = f.sample_motion(old, target, curve, changed_ns)
+    }
+    f.animation.scalars.next.push(Property<Motion> { key, id: property, value: m })
+    m.value()
+}
+
+/// Last committed scalar. Input handling observes the displayed pose.
+pub fn Frame.animated_value(f: Frame, key: u64, property: u64) -> Option<f32> {
+    let .Some(i) = f.animation.scalars.find(key, property) else { return .None }
+    .Some(f.animation.scalars.live[i].value.value())
+}
+
+/// Compare with an application target to distinguish unpainted input from
+/// a transition already travelling toward its last committed destination.
+pub fn Frame.animated_target(f: Frame, key: u64, property: u64) -> Option<f32> {
+    let .Some(i) = f.animation.scalars.find(key, property) else { return .None }
+    .Some(f.animation.scalars.live[i].value.target)
+}
+
+pub fn Frame.animated_velocity(f: Frame, key: u64, property: u64) -> Option<f32> {
+    let .Some(i) = f.animation.scalars.find(key, property) else { return .None }
+    .Some(f.animation.scalars.live[i].value.velocity())
+}
+
+/// Declare the layout target. Use the return value for paint, hit and semantics.
+pub fn Frame.animate_rect(mut f: Frame, key: u64, property: u64, target: Rect, curve: Curve) -> Rect {
+    let m = if f.animation.boxes.find(key, property) is .Some(i) {
+        let old = f.animation.boxes.live[i].value
+        BoxMotion {
+            x: f.sample_motion(old.x, target.x, curve), y: f.sample_motion(old.y, target.y, curve),
+            w: f.sample_motion(old.w, target.w, curve), h: f.sample_motion(old.h, target.h, curve)
+        }
+    } else {
+        BoxMotion { x: Motion.new(target.x), y: Motion.new(target.y), w: Motion.new(target.w), h: Motion.new(target.h) }
+    }
+    f.animation.boxes.next.push(Property<BoxMotion> { key, id: property, value: m })
+    m.rect()
+}
+
+pub fn Frame.animated_rect(f: Frame, key: u64, property: u64) -> Option<Rect> {
+    let .Some(i) = f.animation.boxes.find(key, property) else { return .None }
+    .Some(f.animation.boxes.live[i].value.rect())
+}
+
+/// Transition in premultiplied linear light. Unchanged endpoints avoid transfer functions.
+pub fn Frame.animate_color(mut f: Frame, key: u64, property: u64, target: u32, curve: Curve) -> u32 {
+    palette_tint(mut f,key,property,target,curve,0)
+}
+
+// Stock ink and fill must cross a light/dark boundary as a pair. Interpolating
+// both separately can erase all contrast halfway through the palette change.
+priv fn palette_tint(mut f: Frame, key: u64, property: u64, target: u32, curve: Curve, surface: u32) -> u32 {
+    let m = if f.animation.colors.find(key, property) is .Some(i) && f.animation.colors.live[i].value.surface == surface {
+        let old = f.animation.colors.live[i].value
+        let t = if target == old.target.rgba { old.target } else { linear_color(target) }
+        TintMotion {
+            surface, target: t, r: f.sample_motion(old.r, t.r, curve), g: f.sample_motion(old.g, t.g, curve),
+            b: f.sample_motion(old.b, t.b, curve), a: f.sample_motion(old.a, t.a, curve)
+        }
+    } else {
+        let t = linear_color(target)
+        TintMotion { surface, target: t, r: Motion.new(t.r), g: Motion.new(t.g), b: Motion.new(t.b), a: Motion.new(t.a) }
+    }
+    f.animation.colors.next.push(Property<TintMotion> { key, id: property, value: m })
+    if !(m.r.active() || m.g.active() || m.b.active() || m.a.active()) { return target }
+    let alpha = m.a.value()
+    if alpha < 0.5 { return 0 }
+    let byte = std.num.min(alpha, 255.0).round().to_u32()
+    (encode_srgb(m.r.value() / alpha) << 24) | (encode_srgb(m.g.value() / alpha) << 16) |
+        (encode_srgb(m.b.value() / alpha) << 8) | byte
+}
+
+/// Declare even during dismissal. Only the open layer should own input.
+/// Exiting visuals disappear from the store as soon as progress reaches zero.
+pub fn Frame.presence(mut f: Frame, key: u64, property: u64, open: bool, enter_ms: u32 = 160, exit_ms: u32 = 110) -> f32 {
+    let old = Motion.new(0.0)
+    if f.animation.layers.find(key, property) is .Some(i) {
+        old = f.animation.layers.live[i].value
+    } else if !open { return 0.0 }
+    let curve = if open {
+        Curve.Tween { seconds: enter_ms.to_f32() / 1000.0, easing: .Enter }
+    } else {
+        Curve.Tween { seconds: exit_ms.to_f32() / 1000.0, easing: .Exit }
+    }
+    let m = f.sample_motion(old, if open { 1.0 } else { 0.0 }, curve)
+    if open || m.active() {
+        f.animation.layers.next.push(Property<Motion> { key, id: property, value: m })
+    }
+    m.value()
+}
+
+/// Revision changes restart playback. Reuse the resulting progress across
+/// keyframes, colors and paths. Delays and step holds sleep until the next boundary.
+pub fn Frame.play(mut f: Frame, key: u64, property: u64, revision: u64, clock: Timeline, index: u64 = 0) -> TimelineSample {
+    let p = Playback { revision, start: f.time_ns }
+    if f.animation.clocks.find(key, property) is .Some(i) {
+        let old = f.animation.clocks.live[i].value
+        if revision == old.revision { p = old }
+    }
+    p.settled = p.settled || f.reduced_motion
+    let sample = clock.at(f.time_ns - p.start, index, p.settled)
+    if sample.waiting || sample.step_in_ns > 0 {
+        let due = if sample.waiting {
+            let start = p.start + std.num.min(clock.delay_ns, std.u64.MAX - p.start)
+            let gap = clock.stagger_ns
+            if gap > 0 && index > (std.u64.MAX - start) / gap { std.u64.MAX } else { start + gap * index }
+        } else {
+            f.time_ns + std.num.min(sample.step_in_ns, std.u64.MAX - f.time_ns)
+        }
+        if due > f.time_ns { f.animation.waiting = .Some(std.num.min(due, f.animation.waiting ?? due)) }
+    } else if sample.active {
+        f.animation.playing = true
+    }
+    f.animation.clocks.next.push(Property<Playback> { key, id: property, value: p })
+    sample
+}

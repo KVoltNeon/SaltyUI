@@ -151,20 +151,23 @@ def workspace(proc, hwnd):
     s = user.GetDpiForWindow(hwnd) / 96
     # Wait for the initial paint before resizing both windows. Startup may
     # still be inside ShowWindow on the second HWND.
-    wait_for(proc, lambda: pixel(other, int(35*s), int(260*s)) in (0xbc5922, 0xa74b17))
+    wait_for(proc, lambda: pixel(other, int(35*s), int(260*s)) in (0xbc5826, 0xa44919))
     place_workspace_window(hwnd, 130, int(600*s), int(460*s))
     place_workspace_window(other, 130 + int(620*s), int(370*s), int(365*s))
     post(hwnd, 0x2a3)
-    def selected():
-        return pixel(hwnd, int(35*s), int(96*s)) == 0xbc5826
-    wait_for(proc, selected)
+    def selected(index):
+        # Read the animated underline at the center of the selected label.
+        x = 26*s + (rect(hwnd)[0] - 52*s) * (index + .5) / 3
+        return pixel(hwnd, round(x), round(122*s)) == 0xbc5826
+    wait_for(proc, lambda: selected(0))
     click(other, int(60*s), int(265*s))
-    wait_for(proc, lambda: pixel(hwnd, int(35*s), int(96*s)) == 0x896953)
+    wait_for(proc, lambda: selected(1) and not selected(0))
     def spawn(n):
         width = rect(hwnd)[0]
         click(hwnd, width - round(75*s), round(45*s))
         added = wait_for(proc, lambda: windows(proc.pid).get(f"SaltyUI Inspector {n}"))
-        wait_for(proc, lambda: pixel(added, int(35*s), int(260*s)) in (0xbc5922, 0xa74b17))
+        place_workspace_window(added, 130 + int(620*s), int(370*s), int(365*s))
+        wait_for(proc, lambda: pixel(added, int(35*s), int(260*s)) in (0xbc5826, 0xa44919))
         return added
     for index in range(2, 6):
         instance = spawn(index)
@@ -175,7 +178,7 @@ def workspace(proc, hwnd):
     wait_for(proc, lambda: other not in windows(proc.pid).values())
     place_workspace_window(added, 130 + int(620*s), int(370*s), int(365*s))
     click(added, int(60*s), int(265*s))
-    wait_for(proc, lambda: pixel(hwnd, int(405*s), int(96*s)) == 0xbc5826)
+    wait_for(proc, lambda: selected(2) and not selected(1))
     post(hwnd, 0x10)
     wait_for(proc, lambda: len(windows(proc.pid)) == 1)
     assert added in windows(proc.pid).values()
@@ -189,14 +192,21 @@ def gallery(proc, hwnd):
     s = user.GetDpiForWindow(hwnd) / 96
     def at(x, y):
         return pixel(hwnd, round(x*s), round(y*s))
-    wait_for(proc, lambda: at(51, 179) == 0xbc5922)
-    click(hwnd, round(70*s), round(360*s))
-    wait_for(proc, lambda: at(393, 179) == 0xbc5922)
-    click(hwnd, round(55*s), round(270*s))
-    wait_for(proc, lambda: at(5, 5) == 0x372620)
-    click(hwnd, round(345*s), round(360*s))
-    wait_for(proc, lambda: at(5, 5) == 0xffffff and at(51, 179) == 0xbc5922)
-    print("Keyed view, spring timer, appearance switch and reset passed")
+    def press(x, y):
+        click(hwnd, round(x*s), round(y*s))
+    wait_for(proc, lambda: at(42, 160) == 0xfbf6f3 and at(600, 353) == 0xf8f0ea)
+    left = at(536, 351)
+    press(590, 552)
+    wait_for(proc, lambda: at(854, 351) == left)
+    press(60, 300)
+    wait_for(proc, lambda: at(42, 160) == 0x241810)
+    press(846, 550)
+    wait_for(proc, lambda: at(42, 160) == 0xfbf6f3 and at(536, 351) == left)
+    press(183, 179)
+    wait_for(proc, lambda: at(192, 200) == 0xbc5826)
+    send_key(hwnd, 37)
+    wait_for(proc, lambda: at(86, 200) == 0xbc5826)
+    print("Keyed controls, spring, theme switch, reset and tab reversal passed")
 
 def exercise(name, title, check):
     proc = subprocess.Popen([str(BIN / (name + ".exe"))])

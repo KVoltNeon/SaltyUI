@@ -13,6 +13,10 @@ jobs:
         os: [ubuntu-24.04, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    outputs:
+      windows: ${{ steps.archives.outputs.Windows }}
+      linux: ${{ steps.archives.outputs.Linux }}
+      macos: ${{ steps.archives.outputs.macOS }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -112,3 +116,62 @@ jobs:
             & $compiler build "salty.$demo.main" -o "build/$demo.exe"
             if ($LASTEXITCODE) { exit 1 }
           }
+      - name: Hash the portable library and starter manifest
+        id: archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          py=${{ runner.os == 'Windows' && 'python' || 'python3' }}
+          "$py" -B tools/release/package.py --output build/portable
+          "$py" -c 'import hashlib, os, pathlib; print(os.environ["RUNNER_OS"] + "=" + hashlib.sha256(pathlib.Path("build/portable/SHA256SUMS").read_bytes()).hexdigest())' >> "$GITHUB_OUTPUT"
+      - name: Check the Windows desktop for manual release validation
+        id: display
+        if: runner.os == 'Windows' && github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        run: |
+          python -c "import ctypes as c; u=c.windll.user32; u.SetProcessDpiAwarenessContext(c.c_void_p(-4)); print('Windows display', u.GetSystemMetrics(0), u.GetSystemMetrics(1), u.GetDpiForSystem(), 'DPI', 'foreground', bool(u.GetForegroundWindow()))"
+          $available = python -c "import ctypes as c; u=c.windll.user32; u.SetProcessDpiAwarenessContext(c.c_void_p(-4)); print(int(u.GetSystemMetrics(0)>=1280 and u.GetSystemMetrics(1)>=900 and u.GetDpiForSystem()==96 and bool(u.GetForegroundWindow())))"
+          if ($LASTEXITCODE) { exit 1 }
+          "available=$available" >> $env:GITHUB_OUTPUT
+          if ($available -ne '1') { Write-Warning 'Desktop pixel gate still requires a visible 1280x900 or larger 96 DPI host.' }
+      - name: Exercise native Windows interactions and extracted demos
+        if: steps.display.outputs.available == '1'
+        shell: pwsh
+        run: |
+          $compiler = & ./tools/toolchain/install.ps1
+          $dist = Split-Path -Parent (Split-Path -Parent $compiler)
+          & ./tests/services/accessibility.ps1
+          & ./tests/services/picker.ps1
+          & ./tests/services/ime.ps1 -Blood $compiler
+          python -B tools/windows_smoke.py
+          if ($LASTEXITCODE) { exit 1 }
+          & ./tools/windows_gui.ps1 -Smoke
+          $env:SALTY_D2D = 'software'
+          python -B tools/windows_smoke.py
+          if ($LASTEXITCODE) { exit 1 }
+          Remove-Item Env:SALTY_D2D
+          python -B tests/premium/verify.py --compiler $compiler --mode both
+          if ($LASTEXITCODE) { exit 1 }
+          python -B tests/native/recovery.py --blood $compiler
+          if ($LASTEXITCODE) { exit 1 }
+          foreach ($script in 'tools/premium/interaction.py', 'tools/premium/lifetime.py', 'tools/prism.py') {
+            python -B $script
+            if ($LASTEXITCODE) { exit 1 }
+          }
+          python -B tools/release/package.py --windows $dist
+          if ($LASTEXITCODE) { exit 1 }
+          python -B tools/release/check_demos.py build/release/SaltyUI-Demos-v0.3.0-windows-x64.zip
+          if ($LASTEXITCODE) { exit 1 }
+  compare-archives:
+    runs-on: ubuntu-24.04
+    needs: build
+    steps:
+      - name: Require identical library and starter digests across desktops
+        env:
+          WINDOWS_SUM: ${{ needs.build.outputs.windows }}
+          LINUX_SUM: ${{ needs.build.outputs.linux }}
+          MACOS_SUM: ${{ needs.build.outputs.macos }}
+        run: |
+          test -n "$WINDOWS_SUM"
+          test "$WINDOWS_SUM" = "$LINUX_SUM"
+          test "$WINDOWS_SUM" = "$MACOS_SUM"

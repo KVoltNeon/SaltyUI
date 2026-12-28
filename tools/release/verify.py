@@ -48,6 +48,8 @@ def exercise(root, compiler, published, pinned=False):
 
     if pinned:
         # Exercise the consumer's committed pin even as the framework advances.
+        # Use only the public API that existed at v0.1.0 for the legacy Counter.
+        (work / "desk/main.blood").write_bytes(package.source_bytes(package.TEMPLATES / "main.blood.in"))
         cache.unlink()
         pin = Path(__file__).with_name("salty.lock").read_bytes()
         lock.write_bytes(pin)

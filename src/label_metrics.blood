@@ -1,0 +1,121 @@
+namespace salty
+
+priv struct LabelWidth {
+    priv text: str
+    priv size: f32
+    priv weight: u32
+    priv width: f32
+    priv pending: bool = true
+    priv used: bool = true
+}
+
+/// A per-window working set. Retain just this paint and the preceding paint.
+priv struct LabelMetrics {
+    priv scale: f32 = 1.0
+    priv labels: Vec<LabelWidth>
+}
+
+priv fn new_label_metrics() -> LabelMetrics { LabelMetrics { labels: [] } }
+
+priv fn begin_label_metrics(mut m: LabelMetrics, scale: f32) {
+    if scale != m.scale { m.labels.clear(); m.scale = scale }
+    let i: u64 = 0
+    while i < m.labels.len() {
+        if m.labels[i].used {
+            m.labels[i].used = false
+            i += 1
+        } else {
+            m.labels.swap(i, m.labels.len() - 1)
+            let _ = m.labels.try_pop()
+        }
+    }
+}
+
+priv fn LabelMetrics.request(mut m: LabelMetrics, label: str, size: f32, weight: u32) -> u64 {
+    for i in 0..m.labels.len() {
+        if m.labels[i].size == size && m.labels[i].weight == weight && m.labels[i].text == label {
+            m.labels[i].used = true
+            return i
+        }
+    }
+    // Pure replay can supply exact widths. A host unable to shape a string
+    // falls back to a conservative single-line estimate.
+    let width = label.len().to_f32() * size * 0.62
+    m.labels.push(LabelWidth { text: label.clone(), size, weight, width })
+    m.labels.len() - 1
+}
+
+/// During view, a cache miss queues measurement. Only the resolved pass is presented.
+pub fn Frame.label_width(mut f: Frame, label: str, size: f32, weight: u32) -> f32 {
+    let i = f.metrics.request(label, size, weight)
+    f.metrics.labels[i].width
+}
+
+priv fn request_label(mut f: Frame, label: str, size: f32, weight: u32) -> u64 {
+    f.metrics.request(label, size, weight)
+}
+
+/// Supply deterministic text metrics before layout in a headless frame.
+pub fn Frame.set_label_width(mut f: Frame, label: str, size: f32, weight: u32, width: f32) {
+    if !width.is_finite() || width < 0.0 { return }
+    let i = f.metrics.request(label, size, weight)
+    f.metrics.labels[i].width = width
+    f.metrics.labels[i].pending = false
+}
+
+priv fn resolve_labels(mut f: Frame) -> bool needs { Graphics } {
+    let changed = false
+    for label in mut f.metrics.labels {
+        if !label.pending || !label.used { continue }
+        label.pending = false
+        if measure_text(label.text, label.size, label.weight) is .Some(m) {
+            if m.width != label.width {
+                label.width = m.width
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+/// Wrap a read-only label at spaces and explicit line endings. Measure each
+/// token independently so the host can resolve all widths in the same pass.
+/// Oversized tokens stay intact. Use a clip for unbounded external text.
+pub fn Frame.wrap_text(mut f: Frame, text: str, width: f32, size: f32, weight: u32 = 400) -> Vec<str> {
+    let lines: Vec<str> = []
+    if text.is_empty() || !(width > 0.0 && size > 0.0) { return move lines }
+    let space = f.label_width(" ", size, weight)
+    let start: u64 = 0
+    let cursor: u64 = 0
+    let used: f32 = 0.0
+    let line: str = ""
+    while cursor <= text.len() {
+        let end = cursor == text.len()
+        let byte = if end { 0 } else { text.byte(cursor) }
+        if !end && byte != ' ' && byte != '\t' && byte != '\n' && byte != '\r' {
+            cursor += 1
+            continue
+        }
+        if start < cursor {
+            let word = text[start..cursor].clone()
+            let w = f.label_width(word, size, weight)
+            if !line.is_empty() && used + space + w > width {
+                lines.push(move line)
+                line = ""
+                used = 0.0
+            }
+            if !line.is_empty() { line.push(" "); used += space }
+            line.push(word)
+            used += w
+        }
+        if end || byte == '\n' || byte == '\r' {
+            lines.push(move line)
+            line = ""
+            used = 0.0
+            if byte == '\r' && cursor + 1 < text.len() && text.byte(cursor + 1) == '\n' { cursor += 1 }
+        }
+        cursor += 1
+        start = cursor
+    }
+    move lines
+}

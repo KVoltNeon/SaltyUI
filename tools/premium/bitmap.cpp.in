@@ -1,0 +1,55 @@
+// Test-only, one reusable WIC bitmap. No window handles or desktop surfaces.
+}
+#include <wincodec.h>
+#include <stdio.h>
+#include <stdlib.h>
+static IWICBitmap *pixels;
+static IWICImagingFactory *wic;
+static FILE *stream;
+static unsigned char *buffer;
+static const UINT width = @WIDTH@, height = @HEIGHT@;
+static const UINT bytes = width * height * 4;
+static void finishBitmap() {
+    sui_premium_release(1);
+    destroy(memorySurface);
+    drop(pixels);
+    drop(wic);
+    free(buffer);
+    if (stream) fclose(stream);
+    CoUninitialize();
+}
+static bool startBitmap() {
+    if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return false;
+    atexit(finishBitmap);
+    Surface *s = memorySurface = (Surface*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Surface));
+    stream = fopen("frames.bgra", "wb");
+    buffer = (unsigned char*)malloc(bytes);
+    auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96);
+    return s && stream && buffer &&
+        SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) &&
+        SUCCEEDED(wic->CreateBitmap(width, height, GUID_WICPixelFormat32bppBGR, WICBitmapCacheOnLoad, &pixels)) &&
+        SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &s->d2d)) &&
+        create_write(&s->write) &&
+        SUCCEEDED(s->d2d->CreateWicBitmapRenderTarget(pixels, props, &s->target)) &&
+        SUCCEEDED(s->target->CreateSolidColorBrush(D2D1::ColorF(0u), &s->brush));
+}
+extern "C" uint32_t sui_render_begin(uint64_t handle, uint32_t bg) {
+    if (!memorySurface && !startBitmap()) return 0;
+    auto s = memorySurface;
+    if (!s->brush || s->drawing) return 0;
+    ++s->frameId;
+    s->target->BeginDraw();
+    s->target->Clear(rgba(bg));
+    s->drawing = true;
+    s->error = false;
+    return 1;
+}
+extern "C" uint32_t sui_render_end(uint64_t handle) {
+    auto s = memorySurface;
+    if (!s || !s->drawing) return 0;
+    s->drawing = false;
+    return SUCCEEDED(s->target->EndDraw()) && !s->depth && !s->error &&
+        SUCCEEDED(pixels->CopyPixels(nullptr, width*4, bytes, buffer)) &&
+        fwrite(buffer, 1, bytes, stream) == bytes;
+}

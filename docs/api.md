@@ -1,6 +1,6 @@
 # Desktop API
 
-[Gallery](../examples/gallery.blood) is the shortest example of composition, timing and theme changes. [The standalone client](../tests/consumer/main.blood.in) shows the public API from a different package.
+[The photo counter](../tests/consumer/starter.blood.in) demonstrates measured composition, appearance changes and search in a standalone package. [Gallery](../examples/gallery.blood) adds a virtual list, motion curves and a modal dialog. The [small Counter](../tests/consumer/main.blood.in) remains the compatibility fixture.
 
 ## Start an application
 
@@ -50,10 +50,10 @@ The optional Windows flags `instant` and `adaptive` are independent and default 
 ## Lifetime and rendering
 
 1. [run](../src/app.blood) starts one UI thread's desktop session. The caller owns the model across all windows. Supply a nonempty slice of `WindowSpec` values. The spec index is stable even when another window closes. Dynamic windows take the next unused index. When a window closes, the runner drops its frame and cancels its outstanding timers. Handles are borrowed, native, thread-affine and invalid after close. A startup failure returns 2 and presentation failure returns 3. Normal termination returns 0.
-2. [next_event](../src/window.blood) decodes the host packet and transfers owned UTF-8 into an Event. Host events, timeouts and the Ready event carry monotonic nanoseconds. Synchronous command replies can have time_ns set to zero. Use a timestamp from the initiating input or timer for animation. A timeout token belongs to a window. The event loop waits for the nearest deadline or input.
+2. [next_event](../src/window.blood) decodes the host packet and transfers owned UTF-8 into an Event. Host events, timeouts and the Ready event carry monotonic nanoseconds. Synchronous command replies can have time_ns set to zero. [Frame animation](motion.md) samples one paint timestamp across all controls. Each window owns one animation wake independent of application timer tokens. The event loop waits for the nearest deadline or input.
 3. [dispatch](../src/app.blood) uses the most recently committed hit targets. Later targets win. Tab traverses eligible targets. Shift reverses traversal. A matching primary press and release, Enter or Space produces Activate when the raw event returns Quiet. A button or checkbox activated by Space suppresses the paired text space, even when the action moves focus. An intervening composition, key event, focus loss or pointer down clears suppression. A control can also be activated by an accessibility adapter. Capture loss or focus loss clears the press. Ctrl+Shift+I toggles the frame inspector.
 4. Return Quiet to leave paint alone, Redraw to request the source window, All to refresh the live windows, Close to close the source or Veto to reject an incoming close. Close requests are accepted unless explicitly vetoed. The shell cancels that window's timers and frees its resources.
-5. On Paint, [draw](../src/replay.blood) clears frame scratch buffers, applies dimensions and scale, calls view, then commits IDs and visible targets. [Scene](../src/render.blood) owns the commands and text bytes until the next frame. Native presentation precedes accessibility publication. After the first successful presentation of each window, the runner sends Ready with the frame index in data.key. Use that event to queue initial commands. The regular runner currently treats publication failure as best effort. The probe checks its return code.
+5. On Paint, the runner clears frame scratch buffers, applies dimensions and scale, calls view, then commits IDs and visible targets. Newly requested label widths can trigger a second view pass at the same timestamp. Only the final layout updates animation targets. [draw_at](../src/replay.blood) accepts the same paint timestamp for headless tests. [Scene](../src/render.blood) owns the commands and text bytes until the next frame. Native presentation precedes accessibility publication. After the first successful presentation of each window, the runner sends Ready with the frame index in data.key. Use that event to queue initial commands. The regular runner currently treats publication failure as best effort. The probe checks its return code.
 6. Commands are executed after the event callback. Replies are dispatched to the same application. Emit follow-up commands only when needed. An unbounded immediate reply cycle will block the UI. Timers, background work and replay each have different scheduling semantics.
 
 ## Identity and state
@@ -75,6 +75,7 @@ Manual control keys are positive integers below 2^63. Zero means absent. [Frame.
 | Focus | Focus an existing target, or clear focus with zero. |
 | Ime | Set a logical composition position. Native support varies. |
 | After | Request a Timeout with a token and delay in milliseconds. The most recent deadline for the same window and token wins. The loop gives native input and paint a turn between due timers. |
+| ReduceMotion | Override the current window's motion preference. True settles on the next paint, false restores the desktop preference. A change requests a redraw. |
 
 [Document](../src/document.blood) uses LF text and UTF-8 byte offsets. Extended grapheme boundaries come from the pinned BLOOD standard library. Selection, movement, clipboard commands, typing and deletion live in the model. Undo keeps up to 64 complete versions. The editor is a small-file demo. Full-document scans, history size and publishing the full text to accessibility limit large-file use. The example displays preedit separately and anchors IME to the visible caret only while the document has focus. It does not support a full marked-range protocol or soft wrapping.
 
@@ -85,6 +86,8 @@ Use `Scene.ime_caret` with the same arguments as `Scene.caret` for the active ed
 [visible_rows_at](../src/layout.blood) accepts a double-precision scroll position. For large coordinates, subtract `range.origin` in f64 before converting local positions to f32. The half-open interval includes requested overscan. The [million-row example](../examples/data.blood) materializes its visible cells from stable record IDs.
 
 ## Native boundary
+
+The desktop runner reads two unsigned 32-bit results on its UI thread. `uint32_t sui_reduced_motion(void)` returns one when the host reports reduced motion and zero otherwise, including unavailable settings. `uint32_t sui_refresh_hz(uint64_t handle)` borrows the live window for this call and returns the display's nominal frequency in whole Hz, or zero if unknown. The [BLOOD scheduler](../src/animation.blood) chooses the fallback cadence. Neither call transfers ownership. The Win32 binding caches the monitor and frequency with the window and invalidates them on display change.
 
 [window.h](../native/window.h) and [Packet](../src/window.blood) describe the same 48-byte record. Position and dimensions are logical pixels. Modifiers use bit 0 for Shift, bit 1 for Control or the mapped platform shortcut, bit 2 for Alt. Wheel values are host-normalized steps. Text and file drops are UTF-8. A slice lowers to a borrowed pointer plus a native size. The host holds a queued payload until take copies and removes it. Size zero from next signals termination. Other sizes equal the payload length plus one. No native provider may retain a borrowed BLOOD buffer after return.
 

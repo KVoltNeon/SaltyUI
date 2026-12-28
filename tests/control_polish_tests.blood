@@ -1,0 +1,223 @@
+namespace salty
+
+// Opaque semantic pairs, measured from the stored sRGB bytes.
+priv fn control_luminance(color: u32) -> f32 {
+    assert (color & 255) == 255
+    0.2126 * decode_srgb(color >> 24) + 0.7152 * decode_srgb((color >> 16) & 255) +
+        0.0722 * decode_srgb((color >> 8) & 255)
+}
+
+priv fn control_contrast(a: u32, b: u32) -> f32 {
+    let x = control_luminance(a)
+    let y = control_luminance(b)
+    (std.num.max(x, y) + 0.05) / (std.num.min(x, y) + 0.05)
+}
+
+test "default palettes separate captions, disabled labels, track edges and keyboard focus" {
+    for t in [WidgetTheme.light(), WidgetTheme.dark()] {
+        for base in [t.canvas, t.surface, t.subtle, t.selection] {
+            assert control_contrast(t.text, base) >= 4.5
+            assert control_contrast(t.disabled, base) >= 4.5
+            assert control_contrast(t.accent, base) >= 4.5
+            assert control_contrast(t.focus, base) >= 3.0
+            assert control_contrast(t.border, base) >= 3.0
+        }
+        for color in [t.accent, t.hovered, t.pressed] {
+            assert control_contrast(t.on_accent, color) >= 4.5
+            assert control_contrast(color, t.selection) >= 4.5
+        }
+        assert control_contrast(t.on_danger, t.danger) >= 4.5
+        assert control_contrast(t.on_accent, t.disabled) >= 4.5
+    }
+}
+
+test "a leading icon collapses at measured width without replacing the selected or focused action" {
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 200.0, 120.0))
+    let path = "M4 12 H20 M12 4 V20"
+    f.set_reduced_motion(true)
+    f.focused = true
+    f.focus = 10
+    f.keyboard = true
+    for narrow in [false, true] {
+        f.begin_at(.{ width: 200.0, height: 120.0 }, 1)
+        f.set_label_width("Compose", 14.0, 600, 50.0)
+        let r = Rect.new(10.0, 60.0, if narrow { 50.0 } else { 160.0 }, 36.0)
+        assert !f.icon_button(11, r, "   ", path)
+        assert f.button_with_icon(10, r, "Compose", path, .{ intent: .Quiet, selected: true })
+        f.commit()
+        assert f.access.len() == 1 && f.access.entries[0].state == 9 && f.tab_order().len() == 1
+        assert f.hit(11.0, 61.0) == 10 && f.hit(r.right(), 61.0) == 0
+        let icons = 0u64
+        let labels = 0u64
+        let cues = 0u64
+        for cmd in f.scene.commands {
+            if cmd is .Premium { rect, kind, width, .. } && kind == 4 {
+                assert rect.x == (if narrow { 26.0 } else { 52.0 }) && width == 2.0
+                icons += 1
+            }
+            if cmd is .Box { rect, stroke, .. } && stroke == 0.0 && rect.y == r.bottom() - 4.0 { cues += 1 }
+            if cmd is .Text { rect, weight, .. } {
+                if narrow { assert rect.bottom() < r.y && weight == 500 }
+                else { assert rect.x == 78.0 && rect.y == r.y && weight == 600 }
+                labels += 1
+            }
+        }
+        assert icons == 1 && labels == 1 && cues == 1 && !f.animating()
+    }
+}
+
+test "disabled selected icons are inert and omit their automatic hover hint" {
+    let r = Rect.new(0.0, 0.0, 36.0, 36.0)
+    let f = Frame.new(0, 0, r)
+    f.hover = 9
+    assert f.icon_button(9, r, "Pin", "M6 6 H18 V18 H6 Z", .{ disabled: true, selected: true })
+    f.commit()
+    assert f.access.entries[0].state == 10 && !f.access.actionable(9)
+    assert !f.animating() && f.hit(12.0, 12.0) == 0 && f.tab_order().is_empty()
+    for cmd in f.scene.commands { if cmd is .Text { assert false } }
+}
+
+test "press moves the button contents without shifting its hit box or reduced motion layout" {
+    let r = Rect.new(10.0, 8.0, 100.0, 36.0)
+    for reduced in [false, true] {
+        let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 120.0, 52.0))
+        f.set_reduced_motion(reduced)
+        f.hover = 12
+        f.pressed = 12
+        assert f.button(12, r, "Import")
+        f.commit()
+        assert f.hit(10.0, 8.0) == 12 && f.hit(10.0, 44.0) == 0
+        let baseline: f32 = 0.0
+        for cmd in f.scene.commands {
+            if cmd is .Text { rect, .. } { baseline = rect.center().y }
+        }
+        assert baseline == (if reduced { 26.0 } else { 27.0 })
+    }
+}
+
+test "checkbox and switch retain full named targets with hidden captions" {
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 200.0, 44.0))
+    let a = Rect.new(0.0, 0.0, 100.0, 44.0)
+    let b = Rect.new(100.0, 0.0, 100.0, 44.0)
+    let style = WidgetStyle { hide_label: true }
+    assert !f.checkbox(1, a, "", true, style)
+    assert !f.switch_control(2, b, "  ", true, style)
+    assert f.checkbox(1, a, "Music", true, style)
+    assert f.switch_control(2, b, "Light", true, style)
+    f.commit()
+    assert f.access.len() == 2 && f.access.strings.len() == 14
+    assert f.hit(1.0, 43.0) == 1 && f.hit(199.0, 0.0) == 2
+    let found = 0u64
+    for node in f.access.entries { assert node.state == 4 && node.width == 100.0 }
+    for cmd in f.scene.commands {
+        if cmd is .Text { assert false }
+        if cmd is .Box { rect, color, .. } && color == style.theme.accent {
+            assert (rect.center().x == 50.0 || rect.center().x == 150.0) && rect.center().y == 22.0
+            found += 1
+        }
+    }
+    assert found == 2
+}
+
+priv fn switch_knob(f: Frame) -> Rect {
+    for cmd in f.scene.commands {
+        if cmd is .Box { rect, color, .. } && color == 0xffffffff { return rect }
+    }
+    Rect.new(0.0, 0.0, 0.0, 0.0)
+}
+
+test "hover and press stretch both switch stops inward, then settle without another wake" {
+    let r = Rect.new(8.0, 0.0, 120.0, 36.0)
+    for checked in [true, false] {
+        let f = Frame.new(0, 0, r)
+        let times: [u64; 6] = [0, 1, 125000001, 130000001, 140000001, 300000001]
+        let start = r
+        let hovered: f32 = 0.0
+        for i in 0..times.len() {
+            f.begin_at(.{ width: 160.0, height: 36.0 }, times[i])
+            f.hover = if i > 0 && i < 4 { 1 } else { 0 }
+            f.pressed = if i == 3 { 1 } else { 0 }
+            assert f.switch_control(1, r, "Clean", checked)
+            f.commit()
+            let thumb = switch_knob(f)
+            if i == 0 { start = thumb; assert start.w > 0.0 }
+            if checked { assert (thumb.right() - start.right()).abs() < 0.001 }
+            else { assert thumb.x == start.x }
+            if i == 2 { hovered = thumb.w; assert hovered > start.w }
+            if i == 3 { assert thumb.w > hovered }
+            if i == 5 { assert thumb.w == start.w && f.animation_deadline().is_none() }
+        }
+        f.set_reduced_motion(true)
+        f.begin_at(.{ width: 160.0, height: 36.0 }, 330000001)
+        f.hover = 1
+        f.pressed = 1
+        assert f.switch_control(1, r, "Clean", !checked)
+        f.commit()
+        assert switch_knob(f).w == start.w && switch_knob(f).x != start.x && !f.animating()
+    }
+}
+
+test "slider page steps are focused, clamped and independent of captured pointer position" {
+    let r = Rect.new(0.0, 0.0, 116.0, 32.0)
+    let f = Frame.new(0, 0, r)
+    let s = Slider { key: 10, rect: r, min: -50.0, max: 50.0, step: 2.0 }
+    let up = Event { kind: .KeyDown, data: .{ key: 33 } }
+    let down = Event { kind: .KeyDown, data: .{ key: 34 } }
+    assert s.change(f, up, 0.0).is_none()
+    f.focus = 10
+    assert s.change(f, up, 0.0) == .Some(20.0) && s.change(f, down, 0.0) == .Some(-20.0)
+    assert s.change(f, up, 45.0) == .Some(50.0) && s.change(f, down, -45.0) == .Some(-50.0)
+    assert s.change(f, up, 50.0).is_none()
+    f.pressed = 10
+    f.hover = 0
+    assert !f.slider_value(s, "Gain", 0.0, "Bad\u{0}unit")
+    assert f.slider_value(s, "Gain", 0.0, "0 dB")
+    f.commit()
+    assert f.animated_value(10, 308) == .Some(1.0)
+    assert s.change(f, Event { kind: .Move, data: .{ x: 8.0 } }, 0.0) == .Some(-50.0)
+    assert s.change(f, Event { kind: .Move, data: .{ x: 108.0 } }, 0.0) == .Some(50.0)
+}
+
+test "painted controls reuse warmed buffers and do not wake at rest" {
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 160.0, 160.0))
+    let s = Slider { key: 4, rect: Rect.new(0.0, 120.0, 160.0, 36.0) }
+    let before = 0u64
+    for i in 0..32u64 {
+        if i == 8 { before = std.perf.heap_allocs() }
+        f.begin_at(.{ width: 160.0, height: 160.0 }, i * 10000000)
+        assert f.button_with_icon(1, Rect.new(0.0, 0.0, 160.0, 36.0), "Add", "M4 12 H20 M12 4 V20")
+        assert f.switch_control(2, Rect.new(0.0, 40.0, 160.0, 36.0), "Tone", true)
+        assert f.checkbox(3, Rect.new(0.0, 80.0, 160.0, 36.0), "Mute", false)
+        assert f.slider_value(s, "Volume", 0.5, "50%")
+        f.commit()
+        assert !f.animating() && f.animation_deadline().is_none()
+    }
+    let after = std.perf.heap_allocs()
+    assert before == after
+}
+
+test "a rapid change of surface never crossfades button ink through the fill" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,340.0,60.0))
+    for i in 0..12u64 {
+        let dark = i >= 1 && i <= 4 || i >= 8
+        let theme = if dark { WidgetTheme.dark() } else { WidgetTheme.light() }
+        f.begin_at(.{ width: 340.0, height: 60.0 },i*16666667)
+        assert f.button(1,Rect.new(10.0,10.0,106.0,36.0),"Submit",.{ theme })
+        assert f.button(2,Rect.new(126.0,10.0,106.0,36.0),"Cancel",.{ theme, intent: .Secondary })
+        assert f.switch_control(3,Rect.new(240.0,10.0,96.0,36.0),"Dark",dark,.{ theme })
+        f.commit()
+        let matches = 0u64
+        for cmd in f.scene.commands {
+            if cmd is .Text { rect, color, .. } {
+                if rect.x < 116.0 { assert color == theme.on_accent; matches += 1 }
+                else if rect.x < 232.0 { assert color == theme.text; matches += 1 }
+            }
+            if cmd is .Box { rect, color, .. } && rect.y == 10.0 && rect.h == 36.0 {
+                if rect.x == 10.0 { assert color == theme.accent; matches += 1 }
+                if rect.x == 126.0 { assert color == theme.surface; matches += 1 }
+            }
+        }
+        assert matches == 4
+        if i == 3 { assert f.animated_value(3,306) is .Some(x) && x > 0.0 && x < 1.0 }
+    }
+}
