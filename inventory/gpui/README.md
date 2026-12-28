@@ -49,7 +49,7 @@ $env:PYTHONPATH = "$refs/index-deps"
 python tools/inventory/gpui.py $refs --check
 ```
 
-Omit `--check` to regenerate. Record reviewed mappings in `evidence.tsv` with columns
+Omit `--check` to regenerate. Record reviewed mappings in [gpui_evidence.tsv](../../tools/inventory/gpui_evidence.tsv) with columns
 `id`, `status`, `replacement`, `tests`, `gaps`. Regeneration checks for stale IDs.
 Keep test names, platform and method scope explicit.
 

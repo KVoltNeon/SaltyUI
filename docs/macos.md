@@ -1,0 +1,60 @@
+# macOS host
+
+[desktop_mac.m](../native/desktop_mac.m) binds the desktop, graphics and services
+interfaces to AppKit, Core Graphics, Core Text and QuartzCore. The Windows development
+host has no Apple SDK. The symbol list matches the 23 external operations declared by
+BLOOD. Native compilation and interactive verification are pending on macOS.
+
+## Building on a Mac
+
+Use a native Apple Silicon Mac with Command Line Tools and BLOOD 0.0.25. The pinned
+compiler's [package manifest tests](https://github.com/anomalyco/blood/blob/427981f4d5a53da52eaa1f70b75170bd23c2de46/compiler/drive_core/workspace/pkg_manifest_tests.blood#L7)
+and [Objective-C emitter tests](https://github.com/anomalyco/blood/blob/427981f4d5a53da52eaa1f70b75170bd23c2de46/compiler/emit/native_tests.blood#L465)
+cover `.m` input, ARC and Apple frameworks. The host must run on the main thread.
+
+```sh
+xcrun clang -fobjc-arc -Wall -Wextra -fsyntax-only native/desktop_mac.m
+blood check
+blood lint
+blood test --engine native
+mkdir -p build
+blood build salty.hello.main --release -o build/lights
+./build/lights
+```
+
+## Ownership and coverage
+
+* Window tokens are process-local positive integers. AppKit delegates queue copied
+  UTF-8 packets. `sui_next` peeks and `sui_take` consumes exactly one packet.
+  An idle timeout has no queued payload. Closing drops all remaining packets for
+  the token. A close request can be vetoed in BLOOD.
+* Each paint owns a backing-scale bitmap. A CALayer holds its immutable image until
+  the next frame. All paths, contexts and Core Text lines are released by the host.
+  This path lacks the upstream Metal renderer, texture atlas and GPU timing.
+* [Core Text lines](https://developer.apple.com/documentation/coretext/ctline)
+  provide shaping, metrics, cluster hit testing and selection offsets.
+  Index conversions go between UTF-8 bytes and native UTF-16 units. Selection draws
+  one span. Mixed bidirectional text can require disjoint highlights.
+* [NSTextInputClient](https://developer.apple.com/documentation/appkit/nstextinputclient)
+  supplies marked and committed text and a caret anchor. The current packet format
+  does not transport surrounding document contents or arbitrary replacement ranges.
+  Command and Control share the control modifier. The keyboard map is incomplete.
+* File drops, plain text pasteboard, synchronous file dialogs and context menus use
+  AppKit. Native file promises, outgoing drag sessions and rich pasteboard types
+  remain open. Blocking modal panels defer processing of BLOOD events.
+* [NSAccessibilityElement](https://developer.apple.com/documentation/appkit/nsaccessibilityelement-swift.class)
+  instances are reused by key. The host publishes roles, labels, values, focus,
+  bounds, enabled state and a press action. More work is needed for rich text
+  queries, live regions, nested navigation and VoiceOver action coverage.
+
+## Manual checks
+
+1. Exercise tab, shift-tab, space, return, pointer down, cancellation, click and
+   Command-W. Confirm idle waits and wake-up after timers.
+2. Move between 1x and 2x displays. Resize while scrolling and inspect glyph and
+   stroke placement. Compare rendering at matched sizes and scales.
+3. Enter Japanese with marked text. Compare caret location and committed text.
+   Test emoji, combining characters, RTL runs, paste and file drops.
+4. Inspect labels, focus and press with Accessibility Inspector and VoiceOver.
+5. Open two windows and close them in both orders. Repeat in Instruments and
+   inspect live windows, queued messages, autoreleased objects and bitmap storage.

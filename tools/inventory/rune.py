@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import tarfile
+import tempfile
 import tomllib
 
 from tree_sitter import Language, Parser
@@ -23,6 +24,21 @@ parser = Parser(Language(tree_sitter_rust.language()))
 columns = "id kind name source status replacement tests gaps".split()
 counts, errors, ids = Counter(), [], set()
 writers, handles, overrides = {}, [], {}
+PLATFORMS = {
+    "crates/rune-window/src/win32/mod.rs": "Win32",
+    "crates/rune-window/src/macos/mod.rs": "macOS AppKit",
+    "crates/rune-window/src/unix/wayland/mod.rs": "Linux Wayland",
+    "crates/rune-window/src/unix/x11/mod.rs": "Linux X11",
+    "crates/rune-window/src/web/mod.rs": "Web",
+    "crates/rune/android/src/main/java/dev/rune/RuneView.kt": "Android",
+    "ios/RuneView/Sources/RuneView/RuneHostView.swift": "iOS",
+    "crates/rune-gpu/src/dx12/mod.rs": "DX12",
+    "crates/rune-gpu/src/metal/mod.rs": "Metal",
+    "crates/rune-gpu/src/vulkan/mod.rs": "Vulkan",
+    "crates/rune-gpu/src/webgpu/mod.rs": "WebGPU",
+    "crates/rune-gpu/src/noop/mod.rs": "Noop",
+    "crates/rune-cpu-boot/src/lib.rs": "CPU startup and fallback",
+}
 DECL = {"function_item": "fn", "function_signature_item": "fn", "type_item": "type",
         "struct_item": "struct", "trait_item": "trait", "enum_item": "enum",
         "associated_type": "associated", "enum_variant": "variant", "field_declaration": "field",
@@ -127,6 +143,11 @@ def items(path, body, scope="", implicit=False):
 def collect(path, src):
     if path == "LICENSE":
         (OUT / "LICENSE").write_bytes(src)
+    if path == "THIRD_PARTY_NOTICES.md":
+        # Only normalize typographic separators outside verbatim license blocks.
+        (OUT / path).write_bytes(src.replace("\u2014".encode(), b"-"))
+    if path in PLATFORMS:
+        row("platforms", "platform", PLATFORMS[path], path, 1)
     if path.endswith(".rs"):
         tree = parser.parse(src)
         if tree.root_node.has_error:
@@ -161,16 +182,13 @@ def collect(path, src):
                 row("bindings", "symbol", m[1], path, line)
 
 
-def main():
-    args = argparse.ArgumentParser(description=__doc__)
-    args.add_argument("checkout", type=Path)
-    ref = args.parse_args().checkout.resolve()
+def generate(ref):
     OUT.mkdir(parents=True, exist_ok=True)
-    if (OUT / "progress.tsv").exists():
-        with (OUT / "progress.tsv").open(encoding="utf-8") as f:
-            for r in csv.DictReader(f, delimiter="\t"):
-                assert r["status"] in ("partial", "implemented", "verified")
-                overrides[r["id"]] = tuple(r[c] for c in columns[4:])
+    with Path(__file__).with_name("rune_evidence.tsv").open(encoding="utf-8") as f:
+        for r in csv.DictReader(f, delimiter="\t"):
+            assert r["status"] in ("partial", "implemented", "verified")
+            assert r["id"] not in overrides
+            overrides[r["id"]] = tuple(r[c] for c in columns[4:])
     cmd = ["git", "-C", str(ref), "archive", "--format=tar", REV]
     with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
         with tarfile.open(mode="r|", fileobj=proc.stdout, bufsize=2**20) as tf:
@@ -181,10 +199,28 @@ def main():
         if proc.wait():
             raise SystemExit("git archive failed")
     assert not overrides, f"Unknown matrix IDs: {list(overrides)}"
+    assert counts["platforms"] == len(PLATFORMS)
     for f in handles:
         f.close()
     (OUT / "syntax-review.txt").write_text("".join(p + "\n" for p in errors), encoding="utf8", newline="\n")
     print(counts, "total", len(ids), "source files with syntax recovery", len(errors))
+
+
+def main():
+    global OUT
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument("checkout", type=Path)
+    args.add_argument("--check", action="store_true", help="Regenerate to a temporary directory and compare")
+    options = args.parse_args()
+    if not options.check:
+        return generate(options.checkout.resolve())
+    expected = OUT
+    with tempfile.TemporaryDirectory() as temp:
+        OUT = Path(temp)
+        generate(options.checkout.resolve())
+        for file in sorted(OUT.iterdir()):
+            if file.read_bytes() != (expected / file.name).read_bytes():
+                raise SystemExit(f"Stale matrix file: {file.name}")
 
 
 if __name__ == "__main__":

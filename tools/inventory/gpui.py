@@ -215,9 +215,14 @@ def group_name(repo, path):
 def generate(roots):
     groups, seen = defaultdict(list), Counter()
     evidence = {}
-    if (OUT / "evidence.tsv").is_file():
-        with (OUT / "evidence.tsv").open(encoding="utf-8") as file:
+    reviewed = Path(__file__).with_name("gpui_evidence.tsv")
+    if reviewed.is_file():
+        with reviewed.open(encoding="utf-8") as file:
             for row in csv.DictReader(file, delimiter="\t"):
+                if row["status"] not in {"missing", "partial", "implemented", "verified"}:
+                    raise ValueError(f"Unknown state {row['status']}")
+                if row["id"] in evidence:
+                    raise ValueError(f"Duplicate evidence {row['id']}")
                 evidence[row["id"]] = [row[field] for field in FIELDS[4:8]]
     for repo, revision in REVISIONS.items():
         root = roots / repo
