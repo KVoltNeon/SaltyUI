@@ -83,9 +83,13 @@ bool create_write(IDWriteFactory **factory) {
 Surface *create(HWND win, D2D1_SIZE_U size) {
     auto s = (Surface *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Surface));
     if (!s) return nullptr;
+    WCHAR mode[16] = {};
+    DWORD length = GetEnvironmentVariableW(L"SALTY_D2D", mode, 16);
+    auto type = length == 8 && lstrcmpW(mode, L"software") == 0
+        ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_DEFAULT;
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &s->d2d)) ||
         !create_write(&s->write) ||
-        FAILED(s->d2d->CreateHwndRenderTarget(D2D1::RenderTargetProperties(),
+        FAILED(s->d2d->CreateHwndRenderTarget(D2D1::RenderTargetProperties(type),
                                               D2D1::HwndRenderTargetProperties(win, size), &s->target)) ||
         FAILED(s->target->CreateSolidColorBrush(D2D1::ColorF(0u), &s->brush)) ||
         !SetPropW(win, key, s)) {

@@ -1,0 +1,102 @@
+#include "commands.h"
+#include <stddef.h>
+#include <string.h>
+
+_Static_assert(offsetof(SuiMobileFrame, ops) == 232, "Android frame layout");
+_Static_assert(sizeof(SuiOp) == 164, "Android operation layout");
+_Static_assert(sizeof(SuiMobileFrame) == 2856, "Android frame capacity");
+
+extern uint32_t sui_web_step(uint32_t, uint32_t, uint32_t, uint32_t,
+                             float, float, float, float, float);
+extern int32_t blood_last_trap_code(void);
+
+// Calls are synchronous on the UI thread. Never retain a borrowed BLOOD slice.
+static SuiMobileFrame *frame;
+static int failed;
+
+static SuiOp *op(uint32_t kind, uint32_t rgba, float x, float y, float w, float h) {
+    if (!frame || frame->count >= 16) { failed = 1; return NULL; }
+    SuiOp *item = &frame->ops[frame->count++];
+    *item = (SuiOp){.kind=kind, .rgba=rgba, .x=x, .y=y, .width=w, .height=h};
+    return item;
+}
+
+uint32_t sui_render_begin(uint64_t token, uint32_t background) {
+    if (!frame || token != 1) return 0;
+    frame->background = background;
+    return 1;
+}
+
+uint32_t sui_render_end(uint64_t token) { return token == 1 && frame && !failed; }
+
+void sui_render_box(uint64_t token, float x, float y, float w, float h,
+                    uint32_t rgba, float radius, float stroke) {
+    SuiOp *item = op(1, rgba, x, y, w, h);
+    if (item) { item->size = radius; item->stroke = stroke; }
+}
+
+void sui_render_label(uint64_t token, float x, float y, float w, float h,
+                      const char *bytes, size_t len, float size, uint32_t rgba, uint32_t weight) {
+    SuiOp *item = op(2, rgba, x, y, w, h);
+    if (!item || len >= sizeof(item->text)) { failed = 1; return; }
+    item->size = size;
+    item->weight = weight;
+    if (len) memcpy(item->text, bytes, len);
+}
+
+void sui_render_line(uint64_t token, float x, float y, float x2, float y2,
+                     uint32_t rgba, float stroke) {
+    SuiOp *item = op(3, rgba, x, y, x2, y2);
+    if (item) item->stroke = stroke;
+}
+
+void sui_render_clip(uint64_t token, float x, float y, float w, float h) {
+    op(4, 0, x, y, w, h);
+}
+void sui_render_unclip(uint64_t token) { op(5, 0, 0, 0, 0, 0); }
+
+// Single-line Lights has no selection. Fail the frame if an unsupported mark arrives.
+void sui_render_mark(uint64_t token, float x, float y, float w, float h,
+                     const char *bytes, size_t count, uint64_t first, uint64_t last,
+                     float size, uint32_t color, uint32_t weight) {
+    failed = 1;
+}
+
+uint32_t sui_accessibility_publish(uint64_t token, const void *entries, size_t count,
+                                   const char *bytes, size_t len) {
+    if (!frame || count != 1 || len < 2 || !entries || !bytes) return 0;
+    const char *split = memchr(bytes, 0, len);
+    if (!split || split == bytes + len - 1 || bytes[len - 1] != 0) return 0;
+    size_t label = (size_t)(split - bytes);
+    size_t value = len - label - 2;
+    if (label >= sizeof(frame->label) || value >= sizeof(frame->value)) return 0;
+    memcpy((char *)frame + offsetof(SuiMobileFrame, key), entries, 32);
+    memcpy(frame->label, bytes, label);
+    memcpy(frame->value, split + 1, value);
+    return 1;
+}
+
+#if defined(_WIN32)
+__declspec(dllexport)
+#endif
+uint32_t sui_mobile_frame(SuiMobileFrame *out, uint32_t state, uint32_t kind, uint32_t key,
+                          float x, float y, float width, float height, float scale) {
+    if (frame || !out) return UINT32_MAX;
+    memset(out, 0, sizeof(*out));
+    frame = out;
+    failed = 0;
+    uint32_t next = sui_web_step(state, kind, key, 0, x, y, width, height, scale);
+    frame = NULL;
+    return blood_last_trap_code() || failed || !out->key ? UINT32_MAX : next;
+}
+
+#if defined(__ANDROID__)
+#include <jni.h>
+JNIEXPORT jint JNICALL Java_org_saltyui_lights_Lights_step(
+    JNIEnv *env, jclass cls, jobject buffer, jint state, jint kind, jint key,
+    jfloat x, jfloat y, jfloat width, jfloat height, jfloat scale) {
+    if ((*env)->GetDirectBufferCapacity(env, buffer) < (jlong)sizeof(SuiMobileFrame)) return -1;
+    SuiMobileFrame *out = (*env)->GetDirectBufferAddress(env, buffer);
+    return (jint)sui_mobile_frame(out, state, kind, key, x, y, width, height, scale);
+}
+#endif
