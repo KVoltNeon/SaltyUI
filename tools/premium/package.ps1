@@ -23,7 +23,9 @@ try {
         foreach ($name in 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'UNICODE-LICENSE.txt') {
             Copy-Item -LiteralPath (Join-Path $distribution $name) -Destination (Join-Path $stage "BLOOD-$name")
         }
-        Copy-Item -LiteralPath NOTICE.md -Destination $stage
+        Copy-Item -LiteralPath LICENSE,NOTICE.md -Destination $stage
+        Copy-Item -LiteralPath inventory/rune/LICENSE -Destination (Join-Path $stage 'RUNE-LICENSE')
+        Copy-Item -LiteralPath inventory/gpui/notices/LICENSE-APACHE -Destination (Join-Path $stage 'GPUI-LICENSE')
         Copy-Item -LiteralPath tools/premium/Atlas.txt -Destination $stage
         Compress-Archive -Path "$stage\*" -DestinationPath $output -Force
         Get-FileHash -Algorithm SHA256 -LiteralPath $output

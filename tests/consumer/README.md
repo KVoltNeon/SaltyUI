@@ -23,7 +23,7 @@ salty/
     native/
 ~~~
 
-The [workspace template](workspace.blood.in) carries the original toolchain pin. BLOOD 0.0.25 rejects a local path dependency unless both packages belong to a workspace at their common ancestor. It also rejects a member manifest containing the toolchain field with a root-only diagnostic. The script removes just the pin from the staged library declaration. The standalone SaltyUI checkout stays pinned and unmodified.
+The [workspace template](workspace.blood.in) carries the original toolchain pin. BLOOD 0.0.25 rejects a local path dependency unless both packages belong to a workspace at their common ancestor. It also rejects a member manifest containing the toolchain field with a root-only diagnostic. Both the standalone repository and the sample workspace set this field at the workspace root, so the same library manifest works in either checkout.
 
 The [consumer manifest](package.blood.in) explicitly grants `.Fs` to the application and its local dependency. The [entry](main.blood.in) declares `needs { std.sys.Fs }` because the shared desktop runner can execute file commands, even though this counter sends none. It provides the framework's Desktop, Graphics and Services from the dependency. `allow_ffi: true` authorizes trusted native code. A host capability list does not sandbox that code. The staged framework retains the standalone manifest's capability settings.
 

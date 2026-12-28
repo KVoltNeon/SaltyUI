@@ -32,13 +32,7 @@ try {
     foreach ($directory in 'src', 'native') {
         Copy-Item -LiteralPath (Join-Path $root $directory) -Destination $library -Recurse
     }
-    # BLOOD permits the toolchain pin only at the workspace root.
-    $original = [IO.File]::ReadAllText((Join-Path $root 'package.blood'))
-    $pin = '(?m)^[ \t]*toolchain:[ \t]*"0\.0\.25"[ \t]*\r?\n'
-    if ([regex]::Matches($original, $pin).Count -ne 1) {
-        throw 'Expected exactly one BLOOD 0.0.25 toolchain line in the SaltyUI package.'
-    }
-    [IO.File]::WriteAllText((Join-Path $library 'package.blood'), ($original -replace $pin, ''))
+    Copy-Item -LiteralPath (Join-Path $root 'package.blood') -Destination $library
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'workspace.blood.in') -Destination 'workspace.blood'
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'main.blood.in') -Destination (Join-Path $app 'main.blood')
     $appManifest = Join-Path $app 'package.blood'
