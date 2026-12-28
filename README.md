@@ -9,11 +9,17 @@
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.1.0/SaltyUI-Demos-v0.1.0-windows-x64.zip">Try the Windows demos</a></strong> &nbsp; · &nbsp;
-  <a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.1.0/SaltyUI-Starter-v0.1.0.zip">Download the starter</a> &nbsp; · &nbsp;
+  <strong><a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.2.0/SaltyUI-Demos-v0.2.0-windows-x64.zip">Try the Windows demos</a></strong> &nbsp; · &nbsp;
+  <a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.2.0/SaltyUI-Starter-v0.2.0.zip">Download the starter</a> &nbsp; · &nbsp;
   <a href="docs/api.md">API guide</a> &nbsp; · &nbsp;
-  <a href="https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.1.0">v0.1.0</a>
+  <a href="https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.2.0">v0.2.0</a>
 </p>
+
+<p align="center">
+  <a href="docs/prism.md"><img src="docs/screens/prism.png" width="900" alt="Prism renders a luminous knot of blue, pink and gold rings. The side panel adjusts its shape, palette and playback."></a>
+</p>
+
+**[Prism](docs/prism.md)** is a motion studio built with SaltyUI. Drag the shape to rotate it, change the light and geometry, or scrub through a loop. [Build from source](examples/prism.blood) with `blood build salty.prism.main --release -o build/prism.exe`. [Windows input measurements](docs/atlas-0.2.md)
 
 <p align="center">
   <picture>
@@ -41,7 +47,7 @@ Both recordings show real Windows clients. Motion plays one nine-second cycle at
 
 ## Try it
 
-**Windows x64** · Extract the [demo ZIP](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.1.0/SaltyUI-Demos-v0.1.0-windows-x64.zip) and open `motion.exe` or `atlas.exe`. Keep the assets folder beside Atlas. These builds are unsigned and may need the [Visual C++ runtime](docs/toolchain.md). Press Ctrl+Shift+I to inspect controls, hit targets and drawing counts.
+**Windows x64** · Extract the [demo ZIP](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.2.0/SaltyUI-Demos-v0.2.0-windows-x64.zip) and open `prism.exe`, `motion.exe` or `atlas.exe`. Keep the assets folder beside Atlas. These builds are unsigned and may need the [Visual C++ runtime](docs/toolchain.md). Press Ctrl+Shift+I to inspect controls, hit targets and drawing counts.
 
 | [Workspace](examples/workspace.blood) | [Data](examples/data.blood) | [Editor](examples/editor.blood) |
 | --- | --- | --- |
@@ -52,7 +58,7 @@ Both recordings show real Windows clients. Motion plays one nine-second cycle at
 
 ## Start an app
 
-Extract the [starter](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.1.0/SaltyUI-Starter-v0.1.0.zip) into an empty folder. With BLOOD 0.0.25 and your [platform tools](#build-from-source) installed, run these commands there.
+Extract the [starter](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.2.0/SaltyUI-Starter-v0.2.0.zip) into an empty folder. With BLOOD 0.0.25 and your [platform tools](#build-from-source) installed, run these commands there.
 
 ~~~sh
 blood run salty.blood -- offline

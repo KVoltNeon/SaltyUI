@@ -2,6 +2,12 @@
 
 This is an engineering preview. A successful build, an executed host test, a model assertion and an upstream comparison answer different questions. This document records each separately.
 
+## 0.2.0 reproduction
+
+With the pinned compiler on PATH, run `python -B tools/check_changed.py --all --plan` and then `python -B tools/check_changed.py --all --run`. On Windows this includes rebuilding the WebAssembly and Windows mobile bridges, testing both release paths and exercising the interactive programs serially. Keep the desktop visible at 96 DPI. [Prism](prism.md) has a separate capture option. [Atlas measurements](atlas-0.2.md) require additional pinned executables.
+
+The Windows 11 x64 run executed 148 BLOOD tests with no skips or refusals, plus 24 focused-check runner tests. The IME probe exercised the shaped anchor and message paths. It skipped nonempty preedit and nonempty result strings on the en-US host. The recovery test injects a lost target during a delayed hardware handoff. It does not cause physical device loss.
+
 ## Native Windows
 
 Run from the repository root on a visible Windows desktop. The Windows implementation was tested at 96 DPI on Windows 11 x64 build 26300 with BLOOD 0.0.25, LLVM 23.1.6, Visual Studio 18 Build Tools and SDK 10.0.26100.0. [Compiler setup](toolchain.md) includes archive integrity checks. The eight interactive demo executables use the native host without a browser or Rust runtime. The frame profile and external reference builders are separate programs.
