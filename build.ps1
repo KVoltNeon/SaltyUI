@@ -3,8 +3,8 @@ param(
     [string]$Blood,
     [switch]$Verify,
     [switch]$Smoke,
-    [ValidateSet("hello", "editor", "data", "workspace", "gallery", "probe", "fairness")]
-    [string[]]$Demos = @("hello", "editor", "data", "workspace", "gallery", "probe", "fairness")
+    [ValidateSet("hello", "editor", "data", "workspace", "gallery", "atlas", "probe", "fairness")]
+    [string[]]$Demos = @("hello", "editor", "data", "workspace", "gallery", "atlas", "probe", "fairness")
 )
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath $PSScriptRoot
@@ -18,6 +18,10 @@ try {
     if (Test-Path -LiteralPath (Join-Path $llvm 'clang.exe')) { $env:Path = "$llvm;$env:Path" }
     Write-Host $version
     New-Item build -ItemType Directory -Force | Out-Null
+    if ($Smoke -or $Demos -contains 'atlas') {
+        New-Item 'build\assets' -ItemType Directory -Force | Out-Null
+        Copy-Item -LiteralPath 'assets\atlas' -Destination 'build\assets' -Recurse -Force
+    }
     if ($Verify) {
         & .\tools\toolchain\verify.ps1 -Blood $compiler
         foreach ($verb in "check", "lint", "test") {
@@ -25,7 +29,7 @@ try {
             if ($LASTEXITCODE) { throw "BLOOD $verb failed" }
         }
     }
-    if ($Smoke) { $Demos = @("hello", "editor", "data", "workspace", "gallery", "probe", "fairness") }
+    if ($Smoke) { $Demos = @("hello", "editor", "data", "workspace", "gallery", "atlas", "probe", "fairness") }
     foreach ($name in $Demos) {
         & $compiler build "salty.$name.main" -o "build/$name.exe"
         if ($LASTEXITCODE) { throw "$name failed to build" }

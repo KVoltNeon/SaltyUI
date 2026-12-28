@@ -23,20 +23,22 @@ def chunk(name, data):
     return struct.pack(">I", len(data)) + name + data + struct.pack(">I", binascii.crc32(name + data))
 
 
-def capture(proc, hwnd, name):
+def capture(proc, hwnd, name, *, origin=None):
     if hwnd not in windows(proc.pid).values():
         raise RuntimeError("The requested demo window has closed")
     width, height = rect(hwnd)
     info = c.create_string_buffer(struct.pack("<IiiHH24x", 40, width, -height, 1, 32))
     data = c.c_void_p()
-    source = user.GetDC(hwnd)
+    owner = hwnd if origin is None else None
+    sx, sy = (0, 0) if origin is None else (origin.x, origin.y)
+    source = user.GetDC(owner)
     target = gdi.CreateCompatibleDC(source)
     bitmap = gdi.CreateDIBSection(source, info, 0, c.byref(data), None, 0)
     previous = gdi.SelectObject(target, bitmap)
     try:
         if not source or not target or not bitmap or not previous:
             raise c.WinError()
-        if not gdi.BitBlt(target, 0, 0, width, height, source, 0, 0, 0x00CC0020):
+        if not gdi.BitBlt(target, 0, 0, width, height, source, sx, sy, 0x00CC0020):
             raise c.WinError()
         gdi.GdiFlush()
         bgr = c.string_at(data, width * height * 4)
@@ -44,7 +46,7 @@ def capture(proc, hwnd, name):
         gdi.SelectObject(target, previous)
         gdi.DeleteObject(bitmap)
         gdi.DeleteDC(target)
-        user.ReleaseDC(hwnd, source)
+        user.ReleaseDC(owner, source)
     rgb = bytearray(width * height * 3)
     rgb[0::3], rgb[1::3], rgb[2::3] = bgr[2::4], bgr[1::4], bgr[0::4]
     stride = 3 * width

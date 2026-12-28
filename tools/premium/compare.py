@@ -1,0 +1,204 @@
+"""Run the Atlas applications one at a time on an unobstructed Windows desktop."""
+import argparse
+import ctypes as c
+from ctypes import wintypes as w
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench.windows_lights import (ROOT, REF, checked, distance, elapsed, idle_measurement,
+                                  machine, snapshot)
+from windows_smoke import click, gdi, post, rect, user, windows
+from capture import capture
+
+NAMES = {"salty": "SaltyUI", "software": "SaltyUI", "rune": "Rune", "gpui": "GPUI"}
+INK = (28, 36, 32)
+LIME = (214, 248, 106)
+PAPER = (247, 247, 242)
+# The three photo rows (including the partly exposed last row) are naturally
+# different colors. Require chromatic content from all seven asset regions.
+POINTS = ((850, 194), (231, 584), (580, 656), (897, 580),
+          (90, 792), (490, 792), (1020, 792))
+
+
+def rgb(dc, pt, x, y):
+    value = gdi.GetPixel(dc, pt.x+x, pt.y+y)
+    if value == 0xffffffff:
+        raise RuntimeError("Desktop read failed")
+    return tuple(value >> k & 255 for k in (0, 8, 16))
+
+
+def ready(read):
+    if distance(read(1059, 36), INK) > 28 or distance(read(10, 50), PAPER) > 4:
+        return False
+    hero, lake, arch, coast, forest, tree, fjord = [read(*pt) for pt in POINTS]
+    return (hero[0] > hero[2] + 45 and lake[2] > lake[0] + 12
+            and arch[0] > arch[2] + 25 and coast[2] > coast[0] + 10
+            and forest[1] > forest[0]+2 and tree[0] > tree[2]+35
+            and fjord[2] > fjord[1]+3)
+
+
+def wait(process, start, condition, limit_ms=3000):
+    while elapsed(start) < limit_ms:
+        if condition():
+            return elapsed(start)
+        if process.poll() is not None:
+            raise RuntimeError(f"Process exited with {process.returncode}")
+    raise TimeoutError("Expected screen state did not appear")
+
+
+def place(hwnd):
+    if user.GetDpiForWindow(hwnd) != 96 or rect(hwnd) != (1200, 800):
+        raise RuntimeError(f"Need a 1200 by 800 client at 96 DPI. Got {rect(hwnd)}, {user.GetDpiForWindow(hwnd)} DPI")
+    checked(user.SetWindowPos(hwnd, -1, 38, 38, 0, 0, 0x1 | 0x10 | 0x40))
+    origin = w.POINT()
+    checked(user.ClientToScreen(hwnd, c.byref(origin)))
+    return origin
+
+
+def wheel(hwnd, origin, delta):
+    x, y = origin.x + 580, origin.y + 560
+    post(hwnd, 0x200, 0, (579 if delta < 0 else 581) | (560 << 16))
+    post(hwnd, 0x200, 0, 580 | (560 << 16))
+    post(hwnd, 0x20a, (delta & 65535) << 16, (x & 65535) | ((y & 65535) << 16))
+
+
+def trial(name, exe, args, take_picture):
+    env = dict(os.environ, ATLAS_REDUCED="1")
+    env.pop("SALTY_D2D", None)
+    if name == "software":
+        env["SALTY_D2D"] = "software"
+    start = time.perf_counter()
+    proc = subprocess.Popen([str(exe)], cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    dc = None
+    try:
+        while elapsed(start) < 12000 and proc.poll() is None:
+            hwnd = windows(proc.pid).get("Atlas | " + NAMES[name])
+            if hwnd:
+                break
+            time.sleep(.001)
+        else:
+            raise RuntimeError(f"{name} did not open, status {proc.poll()}")
+        window_ms = elapsed(start)
+        pt = place(hwnd)
+        dc = checked(user.GetDC(None))
+        def read(x, y):
+            return rgb(dc, pt, x, y)
+        try:
+            first = wait(proc, start, lambda: ready(read), 12000)
+        except TimeoutError:
+            print(name, read(1059, 36), [read(*coord) for coord in POINTS])
+            raise
+        time.sleep(.85)
+        if not ready(read):
+            raise RuntimeError("Lost initial view")
+        colors = [read(*coord) for coord in POINTS]
+        before = snapshot(proc)
+        idle = idle_measurement(proc, args.idle)
+        clicks, scrolls = [], []
+        if take_picture:
+            capture(proc, hwnd, "atlas-" + name, origin=pt)
+        # Send pointer movement separately so frameworks can update hover and
+        # picking ahead of time. Coordinates never leave the process's HWND.
+        post(hwnd, 0x200, 0, 1102 | (36 << 16))
+        time.sleep(.1)
+        for i in range(2*args.pairs):
+            expected = LIME if i%2 == 0 else INK
+            if distance(read(1059, 36), expected) < 60:
+                raise RuntimeError("Unexpected save state before click")
+            time.sleep(.061 + (i%7)*.001)
+            t = time.perf_counter()
+            click(hwnd, 1102, 36)
+            clicks.append(wait(proc, t, lambda: distance(read(1059, 36), expected) <= 28))
+        post(hwnd, 0x200, 0, 580 | (560 << 16))
+        time.sleep(.12)
+        arch = read(580, 656)
+        if distance(arch, PAPER) < 80:
+            raise RuntimeError("Expected the arch image")
+        for i in range(2*args.pairs):
+            down = i%2 == 0
+            expected = PAPER if down else arch
+            time.sleep(.061 + (i%7)*.001)
+            if distance(read(580, 656), expected) < 80:
+                raise RuntimeError("Unexpected scroll position before input")
+            t = time.perf_counter()
+            wheel(hwnd, pt, -120 if down else 120)
+            scrolls.append(wait(proc, t, lambda: distance(read(580, 656), expected) <= 8))
+        time.sleep(.12)
+        if not ready(read):
+            raise RuntimeError("Failed to restore initial scroll position")
+        after = snapshot(proc)
+        t = time.perf_counter()
+        post(hwnd, 0x10)
+        if proc.wait(timeout=6):
+            raise RuntimeError(f"{name} failed to exit cleanly")
+        return dict(app=name, window_ms=window_ms, images_ms=first, colors=colors, before=before,
+                    idle=idle, clicks_ms=clicks, scroll_ms=scrolls, after=after, close_ms=elapsed(t))
+    finally:
+        if dc:
+            user.ReleaseDC(None, dc)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def summary(records, name):
+    rows = [t for t in records if t["app"] == name]
+    samples = dict(launch_ms=[t["images_ms"] for t in rows],
+                   click_ms=[v for t in rows for v in t["clicks_ms"]],
+                   scroll_ms=[v for t in rows for v in t["scroll_ms"]],
+                   private_mib=[t["before"]["private_bytes"]/1048576 for t in rows],
+                   working_mib=[t["before"]["working_set_bytes"]/1048576 for t in rows],
+                   idle_pct_one_core=[t["idle"]["cpu_pct_one_core"] for t in rows])
+    return {key: dict(n=len(v), median=round(statistics.median(v),3),
+                      p95=round(sorted(v)[math.ceil(.95*len(v))-1],3),
+                      min=round(min(v),3), max=round(max(v),3)) for key,v in samples.items()}
+
+
+def digest(p):
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rounds", type=int, default=6)
+    parser.add_argument("--pairs", type=int, default=6)
+    parser.add_argument("--idle", type=float, default=2.0)
+    parser.add_argument("--capture", action="store_true")
+    parser.add_argument("--apps", nargs="+", choices=NAMES, default=list(NAMES))
+    parser.add_argument("--output", type=Path, default=ROOT/"build"/"atlas.json")
+    args = parser.parse_args()
+    if min(args.pairs, args.rounds, args.idle) <= 0:
+        parser.error("Need positive durations and counts")
+    programs = {k: (ROOT/"build/gui/atlas.exe" if NAMES[k]=="SaltyUI"
+                    else REF/k/"target/release/examples/salty_premium.exe") for k in args.apps}
+    trials = []
+    data = dict(utc=datetime.now(timezone.utc).isoformat(), machine=machine(), dpi=96,
+                method="fresh processes, warm caches, Win32 posted events and desktop GetPixel",
+                source=json.loads((ROOT/"upstream.lock.json").read_text(encoding="utf8")),
+                git=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
+                exe_sha256={name:digest(p) for name,p in programs.items()},
+                assets={p.name:digest(p) for p in sorted((ROOT/"assets/atlas").glob("*.jpg"))},
+                sample_points=POINTS, trials=trials)
+    for i in range(args.rounds):
+        j = i % len(args.apps)
+        for name in args.apps[j:]+args.apps[:j]:
+            result = trial(name, programs[name], args, args.capture and i == 0)
+            trials.append(result)
+            print(i+1, name, " ".join(f"{k}={s['median']}" for k,s in summary([result],name).items()), flush=True)
+            time.sleep(.3)
+    data["summary"] = {name:summary(trials,name) for name in programs}
+    args.output.write_text(json.dumps(data, indent=2)+"\n", encoding="utf8")
+    print(json.dumps(data["summary"],indent=2))
+
+
+if __name__ == "__main__":
+    main()

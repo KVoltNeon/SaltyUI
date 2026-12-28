@@ -1,0 +1,402 @@
+namespace salty.atlas
+
+priv const PAPER: u32 = 0xf7f7f2ff
+priv const INK: u32 = 0x181c19ff
+priv const MUTED: u32 = 0x646963ff
+priv const WHITE: u32 = 0xffffffff
+priv const LIME: u32 = 0xd6f86aff
+priv const HEART: str = "M12 21 L3.9 13 C-2 6.4 6 0 12 6.7 C18 0 26 6.4 20.1 13 Z"
+priv const ARROW: str = "M4 12 L20 12 M13 5 L20 12 L13 19"
+priv const BACK: str = "M20 12 L4 12 M11 5 L4 12 L11 19"
+priv const CLOSE: str = "M5 5 L19 19 M5 19 L19 5"
+
+priv struct Browser {
+    priv motion: salty.Motion
+    priv reveal: salty.Motion
+    priv target: f32 = 0.0
+    priv saved: bool = false
+    priv filtered: bool = false
+    priv reverse: bool = false
+    priv order_open: bool = false
+    priv reduced: bool = false
+    priv count: u64 = 6
+    priv hero: u64 = 0
+    priv detail: u64 = 0
+    priv restore: u64 = 0
+    priv likes: Vec<bool>
+}
+
+priv fn browser(reduced: bool, count: u64) -> Browser {
+    Browser { motion: salty.Motion.new(0.0), reveal: salty.Motion.new(0.0),
+        reduced, count, likes: Vec.filled<bool>(count, false) }
+}
+
+priv fn margin(w: f32) -> f32 { if w < 700.0 { 16.0 } else { 40.0 } }
+priv fn cols(w: f32) -> u64 { if w < 620.0 { 1 } else if w < 980.0 { 2 } else { 3 } }
+priv fn tile_width(w: f32) -> f32 { (w - 2.0 * margin(w) + 20.0) / cols(w).to_f32() - 20.0 }
+priv fn height(w: f32) -> f32 { std.num.max(128.0, tile_width(w) * (226.0 / 360.0)) }
+priv fn stride(w: f32) -> f32 { height(w) + 78.0 }
+
+priv fn photo(i: u64) -> str {
+    match i {
+        0 => "assets/atlas/0.jpg"
+        1 => "assets/atlas/1.jpg"
+        2 => "assets/atlas/2.jpg"
+        3 => "assets/atlas/3.jpg"
+        4 => "assets/atlas/4.jpg"
+        5 => "assets/atlas/5.jpg"
+        _ => "assets/atlas/6.jpg"
+    }
+}
+
+priv fn title(i: u64) -> str {
+    match i {
+        0 => "Soft horizons"
+        1 => "Still water"
+        2 => "Monolith"
+        3 => "Wild coast"
+        4 => "Canopy"
+        5 => "Afterglow"
+        _ => "Blue hour"
+    }
+}
+
+priv fn place(i: u64) -> str {
+    match i {
+        1 => "Iceland"
+        2 => "Morocco"
+        3 => "Portugal"
+        4 => "Japan"
+        5 => "Namibia"
+        _ => "Norway"
+    }
+}
+
+priv fn box(x: f32, y: f32, w: f32, h: f32) -> salty.Rect { salty.Rect.new(x, y, w, h) }
+
+priv fn label(mut f: salty.Frame, x: f32, center: f32, width: f32, value: str, size: f32, color: u32, weight: u32) {
+    f.scene.text(box(x, center - size, width, 2.0*size), value, size, color, weight)
+}
+
+priv fn button(mut f: salty.Frame, key: u64, rect: salty.Rect, name: str, radius: f32) {
+    let clipped = if key >= 10 && key < 300 { rect.intersect(box(0.0, 70.0, f.bounds.w, f.bounds.h-70.0)) }
+        else { rect.intersect(f.bounds) }
+    if clipped.is_empty() || !f.target(key, clipped) { return }
+    let active = f.focus == key && f.focused
+    let _ = f.access.add(key, .Button, name, "", clipped, .{ focused: active })
+    if active && f.hover != key {
+        f.scene.stroke(box(rect.x-2.0, rect.y-2.0, rect.w+4.0, rect.h+4.0), 0x427dbfff, radius+2.0, 2.0)
+    }
+}
+
+priv fn disc(mut f: salty.Frame, key: u64, x: f32, y: f32, name: str, icon: str) {
+    let r = box(x, y, 42.0, 42.0)
+    f.scene.fill(r, if f.hover == key { 0x141915ec } else { 0x12181481 }, 21.0)
+    f.scene.stroke(r, 0xffffff50, 21.0, 1.0)
+    f.icon(box(x+11.0, y+11.0, 20.0, 20.0), icon, WHITE, 1.8)
+    button(mut f, key, r, name, 21.0)
+}
+
+priv fn controls(mut f: salty.Frame) {
+    let x = f.bounds.w - 120.0
+    for i in 0..3u64 {
+        let key = i+4
+        let left = x + 38.0*i.to_f32()
+        let bounds = box(left, 19.0, 36.0, 34.0)
+        if f.hover == key { f.scene.fill(bounds, if i == 2 { 0xd94c37ff } else { 0x171d1615 }, 9.0) }
+        let icon = if i == 0 { "M4 12 L20 12" } else if i == 1 { "M5 5 L19 5 L19 19 L5 19 Z" } else { CLOSE }
+        let name = if i == 0 { "Minimize" } else if i == 1 { "Maximize or restore" } else { "Close" }
+        f.icon(box(left+10.0,28.0,16.0,16.0), icon, if i == 2 && f.hover == key { WHITE } else { INK }, 1.35)
+        button(mut f, key, bounds, name, 9.0)
+    }
+}
+
+priv fn header(app: Browser, mut f: salty.Frame, y: f32) {
+    let w = f.bounds.w
+    let m = margin(w)
+    let limit = if f.custom_caption { w-134.0 } else { w-m }
+    f.scene.fill(box(0.0,0.0,w,70.0), PAPER, 0.0)
+    if y > 0.0 { f.gradient(box(0.0,70.0,w,12.0), 0x1519101a, 0x15191000, 0.0, true) }
+    let wide = limit > 575.0
+    if wide || limit > 335.0 {
+        f.icon(box(m,19.0,34.0,34.0), "M0 21 L8 3 L13 3 L5 21 Z M7 21 L15 3 L20 3 L12 21 Z M14 21 L19 9 L24 21 Z", INK, 0.0)
+        if wide { label(mut f, m+42.0,35.0,109.0,"Atlas",26.0,INK,750) }
+    }
+    let x = if wide { m+197.0 } else if limit > 335.0 { m+55.0 } else { m }
+    for i in 0..2u64 {
+        let key = i+1
+        let selected = app.filtered == (i == 1)
+        let left = if i == 0 { x } else { x + if wide { 109.0 } else { 82.0 } }
+        let name = if i == 0 { "Discover" } else { "Saved" }
+        let span: f32 = if i == 0 { 59.0 } else { 39.0 }
+        label(mut f,left,36.0,73.0,name,15.0,if selected || f.hover == key { INK } else { MUTED },600)
+        if selected { f.scene.fill(box(left,54.0,span,2.0),INK,1.0) }
+        button(mut f,key,box(left-5.0,17.0,span+12.0,40.0),name,6.0)
+    }
+    if limit-x > 251.0 {
+        let r = box(limit-112.0,16.0,112.0,40.0)
+        let fill: u32 = if app.saved { LIME } else if f.hover == 3 { 0x334038ff } else { 0x1c2420ff }
+        f.scene.fill(r,fill,20.0)
+        if app.saved {
+            f.icon(box(r.x+22.0,27.0,18.0,18.0),"M4 12 L10 18 L20 6",INK,1.8)
+            label(mut f,r.x+46.0,36.0,65.0,"Saved",14.0,INK,600)
+        } else { label(mut f,r.x+20.0,36.0,91.0,"Save series",14.0,WHITE,600) }
+        button(mut f,3,r,if app.saved { "Remove series" } else { "Save series" },20.0)
+    }
+    if f.custom_caption { controls(mut f) }
+}
+
+priv fn hero(app: Browser, mut f: salty.Frame, top: f32) {
+    let w = f.bounds.w
+    let m = margin(w)
+    let x = m + if w < 700.0 { 22.0 } else { 40.0 }
+    let span = w - 2.0*m
+    let rect = box(m,top,span,306.0)
+    f.scene.fill(rect,0x633619ff,20.0)
+    f.image(rect,photo(app.hero),20.0)
+    f.gradient(rect,0x000000a6,0x00000000,20.0,false)
+    let kicker = if app.hero == 0 { "FIELD NOTES     /     01" } else if app.hero == 1 { "FIELD NOTES     /     02" } else { "FIELD NOTES     /     03" }
+    label(mut f,x,top+64.0,span-30.0,kicker,12.0,WHITE,650)
+    label(mut f,x-2.0,top+121.0,span-30.0,title(app.hero),if w < 530.0 { 34.0 } else { 52.0 },WHITE,650)
+    let line = if app.hero == 0 { "Studies in light, distance and stillness." }
+        else if app.hero == 1 { "The quiet edge of an alpine lake." } else { "An afternoon cut from sun and clay." }
+    label(mut f,x,top+173.0,span-26.0,if w < 380.0 { "A landscape series." } else { line },if w < 500.0 { 14.0 } else { 17.0 },WHITE,400)
+    let pill = box(x,top+212.0,146.0,44.0)
+    f.scene.fill(pill,if f.hover == 10 { LIME } else { WHITE },22.0)
+    label(mut f,x+21.0,top+234.0,94.0,"View series",15.0,INK,600)
+    f.icon(box(x+105.0,top+224.0,19.0,19.0),"M5 19 L19 5 M6 5 L19 5 L19 18",INK,1.8)
+    button(mut f,10,pill,"View series",22.0)
+    if span >= 300.0 {
+        disc(mut f,11,w-m-120.0,top+238.0,"Previous feature",BACK)
+        disc(mut f,12,w-m-68.0,top+238.0,"Next feature",ARROW)
+    }
+}
+
+priv fn card(app: Browser, mut f: salty.Frame, i: u64, rect: salty.Rect) {
+    let key = i+100
+    let id = i%6+1
+    let x = rect.x
+    let y = rect.bottom()
+    let active = f.hover == key && !app.reduced
+    if active { f.shadow(rect,0x0d160f32,14.0,14.0,5.0) }
+    f.scene.fill(rect,0xdadbd6ff,14.0)
+    f.image(rect,photo(id),14.0)
+    if active { f.gradient(rect,0x00000000,0x0d1f1644,14.0,true) }
+    label(mut f,x+1.0,y+26.0,rect.w,title(id),18.0,INK,600)
+    label(mut f,x+1.0,y+51.0,rect.w,place(id),14.0,MUTED,400)
+    button(mut f,key,rect,title(id),14.0)
+    let heart = box(rect.right()-52.0,rect.y+14.0,38.0,38.0)
+    f.scene.fill(heart, if app.likes[i] { LIME } else if f.hover == key+100 { WHITE } else { 0xfffffff0 },19.0)
+    f.icon(box(heart.x+9.0,heart.y+9.0,20.0,20.0),HEART,INK,if app.likes[i] { 0.0 } else { 1.7 })
+    button(mut f,key+100,heart,if app.likes[i] { "Unsave photograph" } else { "Save photograph" },19.0)
+}
+
+priv fn visible(app: Browser, i: u64) -> bool { !app.filtered || app.saved || app.likes[i] }
+priv fn limit(app: Browser, bounds: salty.Rect) -> f32 {
+    let n: u64 = 0
+    for i in 0..app.count { if visible(app,i) { n += 1 } }
+    let columns = cols(bounds.w)
+    let rows = (n+columns-1)/columns
+    let start: f32 = if app.filtered { 160.0 } else { 476.0 }
+    std.num.max(0.0, start + rows.to_f32()*stride(bounds.w)-bounds.h)
+}
+
+priv fn collection(app: Browser, mut f: salty.Frame, top: f32) {
+    let w = f.bounds.w
+    let m = margin(w)
+    let columns = cols(w)
+    let tw = tile_width(w)
+    let h = height(w)
+    let y = top-41.0
+    let order = if app.reverse { "Reverse order" } else { "Curated picks" }
+    if y > 44.0 {
+        label(mut f,m,y,w-2.0*m-130.0,if app.filtered { "Saved" } else { "The collection" },if w < 500.0 { 20.0 } else { 26.0 },INK,650)
+        label(mut f,w-m-110.0,y,94.0,order,14.0,INK,500)
+        f.icon(box(w-m-18.0,y-8.0,16.0,16.0),"M5 9 L12 16 L19 9",INK,1.6)
+        button(mut f,13,box(w-m-119.0,y-19.0,119.0,38.0),"Sort photographs",8.0)
+    }
+    let index: u64 = 0
+    for k in 0..app.count {
+        let i = if app.reverse { app.count-1-k } else { k }
+        if !visible(app,i) { continue }
+        let row = top + (index/columns).to_f32()*stride(w)
+        if row >= f.bounds.h { break }
+        let x = m + (index%columns).to_f32()*(tw+20.0)
+        index += 1
+        if row+h+68.0 >= 70.0 { card(app,mut f,i,box(x,row,tw,h)) }
+    }
+    if index == 0 && app.filtered {
+        label(mut f,m,top+21.0,w-2.0*m,"Save a photograph or a series to see it here.",16.0,MUTED,400)
+    }
+    if app.order_open {
+        let panel = box(w-m-174.0,y+21.0,174.0,94.0)
+        f.shadow(panel,0x11221844,14.0,18.0,6.0)
+        f.scene.fill(panel,WHITE,14.0)
+        for k in 0..2u64 {
+            let r = box(panel.x+6.0,panel.y+6.0+k.to_f32()*41.0,162.0,40.0)
+            let text = if k == 0 { "Curated picks" } else { "Reverse order" }
+            if f.hover == 14+k { f.scene.fill(r,PAPER,9.0) }
+            label(mut f,r.x+11.0,r.y+20.0,121.0,text,14.0,INK,500)
+            if app.reverse == (k==1) { f.icon(box(r.x+132.0,r.y+11.0,18.0,18.0),"M4 12 L10 18 L20 6",INK,1.7) }
+            button(mut f,14+k,r,text,9.0)
+        }
+    }
+}
+
+priv fn viewer(app: Browser, mut f: salty.Frame) {
+    let w = f.bounds.w
+    let h = f.bounds.h
+    let id = (app.detail-1)%6+1
+    let t = app.reveal.value()
+    let width = std.num.max(100.0,std.num.min(930.0,std.num.min(w-44.0,(h-148.0)*1.59)))
+    let height = width/1.59
+    let panel = box((w-width)*0.5,(h-height-76.0)*0.5+26.0*(1.0-t),width,height+76.0)
+    f.scene.fill(f.bounds,0x0b100e00|(t*188.0).to_u32(),0.0)
+    f.begin_modal()
+    if f.focus < 300 { f.focus = 302 }
+    let _ = f.target(300,f.bounds)
+    f.shadow(panel,0x0a100c44,20.0,25.0,10.0)
+    f.scene.fill(panel,PAPER,20.0)
+    f.image(box(panel.x,panel.y,width,height),photo(id),18.0)
+    let _ = f.target(301,panel)
+    label(mut f,panel.x+18.0,panel.bottom()-47.0,width-132.0,title(id),20.0,INK,650)
+    label(mut f,panel.x+18.0,panel.bottom()-23.0,width-132.0,place(id),14.0,MUTED,400)
+    disc(mut f,302,panel.right()-56.0,panel.y+14.0,"Close preview",CLOSE)
+    disc(mut f,303,panel.right()-110.0,panel.bottom()-58.0,"Previous photograph",BACK)
+    disc(mut f,304,panel.right()-58.0,panel.bottom()-58.0,"Next photograph",ARROW)
+}
+
+priv fn jump(mut app: Browser, y: f32, now: u64, mut out: salty.Commands) {
+    app.order_open = false
+    app.target = y
+    app.motion.to(y,.Tween { seconds: 0.18, easing: .EaseOut },now,app.reduced)
+    if app.motion.active() { out.send(.After { token: 1, ms: 1 }) }
+}
+
+impl salty.Application for Browser {
+    fn view(app: Browser, mut f: salty.Frame) {
+        let w = f.bounds.w
+        let y = std.num.min(app.motion.value(),limit(app,f.bounds))
+        f.scene.clip(box(0.0,70.0,w,std.num.max(0.0,f.bounds.h-70.0)))
+        if !app.filtered && y < 314.0 { hero(app,mut f,78.0-y) }
+        collection(app,mut f,if app.filtered { 160.0-y } else { 476.0-y })
+        f.scene.unclip()
+        header(app,mut f,y)
+        if app.detail > 0 { viewer(app,mut f) }
+        else if f.focus >= 300 { f.focus = app.restore }
+    }
+
+    fn event(mut app: Browser, e: salty.Event, f: salty.Frame, mut out: salty.Commands) -> salty.Update {
+        let key = e.data.key
+        if e.kind == .Timeout {
+            let scroll = app.motion.tick(e.time_ns)
+            let fade = app.reveal.tick(e.time_ns)
+            if scroll || fade { out.send(.After { token: 1, ms: 1 }) }
+            return .Redraw
+        }
+        if app.detail != 0 {
+            if e.kind == .KeyDown && key == 9 {
+                // Dispatch already moved the focus. Skip the two pointer-only hit regions.
+                if f.focus < 302 { out.send(.Focus { key: if e.shift() { 304 } else { 302 } }) }
+            } else if (e.kind == .KeyDown && key == 27) || (e.kind == .Activate && (key == 300 || key == 302)) {
+                app.detail = 0
+            } else if (e.kind == .KeyDown && key == 37) || (e.kind == .Activate && key == 303) {
+                app.detail = if app.detail == 1 { 6 } else { app.detail-1 }
+            } else if (e.kind == .KeyDown && key == 39) || (e.kind == .Activate && key == 304) {
+                app.detail = app.detail%6+1
+            } else { return .Quiet }
+            return .Redraw
+        }
+        if e.kind == .Wheel || e.kind == .KeyDown {
+            let end = limit(app,f.bounds)
+            let y = std.num.min(app.target,end)
+            if e.kind == .Wheel { y -= e.data.delta*96.0 }
+            else if key == 36 { y = 0.0 }
+            else if key == 35 { y = end }
+            else if key == 34 { y += f.bounds.h-70.0 }
+            else if key == 33 { y -= f.bounds.h-70.0 }
+            else if key == 40 { y += 96.0 }
+            else if key == 38 { y -= 96.0 }
+            else if key == 27 && app.order_open { app.order_open = false; return .Redraw }
+            else { return .Quiet }
+            jump(mut app,std.num.max(0.0,std.num.min(y,end)),e.time_ns,mut out)
+            return .Redraw
+        }
+        if e.kind == .Down && app.order_open && (f.pressed < 13 || f.pressed > 15) {
+            app.order_open = false
+            return .Redraw
+        }
+        if e.kind != .Activate { return .Quiet }
+        if key == 1 || key == 2 {
+            app.filtered = key == 2
+            jump(mut app,0.0,e.time_ns,mut out)
+            app.motion.finish()
+        } else if key == 3 { app.saved = !app.saved }
+        else if key == 4 { out.send(.Minimize) }
+        else if key == 5 { out.send(.ToggleMaximize) }
+        else if key == 6 { return .Close }
+        else if key == 10 { jump(mut app,std.num.min(360.0,limit(app,f.bounds)),e.time_ns,mut out) }
+        else if key == 11 || key == 12 { app.hero = (app.hero + if key == 11 { 2 } else { 1 })%3 }
+        else if key == 13 { app.order_open = !app.order_open }
+        else if key == 14 || key == 15 { app.reverse = key == 15; app.order_open = false }
+        else if key >= 200 && key < 200+app.count { app.likes[key-200] = !app.likes[key-200] }
+        else if key >= 100 && key < 100+app.count {
+            app.restore = key
+            app.detail = key-99
+            app.reveal = salty.Motion.new(0.0)
+            app.reveal.to(1.0,.Tween { seconds: 0.21, easing: .Enter },e.time_ns,app.reduced)
+            if app.reveal.active() { out.send(.After { token: 1, ms: 1 }) }
+        } else { return .Quiet }
+        .Redraw
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, salty.Desktop, salty.Graphics, salty.Services } {
+        let matched = (std.sys.Env.var("ATLAS_REDUCED") ?? "") == "1"
+        let app = browser(matched, if matched { 60 } else { 6 })
+        let bar = if matched { salty.Caption {} } else { salty.Caption { height: 70.0, left: 420.0, right: 255.0 } }
+        salty.run(mut app,[salty.WindowSpec { title: "Atlas | SaltyUI", width: 1200, height: 800, background: PAPER, caption: bar }])
+    }
+}
+
+test "Atlas filters use stable card keys and modal input only reaches the overlay" {
+    let app = browser(true,6)
+    let p = salty.Packet { width: 1200.0, height: 800.0 }
+    let f = salty.Frame.new(0,0,box(0.0,0.0,p.width,p.height))
+    let out = salty.Commands.new()
+    salty.draw(app,mut f,p)
+    assert f.scene.is_balanced() && f.hit(580.0,560.0) == 101
+    assert f.hit(746.0,508.0) == 201 && f.access.contains(201)
+    for key in [201u64,2u64] {
+        let e = salty.Event { kind: .Activate, data: salty.Packet { key } }
+        assert salty.dispatch(mut app,mut f,e,mut out) == .Redraw
+        salty.draw(app,mut f,p)
+    }
+    assert f.hit(80.0,212.0) == 101 && !f.access.contains(100)
+    let open = salty.Event { kind: .Activate, data: salty.Packet { key: 101 } }
+    let _ = salty.dispatch(mut app,mut f,open,mut out)
+    salty.draw(app,mut f,p)
+    assert f.access.contains(302) && !f.access.contains(101) && f.focus == 302
+    let escape = salty.Event { kind: .KeyDown, data: salty.Packet { key: 27 } }
+    let _ = salty.dispatch(mut app,mut f,escape,mut out)
+    salty.draw(app,mut f,p)
+    assert f.focus == 101 && f.access.contains(101) && f.scene.is_balanced()
+}
+
+test "Atlas clamps wheel steps, bounds active controls and changes columns" {
+    let app = browser(true,60)
+    let p = salty.Packet { width: 1200.0, height: 800.0 }
+    let f = salty.Frame.new(0,0,box(0.0,0.0,p.width,p.height))
+    let out = salty.Commands.new()
+    salty.draw(app,mut f,p)
+    for i in 1..65u64 {
+        let wheel = salty.Event { kind: .Wheel, data: salty.Packet { delta: -1.0 } }
+        let _ = salty.dispatch(mut app,mut f,wheel,mut out)
+        assert app.motion.value() == std.num.min(i.to_f32()*96.0,5756.0)
+        salty.draw(app,mut f,p)
+        assert f.access.len() <= 30 && f.hit(1102.0,36.0) == 3
+    }
+    assert f.access.contains(159) && !f.access.contains(100)
+    assert cols(400.0) == 1 && cols(700.0) == 2 && cols(1200.0) == 3
+}

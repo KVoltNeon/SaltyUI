@@ -10,6 +10,7 @@
 typedef struct {
     uint64_t id;
     GtkWidget *win, *area;
+    GHashTable *pictures;
     GtkIMContext *im;
     gboolean composing;
     cairo_surface_t *surface;
@@ -233,6 +234,15 @@ uint64_t sui_open(const char *title, size_t len, int width, int height) {
     gtk_widget_grab_focus(w->area);
     return w->id;
 }
+uint32_t sui_caption(uint64_t id, float height, float left, float right) { return 0; }
+void sui_window_action(uint64_t id, uint32_t action) {
+    Window *w = lookup(id);
+    if (!w) return;
+    GtkWindow *win = GTK_WINDOW(w->win);
+    if (action == 1) gtk_window_iconify(win);
+    else if (gtk_window_is_maximized(win)) gtk_window_unmaximize(win);
+    else gtk_window_maximize(win);
+}
 void sui_close(uint64_t id) {
     Window *w = lookup(id);
     if (!w) return;
@@ -243,6 +253,7 @@ void sui_close(uint64_t id) {
     g_object_unref(w->im);
     if (w->trigger) gdk_event_free(w->trigger);
     release_surface(w);
+    if (w->pictures) g_hash_table_unref(w->pictures);
     for (GList *it = queue.head, *next; it; it = next) {
         next = it->next;
         Message *m = it->data;
@@ -334,10 +345,7 @@ void sui_render_unclip(uint64_t id) {
     cairo_t *cr = context(id);
     if (cr) cairo_restore(cr);
 }
-void sui_render_box(uint64_t id, float x, float y, float w, float h, uint32_t c, float r, float stroke) {
-    cairo_t *cr = context(id);
-    if (!cr) return;
-    color(cr, c);
+static void round_box(cairo_t *cr, float x, float y, float w, float h, float r) {
     if (r > 0) {
         cairo_new_sub_path(cr);
         cairo_arc(cr, x+w-r, y+r, r, -G_PI_2, 0);
@@ -346,6 +354,13 @@ void sui_render_box(uint64_t id, float x, float y, float w, float h, uint32_t c,
         cairo_arc(cr, x+r, y+r, r, G_PI, G_PI + G_PI_2);
         cairo_close_path(cr);
     } else cairo_rectangle(cr, x, y, w, h);
+}
+#include "premium_linux.inc"
+void sui_render_box(uint64_t id, float x, float y, float w, float h, uint32_t c, float r, float stroke) {
+    cairo_t *cr = context(id);
+    if (!cr) return;
+    color(cr, c);
+    round_box(cr, x, y, w, h, r);
     if (stroke > 0) { cairo_set_line_width(cr, stroke); cairo_stroke(cr); }
     else cairo_fill(cr);
 }

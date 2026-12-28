@@ -144,7 +144,9 @@ struct Measure {
 };
 }
 
+extern "C" void sui_premium_release(uint64_t hwnd);
 extern "C" void sui_render_release(uint64_t hwnd) {
+    sui_premium_release(hwnd);
     KillTimer((HWND)(uintptr_t)hwnd, firstFrameTimer);
     destroy((Surface *)RemovePropW((HWND)(uintptr_t)hwnd, key));
 }
@@ -305,3 +307,5 @@ extern "C" void sui_render_mark(uint64_t hwnd, float x, float y, float w, float 
     s->target->PopAxisAlignedClip();
     drop(layout);
 }
+
+#include "premium_win.inc"

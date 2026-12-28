@@ -13,7 +13,7 @@ try {
     $objcopy = (Get-Command llvm-objcopy.exe -CommandType Application).Source
     $readobj = (Get-Command llvm-readobj.exe -CommandType Application).Source
     New-Item -Path 'build\gui' -ItemType Directory -Force | Out-Null
-    foreach ($name in 'hello', 'data', 'workspace', 'editor', 'gallery') {
+    foreach ($name in 'hello', 'data', 'workspace', 'editor', 'gallery', 'atlas') {
         $source = "build\$name.exe"
         $dest = "build\gui\$name.exe"
         if (!(Test-Path -LiteralPath $source)) { throw "Build the examples first. Missing $source" }
@@ -25,6 +25,8 @@ try {
         }
         Write-Host "Created $dest"
     }
+    New-Item -Path 'build\gui\assets' -ItemType Directory -Force | Out-Null
+    Copy-Item -LiteralPath 'assets\atlas' -Destination 'build\gui\assets' -Recurse -Force
     if ($Smoke) {
         & python tools/windows_smoke.py --gui
         if ($LASTEXITCODE) { throw "GUI subsystem smoke tests failed" }

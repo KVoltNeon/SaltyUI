@@ -8,6 +8,10 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 At [78db819](https://github.com/KVoltNeon/SaltyUI/commit/78db819) all [desktop CI jobs](https://github.com/KVoltNeon/SaltyUI/actions/runs/52220463973) passed, including 78 tests per host, the native and timer probes, two 2x Linux paths and the iOS Lights simulator check. The Windows [follow-up measurements](benchmarks/windows-lights-78db819.json) cover a small switch. The [source index](inventory/README.md) counts overlapping evidence rows, including unreviewed declarations. Read the scope column before relying on a verification.
 
+## Atlas in progress
+
+Building the desktop image browser and matched fixtures for Rune and GPUI. Work is isolated on the showcase branch. Measurements will use the same assets, client area and input trace. No consumer integration is in scope.
+
 ## Milestones
 
 | State | Scope | Reproduce or inspect | Next acceptance condition |

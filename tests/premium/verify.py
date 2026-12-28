@@ -1,0 +1,66 @@
+"""Build isolated Windows probes for image rendering and SVG path recording."""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+
+
+def run(compiler, folder, mode):
+    # BLOOD omits tests/ entries from the program build. Stage the two probes
+    # outside the checkout. The numeric comparison edits only this temporary copy.
+    for name in ("package.blood", "blood-lint.json"):
+        shutil.copy2(ROOT / name, folder)
+    for name in ("native", "src"):
+        shutil.copytree(ROOT / name, folder / name)
+    for name in ("profile", "paint_probe"):
+        shutil.copy2(HERE / (name + ".blood.in"), folder / (name + ".blood"))
+    env = os.environ.copy()
+    env.pop("BLOOD_DB", None)
+    llvm = Path(os.environ["ProgramFiles"]) / "LLVM" / "bin"
+    if (llvm / "clang.exe").is_file():
+        env["PATH"] = str(llvm) + os.pathsep + env["PATH"]
+
+    def blood(*args):
+        subprocess.run([str(compiler), *args], cwd=folder, check=True, env=env, timeout=180)
+
+    blood("--version")
+    blood("check")
+    blood("lint")
+    if mode != "timings":
+        from windows import probe
+        blood("build", "salty.paint_probe.main", "-o", "paint_probe.exe")
+        for target in ("default", "software"):
+            with TemporaryDirectory(prefix="salty-colors-") as assets:
+                probe(folder / "paint_probe.exe", Path(assets), target)
+    if mode == "pixels":
+        return
+    blood("build", "salty.path_profile.main", "-o", "digits.exe")
+    path = folder / "src" / "premium.blood"
+    text = path.read_text(encoding="utf-8")
+    start = text.index("    // Most operands in small icon view boxes")
+    stop = text.index("    let number: Option<f32> = try std.num.parse_f32", start)
+    path.write_text(text[:start] + text[stop:], encoding="utf-8")
+    blood("build", "salty.path_profile.main", "-o", "general.exe")
+    for pair in range(8):
+        variants = ("digits", "general") if pair % 2 else ("general", "digits")
+        for variant in variants:
+            data = json.loads(subprocess.check_output(
+                [str(folder / (variant + ".exe"))], cwd=folder, timeout=20))
+            print(json.dumps(dict(pair=pair, variant=variant, **data)))
+            assert data["frames"] == 10000 and data["paths_per_frame"] == 9
+            assert data["heap_allocs"] == 0 and data["heap_bytes"] == 0
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--compiler", type=Path, required=True)
+    parser.add_argument("--mode", choices=("both", "timings", "pixels"), default="both")
+    options = parser.parse_args()
+    with TemporaryDirectory(prefix="salty-render-") as work:
+        run(options.compiler.resolve(strict=True), Path(work), options.mode)

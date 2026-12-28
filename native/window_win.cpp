@@ -22,7 +22,7 @@ struct Message {
 // All calls including callbacks run on one STA. A queued event owns its UTF-8 payload.
 Message *head, *tail;
 bool ole;
-struct Local { WCHAR high; bool tracking; };
+struct Local { WCHAR high; bool tracking; float caption, left, right; };
 
 float scale(HWND hwnd) {
     UINT dpi = GetDpiForWindow(hwnd);
@@ -69,6 +69,32 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
         SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)data);
         break;
     }
+    case WM_NCCALCSIZE:
+        if (state && state->caption > 0 && w) {
+            // Keep the regular sizing frame and maximized work area. Only
+            // the system caption height is returned to the client.
+            auto r = &((NCCALCSIZE_PARAMS *)l)->rgrc[0];
+            int top = r->top;
+            DefWindowProcW(h, msg, w, l);
+            UINT dpi = GetDpiForWindow(h);
+            r->top = top + GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) +
+                            GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            return 0;
+        }
+        break;
+    case WM_NCHITTEST:
+        if (state && state->caption > 0) {
+            POINT pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            RECT r;
+            ScreenToClient(h, &pt);
+            GetClientRect(h, &r);
+            if (!PtInRect(&r, pt)) return DefWindowProcW(h, msg, w, l);
+            float k = scale(h);
+            if (pt.y < state->caption*k && pt.x >= state->left*k && pt.x < r.right-state->right*k)
+                return HTCAPTION;
+            return HTCLIENT;
+        }
+        break;
     case WM_GETOBJECT: {
         auto r = sui_accessibility_get((uint64_t)h, w, l);
         if (r) return (LRESULT)r;
@@ -222,6 +248,29 @@ extern "C" uint64_t sui_open(const char *title, size_t len, int32_t width, int32
         UpdateWindow(hwnd);
     }
     return (uint64_t)hwnd;
+}
+
+extern "C" uint32_t sui_caption(uint64_t hwnd, float height, float left, float right) {
+    HWND h = (HWND)hwnd;
+    auto state = (Local *)GetWindowLongPtrW(h, GWLP_USERDATA);
+    RECT win, client;
+    if (!state || !GetWindowRect(h, &win) || !GetClientRect(h, &client)) return 0;
+    state->caption = height;
+    state->left = left;
+    state->right = right;
+    int dy = GetSystemMetricsForDpi(SM_CYCAPTION, GetDpiForWindow(h));
+    if (!SetWindowPos(h, nullptr, 0, 0, win.right-win.left, win.bottom-win.top-dy,
+                      SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) {
+        state->caption = 0;
+        return 0;
+    }
+    InvalidateRect(h, nullptr, FALSE);
+    return 1;
+}
+
+extern "C" void sui_window_action(uint64_t hwnd, uint32_t action) {
+    HWND h = (HWND)hwnd;
+    PostMessageW(h, WM_SYSCOMMAND, action == 1 ? SC_MINIMIZE : IsZoomed(h) ? SC_RESTORE : SC_MAXIMIZE, 0);
 }
 
 extern "C" void sui_close(uint64_t hwnd) {

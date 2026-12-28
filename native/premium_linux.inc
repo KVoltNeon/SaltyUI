@@ -1,0 +1,72 @@
+#include "path_stream.h"
+
+static void add_color(cairo_pattern_t *pattern, double t, uint32_t c) {
+    cairo_pattern_add_color_stop_rgba(pattern, t, (c >> 24)/255., ((c >> 16)&255)/255.,
+                                      ((c >> 8)&255)/255., (c&255)/255.);
+}
+
+void sui_render_premium(uint64_t id, uint32_t kind, float x, float y, float w, float h,
+                        const char *s, size_t n, uint32_t a, uint32_t b, float radius, float width) {
+    cairo_t *cr = context(id);
+    if (!cr || w <= 0 || h <= 0) return;
+    cairo_save(cr);
+    if (kind == 4) {
+        float p[6];
+        size_t i = 0;
+        while (i < n) {
+            switch (next_segment(s, n, &i, p)) {
+            case 'M': cairo_move_to(cr, p[0], p[1]); break;
+            case 'L': cairo_line_to(cr, p[0], p[1]); break;
+            case 'C': cairo_curve_to(cr, p[0], p[1], p[2], p[3], p[4], p[5]); break;
+            case 'Z': cairo_close_path(cr); break;
+            default: cairo_new_path(cr); cairo_restore(cr); return;
+            }
+        }
+        cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+        if (a & 255) { color(cr, a); cairo_fill_preserve(cr); }
+        if ((b & 255) && width > 0) {
+            cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+            cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+            color(cr, b);
+            cairo_set_line_width(cr, width);
+            cairo_stroke(cr);
+        }
+        cairo_new_path(cr);
+    } else {
+        round_box(cr, x, y, w, h, radius);
+        cairo_clip(cr);
+        if (kind == 1 && n && n < 32768 && !memchr(s, 0, n)) {
+            Window *win = lookup(id);
+            if (!win->pictures)
+                win->pictures = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+            gchar *path = g_strndup(s, n);
+            GdkPixbuf *image = g_hash_table_lookup(win->pictures, path);
+            if (!image) {
+                int iw, ih;
+                if (gdk_pixbuf_get_file_info(path, &iw, &ih) && iw > 0 && ih > 0 && (int64_t)iw*ih <= 16777216)
+                    image = gdk_pixbuf_new_from_file(path, NULL);
+                if (image) {
+                    if (g_hash_table_size(win->pictures) >= 16) g_hash_table_remove_all(win->pictures);
+                    g_hash_table_insert(win->pictures, g_strdup(path), image);
+                }
+            }
+            g_free(path);
+            if (image) {
+                double iw = gdk_pixbuf_get_width(image), ih = gdk_pixbuf_get_height(image);
+                double scale = MAX(w / iw, h / ih);
+                cairo_translate(cr, x + .5*(w-iw*scale), y + .5*(h-ih*scale));
+                cairo_scale(cr, scale, scale);
+                gdk_cairo_set_source_pixbuf(cr, image, 0, 0);
+                cairo_paint(cr);
+            }
+        } else if (kind == 2 || kind == 3) {
+            cairo_pattern_t *pat = cairo_pattern_create_linear(x, y, kind == 2 ? x+w : x, kind == 3 ? y+h : y);
+            add_color(pat, 0, a);
+            add_color(pat, 1, b);
+            cairo_set_source(cr, pat);
+            cairo_paint(cr);
+            cairo_pattern_destroy(pat);
+        }
+    }
+    cairo_restore(cr);
+}
