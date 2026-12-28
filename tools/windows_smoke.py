@@ -138,15 +138,23 @@ def data(proc, hwnd):
         print(f"Repeated {rounds} trips across 1,000,000 rows")
     print("Virtualized scrolling, End, Home and selection passed")
 
+def place_workspace_window(hwnd, x, width, height):
+    # Another app can cover the first HWND as the next inspector opens.
+    # Keep only these short-lived test windows above it without taking focus.
+    user.SetWindowPos.argtypes = [w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT]
+    if not user.SetWindowPos(hwnd, w.HWND(-1), x, 152, width, height, 0x0010):
+        raise c.WinError(c.get_last_error())
+
+
 def workspace(proc, hwnd):
     other = wait_for(proc, lambda: windows(proc.pid).get("SaltyUI Inspector"))
     s = user.GetDpiForWindow(hwnd) / 96
     # Wait for the initial paint before resizing both windows. Startup may
     # still be inside ShowWindow on the second HWND.
     wait_for(proc, lambda: pixel(other, int(35*s), int(260*s)) in (0xbc5922, 0xa74b17))
+    place_workspace_window(hwnd, 130, int(600*s), int(460*s))
+    place_workspace_window(other, 130 + int(620*s), int(370*s), int(365*s))
     post(hwnd, 0x2a3)
-    assert user.MoveWindow(hwnd, 30, 30, int(600*s), int(460*s), True)
-    assert user.MoveWindow(other, int(650*s), 30, int(370*s), int(365*s), True)
     def selected():
         return pixel(hwnd, int(35*s), int(96*s)) == 0xbc5826
     wait_for(proc, selected)
@@ -165,7 +173,7 @@ def workspace(proc, hwnd):
     added = spawn(6)
     post(other, 0x10)
     wait_for(proc, lambda: other not in windows(proc.pid).values())
-    assert user.MoveWindow(added, int(650*s), 30, int(370*s), int(365*s), True)
+    place_workspace_window(added, 130 + int(620*s), int(370*s), int(365*s))
     click(added, int(60*s), int(265*s))
     wait_for(proc, lambda: pixel(hwnd, int(405*s), int(96*s)) == 0xbc5826)
     post(hwnd, 0x10)
