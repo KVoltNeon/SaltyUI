@@ -1,0 +1,337 @@
+"""Unit tests for tools/check_changed.py."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+TOOLS_DIR = REPO_ROOT / "tools"
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+import check_changed as cc
+
+
+class CheckChangedMappingTests(unittest.TestCase):
+    def _plan(self, paths: list[str], *, include_gui: bool = False, run_all: bool = False, is_windows: bool = True) -> cc.Plan:
+        return cc.build_plan(
+            paths,
+            root=REPO_ROOT,
+            blood="blood.exe",
+            python_exe=sys.executable,
+            include_gui=include_gui,
+            run_all=run_all,
+            is_windows=is_windows,
+        )
+
+    def test_focused_row_heights_mapping(self) -> None:
+        plan = self._plan(["src/row_heights.blood"])
+        self.assertEqual(plan.mode, "focused")
+        by_name = {c.name: c for c in plan.checks}
+        self.assertEqual(list(by_name.keys()), ["blood-check", "blood-lint", "blood-test"])
+        self.assertEqual(
+            by_name["blood-test"].argv,
+            ["blood.exe", "test", "tests/layout/row_heights_tests.blood", "--engine", "native", "--release"],
+        )
+        skipped_names = {s.name for s in plan.skipped}
+        self.assertIn("full-blood-test", skipped_names)
+        self.assertIn("example-builds", skipped_names)
+        self.assertIn("desktop-gui-checks", skipped_names)
+
+    def test_mixed_layout_and_work_tests_keep_default_engine(self) -> None:
+        # tests/work_tests.blood includes VM-only deterministic tests that fail under --engine native.
+        plan = self._plan(["src/row_heights.blood", "src/work.blood"])
+        by_name = {c.name: c for c in plan.checks}
+        self.assertEqual(
+            by_name["blood-test"].argv,
+            ["blood.exe", "test", "tests/layout/row_heights_tests.blood", "tests/work_tests.blood"],
+        )
+
+    def test_gui_windows_smoke_expands_core_smoke_demos(self) -> None:
+        headless = self._plan(["src/layout.blood"], include_gui=False)
+        headless_demos = {c.name: c for c in headless.checks}["build-demos"].argv[-1]
+        self.assertIn("@('data')", headless_demos)
+
+        with_gui = self._plan(["src/layout.blood"], include_gui=True)
+        gui_demos = {c.name: c for c in with_gui.checks}["build-demos"].argv[-1]
+        self.assertIn("@('hello','editor','data','workspace','gallery')", gui_demos)
+
+    def test_premium_win_inc_focused_and_gui_gating(self) -> None:
+        headless = self._plan(["native/premium_win.inc"], include_gui=False)
+        self.assertEqual(headless.mode, "focused")
+        names = [c.name for c in headless.checks]
+        self.assertEqual(names, ["blood-check", "blood-lint", "blood-test", "build-demos"])
+        by_name = {c.name: c for c in headless.checks}
+        self.assertEqual(
+            by_name["blood-test"].argv,
+            ["blood.exe", "test", "tests/premium_tests.blood", "tests/render/render_tests.blood"],
+        )
+        self.assertIn("@('atlas','probe')", " ".join(by_name["build-demos"].argv))
+        skipped = {s.name: s for s in headless.skipped}
+        for gui_name in ("premium-pixels", "atlas-interaction", "atlas-lifetime"):
+            self.assertIn(gui_name, skipped)
+            self.assertIn("--gui", skipped[gui_name].reason)
+            self.assertEqual(skipped[gui_name].triggers, ["native/premium_win.inc"])
+
+        with_gui = self._plan(["native/premium_win.inc"], include_gui=True)
+        gui_by_name = {c.name: c for c in with_gui.checks}
+        gui_names = [c.name for c in with_gui.checks]
+        self.assertIn("build-gui-copies", gui_names)
+        self.assertIn("premium-pixels", gui_names)
+        self.assertIn("atlas-interaction", gui_names)
+        self.assertIn("atlas-lifetime", gui_names)
+        # windows_gui.ps1 copies all 7 interactive demos, so --gui expands build-demos to include them.
+        self.assertIn(
+            "@('hello','editor','data','workspace','gallery','atlas','motion','probe')",
+            gui_by_name["build-demos"].argv[-1],
+        )
+        self.assertLess(gui_names.index("build-demos"), gui_names.index("build-gui-copies"))
+        self.assertLess(gui_names.index("build-gui-copies"), gui_names.index("atlas-interaction"))
+
+    def test_shared_core_and_manifest_trigger_broad_checks(self) -> None:
+        for path in ("src/app.blood", "native/window.h", "package.blood", "workspace.blood", "build.ps1"):
+            with self.subTest(path=path):
+                plan = self._plan([path])
+                self.assertEqual(plan.mode, "broad")
+                by_name = {c.name: c for c in plan.checks}
+                self.assertEqual(by_name["blood-test"].argv, ["blood.exe", "test"])
+                self.assertIn("consumer-verify", by_name)
+                self.assertIn("build-demos", by_name)
+
+    def test_unknown_paths_trigger_broad_fallback(self) -> None:
+        for path in ("src/unmapped_subsystem.blood", "native/new_backend.cpp", "unexpected_root_file.xyz"):
+            with self.subTest(path=path):
+                plan = self._plan([path])
+                self.assertEqual(plan.mode, "broad")
+                by_name = {c.name: c for c in plan.checks}
+                self.assertEqual(by_name["blood-check"].argv, ["blood.exe", "check"])
+                self.assertEqual(by_name["blood-lint"].argv, ["blood.exe", "lint"])
+                self.assertEqual(by_name["blood-test"].argv, ["blood.exe", "test"])
+                self.assertIn("fallback", by_name["blood-test"].reason)
+                self.assertTrue(any("Unmapped path" in n for n in plan.notes))
+
+    def test_special_triggers_and_docs_only(self) -> None:
+        docs_only = self._plan(["docs/agent-map.md", "BOARD.md", "AGENTS.md"])
+        self.assertEqual(docs_only.mode, "docs-only")
+        self.assertEqual(docs_only.checks, [])
+        skipped = {s.name: s for s in docs_only.skipped}
+        self.assertIn("documentation-only", skipped["blood-test"].reason)
+
+        api_doc = self._plan(["docs/api.md"])
+        self.assertEqual([c.name for c in api_doc.checks], ["consumer-verify"])
+
+        license_plan = self._plan(["NOTICE.md"])
+        self.assertEqual([c.name for c in license_plan.checks], ["release-verify"])
+
+        release_plan = self._plan(["tools/release/package.py"])
+        self.assertEqual([c.name for c in release_plan.checks], ["release-verify", "release-verify-pinned"])
+
+        inventory_plan = self._plan(["upstream.lock.json", "tools/inventory/gpui_evidence.tsv"])
+        self.assertEqual([c.name for c in inventory_plan.checks], ["inventory-check"])
+
+        atlas_doc = self._plan(["docs/atlas.md"])
+        self.assertEqual([c.name for c in atlas_doc.checks], ["atlas-report-check"])
+
+        tools_plan = self._plan(["tools/check_changed.py", "tests/tools/test_check_changed.py"])
+        self.assertEqual([c.name for c in tools_plan.checks], ["tools-unittest"])
+
+        linux_plan = self._plan(["native/desktop_linux.c"])
+        self.assertIn("release-verify", [c.name for c in linux_plan.checks])
+        self.assertTrue(any("Linux" in n for n in linux_plan.notes))
+
+    def test_deleted_blood_test_falls_back_to_full_suite(self) -> None:
+        plan = self._plan(["tests/does_not_exist_anymore_tests.blood"])
+        self.assertEqual(plan.mode, "broad")
+        by_name = {c.name: c for c in plan.checks}
+        self.assertEqual(by_name["blood-test"].argv, ["blood.exe", "test"])
+
+    def test_all_mode_and_no_gui(self) -> None:
+        full = self._plan([], include_gui=True, run_all=True, is_windows=True)
+        self.assertEqual(full.mode, "all")
+        names = [c.name for c in full.checks]
+        for expected in (
+            "tools-unittest",
+            "blood-check",
+            "blood-lint",
+            "blood-test",
+            "build-verify-smoke",
+            "windows-gui-smoke",
+            "atlas-interaction",
+            "atlas-lifetime",
+            "release-verify",
+            "release-verify-pinned",
+            "inventory-check",
+        ):
+            self.assertIn(expected, names)
+
+        no_gui = self._plan([], include_gui=False, run_all=True, is_windows=True)
+        no_gui_names = [c.name for c in no_gui.checks]
+        self.assertIn("build-verify", no_gui_names)
+        self.assertNotIn("atlas-interaction", no_gui_names)
+        self.assertIn("atlas-interaction", {s.name for s in no_gui.skipped})
+
+    def test_format_plan_prints_run_and_skip_reasons(self) -> None:
+        plan = self._plan(["src/keymap.blood"])
+        text = cc.format_plan(plan)
+        self.assertIn("Mode: focused", text)
+        self.assertIn("src/keymap.blood", text)
+        self.assertIn("Checks to run", text)
+        self.assertIn("triggered by: src/keymap.blood", text)
+        self.assertIn("Checks skipped", text)
+        self.assertIn("full-blood-test", text)
+
+
+class CheckChangedGitAndExecutionTests(unittest.TestCase):
+    def _git(self, repo: Path, *args: str) -> None:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=repo,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if proc.returncode != 0:
+            raise AssertionError(f"git {' '.join(args)} failed: {proc.stderr}")
+
+    def test_git_discovers_staged_unstaged_untracked_and_base(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="salty-cc-git-") as tmp:
+            repo = Path(tmp)
+            self._git(repo, "init")
+            self._git(repo, "config", "user.name", "Test User")
+            self._git(repo, "config", "user.email", "test@example.com")
+            (repo / "src").mkdir()
+            (repo / "tests").mkdir()
+            (repo / "AGENTS.md").write_text("base\n", encoding="utf-8")
+            (repo / "src" / "keymap.blood").write_text("// k\n", encoding="utf-8")
+            (repo / "src" / "row_heights.blood").write_text("// r\n", encoding="utf-8")
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "initial")
+
+            # Staged change, unstaged change, and untracked file.
+            (repo / "src" / "keymap.blood").write_text("// k staged\n", encoding="utf-8")
+            self._git(repo, "add", "src/keymap.blood")
+            (repo / "src" / "row_heights.blood").write_text("// r unstaged\n", encoding="utf-8")
+            (repo / "tests" / "untracked_tests.blood").write_text("// u\n", encoding="utf-8")
+
+            found = cc.discover_git_paths(repo)
+            self.assertEqual(
+                found,
+                ["src/keymap.blood", "src/row_heights.blood", "tests/untracked_tests.blood"],
+            )
+
+            # Commit one change and verify --base HEAD~1 captures committed + unstaged + untracked.
+            self._git(repo, "commit", "-m", "second")
+            found_from_base = cc.discover_git_paths(repo, base="HEAD~1")
+            self.assertEqual(
+                found_from_base,
+                ["src/keymap.blood", "src/row_heights.blood", "tests/untracked_tests.blood"],
+            )
+
+    def test_execute_plan_failure_propagation_and_keep_going(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="salty-cc-exec-") as tmp:
+            root = Path(tmp)
+            marker = root / "ran_second.txt"
+            plan = cc.Plan(
+                mode="focused",
+                changed_paths=["src/keymap.blood"],
+                checks=[
+                    cc.Check(
+                        name="failing-step",
+                        argv=[sys.executable, "-c", "raise SystemExit(7)"],
+                        reason="deliberate failure",
+                        triggers=["src/keymap.blood"],
+                    ),
+                    cc.Check(
+                        name="second-step",
+                        argv=[sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ok')"],
+                        reason="should only run with --keep-going",
+                        triggers=["src/keymap.blood"],
+                    ),
+                ],
+                skipped=[],
+                notes=[],
+            )
+            rc = cc.execute_plan(plan, root=root, env=os.environ.copy(), keep_going=False)
+            self.assertEqual(rc, 7)
+            self.assertFalse(marker.exists())
+
+            rc_keep = cc.execute_plan(plan, root=root, env=os.environ.copy(), keep_going=True)
+            self.assertEqual(rc_keep, 7)
+            self.assertTrue(marker.exists())
+
+    def test_cli_subprocess_propagates_nonzero_exit_code(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="salty-cc-cli-") as tmp:
+            root = Path(tmp)
+            test_dir = root / "tests" / "tools"
+            test_dir.mkdir(parents=True)
+            (test_dir / "test_intentional_fail.py").write_text(
+                "import unittest\n"
+                "class Probe(unittest.TestCase):\n"
+                "    def test_fail(self):\n"
+                "        self.fail('expected failure propagation probe')\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(REPO_ROOT / "tools" / "check_changed.py"),
+                    "--root",
+                    str(root),
+                    "--paths",
+                    "tests/tools/test_intentional_fail.py",
+                    "--run",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("FAIL [tools-unittest]", proc.stderr)
+
+    def test_cli_json_plan_output(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(REPO_ROOT / "tools" / "check_changed.py"),
+                "--paths",
+                "src/row_heights.blood",
+                "--json",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=True,
+        )
+        data = json.loads(proc.stdout)
+        self.assertEqual(data["mode"], "focused")
+        self.assertEqual(data["changed_paths"], ["src/row_heights.blood"])
+        self.assertEqual(
+            data["checks"][2]["argv"][-4:],
+            ["tests/layout/row_heights_tests.blood", "--engine", "native", "--release"],
+        )
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell parameter binding test is Windows-only")
+    def test_powershell_demo_array_binds_multiple_items(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="salty-cc-ps-") as tmp:
+            script = Path(tmp) / "probe.ps1"
+            script.write_text(
+                'param([string]$Blood, [ValidateSet("atlas","probe")][string[]]$Demos)\n'
+                'Write-Output ("$Blood|" + ($Demos -join ","))\n',
+                encoding="utf-8",
+            )
+            cmd = cc._ps_build_demos_cmd("blood.exe", ["atlas", "probe"])
+            cmd[-1] = cmd[-1].replace("'.\\build.ps1'", cc._ps_quote(str(script)))
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "blood.exe|atlas,probe")
+
+
+if __name__ == "__main__":
+    unittest.main()

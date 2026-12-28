@@ -1,0 +1,136 @@
+# Agent routing map
+
+Start here to locate the smallest relevant files, contracts, tests, demos, and validation commands for any task. For open priorities and current milestone status, read [BOARD.md](../BOARD.md). For verified host observations, read [docs/validation.md](validation.md).
+
+## Context-budget rules and targeted lookups
+
+Do **not** load these directories or generated files into context unless a task explicitly asks to edit or audit them:
+
+- `inventory/**/*.tsv` (>100 MB total) and `inventory/README.md` (80 KB generated summary).
+- `build/` (untracked binaries, ZIP/TAR archives such as `build/normalized/SaltyUI-Starter-v0.1.0.zip` that pollute naive recursive searches).
+- `benchmarks/*.json` (raw trial JSON, 11-50 KB each) and `mobile/out/` (generated LLVM IR and object shards).
+- `tools/premium/rune/`, `tools/premium/gpui/`, `tools/comparison/rune/`, `tools/comparison/gpui/`, and `benchmarks/fixtures/` (optional upstream Rust comparison harnesses, not framework source).
+
+Use targeted lookups instead of recursive directory scans:
+
+```powershell
+# Search upstream Rune/GPUI parity tables without loading TSVs:
+python -B tools/inventory/report.py --find uniform_list --limit 10
+python -B tools/inventory/report.py --find RowHeights --limit 10
+python -B tools/inventory/report.py --find ImageCache --limit 10
+
+# Inspect BLOOD outlines, signatures, and callers without reading whole files:
+blood map src/ --outline
+blood show --sig salty.RowHeights
+blood show --callers salty.Frame.image
+
+# Scoped text search (never recursive Get-ChildItem across the repo root, and avoid unsliced tools/premium/ which includes Rust harnesses):
+git grep -n "<pattern>" -- src/ native/ tests/
+git grep -n "<pattern>" -- ':!inventory/' ':!benchmarks/' ':!tools/premium/rune/' ':!tools/premium/gpui/' ':!tools/comparison/'
+```
+
+## Task-to-source routing table
+
+| Task or subsystem | BLOOD source | Native binding | Public contract | Tests and probes | Demos | Focused check |
+| --- | --- | --- | --- | --- | --- | --- |
+| App loop, `Frame`, `dispatch`, modals, timers, `Commands` | `src/app.blood`, `src/effects.blood`, `src/window.blood` | `native/window.h`, `native/window_win.cpp`, `native/desktop_linux.c`, `native/desktop_mac.m` | [api.md](api.md) | `tests/dispatch_tests.blood`, `tests/replay_tests.blood` | `examples/hello.blood`, `examples/fairness.blood`, `examples/workspace.blood`, `examples/probe.blood` | `blood test` (shared core; full suite) |
+| Scene, Direct2D/DirectWrite text, 64-slot label cache, adaptive hardware handoff | `src/render.blood` (`Graphics`, `Scene`, `measure_text`, `text_hit`) | `native/render_win.cpp` (`Surface`, `Label[64]`, `applyHardware`, `prepareHardware`, `sui_render_release`), `native/desktop_linux.c`, `native/desktop_mac.m` | [render.md](render.md) | `tests/render/render_tests.blood`, `tools/premium/lifetime.py` | `examples/probe.blood`, `examples/atlas.blood` | `blood test tests/render/render_tests.blood` (+ `tools/premium/lifetime.py` on Windows GUI) |
+| Images, WIC cache & 96 MiB LRU eviction, SVG paths, gradients, shadows | `src/premium.blood` (`Frame.image`, `gradient`, `shadow`, `vector`, `icon`), `src/render.blood` (`Graphics.premium = "sui_render_premium"`, `PaintCommand.Premium`, `Scene.present`), `package.blood` (`sui_*`, `windowscodecs`) | `native/premium_win.inc` (`#include`d by `native/render_win.cpp`; `imageBudget`, `ImageCache`, `entries[32]`, `findImage`, `discardImage`, `uploadImage`, `sui_premium_release`), `native/path_stream.h`, `native/premium_linux.inc`, `native/premium_mac.inc` | [premium-api.md](premium-api.md), [atlas.md](atlas.md) | `tests/premium_tests.blood` (display-list), staged probe `tests/premium/verify.py` (`paint_probe.blood.in`, `windows.py`, `profile.blood.in`: crop/rename/pixels), `tools/premium/interaction.py` (check [BOARD.md](../BOARD.md) for current >96 MiB eviction and stale-file coverage) | `examples/atlas.blood`, `examples/probe.blood` | `blood test tests/premium_tests.blood` (+ `tests/premium/verify.py --compiler $blood --mode pixels`) |
+| Motion, springs, cubic Bezier easing, reduced motion | `src/motion.blood` | None | [motion.md](motion.md) | `tests/render/motion_tests.blood`, `tests/motion_showcase_tests.blood`, `tests/rune_parity_tests.blood` | `examples/motion.blood`, `examples/gallery.blood` | `blood test tests/render/motion_tests.blood tests/motion_showcase_tests.blood tests/rune_parity_tests.blood` |
+| Geometry (`Rect`, `Point`) and GPUI bounds parity | `src/geometry.blood` | None | [layout.md](layout.md), [gpui README](../tools/comparison/gpui/README.md) | `tests/geometry_tests.blood`, `tests/gpui_geometry_tests.blood` | All demos | `blood test tests/geometry_tests.blood tests/gpui_geometry_tests.blood` |
+| Fixed layout, `flex_row`/`flex_column`, `grid_cell`, `scroll_axis`, `visible_rows_at` | `src/layout.blood` | None | [layout.md](layout.md) | `tests/layout/layout_tests.blood` | `examples/data.blood` | `blood test tests/layout/layout_tests.blood` |
+| Variable-height lists and scroll anchoring (`RowHeights`, `RowAnchor`, `AnchorMode`) | `src/row_heights.blood` (uses `RowRange`, `positive_size`, `padded_rows` from `src/layout.blood`) | None | [row_heights.md](row_heights.md) | `tests/layout/row_heights_tests.blood` (anchoring, collapsed rows, linear scan, 1M rows) | [row_heights.md](row_heights.md) | `blood test tests/layout/row_heights_tests.blood --engine native --release` |
+| Input tree, focus order, pointer drag, single-key routing | `src/input.blood` | `native/window_win.cpp` (Win32 input/capture) | [layout.md](layout.md) | `tests/layout/input_tests.blood` | `examples/workspace.blood`, `examples/atlas.blood` | `blood test tests/layout/input_tests.blood` |
+| Keymap chords, timeouts, replay | `src/keymap.blood` | None | [keymap.md](keymap.md) | `tests/keymap_tests.blood` | [keymap.md](keymap.md) | `blood test tests/keymap_tests.blood` |
+| Text `Document`, grapheme editing, undo/redo, clipboard edits, IME | `src/document.blood` | `native/window_win.cpp` (`WM_CHAR`, `WM_IME_*`, UTF-16 surrogates), `native/render_win.cpp` (`sui_render_hit`, `sui_render_mark`) | [api.md](api.md), [ime.md](ime.md) | `tests/document_tests.blood`, `tests/navigation_tests.blood`, `tests/clipboard_tests.blood`, `tests/services/ime.ps1` | `examples/editor.blood` | `blood test tests/document_tests.blood tests/navigation_tests.blood tests/clipboard_tests.blood` (+ `.\tests\services\ime.ps1`) |
+| Controls (`button`, `checkbox`, `switch_control`, `slider`) and keyed `View` | `src/widgets.blood`, `src/view.blood` | Indirect via `Frame`, `Scene`, `AccessibilityTree` | [services.md](services.md), [view.md](view.md) | `tests/services/widgets_tests.blood`, `tests/view_tests.blood` | `examples/gallery.blood`, `examples/workspace.blood`, `examples/hello.blood` | `blood test tests/services/widgets_tests.blood tests/view_tests.blood` |
+| Desktop services (clipboard, dialogs, menus) and accessibility (MSAA/ATK/AppKit) | `src/services.blood` (`Services`, `AccessibilityTree`) | `native/services_win.cpp` (MSAA COM provider, clipboard, dialogs, menus), `native/desktop_linux.c` (ATK), `native/desktop_mac.m` | [services.md](services.md) | `tests/services/services_tests.blood`, `tests/services/accessibility.ps1` | `examples/hello.blood`, `examples/editor.blood` | `blood test tests/services/services_tests.blood` (+ `.\tests\services\accessibility.ps1`) |
+| `Store<T>`, `Entity`, `Watch`, keyed `Ids` | `src/state.blood` | None | [api.md](api.md) | `tests/state_tests.blood` | `examples/workspace.blood` | `blood test tests/state_tests.blood` |
+| Deterministic event `Tape` replay and `Trace` | `src/replay.blood` | None | [api.md](api.md) | `tests/replay_tests.blood` | `tests/consumer/main.blood.in` | `blood test tests/replay_tests.blood` |
+| Scoped background work (`with_work`, `Work<T>`) | `src/work.blood` | None (`std.tasks`) | [work.md](work.md) | `tests/work_tests.blood` | [work.md](work.md) | `blood test tests/work_tests.blood` (default engine; see VM/native split below) |
+| Release updater, consumer workspace, packaging | `tools/release/salty.blood.in`, `tools/release/package.py`, `tools/release/salty.lock`, `package.blood`, `workspace.blood` | N/A | [updates.md](updates.md), [release README](../tools/release/README.md), [consumer README](../tests/consumer/README.md) | `tools/release/verify.py` (`--pinned`), `tests/consumer/verify.ps1` (also compiles `docs/api.md`) | `tests/consumer/main.blood.in` | `python -B tools/release/verify.py`, `--pinned`, `.\tests\consumer\verify.ps1` |
+| Source coverage index and upstream pins | `tools/inventory/report.py`, `tools/inventory/*_evidence.tsv`, `upstream.lock.json` | N/A | [BOARD.md](../BOARD.md) | `python -B tools/inventory/report.py --check` | N/A | `python -B tools/inventory/report.py --check` |
+| WebAssembly and mobile Lights hosts | `web/`, `mobile/` | `mobile/commands.c`, `web/canvas.mjs` | [web README](../web/README.md), [mobile README](../mobile/README.md) | `node web/test.mjs`, `python -B mobile/test_bridge.py` | Lights bridge only | `node web/test.mjs` or `python -B mobile/test_bridge.py` |
+
+## Cross-file wiring, native boundary, and ownership
+
+- **Shared BLOOD namespace**: all files in `src/*.blood` share `namespace salty` with no per-file imports (for example, `src/row_heights.blood` calls `RowRange`, `positive_size`, and `padded_rows` from `src/layout.blood`, and `src/premium.blood` extends `Frame` and `Scene` from `src/app.blood` and `src/render.blood`).
+- **Native compile and `#include` wiring**: `package.blood` allowlists `sui_*` symbols and compiles `native/window_win.cpp`, `native/render_win.cpp`, and `native/services_win.cpp` on Windows (`native/desktop_linux.c` on Linux, `native/desktop_mac.m` on macOS). The `*.inc` files are not listed in `package.blood`:
+  - `native/render_win.cpp` `#include`s `native/premium_win.inc` at EOF (WIC decoding, 96 MiB / 32-slot LRU `ImageCache`, vector path rendering, gradients).
+  - `native/desktop_linux.c` `#include`s `native/premium_linux.inc`; `native/desktop_mac.m` `#include`s `native/premium_mac.inc`.
+  - Shared native headers: `native/window.h` (48-byte `SuiEvent` / `Packet` ABI) and `native/path_stream.h` (little-endian unaligned M/L/C/Z float reader).
+- **Windows surface and image-cache teardown chain**:
+  - `WM_DESTROY` (`native/window_win.cpp`) calls `sui_render_release` (`native/render_win.cpp`), which also runs on failed `Resize` and failed `EndDraw`.
+  - `sui_render_release` calls `sui_premium_release` (`native/premium_win.inc`) before dropping the Direct2D render target; `sui_premium_release` removes `SaltyUI.Render.WIC.v1`, discards all 32 `ImageEntry` slots, drops `IWICImagingFactory`, and frees `ImageCache`.
+  - Adaptive software-to-hardware handoff (`applyHardware` in `native/render_win.cpp`) also calls `sui_premium_release` before swapping `d2d`/`target`/`brush` so the next frame reloads bitmaps onto the hardware target.
+  - `WM_NCDESTROY` (`native/window_win.cpp`) calls `sui_accessibility_clear` (`native/services_win.cpp`) and frees `GWLP_USERDATA`.
+- **ABI and lifetime rules**: single UI thread / STA. Native handles are opaque borrowed `u64` tokens invalid after close. BLOOD slices lower to `(ptr, size_t)` and native providers must never retain a borrowed BLOOD buffer after return. Host event payloads stay queued until `sui_take` copies and frees them.
+- **Staged `.blood.in` native probes**: BLOOD skips `tests/` during program builds, so standalone native probes live as `.blood.in` templates copied into temporary directories by their runners: `tests/premium/verify.py` (`paint_probe.blood.in`, `windows.py`, `profile.blood.in`), `tests/consumer/verify.ps1` (`main.blood.in`), `tests/services/ime.ps1` (`ime.blood.in`, `ime_win.cpp.in`), and `tools/toolchain/verify.ps1` (`tests/toolchain/main.blood.in`, `probe.cpp`).
+- **Ownership separation**: reusable behavior belongs in `src/` and `native/`; demo-only layout/styling stays in `examples/`; consumer-specific code stays outside this repository. Keep `tools/release/salty.lock` pinned to `v0.1.0` and preserve `upstream.lock.json` pins and notices.
+
+## BLOOD 0.0.25 compiler and repository constraints
+
+- **Pinned compiler**: BLOOD 0.0.25 at `..\SaltyUI-references\blood-0.0.25\bin\blood.exe` (resolved via `.\tools\toolchain\install.ps1`). Never add Rust or Cargo dependencies to the framework build.
+- **Root-only toolchain pin**: keep `toolchain: "0.0.25"` in `workspace.blood` only; never add `toolchain:` to `package.blood` (breaks consumer workspaces and `tools/release/package.py`).
+- **External compiler DB**: keep `BLOOD_DB` outside this checkout. Isolated/staged builds clear `BLOOD_DB` so BLOOD does not bind to an unrelated workspace.
+- **LLVM PATH on Windows**: prepend `$env:ProgramFiles\LLVM\bin` (`clang.exe`, `lld-link`, `llvm-objcopy.exe`, `llvm-readobj.exe`) before running `blood` or `windows_gui.ps1`. Both `build.ps1` and `tools/check_changed.py` do this for child processes without modifying the caller PATH.
+- **Pure trait methods**: BLOOD 0.0.25 requires `Application.view` and `Application.event` to be pure; host effects travel through `salty.Commands` and execute inside `salty.run`.
+- **Affine types and lint**: `blood-lint.json` allows `unwired_export` for public library APIs and marks `salty.Slot` and `salty.WorkState` as `affine` (skipping `unmarked_copy`).
+- **Test filtering and engine split**: `blood test` accepts path targets (`blood test tests/layout/row_heights_tests.blood`) and `-k TEXT` filters. Default engine routes VM and native tests automatically. `tests/work_tests.blood` mixes `Tasks.Deterministic` (VM-only; refused under `--engine native`) and `PoolTasks` (native), so run it with the default engine or separate `--engine vm` / `--engine native` `-k` filters. For pure layout tests (`tests/layout/*`), `tools/check_changed.py` automatically passes `--engine native --release` (matching [docs/row_heights.md](row_heights.md) and [docs/layout.md](layout.md)) when no VM-only test is in the selection.
+- **Formatting rule**: do not use em dashes in docs, code, or comments.
+
+## Platform caveats and validation commands
+
+- **Desktop GUI serialization**: Windows GUI tests (`build.ps1 -Smoke`, `windows_gui.ps1 -Smoke`, `tools/premium/interaction.py`, `tools/premium/lifetime.py`, `tests/services/accessibility.ps1`, `tests/services/ime.ps1`, `tests/premium/verify.py --mode pixels`) require an unobstructed 96 DPI desktop and must run serially (one agent at a time). Do not change user settings. Use `SALTY_D2D=software|default|adaptive` and `ATLAS_REDUCED=1` per process.
+- **Untested host honesty**: Linux, macOS, mobile, and WebAssembly paths cannot be interactively verified from a Windows-only host. Record untested platforms explicitly; treat unknown coverage as missing.
+
+### Fast focused loop (during development)
+
+```powershell
+# Inspect changed staged, unstaged, and untracked paths + planned vs skipped checks:
+python -B tools/check_changed.py --plan
+
+# Run the focused headless checks (propagates non-zero exit codes):
+python -B tools/check_changed.py --run
+
+# Useful flags: --paths <files...> | --base <git-ref> | --gui | --all | --json
+python -B tools/check_changed.py --paths src/row_heights.blood --plan
+python -B tools/check_changed.py --paths native/premium_win.inc --gui --plan
+```
+
+### Targeted standalone commands
+
+```powershell
+$blood = & .\tools\toolchain\install.ps1
+& $blood test tests/layout/row_heights_tests.blood --engine native --release
+python -B tests/premium/verify.py --compiler $blood --mode pixels
+.\build.ps1 -Demos atlas,probe
+.\tests\consumer\verify.ps1
+.\tests\services\ime.ps1
+.\tests\services\accessibility.ps1
+```
+
+### Mandatory integration validation (before milestones)
+
+Full integration checks remain mandatory before committing milestones (see [docs/validation.md](validation.md); preview the core integration suite with `python -B tools/check_changed.py --all --plan`):
+
+```powershell
+blood check
+blood lint
+blood test
+.\build.ps1 -Verify -Smoke
+.\tools\windows_gui.ps1 -Smoke
+python -B tools/premium/interaction.py
+python -B tools/premium/lifetime.py
+python -B tools/release/verify.py
+python -B tools/release/verify.py --pinned
+python -B tools/inventory/report.py --check
+```
+
+Additional host checks in [docs/validation.md](validation.md) for consumer, IME, and software-renderer coverage:
+
+```powershell
+.\tests\consumer\verify.ps1
+.\tests\services\ime.ps1
+$env:SALTY_D2D = "software"; python -B tools/windows_smoke.py; Remove-Item Env:SALTY_D2D
+```
