@@ -169,6 +169,7 @@ def main():
         for key in ("SALTY_D2D", "SALTY_REDUCED_MOTION", "ATLAS_REDUCED"):
             os.environ.pop(key, None)
         smoke.pixel = frames.pixel
+        smoke.visible_pixel = frames.pixel
         failed = []
         for part in args.parts:
             print("Checking", part, flush=True)

@@ -84,7 +84,9 @@ def paint(name, machine):
 
 def release():
     """Audit archived hosted pixel pairs separately from local diagnostic traces."""
-    for prefix in ("hosted", "hosted-final"):
+    for prefix in ("hosted", "hosted-final", "hosted-controls", "hosted-release"):
+        if prefix == "hosted-release" and not (DATA/(prefix+"-1.json")).exists():
+            continue
         first = read(prefix+"-1")
         for number in (1, 2):
             name = f"{prefix}-{number}"
@@ -98,6 +100,15 @@ def release():
                 samples = [v for t in run["trials"] if t["app"] == app for v in t["scroll_ms"]]
                 print("  ", app, "wheel >=50ms", sum(v >= 50 for v in samples))
     trace = read("private-latency")
+    private(trace, 5)
+    private(read("private-turn"), 5)
+    if (DATA/"private-extended.json").exists():
+        private(read("private-extended"), 12)
+    paint("animation-release", trace["machine"])
+    paint("animation-turn", trace["machine"])
+
+
+def private(trace, rounds):
     check(trace["dpi"] == 96 and trace["baseline"] == "0212979927d3555d57737a0125dfdc132e838ab9",
           "Local baseline")
     check(len(trace["pairs"]) == 2, "Local pairs")
@@ -105,7 +116,7 @@ def release():
         for app in ("baseline", "candidate"):
             rows = [r for r in pair["trials"] if r["app"] == app]
             for key, event in (("click", "up"), ("wheel", "wheel")):
-                check(len(rows) == 5 and all(len(r[key]) == 12 for r in rows), key)
+                check(len(rows) == rounds and all(len(r[key]) == 12 for r in rows), key)
                 times = []
                 for sample in (s for r in rows for s in r[key]):
                     marks = [trace["marks"][kind] for kind, _ in sample]
@@ -116,8 +127,7 @@ def release():
                 summary = pair["summary"][app][key]
                 check(pct(times, .95) == summary["ms"]["total"]["p95"], key)
                 check(sum(t >= 50 for t in times) == summary["stalls_50ms"], key)
-                print("private", i, app, key, "p95", pct(times, .95))
-    paint("animation-release", trace["machine"])
+                print("private", rounds, i, app, key, "p95", pct(times, .95))
 
 
 def main():

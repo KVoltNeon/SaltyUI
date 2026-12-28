@@ -32,7 +32,7 @@ The two runs use the same scripted steps. Atlas keeps six photographs and its cu
 
 After the Atlas scroll update, the first 44 decoded frames showed the bottom of the hero moving monotonically from y = 384 to 288 and back. On the first wheel frame (8), it reached y = 373 with motion enabled and y = 288 with reduction. On the return wheel frame (26) it reached y = 300 and 384 respectively. The probe used the first light pixel below y = 90 at x = 560, with all three RGB channels above 230, 230 and 225 respectively.
 
-**Known visual limitation.** Near frame 152 of the normal Atlas recording, several cards cross the center together as the grid reverses. Their bounds briefly overlap and the outer columns look empty. The final order and the reduced-motion layout show the cards in separate slots.
+**Grid reversal.** The first recording exposed a pile of six photos at the midpoint. The complete two- and three-column grids now share one 240 ms phase, making room at the ends before cards change rows. Frames 148 through 155 of the new normal recording show the separate photos and captions. The [Atlas tests](../examples/atlas.blood) check all 15 pairs of bounds with captions at 121 phases for widths 620, 700, 768, 979, 980 and 1280 DIPs. Reversing mid-turn preserves the displayed pose. Reduced motion jumps to the same slots. Single-column and partially filtered lists still use individual rectangle tweens.
 
 ## Reproduce
 

@@ -1,4 +1,5 @@
 """Measure Atlas post through EndDraw on an isolated desktop. No pixel polling."""
+import argparse
 import ctypes as c
 import json
 import os
@@ -128,6 +129,12 @@ def summarize(trials, app, key):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rounds", type=int, default=5, help="Launch pairs in each of the two series")
+    parser.add_argument("--output", type=Path, default=ROOT/"build/private-latency.json")
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("Expected at least one launch pair")
     if not desktop().startswith("SaltyTest-"):
         raise SystemExit("Run via tools/isolated_windows.py")
     old = REF/"salty-020"
@@ -146,14 +153,14 @@ def main():
         report["exe_sha256"] = {k:digest(v) for k,v in apps.items()}
         for series in range(2):
             rows = []
-            for i in range(5):
+            for i in range(args.rounds):
                 for name in (reversed(apps) if (series+i)%2 else apps):
                     rows.append(trial(name,apps[name],freq.value))
             summary = {app:{k:summarize(rows,app,k) for k in ("click","wheel")} for app in apps}
             for app in apps:
                 print(series+1,app,*[summary[app][k]["ms"]["total"] for k in ("click","wheel")],flush=True)
             report["pairs"].append(dict(trials=rows,summary=summary))
-            (ROOT/"build/private-latency.json").write_text(json.dumps(report)+"\n", encoding="utf8")
+            args.output.write_text(json.dumps(report)+"\n", encoding="utf8")
 
 
 if __name__ == "__main__":

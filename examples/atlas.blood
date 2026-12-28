@@ -266,6 +266,30 @@ priv fn limit(app: Browser, bounds: salty.Rect) -> f32 {
     std.num.max(0.0, start + rows.to_f32()*stride(bounds.w)-bounds.h)
 }
 
+// A reversal of a full 3 by 2 grid is a half turn around its perimeter.
+// Use the transposed path at two columns. Direct interpolation between
+// opposite slots would put all six photos at the same point halfway through.
+priv fn turn(i: u64, columns: u64, progress: f32, w: f32, origin: f32) -> salty.Rect {
+    let cell = if columns == 3 { i } else { (i%2)*3 + i/2 }
+    let s = (if cell < 3 { cell } else { 8-cell }).to_f32() + progress*3.0
+    let u = if s >= 6.0 { s-6.0 } else { s }
+    // Leave a lane at each end before a card moves between rows.
+    // The two inner cards keep their spacing as those lanes open.
+    let side = std.num.clamp(std.num.min(u,5.0-u),0.0,2.0)
+    let edge = std.num.min(side,2.0-side)
+    let lane = std.num.min(edge*2.0,std.num.max(2.0/3.0,edge))
+    let along = if side < 1.0 { lane } else { 2.0-lane }
+    let across = std.num.clamp((std.num.min(u-2.0,6.0-u)*3.0)-1.0,0.0,1.0)
+    let x = if columns == 3 { along } else { across }
+    let y = if columns == 3 { across } else { along }
+    let depth: f32 = if columns == 3 { 0.18 } else { 0.215 }
+    let inset = depth*std.num.min(1.0,9.0*std.num.min(progress,1.0-progress))
+    let tw = tile_width(w)
+    let h = height(w)
+    box(margin(w)+x*(tw+20.0)+tw*inset,origin+y*stride(w)+h*inset,
+        tw*(1.0-2.0*inset),h*(1.0-2.0*inset))
+}
+
 priv fn collection(app: Browser, mut f: salty.Frame, scroll: f32, showing: bool) -> salty.Rect {
     let origin: f32 = if app.filtered { 160.0 } else { 476.0 }
     let top = origin-scroll
@@ -283,6 +307,14 @@ priv fn collection(app: Browser, mut f: salty.Frame, scroll: f32, showing: bool)
         f.icon(box(w-m-18.0,y-8.0,16.0,16.0),"M5 9 L12 16 L19 9",ink(app),1.6)
         button(mut f,13,box(w-m-119.0,y-19.0,119.0,38.0),"Sort photographs",8.0,app.dark)
     }
+    let target: f32 = if app.reverse { 1.0 } else { 0.0 }
+    let phase = target
+    let turning = false
+    if !app.reduced && app.count == 6 && columns > 1 && (!app.filtered || app.saved) {
+        let prior = f.animated_value(13,1004) ?? target
+        phase = f.animate(13,1004,target,.Tween { seconds: 0.24, easing: .EaseInOut })
+        turning = phase != target || prior != target
+    }
     let index: u64 = 0
     for k in 0..app.count {
         let i = if app.reverse { app.count-1-k } else { k }
@@ -292,7 +324,7 @@ priv fn collection(app: Browser, mut f: salty.Frame, scroll: f32, showing: bool)
         if row >= f.bounds.h && app.reduced { break }
         let x = m + (index%columns).to_f32()*(tw+20.0)
         index += 1
-        if row >= f.bounds.h || row+h+68.0 < 70.0 {
+        if !turning && (row >= f.bounds.h || row+h+68.0 < 70.0) {
             // Keep a departing card until its displayed bounds leave the clip.
             if app.reduced { continue }
             let .Some(prior) = f.animated_rect(i+100,1003) else { continue }
@@ -301,7 +333,11 @@ priv fn collection(app: Browser, mut f: salty.Frame, scroll: f32, showing: bool)
         // Never reconstruct content coordinates from a rounded viewport
         // position. Even a subpixel difference can restart a settled tween.
         let goal = box(x,content_y,tw,h)
-        let r = if app.reduced { goal } else { f.animate_rect(i+100,1003,goal,.Tween { seconds: 0.22, easing: .EaseInOut }) }
+        let r = if app.reduced { goal } else if turning {
+            // The shared phase already supplies the clock. Store the exact
+            // displayed bounds so interruptions and later resizes start here.
+            f.animate_rect(i+100,1003,turn(i,columns,phase,w,origin),.Tween { seconds: 0.0, easing: .Linear })
+        } else { f.animate_rect(i+100,1003,goal,.Tween { seconds: 0.22, easing: .EaseInOut }) }
         r.y -= scroll
         if r.y >= f.bounds.h || r.bottom()+68.0 < 70.0 { continue }
         if app.preview == i+1 && r.bottom() > 70.0 && r.y < f.bounds.h {
@@ -655,6 +691,26 @@ test "Atlas grid reversals keep hit bounds and semantics on the displayed photo"
     assert f.focus == 105 && !f.access.contains(302) && f.hit(180.0,550.0) == 105
     salty.draw_at(app,mut f,p,800000000)
     assert !f.animating() && f.animation_deadline().is_none()
+}
+
+test "Atlas complete grid turns leave room for all six photos and captions" {
+    for width in [620u64,700u64,768u64,979u64,980u64,1280u64] {
+        let w = width.to_f32()
+        let columns = cols(w)
+        for step in 0..121u64 {
+            let t = step.to_f32()/120.0
+            for i in 0..6u64 {
+                let a = turn(i,columns,t,w,476.0)
+                assert a.x >= 0.0 && a.right() <= w && a.y >= 476.0
+                a.h += 68.0
+                for j in 0..i {
+                    let b = turn(j,columns,t,w,476.0)
+                    b.h += 68.0
+                    assert a.intersect(b).is_empty()
+                }
+            }
+        }
+    }
 }
 
 test "Atlas narrow reorders retain departing cards only while they are visible" {

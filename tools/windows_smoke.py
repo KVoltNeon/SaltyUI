@@ -18,6 +18,9 @@ gdi.GetPixel.restype = w.DWORD
 user.PostMessageW.argtypes = [w.HWND, w.UINT, w.WPARAM, w.LPARAM]
 user.GetClientRect.argtypes = [w.HWND, c.POINTER(w.RECT)]
 user.GetDpiForWindow.argtypes = [w.HWND]
+user.ClientToScreen.argtypes = [w.HWND, c.POINTER(w.POINT)]
+user.GetPropW.argtypes = [w.HWND, w.LPCWSTR]
+user.GetPropW.restype = w.HANDLE
 user.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
 user.IsWindowVisible.argtypes = [w.HWND]
 user.MoveWindow.argtypes = [w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.BOOL]
@@ -76,6 +79,13 @@ def pixel(hwnd, x, y):
     finally:
         user.ReleaseDC(hwnd, dc)
 
+
+def visible_pixel(hwnd, x, y):
+    pt = w.POINT(x, y)
+    if not user.ClientToScreen(hwnd, c.byref(pt)):
+        raise c.WinError(c.get_last_error())
+    return pixel(None, pt.x, pt.y)
+
 def click(hwnd, x, y):
     param = x | (y << 16)
     post(hwnd, 0x201, 1, param)
@@ -96,20 +106,28 @@ def place_client(hwnd):
         raise c.WinError(c.get_last_error())
 
 def hello(proc, hwnd):
-    width, height = rect(hwnd)
+    # A visible HWND can precede both the first paint and the final client
+    # size. Match the composited pixel, as in the target recovery test.
+    wait_for(proc, lambda: user.GetPropW(hwnd, "SaltyUI.Render.Direct2D.v1"))
     scale = user.GetDpiForWindow(hwnd) / 96
-    def sample():
-        return pixel(hwnd, width // 2 - round(10*scale), height // 2 + round(17*scale))
-    wait_for(proc, lambda: sample() == 0xffffff)
+    def expect(color):
+        def sample():
+            w, h = rect(hwnd)
+            return visible_pixel(hwnd, w // 2 - round(10*scale), h // 2 + round(17*scale))
+        try:
+            wait_for(proc, lambda: sample() == color)
+        except TimeoutError as err:
+            raise RuntimeError(f"Lights at {rect(hwnd)} expected {color:#x}, saw {sample():#x}") from err
+    expect(0xffffff)
+    width, height = rect(hwnd)
     click(hwnd, width//2, height//2 + round(17*scale))
-    wait_for(proc, lambda: sample() == 0x88ad21)
+    expect(0x88ad21)
     post(hwnd, 0x100, 32)
     post(hwnd, 0x101, 32)
-    wait_for(proc, lambda: sample() == 0xffffff)
+    expect(0xffffff)
     assert user.MoveWindow(hwnd, 60, 60, 612, 420, True)
     wait_for(proc, lambda: rect(hwnd)[0] != width)
-    width, height = rect(hwnd)
-    wait_for(proc, lambda: sample() == 0xffffff)
+    expect(0xffffff)
     print(f"Switch pointer, keyboard, resize at {scale:.2f}x passed")
 
 def send_key(hwnd, key):
