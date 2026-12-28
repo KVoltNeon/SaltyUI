@@ -1,8 +1,10 @@
 import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
-import { createHost } from "./canvas.mjs";
+import { createHost, paintPremium } from "./canvas.mjs";
 
 const bytes = readFileSync(new URL("./out/lights.wasm", import.meta.url));
+assert.ok(WebAssembly.Module.imports(new WebAssembly.Module(bytes)).some(
+    item => item.module === "env" && item.name === "sui_render_premium"));
 const labels = [];
 const shapes = [];
 let depth = 0;
@@ -62,3 +64,58 @@ assert.equal(node.checked, false);
 const after = host.memoryBytes();
 console.log("WASM dispatch, semantics and Canvas commands passed.");
 console.log("Linear memory bytes before and after 10,000 activations", before, after);
+
+// Lights doesn't emit these commands. Check the shared Canvas decoder using
+// the unaligned byte layout from src/premium.blood and an offset view.
+const trace = [];
+const paint = {
+    save() { depth++; },
+    restore() { depth--; },
+    beginPath() {},
+    createLinearGradient(...coords) {
+        trace.push(["gradient", ...coords]);
+        return { addColorStop(t, c) { trace.push(["stop", t, c]); } };
+    },
+    roundRect(...args) { trace.push(["round", ...args]); },
+    moveTo(...args) { trace.push(["M", ...args]); },
+    lineTo(...args) { trace.push(["L", ...args]); },
+    bezierCurveTo(...args) { trace.push(["C", ...args]); },
+    closePath() { trace.push(["Z"]); },
+    fill(rule) { trace.push(rule ? ["fill", rule, this.fillStyle] : ["fill"]); },
+    stroke() { trace.push(["stroke", this.strokeStyle, this.lineWidth, this.lineJoin, this.lineCap]); }
+};
+function draw(kind, data = new Uint8Array(), a = 0xff1234ff, b = 0x44556680) {
+    trace.length = 0;
+    paintPremium(paint, kind, 5, 7, 90, 30, data, a | 0, b | 0, 8, 1.5);
+}
+for (const [kind, end] of [[2, [95, 7]], [3, [5, 37]]]) {
+    draw(kind);
+    assert.deepEqual(trace, [
+        ["gradient", 5, 7, ...end], ["stop", 0, "#ff1234ff"], ["stop", 1, "#44556680"],
+        ["round", 5, 7, 90, 30, 8], ["fill"]
+    ]);
+}
+const stream = new Uint8Array(47).subarray(2, 46);
+const view = new DataView(stream.buffer, stream.byteOffset, stream.byteLength);
+const path = [["M", 1, 2], ["L", 3.5, 4], ["C", -5, 6, 7, 8, 9, 10], ["Z"]];
+let cursor = 0;
+for (const [op, ...coords] of path) {
+    stream[cursor++] = op.charCodeAt(0);
+    for (const value of coords) {
+        view.setFloat32(cursor, value, true);
+        cursor += 4;
+    }
+}
+draw(4, stream);
+assert.deepEqual(trace, [...path, ["fill", "evenodd", "#ff1234ff"],
+    ["stroke", "#44556680", 1.5, "round", "round"]]);
+draw(4, stream, 0, 0x22110000);
+assert.deepEqual(trace, path);
+assert.throws(() => draw(4, stream.subarray(0, 42)), /Truncated/);
+assert.throws(() => draw(4, stream.subarray(9)), /subpath/);
+view.setFloat32(1, Infinity, true);
+assert.throws(() => draw(4, stream), /Non-finite/);
+assert.throws(() => draw(1), /local image/);
+assert.throws(() => draw(88), /Unknown paint/);
+assert.equal(depth, 0);
+console.log("Canvas gradients, vectors and rejected paint commands passed.");

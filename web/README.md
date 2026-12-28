@@ -28,9 +28,16 @@ documents this ABI.
 The browser supplies pointer, keyboard, focus and activation packets. The returned
 state word is opaque to JavaScript. BLOOD owns the switch state, frame, hit testing,
 dispatch, accessibility snapshot and display list. [Canvas](canvas.mjs) implements
-nine imports for drawing and snapshot publication. Slices are decoded synchronously
+ten imports for drawing and snapshot publication. Slices are decoded synchronously
 and discarded before returning to BLOOD. The DOM exposes the switch label and checked
 state and supports keyboard focus. Size changes update the backing pixels and scale.
+
+The shared renderer imports `sui_render_premium` even for Lights. Canvas accepts
+rounded horizontal and vertical two-stop gradients, plus the [BLOOD path
+stream](../docs/premium-api.md) with even-odd fill and rounded stroke caps and joins.
+It reads unaligned little-endian float coordinates from the current WASM memory.
+The adapter throws on malformed path segments, unknown paint commands and local
+image requests. There is no browser image loader.
 
 ## Verification scope
 
@@ -39,8 +46,11 @@ the build, Node trace and headless browser test passed. The trace includes point
 cancellation, focus, keyboard activation, resize, 1.5x scale, semantic data and
 10,000 activation frames. WASM linear memory was 1,114,112 bytes before and after
 that loop. This measurement does not count individual allocations, browser memory
-or GPU resources. The browser check samples Canvas pixels and the switch's checked
-attribute across keyboard and DOM activation. A screen reader was not exercised.
+or GPU resources. [The Node test](test.mjs) also checks the import, gradient
+coordinates, vector commands, alpha handling and rejection paths using a recording
+Canvas context. Lights itself emits no gradients or vectors. The browser check
+samples Lights pixels and the switch's checked attribute across keyboard and DOM
+activation. A screen reader was not exercised.
 
 This adapter handles one scene and one semantic control. It does not implement
 general application storage, multiple windows, IME, clipboard, WebGPU, WebGL,

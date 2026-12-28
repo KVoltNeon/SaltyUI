@@ -2,6 +2,73 @@ const utf8 = new TextDecoder("utf-8", { fatal: true });
 const color = rgba => "#" + (rgba >>> 0).toString(16).padStart(8, "0");
 const font = (size, weight) => weight + " " + size + "px system-ui, sans-serif";
 
+// src/premium.blood emits absolute DIP coordinates as unaligned little-endian
+// f32s. Validate every segment before committing the path to the canvas.
+function vectorPath(context, bytes) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let offset = 0, open = false;
+    function coordinate() {
+        if (offset + 4 > view.byteLength) throw new Error("Truncated vector coordinate");
+        const value = view.getFloat32(offset, true);
+        offset += 4;
+        if (!Number.isFinite(value)) throw new Error("Non-finite vector coordinate");
+        return value;
+    }
+    while (offset < view.byteLength) {
+        const op = String.fromCharCode(view.getUint8(offset++));
+        if (!open && op !== "M") throw new Error("Vector subpath must start with M");
+        switch (op) {
+            case "M":
+                context.moveTo(coordinate(), coordinate());
+                open = true;
+                break;
+            case "L":
+                context.lineTo(coordinate(), coordinate());
+                break;
+            case "C":
+                context.bezierCurveTo(coordinate(), coordinate(), coordinate(),
+                    coordinate(), coordinate(), coordinate());
+                break;
+            case "Z":
+                context.closePath();
+                open = false;
+                break;
+            default: throw new Error("Unsupported vector segment " + op);
+        }
+    }
+}
+
+export function paintPremium(context, kind, x, y, w, h, bytes, a, b, radius, width) {
+    if (kind === 1) throw new Error("The Canvas host cannot load local image files");
+    if (kind !== 2 && kind !== 3 && kind !== 4) throw new Error("Unknown paint command " + kind);
+    context.save();
+    try {
+        context.beginPath();
+        if (kind === 4) {
+            vectorPath(context, bytes);
+            if (a & 255) {
+                context.fillStyle = color(a);
+                context.fill("evenodd");
+            }
+            if ((b & 255) && width > 0) {
+                context.lineWidth = width;
+                context.lineJoin = context.lineCap = "round";
+                context.strokeStyle = color(b);
+                context.stroke();
+            }
+        } else {
+            const gradient = context.createLinearGradient(x, y, kind === 2 ? x + w : x, kind === 3 ? y + h : y);
+            gradient.addColorStop(0, color(a));
+            gradient.addColorStop(1, color(b));
+            context.roundRect(x, y, w, h, radius);
+            context.fillStyle = gradient;
+            context.fill();
+        }
+    } finally {
+        context.restore();
+    }
+}
+
 // Imported slices belong to BLOOD. Decode them synchronously and refresh the
 // memory view for every call, including after a possible WebAssembly memory.grow.
 export async function createHost(bytes, context, publish) {
@@ -45,6 +112,9 @@ export async function createHost(bytes, context, publish) {
         },
         sui_render_clip: clip,
         sui_render_unclip() { context.restore(); },
+        sui_render_premium(_window, kind, x, y, w, h, ptr, len, a, b, radius, width) {
+            paintPremium(context, kind, x, y, w, h, slice(ptr, len), a, b, radius, width);
+        },
         sui_render_label(window, x, y, w, h, ptr, len, size, rgba, weight) {
             clip(window, x, y, w, h);
             context.fillStyle = color(rgba);

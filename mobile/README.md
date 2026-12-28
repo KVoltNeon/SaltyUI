@@ -63,8 +63,14 @@ The host passes the previous opaque state word and a single event to
 [one caller-owned buffer](commands.h). No borrowed slice survives the call. The
 buffer is 2,856 bytes and contains a header, one semantic node and up to 16
 ordered drawing operations. Text is bounded to 127 UTF-8 bytes per label and 95
-bytes per semantic string. Invalid input or an unsupported selection mark rejects
-the frame. Calls must be serialized.
+bytes per semantic string. Calls must be serialized.
+
+The shared renderer references `sui_render_premium` even when the Lights scene
+contains only labels and rounded boxes. The adapter provides that symbol for
+linking. Selection marks, images, gradients and vector paths exceed the packet's
+supported command set. Any such command rejects the entire frame with
+`UINT32_MAX` from `sui_mobile_frame` (`-1` through JNI). Discard the buffer on
+failure. The next call clears the failure flag and starts a fresh frame.
 
 This is a single-control integration. General state storage, multiple views,
 scrolling gestures, IME, system menus, dialogs, asynchronous commands, rich
@@ -85,8 +91,9 @@ node mobile/verify-ir.mjs
 ```
 
 The local Windows DLL exercised the same command adapter through 10,000 activation
-events plus cancellation, semantic value and resized bounds checks. The Android
-probe emitted 34 IR shards at the initial revision. Clang compiled every shard
+events plus cancellation, semantic value and resized bounds checks. The Windows
+DLL test and Android IR check passed again with the expanded renderer import.
+The Android probe emitted 34 IR shards. Clang compiled every shard
 to an AArch64 ELF object. This machine lacks the Android NDK and Apple SDKs.
 The local Android shared-library link reported a missing complete NDK. Both
 iOS builds and simulator IR reported missing Xcode SDKs.

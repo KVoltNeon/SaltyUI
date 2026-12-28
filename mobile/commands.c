@@ -62,6 +62,14 @@ void sui_render_mark(uint64_t token, float x, float y, float w, float h,
     failed = 1;
 }
 
+// Scene.present references this entry even when Lights records no such commands.
+// The fixed mobile packet cannot represent images, gradients or path segments.
+void sui_render_premium(uint64_t token, uint32_t kind, float x, float y, float w, float h,
+                        const char *bytes, size_t count, uint32_t a, uint32_t b,
+                        float radius, float width) {
+    failed = 1;
+}
+
 uint32_t sui_accessibility_publish(uint64_t token, const void *entries, size_t count,
                                    const char *bytes, size_t len) {
     if (!frame || count != 1 || len < 2 || !entries || !bytes) return 0;
