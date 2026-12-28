@@ -228,11 +228,11 @@ DWORD WINAPI prepare(void *data) {
         drop(p->target);
         drop(p->factory);
     }
+    endInFlight(p);
     InterlockedExchange(&p->complete, 1);
     if (!isCancelled(p) && GetPropW(p->win, L"SaltyUI.Render.Pending") == p) {
         InvalidateRect(p->win, nullptr, FALSE);
     }
-    endInFlight(p);
     releaseUpgrade(p);
     if (comInit) CoUninitialize();
     return 0;
@@ -348,6 +348,18 @@ struct Measure {
     }
     ~Measure() { drop(layout); drop(font); }
 };
+
+struct EndTarget {
+    ID2D1HwndRenderTarget *raw;
+    HRESULT hr;
+    HRESULT EndDraw() { hr = raw->EndDraw(); return hr; }
+};
+
+struct EndScope {
+    EndTarget end;
+    EndTarget *target;
+    explicit EndScope(ID2D1HwndRenderTarget *t) : end{t, S_OK}, target(&end) {}
+};
 }
 
 extern "C" void sui_render_invalidate_text(uint64_t hwnd) {
@@ -405,18 +417,24 @@ extern "C" uint32_t sui_render_begin(uint64_t hwnd, uint32_t bg) {
 }
 
 extern "C" uint32_t sui_render_end(uint64_t hwnd) {
-    Surface *s = surface(hwnd);
-    if (!s || !s->drawing) return 0;
-    if (s->depth) s->error = true;
-    while (s->depth) { s->target->PopAxisAlignedClip(); --s->depth; }
-    s->drawing = false;
-    if (FAILED(s->target->EndDraw())) { sui_render_release(hwnd); return s->error ? 0 : 2; }
-    if (s->firstSoftwareFrame) {
-        s->firstSoftwareFrame = false;
-        if (s->adaptive) prepareHardware((HWND)(uintptr_t)hwnd, s->target->GetPixelSize());
+    Surface *surf = surface(hwnd);
+    if (!surf || !surf->drawing) return 0;
+    if (surf->depth) surf->error = true;
+    while (surf->depth) { surf->target->PopAxisAlignedClip(); --surf->depth; }
+    surf->drawing = false;
+    const bool hadError = surf->error;
+    EndScope scope(surf->target);
+    auto *s = &scope;
+    if (FAILED(s->target->EndDraw())) {
+        sui_render_release(hwnd);
+        return (!hadError && scope.end.hr == D2DERR_RECREATE_TARGET) ? 2 : 0;
+    }
+    if (surf->firstSoftwareFrame) {
+        surf->firstSoftwareFrame = false;
+        if (surf->adaptive) prepareHardware((HWND)(uintptr_t)hwnd, surf->target->GetPixelSize());
         SetTimer((HWND)(uintptr_t)hwnd, firstFrameTimer, 50, repaintAfterShow);
     }
-    return !s->error;
+    return !hadError;
 }
 
 extern "C" void sui_render_box(uint64_t hwnd, float x, float y, float w, float h,
@@ -447,7 +465,8 @@ extern "C" void sui_render_label(uint64_t hwnd, float x, float y, float w, float
     bool cache = bytes && n <= sizeof(Label::key);
     size_t setBase = 0;
     if (cache) {
-        setBase = (hashLabel(bytes, n, weight, size, w, h) & (labelSets - 1)) * labelWays;
+        const uint32_t hv = hashLabel(bytes, n, weight, size, w, h);
+        setBase = ((hv ^ (hv >> 16) ^ (hv >> 8)) & (labelSets - 1)) * labelWays;
         for (size_t i = 0; i < labelWays; ++i) {
             auto &slot = s->labels[setBase + i];
             if (slot.layout && slot.length == n && slot.weight == weight && slot.size == size &&

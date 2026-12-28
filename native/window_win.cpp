@@ -23,6 +23,7 @@ struct Message {
 // All calls including callbacks run on one STA. A queued event owns its UTF-8 payload.
 Message *head, *tail;
 HANDLE waitTimer;
+LARGE_INTEGER qpcFreq;
 bool ole;
 struct Local {
     WCHAR high;
@@ -252,6 +253,9 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
             enqueue(h, msg == WM_SYSKEYDOWN ? KEY_DOWN : KEY_UP, w);
         if (w == VK_F4 || w == VK_SPACE || w == VK_TAB || w == VK_MENU) break;
         return 0;
+    case WM_SYSCHAR:
+        if (w == ' ') break;
+        return 0;
     case WM_COMMAND: enqueue(h, MENU, LOWORD(w)); return 0;
     case WM_CHAR: {
         if (!state) return 0;
@@ -359,6 +363,7 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
 extern "C" int32_t sui_start() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     ole = SUCCEEDED(OleInitialize(nullptr));
+    QueryPerformanceFrequency(&qpcFreq);
     if (!waitTimer) {
         waitTimer = CreateWaitableTimerExW(nullptr, nullptr,
             CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
@@ -463,29 +468,68 @@ extern "C" void sui_ime(uint64_t hwnd, float x, float y) {
 
 extern "C" uint32_t sui_next(SuiEvent *event, uint32_t wait) {
     MSG msg;
+    bool timerArmed = false;
+    bool hasDeadline = false;
+    LONGLONG deadline = 0;
     while (!head) {
         if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            if (msg.message == WM_QUIT) return 0;
+            if (msg.message == WM_QUIT) {
+                if (timerArmed) CancelWaitableTimer(waitTimer);
+                return 0;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         } else if (!head) {
             if (wait == 0) { *event = {}; event->kind = IDLE; return 1; }
             if (wait != INFINITE && waitTimer) {
-                LARGE_INTEGER due = {};
-                due.QuadPart = -(LONGLONG)wait * 10000LL;
-                if (SetWaitableTimer(waitTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                if (!timerArmed) {
+                    LARGE_INTEGER due = {};
+                    due.QuadPart = -(LONGLONG)wait * 10000LL;
+                    if (SetWaitableTimer(waitTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                        timerArmed = true;
+                    }
+                }
+                if (timerArmed) {
                     DWORD r = MsgWaitForMultipleObjectsEx(1, &waitTimer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                     if (r == WAIT_OBJECT_0) { *event = {}; event->kind = IDLE; return 1; }
-                    CancelWaitableTimer(waitTimer);
-                    if (r == WAIT_FAILED) return 0;
+                    if (r == WAIT_FAILED) { CancelWaitableTimer(waitTimer); return 0; }
                     continue;
                 }
             }
-            DWORD r = MsgWaitForMultipleObjectsEx(0, nullptr, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            DWORD remaining = wait;
+            if (wait != INFINITE) {
+                if (!hasDeadline) {
+                    if (qpcFreq.QuadPart == 0) QueryPerformanceFrequency(&qpcFreq);
+                    LARGE_INTEGER now = {};
+                    if (qpcFreq.QuadPart > 0 && QueryPerformanceCounter(&now)) {
+                        LONGLONG sec = (LONGLONG)(wait / 1000u);
+                        LONGLONG rem = (LONGLONG)(wait % 1000u);
+                        LONGLONG maxSec = (0x7fffffffffffffffLL - now.QuadPart) / qpcFreq.QuadPart - 1;
+                        if (sec <= maxSec) {
+                            deadline = now.QuadPart + sec * qpcFreq.QuadPart +
+                                       (rem * qpcFreq.QuadPart + 999LL) / 1000LL;
+                            hasDeadline = true;
+                        }
+                    }
+                }
+                if (hasDeadline) {
+                    LARGE_INTEGER now = {};
+                    QueryPerformanceCounter(&now);
+                    LONGLONG left = deadline - now.QuadPart;
+                    if (left <= 0) { *event = {}; event->kind = IDLE; return 1; }
+                    LONGLONG ms = (left / qpcFreq.QuadPart) * 1000LL +
+                                  ((left % qpcFreq.QuadPart) * 1000LL + qpcFreq.QuadPart - 1LL) / qpcFreq.QuadPart;
+                    if (ms < 1) ms = 1;
+                    if (ms > (LONGLONG)wait) ms = (LONGLONG)wait;
+                    remaining = (DWORD)ms;
+                }
+            }
+            DWORD r = MsgWaitForMultipleObjectsEx(0, nullptr, remaining, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             if (r == WAIT_FAILED) return 0;
             if (r == WAIT_TIMEOUT) { *event = {}; event->kind = IDLE; return 1; }
         }
     }
+    if (timerArmed) CancelWaitableTimer(waitTimer);
     *event = head->event;
     return 1 + (uint32_t)head->len;
 }

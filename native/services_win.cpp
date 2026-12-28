@@ -163,6 +163,7 @@ class Accessible final : public IAccessible {
     Child *children = nullptr;
     long count = 0;
     long focused = 0;
+    bool queried = false;
 
     bool valid(VARIANT id) const {
         return hwnd && id.vt == VT_I4 && id.lVal >= 0 && id.lVal <= count;
@@ -222,7 +223,9 @@ public:
         free_children(children, count);
         children = nullptr;
         count = focused = 0;
+        queried = false;
     }
+    void mark_queried() { queried = true; }
     void replace(Child *next, long size) {
         bool reorder = size != count;
         long focus = 0;
@@ -244,8 +247,9 @@ public:
                 NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, hwnd, OBJID_CLIENT, i + 1);
             if (next[i].data.state != old[i].data.state)
                 NotifyWinEvent(EVENT_OBJECT_STATECHANGE, hwnd, OBJID_CLIENT, i + 1);
-            if (next[i].data.x != old[i].data.x || next[i].data.y != old[i].data.y ||
-                next[i].data.width != old[i].data.width || next[i].data.height != old[i].data.height)
+            if (queried && i + 1 == focus &&
+                (next[i].data.x != old[i].data.x || next[i].data.y != old[i].data.y ||
+                next[i].data.width != old[i].data.width || next[i].data.height != old[i].data.height))
                 NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd, OBJID_CLIENT, i + 1);
         }
         if ((reorder || oldFocus != focus) && GetFocus() == hwnd)
@@ -353,13 +357,16 @@ public:
     HRESULT STDMETHODCALLTYPE accSelect(long flags, VARIANT id) override {
         if (!valid(id)) return E_INVALIDARG;
         if (!(flags & SELFLAG_TAKEFOCUS)) return S_FALSE;
+        HWND target = hwnd;
         if (id.lVal == 0) {
-            SetFocus(hwnd);
+            SetFocus(target);
             return S_OK;
         }
         if (!focusable(id.lVal)) return E_INVALIDARG;
-        SetFocus(hwnd);
-        return PostMessageW(hwnd, SUI_MSG_FOCUS_TARGET, (WPARAM)children[id.lVal - 1].data.key, 0) ? S_OK : E_FAIL;
+        WPARAM key = (WPARAM)children[id.lVal - 1].data.key;
+        SetFocus(target);
+        if (!hwnd) return E_FAIL;
+        return PostMessageW(target, SUI_MSG_FOCUS_TARGET, key, 0) ? S_OK : E_FAIL;
     }
     HRESULT STDMETHODCALLTYPE accLocation(long *x, long *y, long *w, long *h, VARIANT id) override {
         if (!x || !y || !w || !h) return E_POINTER;
@@ -438,7 +445,9 @@ extern "C" uint32_t sui_accessibility_publish(uint64_t handle, const SemanticEnt
 extern "C" int64_t sui_accessibility_get(uint64_t handle, uint64_t wparam, int64_t lparam) {
     if ((LONG)lparam != (LONG)OBJID_CLIENT) return 0;
     auto *provider = (Accessible *)GetPropW((HWND)handle, ACCESSIBLE_PROP);
-    return provider ? LresultFromObject(IID_IAccessible, wparam, provider) : 0;
+    if (!provider) return 0;
+    provider->mark_queried();
+    return LresultFromObject(IID_IAccessible, wparam, provider);
 }
 
 extern "C" void sui_accessibility_clear(uint64_t handle) {

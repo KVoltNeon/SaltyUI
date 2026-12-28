@@ -54,8 +54,9 @@ class CheckChangedMappingTests(unittest.TestCase):
 
     def test_gui_windows_smoke_expands_core_smoke_demos(self) -> None:
         headless = self._plan(["src/layout.blood"], include_gui=False)
-        headless_demos = {c.name: c for c in headless.checks}["build-demos"].argv[-1]
-        self.assertIn("@('data')", headless_demos)
+        headless_by_name = {c.name: c for c in headless.checks}
+        self.assertIn("tests/layout/row_heights_tests.blood", headless_by_name["blood-test"].argv)
+        self.assertIn("@('data')", headless_by_name["build-demos"].argv[-1])
 
         with_gui = self._plan(["src/layout.blood"], include_gui=True)
         gui_demos = {c.name: c for c in with_gui.checks}["build-demos"].argv[-1]
@@ -73,6 +74,7 @@ class CheckChangedMappingTests(unittest.TestCase):
         )
         self.assertIn("@('atlas','probe')", " ".join(by_name["build-demos"].argv))
         skipped = {s.name: s for s in headless.skipped}
+        self.assertIn("focused mode skips release packaging", skipped["release-verify"].reason)
         for gui_name in ("premium-pixels", "atlas-interaction", "atlas-lifetime"):
             self.assertIn(gui_name, skipped)
             self.assertIn("--gui", skipped[gui_name].reason)
@@ -143,6 +145,46 @@ class CheckChangedMappingTests(unittest.TestCase):
         linux_plan = self._plan(["native/desktop_linux.c"])
         self.assertIn("release-verify", [c.name for c in linux_plan.checks])
         self.assertTrue(any("Linux" in n for n in linux_plan.notes))
+
+    def test_pass2_premium_cache_probe_and_lifetime_routing(self) -> None:
+        cache_headless = self._plan(["tests/premium/cache_probe.blood.in"], include_gui=False)
+        self.assertEqual(cache_headless.mode, "focused")
+        self.assertEqual(
+            [c.name for c in cache_headless.checks],
+            ["blood-check", "blood-lint", "blood-test"],
+        )
+        self.assertEqual(
+            {c.name: c for c in cache_headless.checks}["blood-test"].argv,
+            ["blood.exe", "test", "tests/premium_tests.blood"],
+        )
+        self.assertIn("premium-pixels", {s.name for s in cache_headless.skipped})
+
+        cache_gui = self._plan(["tests/premium/cache_probe.blood.in"], include_gui=True)
+        self.assertIn("premium-pixels", [c.name for c in cache_gui.checks])
+
+        lifetime_gui = self._plan(["tools/premium/lifetime.py"], include_gui=True)
+        lifetime_names = [c.name for c in lifetime_gui.checks]
+        self.assertIn("atlas-lifetime", lifetime_names)
+        self.assertNotIn("atlas-interaction", lifetime_names)
+
+    def test_inline_example_tests_and_window_win_premium_pixels(self) -> None:
+        atlas_plan = self._plan(["examples/atlas.blood"])
+        self.assertEqual(
+            {c.name: c for c in atlas_plan.checks}["blood-test"].argv,
+            ["blood.exe", "test", "examples/atlas.blood", "tests/premium_tests.blood"],
+        )
+
+        for example in ("examples/data.blood", "examples/gallery.blood"):
+            with self.subTest(example=example):
+                plan = self._plan([example])
+                by_name = {c.name: c for c in plan.checks}
+                self.assertIn("blood-test", by_name)
+                self.assertEqual(by_name["blood-test"].argv, ["blood.exe", "test", example])
+
+        win_headless = self._plan(["native/window_win.cpp"], include_gui=False)
+        self.assertIn("premium-pixels", {s.name for s in win_headless.skipped})
+        win_gui = self._plan(["native/window_win.cpp"], include_gui=True)
+        self.assertIn("premium-pixels", [c.name for c in win_gui.checks])
 
     def test_deleted_blood_test_falls_back_to_full_suite(self) -> None:
         plan = self._plan(["tests/does_not_exist_anymore_tests.blood"])

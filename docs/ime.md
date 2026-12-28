@@ -26,6 +26,8 @@ The [PowerShell runner](../tests/services/ime.ps1) prints the configured languag
 | 22 | Focus loss during an active composition emits an empty `Composition` event before `Blur`. |
 | 23, 24 | Simulated `WM_DPICHANGED` (both null and valid `RECT`) survives and preserves rounded IMM32 coordinates; non-finite coordinates and invalid handles are ignored. |
 | 25 | `WM_IME_COMPOSITION` with `GCS_RESULTSTR` clears preedit and emits one atomic `Text` event when available without duplicate `WM_CHAR` output. |
+| 26 | `WM_SYSCHAR` for non-space Alt shortcuts is consumed without emitting `Text` or triggering `SC_KEYMENU`. |
+| 27 | Repeated non-`SuiEvent` Win32 `WM_TIMER` messages during `next_event(80)` do not reset or starve the wait deadline. |
 
 The [Win32 procedure](../native/window_win.cpp) distinguishes preedit from committed text, reads `GCS_RESULTSTR` atomically when present, clears active preedit on focus loss, persists logical IME coordinates for `WM_DPICHANGED`, and suppresses `VK_PROCESSKEY`. Windows documents cancellation when WM_IME_COMPOSITION carries no GCS flags. Applications drawing their own composition text must clear it in this case. See [WM_IME_COMPOSITION](https://learn.microsoft.com/en-us/windows/win32/intl/wm-ime-composition) and [WM_IME_CHAR](https://learn.microsoft.com/en-us/windows/win32/intl/wm-ime-char). The probe checks state transitions through [next_event](../src/window.blood), without replacing the window procedure or the IMM32 API.
 

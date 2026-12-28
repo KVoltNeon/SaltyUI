@@ -24,6 +24,11 @@ ALL_BUILD_PS1_DEMOS = (
 )
 CORE_SMOKE_DEMOS = ("hello", "editor", "data", "workspace", "gallery")
 GUI_COPY_DEMOS = ("hello", "editor", "data", "workspace", "gallery", "atlas", "motion")
+INLINE_TEST_EXAMPLES = {
+    "examples/atlas.blood",
+    "examples/data.blood",
+    "examples/gallery.blood",
+}
 LAYOUT_NATIVE_RELEASE_TESTS = {
     "tests/layout/row_heights_tests.blood",
     "tests/layout/layout_tests.blood",
@@ -64,7 +69,7 @@ PURE_DOC_FILES = {
 # Subsystem-local BLOOD modules -> (tests, demos, gui checks).
 FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
     "src/row_heights.blood": (("tests/layout/row_heights_tests.blood",), (), ()),
-    "src/layout.blood": (("tests/layout/layout_tests.blood", "tests/view_tests.blood"), ("data",), ("windows-smoke",)),
+    "src/layout.blood": (("tests/layout/layout_tests.blood", "tests/layout/row_heights_tests.blood", "tests/view_tests.blood"), ("data",), ("windows-smoke",)),
     "src/input.blood": (("tests/layout/input_tests.blood", "tests/keymap_tests.blood", "tests/dispatch_tests.blood"), ("workspace",), ("windows-smoke",)),
     "src/keymap.blood": (("tests/keymap_tests.blood",), (), ()),
     "src/motion.blood": (("tests/render/motion_tests.blood", "tests/motion_showcase_tests.blood", "tests/rune_parity_tests.blood"), ("motion", "gallery"), ("windows-smoke",)),
@@ -214,7 +219,7 @@ def _gui_check_spec(name: str, blood: str, py: str, triggers: list[str]) -> Chec
         "windows-gui-smoke": (_ps_cmd("tools/windows_gui.ps1", "-Smoke"), "build GUI subsystem copies and run GUI smoke"),
         "accessibility-probe": (_ps_cmd("tests/services/accessibility.ps1"), "Windows MSAA accessibility client verification"),
         "ime-probe": (_ps_cmd("tests/services/ime.ps1", "-Blood", blood), "Windows IME and surrogate input probe"),
-        "premium-pixels": ([py, "-B", "tests/premium/verify.py", "--compiler", blood, "--mode", "pixels"], "Windows Direct2D image, gradient, path, and shadow pixel probe"),
+        "premium-pixels": ([py, "-B", "tests/premium/verify.py", "--compiler", blood, "--mode", "pixels"], "Windows Direct2D pixel, image cache eviction/reload, and minimize/restore probes"),
         "atlas-interaction": ([py, "-B", "tools/premium/interaction.py"], "27-check Windows Atlas desktop interaction suite"),
         "atlas-lifetime": ([py, "-B", "tools/premium/lifetime.py"], "Atlas adaptive renderer handoff and early-close lifetime trials"),
     }
@@ -332,6 +337,7 @@ def build_plan(
                     _add(gui, g, [path])
             if path in ("native/window_win.cpp", "native/window.h"):
                 _add(gui, "ime-probe", [path])
+                _add(gui, "premium-pixels", [path])
             if path in ("native/services_win.cpp", "native/window_win.cpp", "native/window.h"):
                 _add(gui, "accessibility-probe", [path])
         elif path in OTHER_PLATFORM_NATIVE:
@@ -357,6 +363,8 @@ def build_plan(
                 unknown.append(path)
                 mark_broad(path, f"unmapped example {path} changed")
                 continue
+            if path in INLINE_TEST_EXAMPLES and (root / path).is_file():
+                _add(focused_tests, path, [path])
             for t in {"motion": ("tests/motion_showcase_tests.blood",), "editor": ("tests/clipboard_tests.blood",), "atlas": ("tests/premium_tests.blood",)}.get(stem, ()):
                 _add(focused_tests, t, [path])
             for g in {"atlas": ("atlas-interaction", "atlas-lifetime"), "hello": ("accessibility-probe", "windows-smoke"),
@@ -395,6 +403,12 @@ def build_plan(
             if path.startswith("assets/atlas/"):
                 _add(demos, "atlas", [path])
                 _add(gui, "atlas-interaction", [path])
+        elif path == "tools/premium/lifetime.py":
+            _add(demos, "atlas", [path])
+            _add(gui, "atlas-lifetime", [path])
+        elif path == "tools/premium/interaction.py":
+            _add(demos, "atlas", [path])
+            _add(gui, "atlas-interaction", [path])
         elif path.startswith("tools/premium/"):
             _add(demos, "atlas", [path])
             for g in ("atlas-interaction", "atlas-lifetime"):
@@ -468,7 +482,12 @@ def build_plan(
     if "release-verify" in special:
         checks.append(Check("release-verify", [py, "-B", "tools/release/verify.py", "--blood", compiler], "release tooling, packaged licenses/notices, native bindings, or manifest changed", sorted(special["release-verify"])))
     else:
-        skipped.append(SkippedCheck("release-verify", "no release tooling, packaged license, native binding, or manifest changes", []))
+        release_skip_reason = (
+            "focused mode skips release packaging for native/premium_win.inc; run --all or tools/release/verify.py before integration"
+            if "native/premium_win.inc" in normalized
+            else "no release tooling, packaged license, shared native binding, or manifest changes"
+        )
+        skipped.append(SkippedCheck("release-verify", release_skip_reason, []))
     if "release-verify-pinned" in special:
         checks.append(Check("release-verify-pinned", [py, "-B", "tools/release/verify.py", "--pinned", "--blood", compiler], "tools/release/ changed; verify pinned v0.1.0 restore and release build", sorted(special["release-verify-pinned"])))
 
@@ -585,7 +604,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--base", help="inspect git diff against REF plus untracked files instead of working tree only")
     parser.add_argument("--gui", action="store_true", help="include matched Windows desktop GUI checks (unobstructed 96 DPI desktop)")
     parser.add_argument("--no-gui", action="store_true", help="exclude desktop GUI checks when combined with --all")
-    parser.add_argument("--all", action="store_true", help="plan or run the full mandatory integration suite from docs/validation.md")
+    parser.add_argument("--all", action="store_true", help="plan or run the core integration suite (tools-unittest, check/lint/test, build/GUI smoke, Atlas interaction/lifetime, release verify + --pinned, inventory check)")
     parser.add_argument("--keep-going", action="store_true", help="continue running remaining checks after a failure (still exits non-zero)")
     parser.add_argument("--blood", help="explicit path to the BLOOD 0.0.25 executable")
     parser.add_argument("--root", type=Path, default=REPO_ROOT, help="repository root directory")

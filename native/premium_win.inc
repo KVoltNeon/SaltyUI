@@ -8,12 +8,21 @@ constexpr WCHAR imageKey[] = L"SaltyUI.Render.WIC.v1";
 constexpr uint64_t imageBudget = 24ull * 1024 * 1024; // 96 MiB of decoded BGRA pixels
 constexpr size_t imageInitialCapacity = 32;
 constexpr size_t imageMaxCapacity = 1024;
+constexpr size_t maxDirWatches = 16;
 
 struct FileStamp {
     FILETIME lastWrite;
     FILETIME created;
     uint64_t size;
     bool valid;
+};
+
+struct DirWatch {
+    WCHAR *dirPath;
+    size_t length;
+    HANDLE notify;
+    uint64_t gen;
+    uint64_t polledFrame;
 };
 
 struct ImageEntry {
@@ -24,6 +33,8 @@ struct ImageEntry {
     UINT width, height;
     uint64_t stamp;
     uint64_t checkedFrame;
+    int dirIndex;
+    uint64_t checkedDirGen;
     FileStamp file;
 };
 
@@ -33,6 +44,8 @@ struct ImageCache {
     ImageEntry *entries;
     size_t capacity;
     size_t count;
+    DirWatch dirs[maxDirWatches];
+    size_t dirCount;
 };
 
 bool statFile(const WCHAR *widePath, FileStamp &out) {
@@ -55,6 +68,88 @@ bool sameStamp(const FileStamp &a, const FileStamp &b) {
            a.lastWrite.dwHighDateTime == b.lastWrite.dwHighDateTime &&
            a.created.dwLowDateTime == b.created.dwLowDateTime &&
            a.created.dwHighDateTime == b.created.dwHighDateTime;
+}
+
+WCHAR *parentDirectory(const WCHAR *widePath, size_t &outLen) {
+    outLen = 0;
+    if (!widePath || !*widePath) return nullptr;
+    DWORD need = GetFullPathNameW(widePath, 0, nullptr, nullptr);
+    if (!need || need > 32768) return nullptr;
+    auto full = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, (size_t)need * sizeof(WCHAR));
+    if (!full) return nullptr;
+    WCHAR *filePart = nullptr;
+    DWORD written = GetFullPathNameW(widePath, need, full, &filePart);
+    if (!written || written >= need || !filePart || filePart <= full) {
+        HeapFree(GetProcessHeap(), 0, full);
+        return nullptr;
+    }
+    size_t dirLen = (size_t)(filePart - full);
+    while (dirLen > 1 && full[dirLen - 1] == L'\\' &&
+           !(dirLen == 3 && full[1] == L':')) {
+        --dirLen;
+    }
+    full[dirLen] = 0;
+    outLen = dirLen;
+    return full;
+}
+
+void pollDirWatch(DirWatch &d, uint64_t frameId) {
+    if (d.notify == INVALID_HANDLE_VALUE || !d.notify || d.polledFrame == frameId) return;
+    d.polledFrame = frameId;
+    bool changed = false;
+    for (int tries = 0; tries < 64 && WaitForSingleObject(d.notify, 0) == WAIT_OBJECT_0; ++tries) {
+        changed = true;
+        if (!FindNextChangeNotification(d.notify)) {
+            FindCloseChangeNotification(d.notify);
+            d.notify = INVALID_HANDLE_VALUE;
+            break;
+        }
+    }
+    if (changed) ++d.gen;
+}
+
+int watchDirectory(ImageCache *cache, const WCHAR *widePath, uint64_t frameId, uint64_t &outGen) {
+    outGen = 0;
+    size_t dirLen = 0;
+    WCHAR *dir = parentDirectory(widePath, dirLen);
+    if (!dir) return -1;
+    for (size_t i = 0; i < cache->dirCount; ++i) {
+        auto &d = cache->dirs[i];
+        if (d.length == dirLen &&
+            CompareStringOrdinal(d.dirPath, (int)d.length, dir, (int)dirLen, TRUE) == CSTR_EQUAL) {
+            HeapFree(GetProcessHeap(), 0, dir);
+            if (d.notify == INVALID_HANDLE_VALUE || !d.notify) return -1;
+            pollDirWatch(d, frameId);
+            if (d.notify == INVALID_HANDLE_VALUE) return -1;
+            outGen = d.gen;
+            return (int)i;
+        }
+    }
+    if (cache->dirCount >= maxDirWatches) {
+        HeapFree(GetProcessHeap(), 0, dir);
+        return -1;
+    }
+    HANDLE notify = FindFirstChangeNotificationW(
+        dir, FALSE,
+        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+    if (notify == INVALID_HANDLE_VALUE) {
+        HeapFree(GetProcessHeap(), 0, dir);
+        return -1;
+    }
+    size_t idx = cache->dirCount++;
+    cache->dirs[idx] = {dir, dirLen, notify, 0, frameId};
+    outGen = 0;
+    return (int)idx;
+}
+
+void closeDirWatches(ImageCache *cache) {
+    for (size_t i = 0; i < cache->dirCount; ++i) {
+        auto &d = cache->dirs[i];
+        if (d.notify && d.notify != INVALID_HANDLE_VALUE) FindCloseChangeNotification(d.notify);
+        if (d.dirPath) HeapFree(GetProcessHeap(), 0, d.dirPath);
+        d = {};
+    }
+    cache->dirCount = 0;
 }
 
 void discardImage(ImageCache *cache, ImageEntry &e) {
@@ -183,7 +278,26 @@ ImageEntry *findImage(Surface *s, HWND hwnd, const char *bytes, size_t n) {
     for (size_t i = 0; i < cache->capacity; ++i) {
         auto &e = cache->entries[i];
         if (!e.brush || e.length != n || memcmp(bytes, e.path, n) != 0) continue;
-        if (e.checkedFrame != s->frameId) {
+        bool needStat = false;
+        if (e.dirIndex >= 0 && (size_t)e.dirIndex < cache->dirCount) {
+            auto &d = cache->dirs[e.dirIndex];
+            if (d.notify && d.notify != INVALID_HANDLE_VALUE) {
+                pollDirWatch(d, s->frameId);
+                if (d.notify == INVALID_HANDLE_VALUE) {
+                    e.dirIndex = -1;
+                    needStat = e.checkedFrame != s->frameId;
+                } else if (e.checkedDirGen != d.gen) {
+                    e.checkedDirGen = d.gen;
+                    needStat = true;
+                }
+            } else {
+                e.dirIndex = -1;
+                needStat = e.checkedFrame != s->frameId;
+            }
+        } else {
+            needStat = e.checkedFrame != s->frameId;
+        }
+        if (needStat) {
             e.checkedFrame = s->frameId;
             FileStamp current = {};
             if (statFile(e.widePath, current) && !sameStamp(e.file, current)) {
@@ -200,6 +314,8 @@ ImageEntry *findImage(Surface *s, HWND hwnd, const char *bytes, size_t n) {
     if (!widePath) return nullptr;
     memcpy(widePath, value.ptr, value.len * sizeof(WCHAR));
     widePath[value.len] = 0;
+    uint64_t dirGen = 0;
+    int dirIndex = watchDirectory(cache, widePath, s->frameId, dirGen);
     UINT w = 0, h = 0;
     FileStamp fileStamp = {};
     auto brush = uploadImage(s, cache, widePath, w, h, fileStamp);
@@ -223,7 +339,7 @@ ImageEntry *findImage(Surface *s, HWND hwnd, const char *bytes, size_t n) {
     }
     cache->pixels += (uint64_t)w * h;
     ++cache->count;
-    *slot = {owned, widePath, n, brush, w, h, ++cache->clock, s->frameId, fileStamp};
+    *slot = {owned, widePath, n, brush, w, h, ++cache->clock, s->frameId, dirIndex, dirGen, fileStamp};
     return slot;
 }
 
@@ -288,6 +404,7 @@ extern "C" void sui_premium_release(uint64_t hwnd) {
     auto cache = (ImageCache *)RemovePropW((HWND)(uintptr_t)hwnd, imageKey);
     if (!cache) return;
     for (size_t i = 0; i < cache->capacity; ++i) discardImage(cache, cache->entries[i]);
+    closeDirWatches(cache);
     if (cache->entries) HeapFree(GetProcessHeap(), 0, cache->entries);
     drop(cache->factory);
     HeapFree(GetProcessHeap(), 0, cache);
