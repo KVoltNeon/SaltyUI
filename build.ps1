@@ -3,8 +3,8 @@ param(
     [string]$Blood,
     [switch]$Verify,
     [switch]$Smoke,
-    [ValidateSet("hello", "editor", "data", "workspace", "probe")]
-    [string[]]$Demos = @("hello", "editor", "data", "workspace", "probe")
+    [ValidateSet("hello", "editor", "data", "workspace", "gallery", "probe")]
+    [string[]]$Demos = @("hello", "editor", "data", "workspace", "gallery", "probe")
 )
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath $PSScriptRoot
@@ -25,7 +25,7 @@ try {
             if ($LASTEXITCODE) { throw "BLOOD $verb failed" }
         }
     }
-    if ($Smoke) { $Demos = @("hello", "editor", "data", "workspace", "probe") }
+    if ($Smoke) { $Demos = @("hello", "editor", "data", "workspace", "gallery", "probe") }
     foreach ($name in $Demos) {
         & $compiler build "salty.$name.main" -o "build/$name.exe"
         if ($LASTEXITCODE) { throw "$name failed to build" }

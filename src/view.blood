@@ -1,0 +1,152 @@
+namespace salty
+
+/// Main-axis length is fixed when nonnegative. Otherwise grow shares free space.
+/// Zero text color, font size and weight inherit from the nearest ancestor.
+@derive(Copy)
+pub struct Style {
+    pub length: f32 = -1.0
+    pub grow: f32 = 1.0
+    pub min_size: f32 = 0.0
+    pub max_size: f32 = 10000000.0
+    pub padding: f32 = 0.0
+    pub gap: f32 = 0.0
+    pub fill: u32 = 0
+    pub border: u32 = 0
+    pub border_width: f32 = 1.0
+    pub radius: f32 = -1.0
+    pub color: u32 = 0
+    pub size: f32 = 0.0
+    pub weight: u32 = 0
+    pub clip: bool = false
+    pub disabled: bool = false
+}
+
+@derive(Copy)
+priv enum ViewKind { Row, Column, Space, Text, Button, Checkbox { on: bool }, Switch { on: bool } }
+
+/// Owned description. No native resources or stateful event closures.
+pub struct View {
+    priv name: str
+    priv kind: ViewKind
+    priv caption: str = ""
+    priv children: Vec<View>
+    pub style: Style
+}
+
+pub fn View.row(name: str, move children: Vec<View>, style: Style = .{}) -> View {
+    View { name: name.clone(), kind: .Row, children: move children, style }
+}
+
+pub fn View.column(name: str, move children: Vec<View>, style: Style = .{}) -> View {
+    View { name: name.clone(), kind: .Column, children: move children, style }
+}
+
+pub fn View.space(name: str, style: Style = .{}) -> View {
+    View { name: name.clone(), kind: .Space, children: [], style }
+}
+
+pub fn View.text(name: str, caption: str, style: Style = .{}) -> View {
+    View { name: name.clone(), kind: .Text, caption: caption.clone(), children: [], style }
+}
+
+pub fn View.button(name: str, caption: str, style: Style = .{}) -> View {
+    View { name: name.clone(), kind: .Button, caption: caption.clone(), children: [], style }
+}
+
+pub fn View.checkbox(name: str, caption: str, on: bool, style: Style = .{}) -> View {
+    View { name: name.clone(), kind: .Checkbox(on), caption: caption.clone(), children: [], style }
+}
+
+pub fn View.switch_control(name: str, caption: str, on: bool, style: Style = .{}) -> View {
+    View { name: name.clone(), kind: .Switch(on), caption: caption.clone(), children: [], style }
+}
+
+priv fn View.valid(v: View) -> bool {
+    if v.name.is_empty() || v.name.contains("\u{0}") || v.caption.contains("\u{0}") { return false }
+    if v.children.is_empty() { return true }
+    let names = Set.new<str>()
+    for child in v.children {
+        if !names.insert(child.name.clone()) || !child.valid() { return false }
+    }
+    true
+}
+
+priv fn Style.item(s: Style) -> FlexItem {
+    if s.length >= 0.0 { return FlexItem.fixed(s.length) }
+    FlexItem.new(s.min_size, s.grow, s.min_size, s.max_size)
+}
+
+priv fn Style.resolve(s: Style, inherited: WidgetStyle) -> WidgetStyle {
+    let theme = inherited.theme
+    if s.color != 0 { theme.text = s.color; theme.on_accent = s.color }
+    if s.size > 0.0 && s.size.is_finite() { theme.size = s.size }
+    if s.radius >= 0.0 { theme.radius = s.radius }
+    WidgetStyle { theme, disabled: inherited.disabled || s.disabled }
+}
+
+priv fn render_view(mut f: Frame, v: View, parent: u64, rect: Rect, inherited: WidgetStyle, weight: u32) -> bool {
+    let .Some(key) = f.key(parent, v.name) else { return false }
+    let s = v.style
+    let widget = s.resolve(inherited)
+    let resolved_weight = if s.weight > 0 { s.weight } else { weight }
+    let original = f.bounds
+    if s.clip {
+        f.scene.clip(rect)
+        f.bounds = original.intersect(rect)
+    }
+    let bounds = inset(rect, s.padding)
+    let radius = std.num.max(0.0, s.radius)
+    let visible = f.bounds.intersect(bounds)
+    let ok = true
+    if s.fill != 0 { f.scene.fill(rect, s.fill, radius) }
+    if s.border != 0 { f.scene.stroke(rect, s.border, radius, s.border_width) }
+    if v.kind is .Row | .Column {
+        let tracks = [child.style.item() for child in v.children]
+        let boxes = if v.kind is .Row { flex_row(bounds, s.gap, tracks) } else { flex_column(bounds, s.gap, tracks) }
+        for i in 0..v.children.len() {
+            if !render_view(mut f, v.children[i], key, boxes[i], widget, resolved_weight) {
+                ok = false
+                break
+            }
+        }
+    } else if visible.w > 0.0 && visible.h > 0.0 {
+        match v.kind {
+            .Text => {
+                let fg = if widget.disabled { widget.theme.disabled } else { widget.theme.text }
+                f.scene.text(bounds, v.caption, widget.theme.size, fg, resolved_weight)
+                ok = f.access.add(key, .Text, v.caption, "", visible, .{ disabled: widget.disabled })
+            }
+            .Button => ok = f.button(key, bounds, v.caption, widget)
+            .Checkbox(on) => ok = f.checkbox(key, bounds, v.caption, on, widget)
+            .Switch(on) => ok = f.switch_control(key, bounds, v.caption, on, widget)
+            .Space | .Row | .Column => {}
+        }
+    }
+    if s.clip {
+        f.bounds = original
+        f.scene.unclip()
+    }
+    ok
+}
+
+/// Validate names before painting, allocate stable paths and mount into a chosen rectangle.
+pub fn Frame.mount_at(mut f: Frame, root: View, bounds: Rect, theme: WidgetTheme = .{}) -> bool {
+    if !root.valid() { return false }
+    render_view(mut f, root, 0, bounds, WidgetStyle { theme }, 400)
+}
+
+/// Fill the frame with a row, column or leaf.
+pub fn Frame.mount(mut f: Frame, root: View, theme: WidgetTheme = .{}) -> bool {
+    let bounds = f.bounds
+    f.mount_at(root, bounds, theme)
+}
+
+/// Look up a committed path during event delivery. Zero means no current match.
+pub fn Frame.path(f: Frame, names: [str]) -> u64 {
+    let parent = 0u64
+    for name in names {
+        let .Some(id) = f.find_key(parent, name) else { return 0 }
+        parent = id
+    }
+    parent
+}

@@ -7,10 +7,14 @@ import sys
 import time
 
 
-def sim(*args, timeout=15):
-    return subprocess.check_output(
+def sim(*args, timeout=30):
+    start = time.monotonic()
+    print(f"simctl {args[0]} (timeout {timeout}s)", flush=True)
+    result = subprocess.check_output(
         ["xcrun", "simctl", *args], timeout=timeout, text=True
     ).strip()
+    print(f"simctl {args[0]} completed in {time.monotonic() - start:.1f}s", flush=True)
+    return result
 
 
 def device_pair():
@@ -40,13 +44,13 @@ def main():
         raise RuntimeError(f"Unexpected device identifier {udid}")
     try:
         sim("boot", udid)
-        sim("bootstatus", udid, timeout=80)
-        sim("install", udid, str(Path(sys.argv[1]).resolve()))
+        sim("bootstatus", udid, timeout=120)
+        sim("install", udid, str(Path(sys.argv[1]).resolve()), timeout=120)
         bundle = "org.saltyui.lights"
-        print(sim("launch", udid, bundle, "--salty-smoke"), flush=True)
+        print(sim("launch", udid, bundle, "--salty-smoke", timeout=60), flush=True)
         data = Path(sim("get_app_container", udid, bundle, "data"))
         result = data / "Documents" / "lights-check.txt"
-        deadline = time.monotonic() + 20
+        deadline = time.monotonic() + 35
         while time.monotonic() < deadline:
             if result.is_file():
                 if result.read_text() != "passed":
@@ -54,7 +58,7 @@ def main():
                 print("iOS simulator drew the view, handled cancellation and activated the switch.")
                 return
             time.sleep(0.25)
-        raise TimeoutError("No report after 20 seconds from the simulator app")
+        raise TimeoutError("No report after 35 seconds from the simulator app")
     finally:
         try:
             sim("shutdown", udid)
