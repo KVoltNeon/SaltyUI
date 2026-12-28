@@ -7,12 +7,16 @@ The [GTK 3 adapter](../native/desktop_linux.c) implements the same Desktop, Grap
 Install BLOOD 0.0.25 and place it on PATH. The root package lists the Ubuntu GTK, GLib, Pango, ATK and Cairo headers and libraries. To check a different distribution, compare its pkg-config flags to the manifest.
 
 ```sh
-sudo apt-get install clang lld libgtk-3-dev libpango1.0-dev libcairo2-dev xvfb xauth
+sudo apt-get install clang lld libgtk-3-dev libpango1.0-dev libcairo2-dev xvfb xauth weston at-spi2-core dbus-x11
 clang -Wall -Wextra -Wno-unused-parameter -Werror $(pkg-config --cflags gtk+-3.0 pangocairo) -c native/desktop_linux.c -o /tmp/salty-linux.o
 mkdir -p build
 blood check
 blood build salty.probe.main -o build/probe
-GDK_BACKEND=x11 xvfb-run -a ./build/probe
+GDK_BACKEND=x11 xvfb-run -a dbus-run-session -- ./build/probe
+blood build salty.scale2.main -o build/scale2
+blood build salty.fairness.main -o build/fairness
+GDK_SCALE=2 xvfb-run -a dbus-run-session -- timeout 20s ./build/scale2
+xvfb-run -a -s "-screen 0 2048x1280x24" dbus-run-session -- bash tools/wayland.sh
 xvfb-run -a blood test
 blood build salty.hello.main -o build/hello
 GDK_BACKEND=wayland ./build/hello
@@ -32,6 +36,8 @@ Run the last command inside a Wayland session. The probe initializes GTK, reques
 
 ## Validation and gaps
 
-Clang 23.1.6 on Windows produced an x86-64 Linux object using Ubuntu 24.04 headers extracted separately from the Noble main archive. The compile used GTK 3.24.41, Pango 1.52.1 and Cairo 1.18.0 with warnings treated as errors except unused callback arguments. Cross-compilation alone does not demonstrate linking, input, presentation or AT-SPI behavior. The [Ubuntu 24.04 job](https://github.com/KVoltNeon/SaltyUI/actions/runs/52216330260) also linked the demos, opened the native probe under Xvfb and ran the suite. A [later job](https://github.com/KVoltNeon/SaltyUI/actions/runs/52219016443/job/161480301890) also ran the native probe against headless Weston configured at 2x. The probe does not assert a specific physical pixel density.
+Clang 23.1.6 on Windows produced an x86-64 Linux object using Ubuntu 24.04 headers extracted separately from the Noble main archive. The compile used GTK 3.24.41, Pango 1.52.1 and Cairo 1.18.0 with warnings treated as errors except unused callback arguments. Cross-compilation alone does not demonstrate linking, input, presentation or AT-SPI behavior. The [Ubuntu 24.04 job](https://github.com/KVoltNeon/SaltyUI/actions/runs/52216330260) also linked the demos, opened the native probe under Xvfb and ran the suite. A [later job](https://github.com/KVoltNeon/SaltyUI/actions/runs/52219016443/job/161480301890) also ran the native probe against headless Weston configured at 2x. That configuration emitted a GTK keyboard seat warning and did not check the negotiated scale.
+
+The [current matrix](https://github.com/KVoltNeon/SaltyUI/actions/runs/52220463973/job/161484926088) runs Weston under Xvfb with a virtual input seat. A [second probe](../examples/scale2.blood) requires a 2x paint packet on both GDK backends. It passed along with the timer probe and 78 tests. The AT-SPI registry started. The virtual display reported no DRI3 device and Weston disabled explicit GPU synchronization. No physical DPI, GPU timing or assistive client claim follows from this run.
 
 Pending checks include real Wayland and X11 sessions, compositor scale changes, IME input with IBus and Fcitx, fractional scaling, portals, clipboard manager persistence, Orca, mixed-direction selection, very large buffers and repeated teardown. Missing features include horizontal and touch gestures, outgoing drag payloads, explicit Wayland layer-shell support, ATK editable text and value interfaces, GPU rendering and partial damage.

@@ -6,7 +6,7 @@ Use std.tasks.PoolTasks for native desktop work. Keep window handles, native ser
 
 ## Desktop example
 
-This short program starts one worker, updates the window once and closes. The event handler polls on focus and schedules another timeout only while waiting. The work completion itself does not wake a blocked desktop event pump.
+This short program starts one worker, updates the window once and closes. The event handler polls on the first Ready event and schedules another timeout only while waiting. The work completion itself does not wake a blocked desktop event pump.
 
 ```blood
 namespace salty.workprobe
@@ -19,7 +19,7 @@ impl salty.Application for Demo {
         frame.scene.text(frame.bounds, app.message, 16.0, 0x121212ff, 400)
     }
     fn event(mut app: Demo, event: salty.Event, _frame: salty.Frame, mut out: salty.Commands) -> salty.Update {
-        if event.kind == .Focus || event.kind == .Timeout {
+        if event.kind == .Ready || event.kind == .Timeout {
             if event.kind == .Timeout && event.data.key == 2 { return .Close }
             let result = app.work.poll()
             match move result {

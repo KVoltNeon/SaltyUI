@@ -2,7 +2,11 @@
 
 The deliverable is one independent BLOOD desktop framework. The first working desktop milestone is available. Full Rune and GPUI coverage remains open.
 
-[Source evidence](inventory/README.md) · [API](docs/api.md) · [Platform checks](docs/validation.md) · [Measurements](docs/benchmarks.md) · [Pinned inputs](upstream.lock.json)
+[Source evidence](inventory/README.md) · [API](docs/api.md) · [Native captures](docs/screens/README.md) · [Platform checks](docs/validation.md) · [Measurements](docs/benchmarks.md) · [Pinned inputs](upstream.lock.json)
+
+## Reproducible baseline
+
+At [78db819](https://github.com/KVoltNeon/SaltyUI/commit/78db819) all [desktop CI jobs](https://github.com/KVoltNeon/SaltyUI/actions/runs/52220463973) passed, including 78 tests per host, the native and timer probes, two 2x Linux paths and the iOS Lights simulator check. The Windows [follow-up measurements](benchmarks/windows-lights-78db819.json) cover a small switch. The [source index](inventory/README.md) counts overlapping evidence rows, including unreviewed declarations. Read the scope column before relying on a verification.
 
 ## Milestones
 
@@ -13,7 +17,7 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 | Verified | Headless event paths and fixed-row boundary tests within the current API | [Replay](tests/replay_tests.blood), [table](examples/data.blood), [layout](tests/layout/layout_tests.blood) | Replay matching end-to-end scenarios with both upstream applications and compare outputs. |
 | Verified | Windows x64 reference samples for geometry and motion | [GPUI](tools/comparison/gpui/README.md), [Rune](tools/comparison/rune/README.md) | Extend the 100 rectangle pairs, three ported tests and 114 motion observations to additional types and targets. |
 | Partial | [Variable-height lists](docs/row_heights.md) and [keyboard chords](docs/keymap.md) | [Row and anchor tests](tests/layout/row_heights_tests.blood), [key sequences](tests/keymap_tests.blood) | Compare more upstream cases and integrate pending key replay with platform IME. |
-| Partial | Native macOS, Linux X11 and Wayland | [CI](https://github.com/KVoltNeon/SaltyUI/actions), [Linux](docs/linux.md), [macOS](docs/macos.md) | Run interactive service, resize, IME, drag and accessibility cases on each host. |
+| Partial | Native macOS, Linux X11 and Wayland | [CI](https://github.com/KVoltNeon/SaltyUI/actions/runs/52220463973), [Linux](docs/linux.md), [macOS](docs/macos.md) | Run interactive service, resize, IME, drag and accessibility cases on each host. |
 | Partial | WebAssembly, UIKit and Android | [Browser](web/README.md), [mobile](mobile/README.md) | Replace the one-example bridge with a general host, then run more than one view on real devices. |
 | Partial | Parity matrix | [Rune](inventory/rune/README.md), [GPUI](inventory/gpui/README.md), [summary](inventory/README.md) | Resolve parser recovery, macro expansion, visibility and behavioral contracts. A passing demo cannot verify an upstream subsystem. |
 | Partial | Timing and resource measurements | [Benchmark report](docs/benchmarks.md) | Add matched frame and allocator probes to each external build. Explain handle drift and run multi-hour sessions. |

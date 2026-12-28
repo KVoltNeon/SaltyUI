@@ -2,7 +2,19 @@
 
 These measurements cover a small Lights window on one Windows machine. They are a starting point for regressions. They cannot establish parity, performance on another GPU, or suitability for a large application.
 
-## Switch comparison
+## Switch comparison at 78db819
+
+The [second run](../benchmarks/windows-lights-78db819.json) used the console-subsystem Lights executable from `./build.ps1` and the same two upstream binaries as the first run. The SaltyUI digest starts with `08f26953`. Each application had five fresh processes with warm OS caches, six posted clicks per process and a three-second idle sample per launch. The harness rotated launch order. The table shows medians on this one machine.
+
+| Application | Launch to observed switch | Posted click to first color change | Click to white knob | Private memory | Working set | Idle CPU, one core |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SaltyUI Lights | 330.09 ms | 6.30 ms | 6.30 ms | 53.03 MiB | 41.88 MiB | 0.00% |
+| Rune hello | 68.90 ms | 25.01 ms | 95.82 ms | 160.30 MiB | 112.52 MiB | 0.00% |
+| GPUI Lights fixture | 453.36 ms | 12.07 ms | 12.07 ms | 63.98 MiB | 49.50 MiB | 1.04% |
+
+Rune animated the switch while the other two changed immediately. Launch, input and memory results describe these specific applications. The sampling interval and process accounting precision limit interpretation of the idle CPU medians. In particular one Rune sample reached 9.895% of one core. SaltyUI startup ranged from 284.021 to 350.591 ms in this run. The two runs include background activity and do not isolate causes of changes over time.
+
+## Initial switch comparison
 
 The [raw trials](../benchmarks/windows-lights.json) contain 15 fresh processes and 90 toggles. Each app had five launches and six clicks per launch. The harness rotated the order across rounds. Each cell below gives the median across the relevant samples. Memory is measured after the initial settling period.
 

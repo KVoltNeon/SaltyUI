@@ -4,12 +4,13 @@ This is an engineering preview. A successful build, an executed host test, a mod
 
 ## Native Windows
 
-Run from the repository root on a visible Windows desktop. The Windows implementation was tested at 96 DPI on Windows 11 x64 build 26300 with BLOOD 0.0.25, LLVM 23.1.6, Visual Studio 18 Build Tools and SDK 10.0.26100.0. [Compiler setup](toolchain.md) includes archive integrity checks. The first five demo executables use the native host without a browser or Rust runtime. The frame profile and external reference builders are separate programs.
+Run from the repository root on a visible Windows desktop. The Windows implementation was tested at 96 DPI on Windows 11 x64 build 26300 with BLOOD 0.0.25, LLVM 23.1.6, Visual Studio 18 Build Tools and SDK 10.0.26100.0. [Compiler setup](toolchain.md) includes archive integrity checks. The five interactive demo executables use the native host without a browser or Rust runtime. The frame profile and external reference builders are separate programs.
 
 ~~~powershell
 .\build.ps1 -Verify -Smoke
 .\tests\consumer\verify.ps1
 .\tests\services\ime.ps1
+.\tools\windows_gui.ps1 -Smoke
 $env:SALTY_D2D = "software"
 python tools/windows_smoke.py
 Remove-Item Env:SALTY_D2D
@@ -19,6 +20,8 @@ Remove-Item Env:SALTY_D2D
 | --- | --- | --- |
 | Type check, lint and default-engine tests | BLOOD check and lint passed. The default test command includes deterministic VM scheduler cases and native integration cases. | [Lint configuration](../blood-lint.json) allows unwired library exports because applications may use public APIs outside the included demos. Generic payload owners are marked affine. |
 | [External consumer](../tests/consumer/README.md) | Independent package and model linked and passed a pointer, keyboard and semantic test. The API guide counter also compiled from its Markdown source. Missing FFI and missing filesystem grants were each rejected. | Temporary local workspace. Registry and remote dependency installation are untested. |
+| [Fairness](../examples/fairness.blood) | A window receives Ready once, reschedules a zero-delay timer and verifies a later paint from a committed element key before closing. | Bounded regression test. No frame rate guarantee. |
+| [Clipboard](../tests/clipboard_tests.blood) | Injected failed and successful cut replies, a moved selection, an empty paste, Unicode replacement and undo. | No host clipboard access. System clipboard transactions still require isolated desktop profiles. |
 | [Lights](../tools/windows_smoke.py) | Pixel changes verified after real Win32 message processing, pointer activation, keyboard activation and resize. | Synthetic posted messages, one physical display scale. |
 | [Accessibility](../tests/services/accessibility.ps1) | A second process read the MSAA name, role, checked state and bounds, hit-tested the checkbox and activated it. Tab and Space toggled it again. | One Windows control. Narrator, VoiceOver, Orca, TalkBack, native UIA patterns and full editable text remain open. |
 | [Editor](../examples/editor.blood) | Sent CJK, a UTF-16 surrogate pair and combining text. Checked active-line movement, deletion, click placement and close warning. Model tests cover grapheme boundaries, CRLF, selection and undo. | Direct character messages do not exercise a live IME. No user clipboard or files were changed by this check. |
@@ -34,10 +37,12 @@ On the software target, rapid inspector creation sometimes left wallpaper pixels
 
 ## Other hosts
 
-- The [desktop matrix](https://github.com/KVoltNeon/SaltyUI/actions/runs/52216330260) ran native hosts on Windows, Ubuntu and macOS. Check later job links for added tests. The probe creates a native window, submits a mixed-script label and checks semantic publication.
-- [Ubuntu](https://github.com/KVoltNeon/SaltyUI/actions/runs/52219016443/job/161480301890) ran under Xvfb and a headless Weston compositor configured at 2x. This does not verify fractional scale or mixed-monitor placement. The job also built an arm64 debug APK, checked exported symbols, verified its signature and ran a WebAssembly trace.
+- The [desktop matrix](https://github.com/KVoltNeon/SaltyUI/actions/runs/52220463973) built the demos, ran the timer fairness probe and passed 78 tests on each of Windows, Ubuntu and macOS at commit `78db819`. The probe creates a native window, submits a mixed-script label and checks semantic publication.
+- [Ubuntu](https://github.com/KVoltNeon/SaltyUI/actions/runs/52220463973/job/161484926088) observed actual 2x paint packets via Xvfb and nested Weston. The virtual compositor warned about the missing DRI3 device and disabled explicit GPU synchronization. This does not verify fractional scale or mixed-monitor placement. The job also built an arm64 debug APK, checked exported symbols, verified its signature and ran a WebAssembly trace.
 - The [web test](../web/README.md) exercised 10,000 activations and checked WebAssembly memory size. Headless Edge verified Canvas pixels, Space and DOM accessibility state. The wasm host has a limited state and key format.
 - [Mobile validation](../mobile/README.md) distinguishes library compilation, app packaging, simulator checks and physical device coverage. The iOS 26.2 simulator completed the in-app drawing, cancellation and activation checks. The ports support one shared switch example.
+
+[Native client captures](screens/README.md) show the example state in the Windows build. Regenerate them with `python tools/capture.py`.
 
 ## Source comparisons
 
@@ -60,5 +65,7 @@ The [Rune motion comparison](../tools/comparison/rune/README.md) passed 114 of 1
 ## Reproduction notes
 
 The compiler database must live outside the checkout. A database explicitly bound to a different workspace may cause BLOOD to select that workspace. The ABI and independent consumer probes clear the inherited database during their temporary builds. The Windows script leaves the caller's PATH unchanged after completion. On this host, inspection of the final executable imports showed system libraries, Direct2D, DirectWrite and the Microsoft C runtime. A fresh Windows machine still needs the appropriate runtime.
+
+The five [GUI subsystem copies](../tools/windows_gui.ps1) passed the same native pixel and interaction checks. They are unsigned, local build products. The [benchmark runs](benchmarks.md) used the regular BLOOD output. The [background work example](work.md) also compiled and exited successfully using Ready to schedule the first poll.
 
 The first macOS check exposed inconsistent handling of line breaks. Single-line APIs now reject CR and LF before entering the platform. The Windows CI image paired Clang 20 with an STL expecting Clang 22. Class-local placement construction removed the STL header dependency. The Android ABI export restriction is documented in the [mobile notes](../mobile/README.md).

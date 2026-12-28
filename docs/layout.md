@@ -12,10 +12,11 @@ let items: Vec<salty.FlexItem> = [
 ]
 let panes = salty.flex_row(content, 8.0, items)
 let table = panes[1]
-let range = salty.visible_rows(1000000, 24.0, scroll, table.h, 1)
+// Keep the application scroll position in f64.
+let range = salty.visible_rows_at(1000000, 24.0, scroll, table.h, 1)
 frame.scene.clip(table)
 for row in range.first..range.end {
-    let y = table.y + row.to_f32() * 24.0 - range.offset
+    let y = table.y + (row.to_f64() * 24.0 - range.origin).to_f32()
     let box = salty.Rect.new(table.x, y, table.w, 24.0)
     frame.scene.text(box, "Row $row", 14.0, 0x172635ff, 400)
 }
@@ -32,9 +33,10 @@ frame.scene.unclip()
   The algorithm handles a single line stretched across the cross axis. It does not
   implement wrapping, intrinsic measurement, baselines or full CSS track sizing.
 * `visible_rows` returns a half-open range, clamped offset and symmetric overscan.
-  The calculation uses double precision internally. Host offsets and drawing remain
-  32-bit floats, so very large offsets lose pixel precision. A zero-sized viewport
-  or nonpositive row height draws no rows. Variable row heights need another strategy.
+  Use `visible_rows_at` and retain the returned `origin` as f64 to preserve single
+  pixels in large documents. Subtract it before narrowing a relative coordinate
+  to f32. A zero-sized viewport or nonpositive row height draws no rows.
+  [RowHeights](row_heights.md) indexes variable measurements in fixed row order.
 * To nest scrolling containers, pass `scroll_axis` the current offset, signed movement,
   content extent and viewport extent. Store the returned offset, then pass its
   `remainder` to the parent.
@@ -51,7 +53,7 @@ Hit testing walks in reverse paint order and intersects ancestor clips.
 `tree.route(target)` yields the capture path from the root and the bubble path back.
 The caller decides when to stop. `tree.action(bindings, focus, key, modifiers)` searches
 inside out. The most recent binding at each scope wins. Scope zero means global,
-action zero masks the key. This helper does not resolve multiple strokes or IME input.
+action zero masks the key. Use [Keymap](keymap.md) for chords. Keep IME input separate.
 
 Keep one `PointerState` per pointer. Call `press` with the hit ID and initial position.
 `motion` latches a drag once movement reaches the threshold. `release` returns a

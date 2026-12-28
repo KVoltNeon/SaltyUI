@@ -3,7 +3,7 @@
 [desktop_mac.m](../native/desktop_mac.m) binds the desktop, graphics and services
 interfaces to AppKit, Core Graphics, Core Text and QuartzCore. The Windows development
 host has no Apple SDK. The symbol list matches the 23 external operations declared by
-BLOOD. The [macOS 15 job](https://github.com/KVoltNeon/SaltyUI/actions/runs/52216330260) compiled the demos, passed the native probe and ran the test suite. Interactive verification remains open.
+BLOOD. The [macOS 15 job](https://github.com/KVoltNeon/SaltyUI/actions/runs/52220463973/job/161484925785) compiled the demos, passed the native probe and ran the test suite. Interactive verification remains open.
 
 ## Building on a Mac
 
@@ -16,7 +16,7 @@ cover `.m` input, ARC and Apple frameworks. The host must run on the main thread
 xcrun clang -fobjc-arc -Wall -Wextra -fsyntax-only native/desktop_mac.m
 blood check
 blood lint
-blood test --engine native
+blood test
 mkdir -p build
 blood build salty.hello.main --release -o build/lights
 ./build/lights

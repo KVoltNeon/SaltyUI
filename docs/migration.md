@@ -27,7 +27,7 @@ The pinned [Zed dependency](https://github.com/zed-industries/zed/blob/653d9b9fb
 | div, Style and layout helpers | View.row, View.column, Style, grid_cell, flex_row | Map dimensions in DIPs and use RRGGBBAA. Verify text sizing, shrink rules and clipping before migrating complex layouts. |
 | FocusHandle, actions, key contexts | Frame.target, dispatch, InputTree, KeyBinding | Flat Tab traversal is automatic. Build nested routing explicitly. Use [Keymap](keymap.md) for timed chords. Predicate evaluation and text replay integration remain open. |
 | uniform_list | visible_rows_at | Retain stable data keys. Render only the half-open interval. Use [RowHeights](row_heights.md) for measurements and anchors in a fixed order. Splices need an index rebuild. |
-| TextInput and native input handler | Document, Command.Hit, Event.Text, Event.Composition | Convert positions to UTF-8 offsets at the boundary. Validate each input method's preedit and selection behavior. |
+| TextInput and native input handler | Document, Command.Hit, Kind.Text, Kind.Composition | Convert positions to UTF-8 offsets at the boundary. Validate each input method's preedit and selection behavior. |
 | BackgroundExecutor and Task | with_work, Work.poll, Work.cancel | The consumer owns cancellation inside a structured scope. Use a timer to check completion while a window is idle. |
 
 Use [the external consumer](../tests/consumer/README.md) to establish the dependency before moving application code. Unmapped items remain visible in [the queue](../BOARD.md). Do not copy third-party fonts, icons or GPL companion implementations under an unrelated license.
