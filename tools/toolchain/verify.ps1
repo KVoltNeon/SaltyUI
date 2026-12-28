@@ -1,0 +1,33 @@
+[CmdletBinding()]
+param(
+    [string]$Blood = (Join-Path $PSScriptRoot '..\..\..\SaltyUI-references\blood-0.0.25\bin\blood.exe')
+)
+
+$ErrorActionPreference = 'Stop'
+$compiler = (Get-Command $Blood -CommandType Application -ErrorAction Stop).Source
+$version = & $compiler --version
+if ($LASTEXITCODE -or $version -notmatch '^blood 0\.0\.25\b') { throw "Expected Blood 0.0.25, got $version" }
+Write-Host $version
+$source = Join-Path $PSScriptRoot '..\..\tests\toolchain'
+$tmp = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName.TrimEnd('\')
+$probe = (New-Item -ItemType Directory -Path (Join-Path $tmp ('salty-abi-' + [guid]::NewGuid()))).FullName
+Push-Location -LiteralPath $probe
+try {
+    Copy-Item -LiteralPath (Join-Path $source 'main.blood.in') -Destination 'main.blood'
+    Copy-Item -LiteralPath (Join-Path $source 'package.blood.in') -Destination 'package.blood'
+    Copy-Item -LiteralPath (Join-Path $source 'probe.cpp') -Destination 'probe.cpp'
+    foreach ($verb in 'check', 'lint', 'test') {
+        & $compiler $verb
+        if ($LASTEXITCODE) { throw "Blood $verb failed with exit code $LASTEXITCODE" }
+    }
+    & $compiler build blood_probe.main -o probe.exe
+    if ($LASTEXITCODE) { throw "Native build failed with exit code $LASTEXITCODE" }
+    & .\probe.exe
+    if ($LASTEXITCODE) { throw "Native Unicode round trip failed with exit code $LASTEXITCODE" }
+    Write-Host 'Native Unicode round trip passed.'
+} finally {
+    Pop-Location
+    if ((Split-Path -Parent $probe) -eq $tmp -and (Split-Path -Leaf $probe) -like 'salty-abi-*') {
+        Remove-Item -LiteralPath $probe -Recurse -Force
+    }
+}
