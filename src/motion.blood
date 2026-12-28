@@ -1,7 +1,11 @@
 namespace salty
 
 @derive(Copy)
-pub enum Easing { Linear, EaseIn, EaseOut, EaseInOut }
+pub enum Easing {
+    Linear, Ease, EaseIn, EaseOut, EaseInOut,
+    Enter, Exit, Overshoot, DrawOn,
+    QuadIn, QuadOut, QuadInOut
+}
 
 /// A tween has an exact duration. Spring seconds give the undamped period.
 @derive(Copy)
@@ -48,14 +52,61 @@ pub fn Motion.cancel(mut m: Motion, now_ns: u64) {
     m.finish()
 }
 
+/// The named curves all end at (1, 1) with their second control point at y=1.
+/// Invert x with bracketed Newton steps before evaluating y and its slope.
+priv fn preset_cubic(x: f64, x1: f64, y1: f64, x2: f64) -> (f64, f64) {
+    if x <= 0.0 {
+        let slope = if x1 == 0.0 { 0.0 } else { y1 / x1 }
+        return (0.0, slope)
+    }
+    if x >= 1.0 { return (1.0, 0.0) }
+    let low: f64 = 0.0
+    let high: f64 = 1.0
+    let s = x
+    for _ in 0..40 {
+        let u = 1.0 - s
+        let error = 3.0*u*s*(u*x1 + s*x2) + s*s*s - x
+        if error.abs() <= 0.000000000000001 { break }
+        if error > 0.0 { high = s } else { low = s }
+        let dx = 3.0*(u*u*x1 + 2.0*u*s*(x2 - x1) + s*s*(1.0 - x2))
+        let next = s - error/dx
+        s = if next > low && next < high { next } else { (low + high)*0.5 }
+    }
+    let u = 1.0 - s
+    let y = 3.0*u*s*(u*y1 + s) + s*s*s
+    let slope = (u*u*y1 + 2.0*u*s*(1.0 - y1)) / (u*u*x1 + 2.0*u*s*(x2 - x1) + s*s*(1.0 - x2))
+    (y, slope)
+}
+
 priv fn eased(t: f64, easing: Easing) -> (f64, f64) {
     let u = 1.0 - t
     match easing {
         .Linear => (t, 1.0)
-        .EaseIn => (t*t, 2.0*t)
-        .EaseOut => (1.0 - u*u, 2.0*u)
-        .EaseInOut => if t < 0.5 { (2.0*t*t, 4.0*t) } else { (1.0 - 2.0*u*u, 4.0*u) }
+        .Ease => preset_cubic(t, 0.25, 0.1, 0.25)
+        .EaseIn => preset_cubic(t, 0.42, 0.0, 1.0)
+        .EaseOut => preset_cubic(t, 0.0, 0.0, 0.58)
+        .EaseInOut => preset_cubic(t, 0.42, 0.0, 0.58)
+        .Enter => preset_cubic(t, 0.2, 0.8, 0.2)
+        .Exit => preset_cubic(t, 0.4, 0.0, 1.0)
+        .Overshoot => preset_cubic(t, 0.34, 1.45, 0.64)
+        .DrawOn => preset_cubic(t, 0.45, 0.0, 0.2)
+        .QuadIn => (t*t, 2.0*t)
+        .QuadOut => (1.0 - u*u, 2.0*u)
+        .QuadInOut => if t < 0.5 { (2.0*t*t, 4.0*t) } else { (1.0 - 2.0*u*u, 4.0*u) }
     }
+}
+
+/// Unit progress and dy/dx. The slope scales to velocity by distance / duration.
+pub fn Easing.eval_with_slope(easing: Easing, x: f32) -> (f32, f32) {
+    if x.is_nan() { return (0.0, 0.0) }
+    let t = if x.is_finite() { x.to_f64() } else if x > 0.0 { 1.0 } else { 0.0 }
+    let (y, slope) = eased(t, easing)
+    (y.to_f32(), slope.to_f32())
+}
+
+pub fn Easing.eval(easing: Easing, x: f32) -> f32 {
+    let (y, _) = easing.eval_with_slope(x)
+    y
 }
 
 priv fn tween_sample(start: f64, target: f64, t: f64, duration: f64, easing: Easing) -> MotionSample {

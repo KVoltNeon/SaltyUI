@@ -10,6 +10,8 @@ python tools/comparison/gpui/geometry.py --check
 
 Omit `--check` to regenerate the file. The script validates the revision from [upstream.lock.json](../../../upstream.lock.json), stages one ephemeral example in the external checkout, runs the locked Cargo release target without a window, then removes that example if its contents remain unchanged. The framework build does not run this script.
 
+Run `cargo test --locked --release -j 3 -p gpui --lib geometry::tests::` in the external checkout. Under Windows x64, all three upstream tests passed. [The BLOOD cases](../../../tests/gpui_geometry_tests.blood) reproduce their assertions on pixel conversion, joining empty regions and intersection. This narrower test scope is tracked separately from the eight operations sampled by the corpus.
+
 The input vectors are x, y, width and height in pixels. Rows use zero-based indices into `rects`. The outer iteration visits A in input order, with B varying fastest in the inner iteration. Each row contains actual return values of eight GPUI calls.
 
 | Field | GPUI source and arguments |
