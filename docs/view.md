@@ -41,6 +41,8 @@ impl salty.Application for Preferences {
 - Frame.mount uses the full frame. Frame.mount_at accepts an explicit rectangle. Both accept an optional WidgetTheme and return false on invalid names, duplicate siblings or a key collision. Duplicate names and embedded NUL in names or captions are rejected before painting. Keep state outside the description.
 - A View owns its labels and child vector. Pass an inline list or transfer a prebuilt vector with move. Static trees can be retained between paints. In headless tests use Frame.begin, mount and Frame.commit in order.
 
+Keep the same Frame across draws of a given window. Recreating it drops the path history. The current [browser bridge](../web/bridge.blood.in) rebuilds the Lights frame with a compact state word and accepts only 32-bit input keys. A general browser consumer needs persistent frame identity and a 64-bit activation key before using Frame.path with browser-supplied events.
+
 ## Style
 
 | Fields | Meaning |
@@ -53,5 +55,7 @@ impl salty.Application for Preferences {
 | disabled | A disabled ancestor disables all its descendants. Disabled controls remain accessible and leave the hit and focus lists. |
 
 View.space inserts a named spacer. View.switch_control has the same parameters as View.checkbox. Fixed children may overflow their parent and can be clipped. The current layout lacks intrinsic content sizing, wrapping, custom child callbacks, retained layout caches and a full style cascade. Use direct frame and scene methods for custom drawing and the [layout functions](layout.md) for virtualized content.
+
+Text controls use single-line native shaping. [Document](../src/document.blood) retains a logical grapheme column during vertical navigation. Variable-width text and mixed-direction text may land at a different horizontal pixel. The Core Text and Canvas selection paths draw one horizontal span, so a selection crossing multiple visual runs can highlight the wrong characters.
 
 [Tests](../tests/view_tests.blood) exercise nested tracks, focus and identity lifetime, clipping, duplicate validation, inherited state and text style without a display server.

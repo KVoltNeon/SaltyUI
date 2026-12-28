@@ -60,6 +60,15 @@ try {
         throw 'BLOOD could not link the external Counter app.'
     }
     Write-Host 'External package check, client lint, headless activation and native link passed.'
+    $docs = [IO.File]::ReadAllText((Join-Path $root 'docs\api.md'))
+    $samples = [regex]::Matches($docs, '(?ms)^~~~blood\r?\n(.*?)^~~~\r?$')
+    if ($samples.Count -ne 1) { throw 'Expected one counter example in docs/api.md.' }
+    [IO.File]::WriteAllText((Join-Path $app 'main.blood'), $samples[0].Groups[1].Value)
+    & $compiler build desk.main -o documented.exe
+    if ($LASTEXITCODE -or !(Test-Path -LiteralPath 'documented.exe' -PathType Leaf)) {
+        throw 'The API guide did not build as an independent application.'
+    }
+    Write-Host 'API guide linked as an external client.'
 } finally {
     $env:BLOOD_DB = $previousDb
     Pop-Location

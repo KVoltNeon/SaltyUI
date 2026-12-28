@@ -33,6 +33,7 @@ The [consumer manifest](package.blood.in) explicitly grants `.Fs` to the applica
 2. The compiler rejects removing the filesystem permission.
 3. The intact workspace passes type checking and the consumer passes lint.
 4. A separate application implements `salty.Application`. Its headless test paints a button, checks hit testing and semantic registration, then dispatches a press, release and Space key. It verifies two activations and an empty command buffer.
-5. A release build links `desk.main` as a native Windows executable, using the library's platform bindings through the package dependency.
+5. A build links `desk.main` as a native Windows executable, using the library's platform bindings through the package dependency.
+6. The script then replaces the staged application with the [API guide](../../docs/api.md) example and builds it as `documented.exe`.
 
 The integration test passed on Windows 11 x86-64 with BLOOD 0.0.25 in Windows PowerShell 5.1 and PowerShell 7.7. It covers local workspace consumption. Fetching a published package from Git and using the package on other platforms need separate verification.

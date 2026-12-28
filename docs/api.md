@@ -1,0 +1,89 @@
+# Desktop API
+
+[Gallery](../examples/gallery.blood) is the shortest example of composition, timing and theme changes. [The standalone client](../tests/consumer/main.blood.in) shows the public API from a different package.
+
+## Start an application
+
+Implement `salty.Application`. Its two methods are pure with respect to the host. The caller supplies native providers at the entry point. BLOOD 0.0.25 requires trait methods to be pure, so every host operation requested by a view travels through a typed command.
+
+~~~blood
+namespace desk
+
+@derive(Copy)
+priv struct Model { priv count: u64 = 0 }
+
+impl salty.Application for Model {
+    fn view(app: Model, mut f: salty.Frame) {
+        let _ = f.mount(salty.View.column("root", [
+            salty.View.text("total", "Count  ${app.count}", .{ length: 38.0 }),
+            salty.View.button("plus", "Add one", .{ length: 36.0 })
+        ], .{ padding: 20.0, gap: 8.0 }))
+    }
+
+    fn event(mut app: Model, e: salty.Event, f: salty.Frame, mut _out: salty.Commands) -> salty.Update {
+        if e.kind == .Activate && e.data.key == f.path(["root", "plus"]) {
+            app.count += 1
+            return .Redraw
+        }
+        .Quiet
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs } {
+    provide { salty.Desktop, salty.Graphics, salty.Services } {
+        let model = Model {}
+        salty.run(mut model, [salty.WindowSpec { title: "Counter", width: 280, height: 136 }])
+    }
+}
+~~~
+
+The entry grants filesystem access to the desktop runner for open and save commands. Native calls are trusted. See the [workspace manifest](../tests/consumer/README.md) for dependency grants, installation and the root-only toolchain field.
+
+## Lifetime and rendering
+
+1. [run](../src/app.blood) starts one UI thread's desktop session. The caller owns the model across all windows. Supply a nonempty slice of `WindowSpec` values. The spec index is stable even when another window closes. Handles are borrowed, native, thread-affine and invalid after close. A startup failure returns 2 and presentation failure returns 3. Normal termination returns 0.
+2. [next_event](../src/window.blood) decodes the host packet and transfers owned UTF-8 into an Event. A real event carries monotonic nanoseconds. A timeout token belongs to a window. The event loop waits for the nearest deadline or input.
+3. [dispatch](../src/app.blood) uses the most recently committed hit targets. Later targets win. Tab traverses eligible targets. Shift reverses traversal. A matching primary press and release, Enter or Space produces Activate when the raw event returns Quiet. A control can also be activated by an accessibility adapter. Capture loss or focus loss clears the press. Ctrl+Shift+I toggles the frame inspector.
+4. Return Quiet to leave paint alone, Redraw to request the source window, All to refresh the live windows, Close to close the source or Veto to reject an incoming close. Close requests are accepted unless explicitly vetoed. The shell cancels that window's timers and frees its resources.
+5. On Paint, [draw](../src/replay.blood) clears frame scratch buffers, applies dimensions and scale, calls view, then commits IDs and visible targets. [Scene](../src/render.blood) owns the commands and text bytes until the next frame. Native presentation precedes accessibility publication. The regular runner currently treats publication failure as best effort. The probe checks its return code.
+6. Commands are executed after the event callback. Replies are dispatched to the same application. Emit follow-up commands only when needed. An unbounded immediate reply cycle will block the UI. Timers, background work and replay each have different scheduling semantics.
+
+## Identity and state
+
+Manual control keys are positive integers below 2^63. Zero means absent. [Frame.key](../src/app.blood) interns exact parent and name pairs into the upper half of the ID space. Names are unique among siblings. Reordering preserves identity. Omission at commit expires the path, so later insertion creates a new identity. [Frame.path](../src/view.blood) reads committed IDs during input. Its result is local to that frame's window. A keyed name preserves identity and does not automatically allocate model data.
+
+[Store](../src/state.blood) owns typed values with generation-checked slots. An Entity is a non-owning key local to its creating store. Keep the store and its keys together. Using a key in a different store can alias an unrelated slot. Reads clone. Set publishes a new revision. Remove invalidates old handles before slot reuse. A Watch reports coalesced changes when polled, including disappearance. The application decides which windows to invalidate.
+
+## Commands and events
+
+| Command | Effect or reply |
+| --- | --- |
+| Copy, Paste | Plain Unicode clipboard. Paste replies with Paste. Copy failure reports Error. Empty and inaccessible clipboard reads share an empty string. |
+| Open, Read, SaveAs | Native chooser or explicit path. Opened supplies text, Saved supplies the path, Error supplies a message. Cancel has no reply. Synchronous file access can block. |
+| Menu | Native context menu with one-based result in Menu. Zero means cancelled. |
+| Hit | Measure a single line. Hit returns a UTF-8 byte offset adjusted by start. A failed hit has no reply. |
+| Focus | Focus an existing target, or clear focus with zero. |
+| Ime | Set a logical composition position. Native support varies. |
+| After | Request a Timeout with a token and delay in milliseconds. The most recent deadline for the same window and token wins. |
+
+[Document](../src/document.blood) uses LF text and UTF-8 byte offsets. Extended grapheme boundaries come from the pinned BLOOD standard library. Selection, movement, clipboard commands, typing and deletion live in the model. Undo keeps up to 64 complete versions. The editor is a small-file demo. Full-document scans, history size and publishing the full text to accessibility limit large-file use. The example displays preedit separately and anchors IME to the current line. It does not support a full marked-range protocol or soft wrapping.
+
+[visible_rows_at](../src/layout.blood) accepts a double-precision scroll position. For large coordinates, subtract `range.origin` in f64 before converting local positions to f32. The half-open interval includes requested overscan. The [million-row example](../examples/data.blood) materializes its visible cells from stable record IDs.
+
+## Native boundary
+
+[window.h](../native/window.h) and [Packet](../src/window.blood) describe the same 48-byte record. Position and dimensions are logical pixels. Modifiers use bit 0 for Shift, bit 1 for Control or the mapped platform shortcut, bit 2 for Alt. Wheel values are host-normalized steps. Text and file drops are UTF-8. A slice lowers to a borrowed pointer plus a native size. The host holds a queued payload until take copies and removes it. Size zero from next signals termination. Other sizes equal the payload length plus one. No native provider may retain a borrowed BLOOD buffer after return.
+
+| Service | Responsibility | Implementations |
+| --- | --- | --- |
+| Desktop | Session, native windows, event pump, redraw, IME position | [Win32](../native/window_win.cpp), [AppKit](../native/desktop_mac.m), [GTK](../native/desktop_linux.c) |
+| Graphics | Submit primitives, shapes and clips, measure text, resolve native hit positions and visual selections | [Direct2D and DirectWrite](../native/render_win.cpp), Core Graphics and Core Text, Cairo and Pango |
+| Services | Native clipboard, file chooser, context menu, accessibility snapshot | [Windows services](../native/services_win.cpp), AppKit, GTK and ATK |
+
+The browser and mobile probes use a separate, smaller frame ABI. Their current host is specific to the Lights test. Production desktop applications should use the typed desktop entry point.
+
+## Inspection and tests
+
+[Tape](../src/replay.blood) copies input including timestamps, scrubs the native window value and replays it against one frame. Record explicit Paint events for layout and explicit replies for effects. Replay collects pending commands and a per-event Trace. It never performs the recorded side effects. The trace contains target IDs, command and semantic counts and the invalidation decision. Recordings contain user text. Keep them local unless scrubbed for sharing.
+
+See also [composition](view.md), [layout](layout.md), [native drawing](render.md), [controls](services.md), [animations](motion.md), [tasks](work.md) and [validation](validation.md).

@@ -156,6 +156,19 @@ def workspace(proc, hwnd):
     click(other, int(60*s), int(265*s))
     print("Cross-window update and independent close passed")
 
+def gallery(proc, hwnd):
+    s = user.GetDpiForWindow(hwnd) / 96
+    def at(x, y):
+        return pixel(hwnd, round(x*s), round(y*s))
+    wait_for(proc, lambda: at(51, 179) == 0xbc5922)
+    click(hwnd, round(70*s), round(360*s))
+    wait_for(proc, lambda: at(393, 179) == 0xbc5922)
+    click(hwnd, round(55*s), round(270*s))
+    wait_for(proc, lambda: at(5, 5) == 0x372620)
+    click(hwnd, round(345*s), round(360*s))
+    wait_for(proc, lambda: at(5, 5) == 0xffffff and at(51, 179) == 0xbc5922)
+    print("Keyed view, spring timer, appearance switch and reset passed")
+
 def exercise(name, title, check):
     proc = subprocess.Popen([str(ROOT / "build" / (name + ".exe"))])
     try:
@@ -174,3 +187,4 @@ if __name__ == "__main__":
     exercise("editor", "SaltyUI Editor", editor)
     exercise("data", "SaltyUI Data", data)
     exercise("workspace", "SaltyUI Workspace", workspace)
+    exercise("gallery", "SaltyUI Gallery", gallery)
