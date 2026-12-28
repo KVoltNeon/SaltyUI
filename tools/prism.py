@@ -29,10 +29,15 @@ def check(proc, hwnd, capture=False):
 
     lime = 0x87f8d0
     selected = 0x25352d
+    reduced = smoke.reduced_motion()
+    print("Prism system reduction", reduced, flush=True)
     wait(1068, 33, lime)
     wait(918, 140, selected)
-    wait(129, 706, lime)
-    click(hwnd, 1109, 33)  # Pause
+    wait(129, 706, 0x453c3b if reduced else lime)
+    click(hwnd, 1109, 33)  # Pause, or step one second with system reduction.
+    if reduced:
+        wait(129, 706, lime)
+        wait(178, 706, 0x453c3b)
     click(hwnd, 95, 706)
     wait(150, 706, 0x453c3b)
     snap("knot")
@@ -47,8 +52,8 @@ def check(proc, hwnd, capture=False):
     post(hwnd, 0x200, 1, 486 | (348 << 16))
     post(hwnd, 0x202, 0, 486 | (348 << 16))
     wait_for(proc, lambda: sum(a != b for a, b in zip(signature(), before)) > 25)
-    click(hwnd, 980, 36)  # Reset resumes playback.
-    wait(123, 706, lime)
+    click(hwnd, 980, 36)
+    wait(123, 706, 0x453c3b if reduced else lime)
     click(hwnd, 1106, 34)
     click(hwnd, 432, 706)
     wait(392, 706, lime)

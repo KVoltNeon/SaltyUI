@@ -81,6 +81,20 @@ def click(hwnd, x, y):
     post(hwnd, 0x201, 1, param)
     post(hwnd, 0x202, 0, param)
 
+
+def reduced_motion():
+    enabled = w.BOOL(True)
+    # Match sui_reduced_motion. Never change the host preference.
+    return bool(user.SystemParametersInfoW(0x1042, 0, c.byref(enabled), 0) and not enabled.value)
+
+
+def place_client(hwnd):
+    # CW_USEDEFAULT can cascade a new client outside the desktop after
+    # many launches. Preserve the client size and do not activate it.
+    user.SetWindowPos.argtypes = [w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT]
+    if not user.SetWindowPos(hwnd, w.HWND(-1), 38, 38, 0, 0, 0x51):
+        raise c.WinError(c.get_last_error())
+
 def hello(proc, hwnd):
     width, height = rect(hwnd)
     scale = user.GetDpiForWindow(hwnd) / 96
@@ -157,6 +171,7 @@ def place_workspace_window(hwnd, x, width, height):
 def workspace(proc, hwnd):
     other = wait_for(proc, lambda: windows(proc.pid).get("SaltyUI Inspector"))
     s = user.GetDpiForWindow(hwnd) / 96
+    place_client(other)
     # Wait for the initial paint before resizing both windows. Startup may
     # still be inside ShowWindow on the second HWND.
     wait_for(proc, lambda: pixel(other, int(35*s), int(260*s)) in (0xbc5826, 0xa44919))
@@ -221,6 +236,7 @@ def exercise(name, title, check):
     proc = subprocess.Popen([str(BIN / (name + ".exe"))])
     try:
         hwnd = wait_for(proc, lambda: windows(proc.pid).get(title))
+        place_client(hwnd)
         check(proc, hwnd)
         for h in windows(proc.pid).values():
             post(h, 0x10)

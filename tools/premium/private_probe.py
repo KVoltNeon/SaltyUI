@@ -20,10 +20,17 @@ sys.path.insert(0, str(HERE.parent))
 from isolated_windows import desktop
 
 
-def build(folder, apps=("atlas",)):
+def build(folder, apps=("atlas",), *, reduce=False):
     for name in ("native", "src"):
         shutil.copytree(ROOT/name, folder/name)
     shutil.copy2(ROOT/"package.blood", folder)
+    if reduce:
+        host = folder/"native/window_win.cpp"
+        query = "return SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &enabled, 0) && !enabled;"
+        source = host.read_text(encoding="utf8")
+        if source.count(query) != 1:
+            raise ValueError("Unknown system motion query")
+        host.write_text(source.replace(query, "return 1;"), encoding="utf8")
     (folder/"examples").mkdir()
     for app in apps:
         source = (ROOT/f"tests/premium/{app}.blood.in" if app.endswith("_probe")

@@ -110,7 +110,10 @@ def exercise(part, root):
         interaction.place = locate
         interaction.run()
     elif part == "motion":
-        smoke.exercise("motion", "Motion | SaltyUI", motion)
+        from release.check_demos import motion as playback
+        smoke.exercise("motion", "Motion | SaltyUI", playback)
+        if not smoke.reduced_motion():
+            smoke.exercise("motion", "Motion | SaltyUI", motion)
     elif part == "prism":
         import prism
         smoke.exercise("prism", "Prism | SaltyUI", prism.check)
@@ -146,6 +149,7 @@ def exercise(part, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--parts", nargs="+", choices=PARTS, default=list(PARTS))
+    parser.add_argument("--reduce", action="store_true", help="Inject system reduction in the staged host")
     args = parser.parse_args()
     if not __debug__:
         parser.error("Assertions required")
@@ -154,7 +158,9 @@ def main():
     apps = dict.fromkeys(app for part in args.parts for app in PARTS[part])
     with tempfile.TemporaryDirectory(dir=parent) as tmp:
         root = Path(tmp)
-        smoke.BIN = build(root, apps)
+        smoke.BIN = build(root, apps, reduce=args.reduce)
+        if args.reduce:
+            smoke.reduced_motion = lambda: True
         if "atlas" in apps:
             shutil.copytree(ROOT/"assets/atlas", root/"assets/atlas")
         frames = Frames()

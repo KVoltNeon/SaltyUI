@@ -37,6 +37,23 @@ def motion(proc, hwnd):
     def filled(x):
         return pixel(hwnd, x, 442) == 0xE34B59
 
+    if smoke.reduced_motion():
+        # The host asks for three stationary phases, each 168 pixels apart.
+        def phase(i):
+            x = 128 + i*168
+            wait_for(proc, lambda: filled(x) and not filled(x+25))
+        phase(0)
+        click(hwnd, 43, 442)
+        phase(1)
+        time.sleep(.45)
+        phase(1)
+        click(hwnd, 550, 442)
+        phase(2)
+        click(hwnd, 89, 442)
+        phase(0)
+        print("Motion system reduction, step, seek and reset passed")
+        return
+
     wait_for(proc, lambda: filled(152))
     click(hwnd, 43, 442)
     click(hwnd, 380, 442)
@@ -111,6 +128,7 @@ def check(archive, folder, *, isolated=False):
                 if name == "atlas":
                     wait_for(proc, lambda: prop(hwnd, "SaltyUI.Render.Upgraded"))
             else:
+                smoke.place_client(hwnd)
                 test(proc, hwnd)
             for window in windows(proc.pid).values():
                 post(window, 0x10)

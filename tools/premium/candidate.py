@@ -82,10 +82,52 @@ def paint(name, machine):
     check(seen == {(app,red) for app in ("atlas","gallery") for red in (True,False)}, name)
 
 
+def release():
+    """Audit archived hosted pixel pairs separately from local diagnostic traces."""
+    for prefix in ("hosted", "hosted-final"):
+        first = read(prefix+"-1")
+        for number in (1, 2):
+            name = f"{prefix}-{number}"
+            run = read(name)
+            check(run["git"] == first["git"] and run["exe_sha256"] == first["exe_sha256"], name)
+            check(set(run["exe_sha256"]) == {"baseline", "adaptive"}, name)
+            check(len(run["trials"]) == 10 and not run.get("aborts"), name)
+            check(all(t["upgraded"] == first["trials"][0]["upgraded"] for t in run["trials"]), name)
+            inputs(name, run, None, first["machine"])
+            for app in ("baseline", "adaptive"):
+                samples = [v for t in run["trials"] if t["app"] == app for v in t["scroll_ms"]]
+                print("  ", app, "wheel >=50ms", sum(v >= 50 for v in samples))
+    trace = read("private-latency")
+    check(trace["dpi"] == 96 and trace["baseline"] == "0212979927d3555d57737a0125dfdc132e838ab9",
+          "Local baseline")
+    check(len(trace["pairs"]) == 2, "Local pairs")
+    for i, pair in enumerate(trace["pairs"], 1):
+        for app in ("baseline", "candidate"):
+            rows = [r for r in pair["trials"] if r["app"] == app]
+            for key, event in (("click", "up"), ("wheel", "wheel")):
+                check(len(rows) == 5 and all(len(r[key]) == 12 for r in rows), key)
+                times = []
+                for sample in (s for r in rows for s in r[key]):
+                    marks = [trace["marks"][kind] for kind, _ in sample]
+                    pos = -1
+                    for mark in (event, "paint", "begin", "end", "returned"):
+                        pos = marks.index(mark, pos+1)
+                    times.append(sample[pos][1]/1000)
+                summary = pair["summary"][app][key]
+                check(pct(times, .95) == summary["ms"]["total"]["p95"], key)
+                check(sum(t >= 50 for t in times) == summary["stalls_50ms"], key)
+                print("private", i, app, key, "p95", pct(times, .95))
+    paint("animation-release", trace["machine"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--zip", type=Path, help="Also match the exact Windows ZIP member")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--zip", type=Path, help="Match the historical first candidate ZIP member")
+    mode.add_argument("--release", action="store_true", help="Check the release validation data")
     args = parser.parse_args()
+    if args.release:
+        return release()
     machine = read("paired")["machine"]
     for run, burst in [("paired","continuous"), ("paired2","continuous2"), ("paired3",None),
                        ("paired-rc","continuous-rc"), ("paired-package",None)]:
