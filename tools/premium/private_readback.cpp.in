@@ -1,0 +1,85 @@
+// Inserted only into a staged copy of the Windows renderer by private_probe.py.
+// Copy the HWND target before EndDraw. This is a blocking readback, not a
+// timestamp or proof that a desktop compositor displayed the frame.
+struct ReadbackHeader {
+    volatile LONG sequence;
+    unsigned stage;
+    HRESULT result;
+    unsigned width, height, format;
+    uint64_t hwnd;
+    unsigned char reserved[32];
+};
+static_assert(sizeof(ReadbackHeader) == 64);
+
+constexpr WCHAR readbackKey[] = L"SaltyUI.Private.Readback";
+
+void privateRelease(uint64_t hwnd) {
+    if (auto handle = RemovePropW((HWND)(uintptr_t)hwnd, readbackKey)) CloseHandle(handle);
+}
+
+void privateReadback(uint64_t hwnd, ID2D1HwndRenderTarget *target) {
+    WCHAR name[128] = {};
+    DWORD n = GetEnvironmentVariableW(L"SALTY_PRIVATE_MAP", name, 128);
+    if (!n || n >= 128) return;
+    bool separate = GetEnvironmentVariableW(L"SALTY_PRIVATE_MULTI", nullptr, 0) != 0;
+    auto win = (HWND)(uintptr_t)hwnd;
+    HANDLE channel = nullptr;
+    if (separate) {
+        channel = GetPropW(win, readbackKey);
+        if (!channel && n < 96) {
+            wsprintfW(name + n, L".%lu.%lu", GetCurrentProcessId(), (DWORD)hwnd);
+            channel = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                         64 + 2048 * 1536 * 4, name);
+            if (channel && !SetPropW(win, readbackKey, channel)) {
+                CloseHandle(channel);
+                return;
+            }
+        }
+    } else {
+        channel = OpenFileMappingW(FILE_MAP_WRITE, FALSE, name);
+    }
+    if (!channel) return;
+    auto size = target->GetPixelSize();
+    auto length = sizeof(ReadbackHeader) + (size_t)size.width * size.height * 4;
+    auto out = (ReadbackHeader *)MapViewOfFile(channel, FILE_MAP_WRITE, 0, 0, length);
+    if (!separate) CloseHandle(channel);
+    if (!out) return;
+    InterlockedIncrement(&out->sequence);
+    out->hwnd = hwnd;
+    out->width = size.width;
+    out->height = size.height;
+    out->format = target->GetPixelFormat().format;
+    out->stage = 1;
+    ID2D1DeviceContext *context = nullptr;
+    ID2D1Bitmap1 *pixels = nullptr;
+    HRESULT hr = target->QueryInterface(IID_PPV_ARGS(&context));
+    if (SUCCEEDED(hr)) {
+        out->stage = 2;
+        D2D1_BITMAP_PROPERTIES1 props = {};
+        props.pixelFormat = target->GetPixelFormat();
+        target->GetDpi(&props.dpiX, &props.dpiY);
+        props.bitmapOptions = D2D1_BITMAP_OPTIONS_CANNOT_DRAW | D2D1_BITMAP_OPTIONS_CPU_READ;
+        hr = context->CreateBitmap(size, nullptr, 0, &props, &pixels);
+    }
+    if (SUCCEEDED(hr)) {
+        out->stage = 3;
+        hr = pixels->CopyFromRenderTarget(nullptr, target, nullptr);
+    }
+    if (SUCCEEDED(hr)) {
+        out->stage = 4;
+        D2D1_MAPPED_RECT data = {};
+        hr = pixels->Map(D2D1_MAP_OPTIONS_READ, &data);
+        if (SUCCEEDED(hr)) {
+            auto dst = (unsigned char *)(out + 1);
+            for (UINT y = 0; y < size.height; ++y)
+                memcpy(dst + y * size.width * 4, data.bits + y * data.pitch, size.width * 4);
+            hr = pixels->Unmap();
+            out->stage = 5;
+        }
+    }
+    drop(pixels);
+    drop(context);
+    out->result = hr;
+    InterlockedIncrement(&out->sequence);
+    UnmapViewOfFile(out);
+}

@@ -20,6 +20,8 @@ For the unpublished 0.3.0 candidate use `--output build/rc-0.3.0` with the packa
 
 The Desktop workflow compares SHA-256 of the two-file portable manifest across its Windows, Ubuntu and macOS jobs. The Windows demo archive is intentionally outside that comparison. Inspect the individual printed SHA-256 values if the manifests differ.
 
+For a packaged candidate, supply `python -B tools/release/upgrade.py --candidate build/rc-0.3.0-final --sha256 DIGEST` with the approved library SHA-256. This checks the downloaded v0.2.0 starter against its pinned checksum, stages the new TAR from a local mirror in a temporary workspace, runs the existing Counter test offline and builds the updated client. It then restores the original updater, fetches v0.2.0 over HTTPS from a cold cache and compares the restored lock and each managed file. A real v0.3.0 download still needs verification after publication.
+
 Start with a clean checkout. Update the version in [package.blood](../../package.blood), the docs, examples and release notes together. Run the Desktop workflow on the release revision. Keep the desktop visible and unobstructed for the interactive checks. The ZIP checker currently expects 96 DPI.
 
 ~~~powershell

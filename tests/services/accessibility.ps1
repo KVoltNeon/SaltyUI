@@ -9,8 +9,12 @@ $exe = (Get-Item -LiteralPath $Executable).FullName
 if (!('SaltyAccessibilityProbe' -as [type])) {
     Add-Type -AssemblyName Accessibility
     $options = @{}
-    if ($PSVersionTable.PSEdition -eq 'Core') { $options.CompilerOptions = '/nowarn:1701' }
-    Add-Type @options -ReferencedAssemblies ([Accessibility.IAccessible].Assembly.Location) -TypeDefinition @'
+    $references = @([Accessibility.IAccessible].Assembly.Location)
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        $options.CompilerOptions = '/nowarn:1701'
+        $references += 'System.Threading.Thread.dll'
+    }
+    Add-Type @options -ReferencedAssemblies $references -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 using Accessibility;

@@ -168,7 +168,9 @@ def run():
         check("escape preview", lambda: at(10, 400) == PAPER and at(580, 656) == reference
               and at(490, 792) == second_row)
         # With two rows at a 304px stride, End moves 476 + 2*304 - 800 = 284px.
-        post(hwnd, 0x20A, (65536 - 120) << 16, point(origin.x + 580, origin.y + 560))
+        # Use the same unoccupied margin as press(). A wheel over the arch
+        # legitimately changes its hover shading as well as its position.
+        post(hwnd, 0x20A, (65536 - 120) << 16, point(origin.x + 10, origin.y + 415))
         check("wheel 96 pixels", lambda: at(580, 560) == reference and at(580, 656) == PAPER)
         send_key(hwnd, 35)
         check("end of six photos", lambda: at(580, 372) == reference and at(490, 508) == second_row)

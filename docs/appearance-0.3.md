@@ -30,6 +30,8 @@ Each recording contains 195 frames at 1280 × 800 over 3.25 seconds. FFprobe dec
 
 The two runs use the same scripted steps. Atlas keeps six photographs and its custom caption in both runs. Reduction uses `Frame.set_reduced_motion(true)`, leaving the app-specific control values alone. Gallery's Reduce motion switch therefore shows its local override as off, while the Spring preview badge reads Static. Reduced runs require no animation wake after the action or during the movie. The normal midpoint must differ from the settled image. The normal endpoint is sampled after two seconds to allow for the spring tail.
 
+After the Atlas scroll update, the first 44 decoded frames showed the bottom of the hero moving monotonically from y = 384 to 288 and back. On the first wheel frame (8), it reached y = 373 with motion enabled and y = 288 with reduction. On the return wheel frame (26) it reached y = 300 and 384 respectively. The probe used the first light pixel below y = 90 at x = 560, with all three RGB channels above 230, 230 and 225 respectively.
+
 **Known visual limitation.** Near frame 152 of the normal Atlas recording, several cards cross the center together as the grid reverses. Their bounds briefly overlap and the outer columns look empty. The final order and the reduced-motion layout show the cards in separate slots.
 
 ## Reproduce

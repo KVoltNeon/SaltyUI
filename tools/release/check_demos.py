@@ -62,7 +62,7 @@ DEMOS = {
 }
 
 
-def check(archive, folder):
+def check(archive, folder, *, isolated=False):
     assets = {f"assets/atlas/{i}.jpg" for i in range(7)}
     copies = {name: name for name in assets | {"LICENSE"}}
     copies.update({"RUNE-LICENSE": "inventory/rune/LICENSE", "Read me.txt": "tools/release/demos.txt",
@@ -96,23 +96,49 @@ def check(archive, folder):
             hwnd = wait_for(proc, lambda: windows(proc.pid).get(title))
             if smoke.user.GetDpiForWindow(hwnd) != 96:
                 raise RuntimeError("Set the test display to 100% scaling")
-            test(proc, hwnd)
+            if isolated:
+                # An inactive Win32 desktop has no composited desktop image.
+                # Check for a live target and exercise the shipped binaries
+                # without changing their renderer or claiming a pixel pass.
+                import ctypes as c
+                from ctypes import wintypes as w
+                prop = smoke.user.GetPropW
+                prop.argtypes = [w.HWND, w.LPCWSTR]
+                prop.restype = c.c_void_p
+                wait_for(proc, lambda: prop(hwnd, "SaltyUI.Render.Direct2D.v1"))
+                if name == "workspace":
+                    wait_for(proc, lambda: "SaltyUI Inspector" in windows(proc.pid))
+                if name == "atlas":
+                    wait_for(proc, lambda: prop(hwnd, "SaltyUI.Render.Upgraded"))
+            else:
+                test(proc, hwnd)
             for window in windows(proc.pid).values():
                 post(window, 0x10)
             if proc.wait(8):
                 raise RuntimeError(f"{name} exited with {proc.returncode}")
-            print("PASS", name, flush=True)
+            print("PASS launch, target and close" if isolated else "PASS", name, flush=True)
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+    if isolated:
+        for script, exe in (("accessibility", "hello"), ("picker", "gallery")):
+            subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                            smoke.ROOT/f"tests/services/{script}.ps1", "-Executable", folder/f"{exe}.exe"],
+                           cwd=folder, check=True, timeout=30)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
+    parser.add_argument("--isolated", action="store_true",
+                        help="Private desktop launch, render target, shutdown and MSAA checks without pixels")
     args = parser.parse_args()
+    if args.isolated:
+        from isolated_windows import desktop
+        if not desktop().startswith("SaltyTest-"):
+            parser.error("--isolated requires tools/isolated_windows.py")
     if not __debug__:
         parser.error("windows_smoke requires enabled assertions")
     with tempfile.TemporaryDirectory(prefix="SaltyUI demos ") as temp:
-        check(args.archive, Path(temp))
+        check(args.archive, Path(temp), isolated=args.isolated)

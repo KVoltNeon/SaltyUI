@@ -41,7 +41,7 @@ def windows(pid):
             if not title.value:
                 kind = c.create_unicode_buffer(128)
                 user.GetClassNameW(hwnd, kind, len(kind))
-                if kind.value == "UAC Input Indicator":
+                if kind.value in ("UAC Input Indicator", "UAC_InputIndicatorOverlayWnd"):
                     return True
             result[title.value] = hwnd
         return True
