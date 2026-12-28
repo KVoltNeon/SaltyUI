@@ -13,6 +13,7 @@ pub struct Document {
     priv undo_stack: Vec<Snapshot>
     priv redo_stack: Vec<Snapshot>
     priv starts: Vec<u64>
+    priv column: Option<u64> = .None
 }
 
 priv fn normalize_text(text: str) -> str {
@@ -20,6 +21,7 @@ priv fn normalize_text(text: str) -> str {
 }
 
 priv fn Document.reindex(mut d: Document) {
+    d.column = .None
     d.starts.clear()
     d.starts.push(0)
     for i in 0..d.value.text.len() {
@@ -79,10 +81,38 @@ priv fn next_edge(text: str, cursor: u64) -> u64 {
     if cursor >= text.len() { text.len() } else { std.text.next_grapheme(text, cursor) }
 }
 
-pub fn Document.select(mut d: Document, offset: u64, extend: bool) {
-    let at = d.value.text.floor_char_boundary(std.num.min(d.value.text.len(), offset))
+priv fn safe_edge(text: str, offset: u64, forward: bool) -> u64 {
+    if offset >= text.len() { return text.len() }
+    if offset == 0 || text.byte(offset) == '\n' { return offset }
+    let previous = previous_edge(text, offset)
+    let next = next_edge(text, previous)
+    if next == offset || forward { next } else { previous }
+}
+
+priv fn Document.move_to(mut d: Document, at: u64, extend: bool) {
+    d.column = .None
     d.value.caret = at
     if !extend { d.value.anchor = at }
+}
+
+/// Snap a partial UTF-8 scalar or grapheme to the start of its cluster.
+pub fn Document.select(mut d: Document, offset: u64, extend: bool) {
+    let at = safe_edge(d.value.text, offset, false)
+    d.move_to(at, extend)
+}
+
+/// Retain a logical grapheme column when crossing shorter lines.
+priv fn Document.vertical(mut d: Document, from_line: u64, to_line: u64, extend: bool) {
+    let column = d.column ?? std.text.grapheme_count(d.value.text[d.start(from_line)..d.caret()])
+    let target = d.line(to_line)
+    let offset = 0u64
+    for _ in 0..column {
+        if offset >= target.len() { break }
+        offset = std.text.next_grapheme(target, offset)
+    }
+    let at = d.start(to_line) + offset
+    d.move_to(at, extend)
+    d.column = .Some(column)
 }
 
 pub fn Document.replace(mut d: Document, text: str) {
@@ -94,7 +124,8 @@ pub fn Document.replace(mut d: Document, text: str) {
     value.push(d.value.text[0..first])
     value.push(insert)
     value.push(d.value.text[last..d.value.text.len()])
-    let caret = first + insert.len()
+    // Inserting a base before a combining mark can merge two clusters.
+    let caret = safe_edge(value, first + insert.len(), true)
     let old = std.mem.replace(mut d.value, Snapshot { text: move value, caret, anchor: caret })
     d.undo_stack.push(move old)
     if d.undo_stack.len() > 64 { let _ = d.undo_stack.try_remove(0) }
@@ -147,23 +178,23 @@ pub fn Document.edit(mut d: Document, e: Event, mut out: Commands) -> bool {
     }
     match key {
         8 => {
-            if d.first() == d.last() { d.select(previous_edge(d.value.text, at), true) }
+            if d.first() == d.last() { d.move_to(previous_edge(d.value.text, at), true) }
             d.replace("")
         }
         46 => {
-            if d.first() == d.last() { d.select(next_edge(d.value.text, at), true) }
+            if d.first() == d.last() { d.move_to(next_edge(d.value.text, at), true) }
             d.replace("")
         }
         13 => d.replace("\n")
-        37 => d.select(if !extend && d.first() < d.last() { d.first() } else { previous_edge(d.value.text, at) }, extend)
-        39 => d.select(if !extend && d.first() < d.last() { d.last() } else { next_edge(d.value.text, at) }, extend)
-        36 => d.select(d.start(line), extend)
-        35 => d.select(d.start(line) + d.line(line).len(), extend)
+        37 => d.move_to(if !extend && d.first() < d.last() { d.first() } else { previous_edge(d.value.text, at) }, extend)
+        39 => d.move_to(if !extend && d.first() < d.last() { d.last() } else { next_edge(d.value.text, at) }, extend)
+        36 => d.move_to(d.start(line), extend)
+        35 => d.move_to(d.start(line) + d.line(line).len(), extend)
         38 => {
-            if line > 0 { d.select(d.start(line - 1) + std.num.min(at - d.start(line), d.line(line - 1).len()), extend) }
+            if line > 0 { d.vertical(line, line - 1, extend) }
         }
         40 => {
-            if line + 1 < d.lines() { d.select(d.start(line + 1) + std.num.min(at - d.start(line), d.line(line + 1).len()), extend) }
+            if line + 1 < d.lines() { d.vertical(line, line + 1, extend) }
         }
         _ => return false
     }

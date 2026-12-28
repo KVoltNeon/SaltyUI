@@ -11,6 +11,7 @@ typedef struct {
     uint64_t id;
     GtkWidget *win, *area;
     GtkIMContext *im;
+    gboolean composing;
     cairo_surface_t *surface;
     cairo_t *cr;
     int width, height, scale;
@@ -88,6 +89,7 @@ static uint64_t key_code(guint code) {
     case GDK_KEY_ISO_Left_Tab: case GDK_KEY_Tab: return 9;
     case GDK_KEY_KP_Enter: case GDK_KEY_Return: return 13;
     case GDK_KEY_Escape: return 27;
+    case GDK_KEY_space: case GDK_KEY_KP_Space: return 32;
     case GDK_KEY_Page_Up: return 33;
     case GDK_KEY_Page_Down: return 34;
     case GDK_KEY_End: return 35;
@@ -98,9 +100,22 @@ static uint64_t key_code(guint code) {
     case GDK_KEY_Down: return 40;
     case GDK_KEY_Insert: return 45;
     case GDK_KEY_Delete: return 46;
+    // Keep printable punctuation separate from navigation and editing commands.
+    case ';': case ':': return 186;
+    case '=': case '+': return 187;
+    case ',': case '<': return 188;
+    case '-': case '_': return 189;
+    case '.': case '>': return 190;
+    case '/': case '?': return 191;
+    case '`': case '~': return 192;
+    case '[': case '{': return 219;
+    case '\\': case '|': return 220;
+    case ']': case '}': return 221;
+    case '\'': case '"': return 222;
     default:
         if (code >= GDK_KEY_F1 && code <= GDK_KEY_F24) return 112 + code - GDK_KEY_F1;
-        return gdk_keyval_to_upper(code);
+        code = gdk_keyval_to_upper(code);
+        return (code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9') ? code : 0;
     }
 }
 
@@ -112,8 +127,14 @@ static gboolean input(GtkWidget *widget, GdkEvent *event, Window *w) {
     switch (event->type) {
     case GDK_KEY_PRESS: case GDK_KEY_RELEASE: {
         GdkEventKey *e = &event->key;
+        uint64_t key = key_code(e->keyval);
+        unsigned kind = event->type == GDK_KEY_PRESS ? KEY_DOWN : KEY_UP;
+        // GTK's simple input context consumes printable keys, including Space.
+        // Preserve button activation without sending candidate keys to the app.
+        gboolean printable = !w->composing && (key == 32 || (key >= 48 && key <= 90) || key >= 186);
+        if (printable) emit(w, kind, key, 0, 0, 0, mods, NULL);
         if (gtk_im_context_filter_keypress(w->im, e)) return TRUE;
-        emit(w, event->type == GDK_KEY_PRESS ? KEY_DOWN : KEY_UP, key_code(e->keyval), 0, 0, 0, mods, NULL);
+        if (!printable) emit(w, kind, key, 0, 0, 0, mods, NULL);
         break;
     }
     case GDK_FOCUS_CHANGE:
@@ -146,6 +167,7 @@ static gboolean input(GtkWidget *widget, GdkEvent *event, Window *w) {
 static void preedit(GtkIMContext *im, Window *w) {
     char *text = NULL;
     gtk_im_context_get_preedit_string(im, &text, NULL, NULL);
+    w->composing = text && *text;
     emit(w, COMPOSING, 0, 0, 0, 0, 0, text);
     g_free(text);
 }

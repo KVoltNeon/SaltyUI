@@ -93,8 +93,10 @@ static uint64_t keyFor(NSEvent *event) {
     unichar c = [s characterAtIndex:0];
     switch (c) {
         case NSDeleteCharacter: case NSBackspaceCharacter: return 8;
-        case NSBackTabCharacter: return 9;
-        case NSEnterCharacter: return 13;
+        case NSBackTabCharacter: case NSTabCharacter: return 9;
+        case NSEnterCharacter: case NSCarriageReturnCharacter: return 13;
+        case 27: return 27;
+        case ' ': return 32;
         case NSPageUpFunctionKey: return 33;
         case NSPageDownFunctionKey: return 34;
         case NSEndFunctionKey: return 35;
@@ -104,9 +106,23 @@ static uint64_t keyFor(NSEvent *event) {
         case NSRightArrowFunctionKey: return 39;
         case NSDownArrowFunctionKey: return 40;
         case NSDeleteFunctionKey: return 46;
+        // Raw ASCII punctuation overlaps the navigation and Delete key codes.
+        // Printable text comes independently through insertText.
+        case ';': case ':': return 186;
+        case '=': case '+': return 187;
+        case ',': case '<': return 188;
+        case '-': case '_': return 189;
+        case '.': case '>': return 190;
+        case '/': case '?': return 191;
+        case '`': case '~': return 192;
+        case '[': case '{': return 219;
+        case '\\': case '|': return 220;
+        case ']': case '}': return 221;
+        case '\'': case '"': return 222;
         default:
             if (c >= NSF1FunctionKey && c <= NSF24FunctionKey) return 112 + c - NSF1FunctionKey;
-            return c;
+            if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) return c;
+            return 0;
     }
 }
 
