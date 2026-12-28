@@ -1,0 +1,88 @@
+namespace salty.editor
+
+// Inject replies directly. These tests never read or overwrite a host clipboard.
+priv fn clipboard_key(code: u64) -> salty.Event {
+    salty.Event { kind: .KeyDown, data: salty.Packet { key: code, modifiers: 2 } }
+}
+
+priv fn clipboard_reply(kind: salty.Kind, text: str) -> salty.Event {
+    salty.Event { kind, data: salty.Packet {}, text: text.clone() }
+}
+
+test "empty paste preserves a reversed selection and the redo stack" {
+    let d = salty.Document.new("A🦊B")
+    d.select(5, false)
+    d.select(1, true)
+    d.replace("test")
+    d.undo()
+    let out = salty.Commands.new()
+    assert d.edit(clipboard_key(86), mut out)
+    assert out.items.len() == 1 && out.items[0] is .Paste
+    assert !d.edit(clipboard_reply(.Paste, ""), mut out)
+    assert d.text() == "A🦊B" && d.selected() == "🦊" && d.caret() == 1
+    d.redo()
+    assert d.text() == "AtestB"
+    d.undo()
+    assert d.edit(clipboard_reply(.Paste, "東京\r\n"), mut out)
+    assert d.text() == "A東京\nB" && d.caret() == 8
+}
+
+test "an empty selection cannot overwrite the clipboard" {
+    let d = salty.Document.new("one")
+    let out = salty.Commands.new()
+    assert d.edit(clipboard_key(67), mut out)
+    assert d.edit(clipboard_key(88), mut out)
+    assert out.items.is_empty() && d.text() == "one"
+    d.select(3, true)
+    assert d.edit(clipboard_key(67), mut out)
+    assert out.items.len() == 1 && out.items[0] is .Copy(value) && value == "one"
+    assert !d.edit(clipboard_reply(.Copied, "one"), mut out)
+    assert d.selected() == "one"
+}
+
+test "an acknowledgement applies only to the original cut selection" {
+    let d = salty.Document.new("one one")
+    let out = salty.Commands.new()
+    d.select(3, true)
+    assert d.edit(clipboard_key(88), mut out)
+    assert out.items.len() == 1 && out.items[0] is .Cut(value) && value == "one"
+    assert d.text() == "one one" && d.selected() == "one"
+    d.select(4, false)
+    d.select(7, true)
+    assert !d.edit(clipboard_reply(.Copied, "one"), mut out)
+    assert d.edit(clipboard_key(88), mut out)
+    assert !d.edit(clipboard_reply(.Copied, "other"), mut out)
+    assert !d.edit(clipboard_reply(.Copied, "one"), mut out)
+    assert d.text() == "one one" && d.caret() == 7
+    assert d.edit(clipboard_key(88), mut out)
+    assert d.edit(clipboard_reply(.Copied, "one"), mut out)
+    assert d.text() == "one " && d.caret() == 4
+    d.undo()
+    assert d.selected() == "one" && d.caret() == 7
+    assert !d.edit(clipboard_reply(.Copied, "one"), mut out)
+    d.redo()
+    assert d.text() == "one "
+}
+
+test "editor keeps cursor and dirty state on clipboard failure and commits a successful retry" {
+    let app = Editor { doc: salty.Document.new("a文b") }
+    app.doc.select(4, false)
+    app.doc.select(1, true)
+    let f = salty.Frame.new(0, 0, salty.Rect.new(0.0, 0.0, 500.0, 300.0))
+    let out = salty.Commands.new()
+    let _ = app.event(clipboard_reply(.Paste, ""), f, mut out)
+    assert !app.changed && app.doc.selected() == "文"
+    let _ = app.event(clipboard_key(88), f, mut out)
+    assert !app.changed && app.doc.caret() == 1
+    let _ = app.event(clipboard_reply(.Error, "Clipboard unavailable"), f, mut out)
+    assert !app.changed && app.note == "Clipboard unavailable"
+    let _ = app.event(clipboard_reply(.Copied, "文"), f, mut out)
+    assert !app.changed && app.doc.selected() == "文" && app.doc.caret() == 1
+    let _ = app.event(clipboard_key(88), f, mut out)
+    let _ = app.event(clipboard_reply(.Copied, "文"), f, mut out)
+    assert app.changed && app.doc.text() == "ab" && app.doc.caret() == 1
+    app.doc.select(2, true)
+    let _ = app.event(clipboard_key(88), f, mut out)
+    let _ = app.event(clipboard_reply(.Error, "Clipboard unavailable"), f, mut out)
+    assert app.changed && app.doc.selected() == "b" && app.doc.caret() == 2
+}

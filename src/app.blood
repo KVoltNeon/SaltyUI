@@ -17,6 +17,8 @@ pub struct Frame {
     pub bounds: Rect
     pub index: u64
     pub handle: u64
+    priv ready: bool = false
+    priv space_activation: bool = false
     priv background: u32 = 0xf7f9fcff
     pub scale: f32 = 1.0
     pub focused: bool = false
@@ -100,6 +102,16 @@ pub trait Application {
 /// Apply a single input without touching the native queue. Activation is
 /// synthesized only for a matching press and release, Enter or Space.
 pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Commands) -> Update {
+    // A button action may transfer focus before the host commits the same
+    // Space keystroke as text. Never filter a new key or a composition.
+    if f.space_activation {
+        let paired = e.kind == .Text && e.text == " "
+        if e.kind == .Text || e.kind == .KeyUp || e.kind == .KeyDown ||
+            e.kind == .Composition || e.kind == .Blur || e.kind == .Down {
+            f.space_activation = false
+        }
+        if paired { return .Quiet }
+    }
     if e.kind == .KeyDown && e.control() && e.shift() && e.data.key == 73 {
         f.inspect = !f.inspect
         return .Redraw
@@ -135,6 +147,9 @@ pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Com
     let update = app.event(e, f, mut out)
     if e.kind == .Close && update != .Veto { return .Close }
     if activate != 0 && update == .Quiet {
+        if e.kind == .KeyDown && e.data.key == 32 {
+            f.space_activation = f.access.is_button(activate)
+        }
         let data = e.data
         data.key = activate
         update = app.event(Event { kind: .Activate, data, time_ns: e.time_ns }, f, mut out)
@@ -201,16 +216,19 @@ pub fn run<A: Application>(mut app: A, specs: [WindowSpec]) -> u8
                 draw(app, mut windows.frames[i], e.data)
                 if !windows.frames[i].scene.present(h, windows.frames[i].background) { return 3 }
                 let _ = windows.frames[i].access.publish(h)
-            } else {
-                match handle(mut app, mut windows, i, e, mut timers) {
-                    .Quiet => {}
-                    .Veto => Desktop.redraw(h)
-                    .Close => { timers.cancel(h); Desktop.close(h); windows.detach(i) }
-                    .Redraw => Desktop.redraw(h)
-                    .All => {
-                        for item in windows.frames {
-                            if item.handle != 0 { Desktop.redraw(item.handle) }
-                        }
+                if windows.frames[i].ready { break }
+                windows.frames[i].ready = true
+                e.kind = .Ready
+                e.data.key = windows.frames[i].index
+            }
+            match handle(mut app, mut windows, i, e, mut timers) {
+                .Quiet => {}
+                .Veto => Desktop.redraw(h)
+                .Close => { timers.cancel(h); Desktop.close(h); windows.detach(i) }
+                .Redraw => Desktop.redraw(h)
+                .All => {
+                    for item in windows.frames {
+                        if item.handle != 0 { Desktop.redraw(item.handle) }
                     }
                 }
             }

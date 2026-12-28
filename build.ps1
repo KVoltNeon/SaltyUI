@@ -3,8 +3,8 @@ param(
     [string]$Blood,
     [switch]$Verify,
     [switch]$Smoke,
-    [ValidateSet("hello", "editor", "data", "workspace", "gallery", "probe")]
-    [string[]]$Demos = @("hello", "editor", "data", "workspace", "gallery", "probe")
+    [ValidateSet("hello", "editor", "data", "workspace", "gallery", "probe", "fairness")]
+    [string[]]$Demos = @("hello", "editor", "data", "workspace", "gallery", "probe", "fairness")
 )
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath $PSScriptRoot
@@ -25,7 +25,7 @@ try {
             if ($LASTEXITCODE) { throw "BLOOD $verb failed" }
         }
     }
-    if ($Smoke) { $Demos = @("hello", "editor", "data", "workspace", "gallery", "probe") }
+    if ($Smoke) { $Demos = @("hello", "editor", "data", "workspace", "gallery", "probe", "fairness") }
     foreach ($name in $Demos) {
         & $compiler build "salty.$name.main" -o "build/$name.exe"
         if ($LASTEXITCODE) { throw "$name failed to build" }
@@ -33,6 +33,8 @@ try {
     if ($Smoke) {
         & .\build\probe.exe
         if ($LASTEXITCODE) { throw "Native probe failed with exit $LASTEXITCODE" }
+        & .\build\fairness.exe
+        if ($LASTEXITCODE) { throw "Timer fairness check failed with exit $LASTEXITCODE" }
         & .\tests\services\accessibility.ps1
         & python .\tools\windows_smoke.py
         if ($LASTEXITCODE) { throw 'Windows smoke tests failed' }

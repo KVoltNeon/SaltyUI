@@ -270,6 +270,9 @@ void sui_ime(uint64_t id, float x, float y) {
 static gboolean timed_out(gpointer data) { *(gboolean *)data = TRUE; return G_SOURCE_REMOVE; }
 uint32_t sui_next(SuiEvent *packet, uint32_t wait) {
     if (!windows || !packet) return 0;
+    // A stream of immediate redraw requests must not starve GTK input or
+    // compositor work. Service one ready source even with packets queued.
+    if (!g_queue_is_empty(&queue)) g_main_context_iteration(NULL, FALSE);
     gboolean timeout = FALSE;
     guint timer = wait && wait != UINT32_MAX ? g_timeout_add(wait, timed_out, &timeout) : 0;
     while (g_queue_is_empty(&queue) && !timeout) {

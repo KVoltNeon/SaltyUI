@@ -14,6 +14,7 @@ pub struct Document {
     priv redo_stack: Vec<Snapshot>
     priv starts: Vec<u64>
     priv column: Option<u64> = .None
+    priv cut_pending: bool = false
 }
 
 priv fn normalize_text(text: str) -> str {
@@ -21,6 +22,7 @@ priv fn normalize_text(text: str) -> str {
 }
 
 priv fn Document.reindex(mut d: Document) {
+    d.cut_pending = false
     d.column = .None
     d.starts.clear()
     d.starts.push(0)
@@ -90,6 +92,7 @@ priv fn safe_edge(text: str, offset: u64, forward: bool) -> u64 {
 }
 
 priv fn Document.move_to(mut d: Document, at: u64, extend: bool) {
+    d.cut_pending = false
     d.column = .None
     d.value.caret = at
     if !extend { d.value.anchor = at }
@@ -153,9 +156,22 @@ pub fn Document.redo(mut d: Document) {
     }
 }
 
-/// Consumes editing keys, leaving application commands to the caller.
+/// Route clipboard replies, including errors, back to this document. A cut
+/// commits only if the write succeeded and the selection has not changed.
 pub fn Document.edit(mut d: Document, e: Event, mut out: Commands) -> bool {
-    if e.kind == .Text || e.kind == .Paste { d.replace(e.text); return true }
+    if e.kind == .Error { d.cut_pending = false; return false }
+    if e.kind == .Copied {
+        let pending = d.cut_pending
+        d.cut_pending = false
+        if !pending || e.text.is_empty() || d.selected() != e.text { return false }
+        d.replace("")
+        return true
+    }
+    if e.kind == .Text || e.kind == .Paste {
+        if e.text.is_empty() { return false }
+        d.replace(e.text)
+        return true
+    }
     if e.kind == .Hit { d.select(e.data.key, e.shift() || e.data.kind == 5); return true }
     if e.kind != .KeyDown { return false }
     let key = e.data.key
@@ -165,8 +181,13 @@ pub fn Document.edit(mut d: Document, e: Event, mut out: Commands) -> bool {
     if e.control() {
         match key {
             65 => { d.select(0, false); d.select(d.value.text.len(), true) }
-            67 => out.send(.Copy(d.selected().to_owned()))
-            88 => { out.send(.Copy(d.selected().to_owned())); d.replace("") }
+            67 => { if d.first() != d.last() { out.send(.Copy(d.selected().to_owned())) } }
+            88 => {
+                if d.first() != d.last() && !d.cut_pending {
+                    d.cut_pending = true
+                    out.send(.Cut(d.selected().to_owned()))
+                }
+            }
             86 => out.send(.Paste)
             90 => { if extend { d.redo() } else { d.undo() } }
             89 => d.redo()

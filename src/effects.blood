@@ -3,6 +3,7 @@ namespace salty
 /// Requests are data. Headless callers inspect them and inject recorded replies.
 pub enum Command {
     Copy { text: str }
+    Cut { text: str }
     Paste
     Open
     OpenWindow { spec: WindowSpec }
@@ -35,6 +36,7 @@ priv struct Timer {
 /// At most one deadline per (window, token). Rescheduling supersedes old work.
 pub struct Timers {
     priv scheduled: Vec<Timer>
+    priv native_turn: bool = false
 }
 
 pub fn Timers.new() -> Timers { Timers { scheduled: [] } }
@@ -74,16 +76,14 @@ pub fn Timers.poll(mut t: Timers, now: u64) -> Option<Event> {
     let found = t.scheduled.len()
     let earliest = now
     for i in 0..t.scheduled.len() {
-        if t.scheduled[i].due <= earliest {
+        if t.scheduled[i].due <= now && (found == t.scheduled.len() || t.scheduled[i].due < earliest) {
             found = i
             earliest = t.scheduled[i].due
         }
     }
     if found == t.scheduled.len() { return .None }
     let timer = t.scheduled[found]
-    let last = t.scheduled.len() - 1
-    t.scheduled[found] = t.scheduled[last]
-    let _ = t.scheduled.try_pop()
+    let _ = t.scheduled.try_remove(found)
     .Some(Event { kind: .Timeout, time_ns: now, data: Packet { window: timer.window, key: timer.token } })
 }
 
@@ -104,6 +104,12 @@ priv fn perform(mut timers: Timers, mut windows: WindowSet, data: Packet, comman
         .Ime { x, y } => Desktop.ime(h, x, y)
         .Copy(value) => {
             if !clipboard_write(h, value) { return .Some(Event { kind: .Error, data, text: "Clipboard unavailable" }) }
+        }
+        .Cut(value) => {
+            if value.is_empty() || !clipboard_write(h, value) {
+                return .Some(Event { kind: .Error, data, text: "Clipboard unavailable" })
+            }
+            return .Some(Event { kind: .Copied, data, text: value.clone(), time_ns: std.perf.now_ns() })
         }
         .Paste => return .Some(Event { kind: .Paste, data, text: clipboard_read(h) })
         .Menu(labels) => {
@@ -171,7 +177,15 @@ priv fn handle<A: Application>(mut app: A, mut windows: WindowSet, i: u64, e: Ev
 priv fn upcoming(mut timers: Timers) -> Option<Event> needs { Desktop } {
     loop {
         let now = std.perf.now_ns()
-        if timers.poll(now) is .Some(event) { return .Some(move event) }
+        // Yield one native turn between due timers, even if a callback
+        // continuously reschedules itself for the current instant.
+        if !timers.native_turn {
+            if timers.poll(now) is .Some(event) {
+                timers.native_turn = true
+                return .Some(move event)
+            }
+        }
+        timers.native_turn = false
         let .Some(event) = next_event(timers.delay(now)) else { return .None }
         if event.kind != .Timeout { return .Some(move event) }
     }
