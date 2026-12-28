@@ -25,9 +25,9 @@ $compiler = & ./tools/toolchain/install.ps1
 ./tools/windows_gui.ps1 -Smoke
 $distribution = Split-Path -Parent (Split-Path -Parent $compiler)
 python -B tools/release/package.py --windows $distribution
-python -B tools/release/check_demos.py build/release/SaltyUI-Demos-v0.1.0-windows-x64.zip
+python -B tools/release/check_demos.py build/release/SaltyUI-Demos-v0.2.0-windows-x64.zip
 ~~~
 
-The package command writes a deterministic uncompressed USTAR library and a starter ZIP to `build/release`. With `--windows` it also includes the seven GUI executables in a separate ZIP alongside artwork and runtime notices. The demo binaries are unsigned. The checker starts only the named demos from a trusted archive, with System32 as the child PATH. It exercises real input, artwork loading, motion and teardown.
+The package command writes a deterministic uncompressed USTAR library and a starter ZIP to `build/release`. With `--windows` it also includes the eight GUI executables in a separate ZIP alongside artwork and runtime notices. The demo binaries are unsigned. The checker starts only the named demos from a trusted archive, with System32 as the child PATH. It exercises real input, artwork loading, motion and teardown.
 
 Review the files named in SHA256SUMS. Attach exactly those artifacts and SHA256SUMS to the matching GitHub release. Test the published starter in a fresh directory. Never replace an existing release archive to fix a bug. Publish a new patch version so committed digests remain usable.

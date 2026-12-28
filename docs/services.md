@@ -54,6 +54,8 @@ For a custom control add a key, role, name, value, rectangle and optional `Acces
 
 Windows exposes simple children of the client object through Microsoft Active Accessibility (MSAA). The window owns a COM reference, and clients can retain their own references. A publish replaces the copied labels and values. A default action posts the stable key to the window for normal `.Activate` dispatch. Destruction disconnects the provider and drops the window reference. Child numbers can change with order. Keep application state keyed by the element key. Native UI Automation text and range patterns, hierarchical accessible children, screen reader sessions and accessible slider adjustment remain unverified or missing.
 
+For a queried MSAA provider with a location listener, the Windows host reports focused-child movement individually. It reports a single moving nonfocused child by child number and coalesces multiple nonfocused moves into one client location event. A reorder replaces these movement notifications. `accSelect` verifies native focus before posting a focus request and the window checks focus again on delivery. See the [Windows accessibility probe](../tests/services/accessibility.ps1).
+
 ## Reproduce the checks
 
 The [BLOOD tests](../tests/services/) cover duplicate keys, focus ownership, invalid input, disabled hit targets, control registration and keyboard and pointer slider changes. With the Lights executable built, run the separate-process Windows test.

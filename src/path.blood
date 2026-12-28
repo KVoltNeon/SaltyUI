@@ -1,0 +1,237 @@
+namespace salty
+
+/// Apply a 2x3 matrix to column vectors. Positive rotation turns clockwise in screen space.
+@derive(Copy)
+pub struct Transform2D {
+    pub xx: f32 = 1.0
+    pub xy: f32 = 0.0
+    pub yx: f32 = 0.0
+    pub yy: f32 = 1.0
+    pub tx: f32 = 0.0
+    pub ty: f32 = 0.0
+}
+
+pub fn Transform2D.map(m: Transform2D, p: Point) -> Point {
+    Point { x: m.xx*p.x + m.xy*p.y + m.tx, y: m.yx*p.x + m.yy*p.y + m.ty }
+}
+
+/// Compose in reading order. a.then(b).map(p) applies a first.
+pub fn Transform2D.then(m: Transform2D, next: Transform2D) -> Transform2D {
+    let offset = next.map(Point { x: m.tx, y: m.ty })
+    Transform2D {
+        xx: next.xx*m.xx + next.xy*m.yx, xy: next.xx*m.xy + next.xy*m.yy,
+        yx: next.yx*m.xx + next.yy*m.yx, yy: next.yx*m.xy + next.yy*m.yy,
+        tx: offset.x, ty: offset.y,
+    }
+}
+
+pub fn Transform2D.translate(m: Transform2D, dx: f32, dy: f32) -> Transform2D {
+    m.then(Transform2D { tx: dx, ty: dy })
+}
+
+pub fn Transform2D.scale(m: Transform2D, sx: f32, sy: f32) -> Transform2D {
+    m.then(Transform2D { xx: sx, yy: sy })
+}
+
+pub fn Transform2D.rotate(m: Transform2D, radians: f32) -> Transform2D {
+    let (s, c) = radians.sin_cos()
+    m.then(Transform2D { xx: c, xy: -s, yx: s, yy: c })
+}
+
+priv fn valid_matrix(m: Transform2D) -> bool {
+    m.xx.is_finite() && m.xy.is_finite() && m.yx.is_finite() && m.yy.is_finite() &&
+        m.tx.is_finite() && m.ty.is_finite()
+}
+
+/// Map pointer coordinates back into the original design space.
+pub fn Transform2D.inverse(m: Transform2D) -> Option<Transform2D> {
+    let d = m.xx.to_f64()*m.yy.to_f64() - m.xy.to_f64()*m.yx.to_f64()
+    if d == 0.0 || !valid_matrix(m) { return .None }
+    let inv = Transform2D {
+        xx: (m.yy.to_f64()/d).to_f32(), xy: (-m.xy.to_f64()/d).to_f32(),
+        yx: (-m.yx.to_f64()/d).to_f32(), yy: (m.xx.to_f64()/d).to_f32(),
+    }
+    let result = Transform2D { tx: -m.tx, ty: -m.ty }.then(inv)
+    if valid_matrix(result) { .Some(result) } else { .None }
+}
+
+@derive(Copy)
+priv struct PathNode {
+    priv op: u8
+    priv p: Point
+    priv a: Point = .{ x: 0.0, y: 0.0 }
+    priv b: Point = .{ x: 0.0, y: 0.0 }
+}
+
+/// A reusable collection of open or closed contours. Reset retains its storage.
+pub struct VectorPath {
+    priv nodes: Vec<PathNode>
+    priv open: bool = false
+    priv drawn: bool = false
+    priv failed: bool = false
+}
+
+pub fn VectorPath.new() -> VectorPath { VectorPath { nodes: [] } }
+pub fn VectorPath.len(p: VectorPath) -> u64 { p.nodes.len() }
+pub fn VectorPath.clear(mut p: VectorPath) {
+    p.nodes.clear()
+    p.open = false
+    p.drawn = false
+    p.failed = false
+}
+
+pub fn VectorPath.move_to(mut p: VectorPath, x: f32, y: f32) {
+    p.nodes.push(PathNode { op: 'M', p: Point { x, y } })
+    p.open = true
+}
+
+pub fn VectorPath.line_to(mut p: VectorPath, x: f32, y: f32) {
+    if !p.open { p.failed = true; return }
+    p.nodes.push(PathNode { op: 'L', p: Point { x, y } })
+    p.drawn = true
+}
+
+pub fn VectorPath.cubic_to(mut p: VectorPath, a: Point, b: Point, end: Point) {
+    if !p.open { p.failed = true; return }
+    p.nodes.push(PathNode { op: 'C', p: end, a, b })
+    p.drawn = true
+}
+
+pub fn VectorPath.quad_to(mut p: VectorPath, control: Point, end: Point) {
+    if !p.open { p.failed = true; return }
+    let start = p.nodes[p.nodes.len()-1].p
+    p.cubic_to(
+        Point { x: (start.x+2.0*control.x)/3.0, y: (start.y+2.0*control.y)/3.0 },
+        Point { x: (end.x+2.0*control.x)/3.0, y: (end.y+2.0*control.y)/3.0 }, end)
+}
+
+pub fn VectorPath.close(mut p: VectorPath) {
+    if !p.open { p.failed = true; return }
+    p.nodes.push(PathNode { op: 'Z', p: Point { x: 0.0, y: 0.0 } })
+    p.open = false
+}
+
+/// Append up to a full turn of an ellipse, connecting to its start if a contour is open.
+pub fn VectorPath.arc(mut p: VectorPath, center: Point, rx: f32, ry: f32, start: f32, sweep: f32) {
+    if !start.is_finite() || !sweep.is_finite() || !rx.is_finite() || !ry.is_finite() || rx <= 0.0 || ry <= 0.0 {
+        p.failed = true
+        return
+    }
+    if sweep == 0.0 { return }
+    let turn: f32 = 6.283185307
+    let total = std.num.clamp(sweep, -turn, turn)
+    let n = std.num.max(1.0, (total.abs() / (turn * 0.25)).ceil()).to_u64()
+    let delta = total / n.to_f32()
+    let (hs, hc) = (delta*0.5).sin_cos()
+    let k = 4.0 * hs / (3.0 * (1.0 + hc))
+    // Rotate the initial direction. Adding a small sweep directly to a large
+    // f32 start angle can round every point back to the beginning.
+    let (initial_s, initial_c) = start.sin_cos()
+    let (ds, dc) = delta.sin_cos()
+    let s = initial_s
+    let c = initial_c
+    let point = Point { x: center.x+rx*c, y: center.y+ry*s }
+    if p.open { p.line_to(point.x, point.y) } else { p.move_to(point.x, point.y) }
+    for i in 1..n+1 {
+        let full_turn = i == n && total.abs() == turn
+        let sn = if full_turn { initial_s } else { s*dc + c*ds }
+        let cn = if full_turn { initial_c } else { c*dc - s*ds }
+        let end = Point { x: center.x+rx*cn, y: center.y+ry*sn }
+        let a = Point { x: point.x-k*rx*s, y: point.y+k*ry*c }
+        let b = Point { x: end.x+k*rx*sn, y: end.y-k*ry*cn }
+        p.cubic_to(a,b,end)
+        point = end
+        s = sn
+        c = cn
+    }
+}
+
+priv fn path_point(mut bytes: Vec<u8>, m: Transform2D, a: Point, b: Point, t: f32) -> bool {
+    let q = if t == 0.0 { a } else if t == 1.0 { b } else {
+        Point { x: a.x*(1.0-t) + b.x*t, y: a.y*(1.0-t) + b.y*t }
+    }
+    let v = m.map(q)
+    if !v.x.is_finite() || !v.y.is_finite() { return false }
+    bytes.push_u32_le(v.x.to_bits())
+    bytes.push_u32_le(v.y.to_bits())
+    true
+}
+
+priv fn encode_pair(mut bytes: Vec<u8>, a: VectorPath, b: VectorPath, t: f32, m: Transform2D) -> bool {
+    for i in 0..a.nodes.len() {
+        let x = a.nodes[i]
+        let y = b.nodes[i]
+        if x.op != y.op { return false }
+        bytes.push(x.op)
+        if x.op == 'Z' { continue }
+        if x.op == 'C' && (!path_point(mut bytes,m,x.a,y.a,t) || !path_point(mut bytes,m,x.b,y.b,t)) { return false }
+        if !path_point(mut bytes,m,x.p,y.p,t) { return false }
+    }
+    true
+}
+
+/// Interpolate matching contours in local space before transforming. Stroke width stays in DIPs.
+pub fn Frame.morph(mut f: Frame, a: VectorPath, b: VectorPath, t: f32, fill: u32,
+    stroke: u32 = 0, width: f32 = 1.0, transform: Transform2D = .{}) -> bool {
+    if a.failed || b.failed || !a.drawn || a.len() != b.len() || !t.is_finite() || !width.is_finite() ||
+        !valid_matrix(transform) || ((fill & 255) == 0 && ((stroke & 255) == 0 || width <= 0.0)) { return false }
+    let first = f.scene.bytes.len()
+    if !encode_pair(mut f.scene.bytes, a, b, t, transform) {
+        f.scene.bytes.truncate(first)
+        return false
+    }
+    // The vector stream already carries absolute positions. The native box is unused for kind 4.
+    f.scene.commands.push(.Premium { rect: f.bounds, kind: 4, first, last: f.scene.bytes.len(),
+        a: fill, b: stroke, radius: 0.0, width: std.num.max(0.0, width) })
+    true
+}
+
+pub fn Frame.draw_path(mut f: Frame, path: VectorPath, fill: u32,
+    stroke: u32 = 0, width: f32 = 1.0, transform: Transform2D = .{}) -> bool {
+    f.morph(path, path, 0.0, fill, stroke, width, transform)
+}
+
+priv fn Frame.ramp_path(mut f: Frame, path: VectorPath, target: VectorPath, t: f32, kind: u32, a: Point, b: Point, focus: Point,
+    stops: [GradientStop], stroke: f32, transform: Transform2D) -> bool {
+    if path.failed || target.failed || !path.drawn || target.len() != path.len() ||
+        !t.is_finite() || !valid_matrix(transform) { return false }
+    let first = f.scene.bytes.len()
+    let paint = record_ramp(mut f.scene.bytes, kind, a, b, focus, stops, stroke)
+    if paint is .Skip { return false }
+    if paint is .Solid(color) {
+        if stroke > 0.0 { return f.morph(path,target,t,0,color,stroke,transform) }
+        return f.morph(path,target,t,color,0,0.0,transform)
+    }
+    let prefix = (f.scene.bytes.len() - first).to_u32()
+    if !encode_pair(mut f.scene.bytes, path, target, t, transform) {
+        f.scene.bytes.truncate(first)
+        return false
+    }
+    f.scene.commands.push(.Premium { rect: f.bounds, kind: kind + 2, first, last: f.scene.bytes.len(),
+        a: prefix, b: 0, radius: 0.0, width: stroke })
+    true
+}
+
+/// Fill a transformed path with a window-space gradient. Positive stroke
+/// switches to a centered outline with round joins and caps.
+pub fn Frame.linear_path(mut f: Frame, path: VectorPath, start: Point, end: Point,
+    stops: [GradientStop], stroke: f32 = 0.0, transform: Transform2D = .{}) -> bool {
+    f.ramp_path(path, path, 0.0, 5, start, end, start, stops, stroke, transform)
+}
+
+/// Interpolate the control points before applying a fixed window-space ramp.
+pub fn Frame.linear_morph(mut f: Frame, a: VectorPath, b: VectorPath, t: f32, start: Point, end: Point,
+    stops: [GradientStop], stroke: f32 = 0.0, transform: Transform2D = .{}) -> bool {
+    f.ramp_path(a,b,t,5,start,end,start,stops,stroke,transform)
+}
+
+/// Radial gradient on a path. The center, radii and optional focal point
+/// use the same coordinates as Frame.radial_gradient.
+pub fn Frame.radial_path(mut f: Frame, path: VectorPath, center: Point, radii: Point,
+    stops: [GradientStop], stroke: f32 = 0.0, transform: Transform2D = .{}, focal: Option<Point> = .None) -> bool {
+    let focus = match focal {
+        .Some(p) => p
+        .None => center
+    }
+    f.ramp_path(path, path, 0.0, 6, center, radii, focus, stops, stroke, transform)
+}

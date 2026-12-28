@@ -23,6 +23,56 @@ Call to() when the destination changes. Sample with tick(now_ns) on a timer or f
 - Both curves evaluate elapsed time from the last retarget. A spring settles when the sum of squared displacement and squared velocity divided by squared angular frequency is at most 0.00000001. The threshold is in the track's own units.
 - cancel(now_ns) freezes at the current value. finish() jumps to the target. Pass true as the last argument to to() for reduced motion. Invalid curve parameters snap to the target. Non-finite targets are ignored.
 
+## Choreograph a group
+
+[Timeline](../src/timeline.blood) converts elapsed nanoseconds into progress for any number of tracks. Build keyframes once. Keep the tracks in application state, then sample them with the same progress to synchronize position, size and color.
+
+```blood
+namespace salty
+
+test "stagger a group and scrub its second item" {
+    let clock = Timeline { duration_ns: 1000000000, stagger_ns: 50000000, cycles: 2, yoyo: true }
+    let lift = Keyframes.new(0.0)
+    assert lift.key(0.5, 20.0, .Enter)
+    assert lift.key(1.0, 12.0, .EaseInOut)
+    let ink = ColorTrack.new(0x244680ff)
+    assert ink.key(1.0, 0x92e8cdff, .EaseInOut)
+
+    let p = clock.at(550000000, 1).progress
+    assert lift.sample(p) == 20.0
+    assert ink.sample(p) == mix_color(0x244680ff, 0x92e8cdff, 0.5)
+    assert clock.at(1550000000, 1).progress == p
+    assert clock.at(50000000, 1).progress == 0.0
+    assert !clock.at(0, 1, true).active
+}
+```
+
+- `at(elapsed_ns, index = 0, reduced = false)` accepts time in any order. Store the elapsed value to pause. Substitute a new value to seek. Each item waits for `delay_ns + stagger_ns * index` once. A waiting sample reports `waiting` and `active` with the starting pose. Post another wake only if a sample remains active.
+- `duration_ns` covers one traversal. `cycles` defaults to one, and zero repeats indefinitely. The zero-based `cycle` changes exactly at each internal boundary. `reverse` starts at progress one. `yoyo` flips direction on alternate cycles. The final sample stays at the last traversal's endpoint and reports `active = false`.
+- Passing `reduced = true` or setting duration to zero skips all delays and settles immediately. Infinite repeats settle at the first endpoint in this mode.
+- `Keyframes` and `ColorTrack` start at position zero. Append keys at strictly increasing positions through one. The easing ends at that key and defaults to linear. Duplicate or invalid positions and nonfinite scalar additions return false without mutation. Nonfinite scalar initialization becomes zero. Equal values at adjacent keys create a hold.
+- Sampling uses binary search and keeps the first or last value outside the keyed range. NaN selects the first value. Scalar overshoot is allowed within finite f32 limits. Colors clamp at segment endpoints and interpolate in premultiplied linear light before returning straight-alpha sRGB in `0xRRGGBBAA`. Use `mix_color` for two colors, or precompute a `ColorTrack` for repeated palette samples.
+
+### Custom curves and steps
+
+Use `key_with` on either track to set a custom timing function for an interval. A cubic Bézier takes two control points between the fixed endpoints (0, 0) and (1, 1). Both x coordinates must fall within zero and one. Finite y coordinates can extend past either endpoint. Use `TimingFunction.eval(progress)` to sample a curve directly. It returns `None` for invalid parameters.
+
+```blood
+namespace salty
+
+test "draw a stroke and switch its color on the last frame" {
+    let length = Keyframes.new(0.0)
+    assert length.key_with(1.0, 200.0, .Cubic { x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 })
+    assert (length.sample(0.5) - 100.0).abs() < 0.0001
+    let ink = ColorTrack.new(0x103854ff)
+    assert ink.key_with(1.0, 0x14a692ff, .Steps(1))
+    assert ink.sample(0.99) == 0x103854ff
+    assert ink.sample(1.0) == 0x14a692ff
+}
+```
+
+`.Steps(n)` holds each level until the right edge of its interval. Four steps reach one quarter, one half, three quarters and the final value at the corresponding boundaries. A count of zero is rejected without changing the track. Use `.Preset(.Enter)` to select a named curve through the same API.
+
 ## Run the motion study
 
 Build `salty.motion.main` or open Motion in the [Windows examples](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.1.0). The [demo](../examples/motion.blood) samples 31 spring tracks with a 0.47 second period and 0.34 bounce. They start 21 ms apart. Elapsed time determines each shape, so dragging to the same moment reproduces its pose.
@@ -48,4 +98,6 @@ To preserve the earlier quadratic trajectory, change `EaseIn` to `QuadIn`, `Ease
 
 ## Evidence and limits
 
-[The tests](../tests/render/motion_tests.blood) check the critical solution numerically, all three damping regimes, intermediate-frame independence, interruption velocity, reverse movement, time regression, cancellation and reduced motion. The [Rune comparison](../tools/comparison/rune/README.md) covers 114 samples across linear and named cubic curves, springs and a retargeted track. Current scope excludes custom curves, steps, piecewise tables, automatic system preference lookup, color interpolation, layers, keyframes, matched geometry, phase animation, timeline editing and automatic presentation callbacks.
+[Motion tests](../tests/render/motion_tests.blood) check the critical solution numerically, all three damping regimes, intermediate-frame independence, interruption velocity, reverse movement, time regression, cancellation and reduced motion. The [Rune comparison](../tools/comparison/rune/README.md) covers 114 samples across linear and named cubic curves, springs and a retargeted track.
+
+The [timeline tests](../tests/render/timeline_tests.blood) exercise the independent SaltyUI API, including repeated sampling with the BLOOD heap counter. Run `blood test tests/render/timeline_tests.blood --engine native --release`. This check covers the prepared sampling loop and excludes construction, drawing, native allocations and system preference lookup. Applications provide playback controls, scheduling and the reduced-motion preference.

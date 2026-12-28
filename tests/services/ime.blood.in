@@ -22,22 +22,22 @@ priv fn expect(h: u64, kind: salty.Kind, value: str = "") -> bool needs { salty.
     false
 }
 
-priv fn expect_key(h: u64, kind: salty.Kind, key: u64) -> bool needs { salty.Desktop } {
+priv fn expect_alt_key(h: u64, kind: salty.Kind, key: u64) -> bool needs { salty.Desktop } {
     for _ in 0..128 {
         let .Some(e) = salty.next_event(5) else { return false }
         if e.kind == .Timeout { return false }
         if e.data.window != h { continue }
-        if e.kind == kind { return e.data.key == key }
+        if e.kind == kind { return e.alt() && e.data.key == key }
     }
     false
 }
 
-priv fn expect_absent(h: u64, forbidden: salty.Kind) -> bool needs { salty.Desktop } {
+priv fn expect_absent(h: u64, forbidden: salty.Kind, other: salty.Kind = .Error) -> bool needs { salty.Desktop } {
     for _ in 0..64 {
         let .Some(e) = salty.next_event(5) else { return false }
         if e.kind == .Timeout { return true }
         if e.data.window != h { continue }
-        if e.kind == forbidden { return false }
+        if e.kind == forbidden || e.kind == other { return false }
     }
     true
 }
@@ -54,7 +54,7 @@ priv fn send(h: u64, msg: u32, word: u32 = 0, param: u32 = 0) needs { TestHost }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, salty.Desktop, TestHost } {
+    provide { std.sys.Host, salty.Desktop, salty.Graphics, TestHost } {
         if salty.Desktop.start() == 0 { return 2 }
         defer salty.Desktop.stop()
         let h = salty.Desktop.open("SaltyUI input probe", 300, 160)
@@ -87,6 +87,12 @@ pub fn main() -> u8 {
         let status = TestHost.forms(h, 32.0, 48.0)
         if status == 8 { return 10 }
         if status != 3 { std.sys.Stdio.eprintln("SKIP one or both IMM32 forms unavailable") }
+        let line = salty.Rect.new(35.0, 40.0, 180.0, 40.0)
+        let sample = "A\u{1f30d}e\u{301}"
+        let .Some(bar) = salty.text_caret(line, sample, sample.len(), 16.0, 400) else { return 29 }
+        if bar.x <= line.x || !line.contains(bar.x, bar.bottom()) { return 29 }
+        salty.Desktop.ime(h, bar.x, bar.bottom())
+        if TestHost.forms(h, bar.x, bar.bottom()) != status { return 29 }
         salty.Desktop.ime(h, 61.5, 102.875)
         if TestHost.forms(h, 61.5, 102.875) != status { return 15 }
         let ready = TestHost.preedit(h)
@@ -110,10 +116,10 @@ pub fn main() -> u8 {
         // VK_PROCESSKEY (0xE5) from active IME must not leak as KeyDown/KeyUp.
         send(h, 0x100, 0xe5)
         send(h, 0x101, 0xe5)
-        if !expect_absent(h, .KeyDown) { return 18 }
+        if !expect_absent(h, .KeyDown, .KeyUp) { return 18 }
         // WM_SYSKEYDOWN must deliver Alt-modified shortcuts to BLOOD.
-        send(h, 0x104, 75)
-        if !expect_key(h, .KeyDown, 75) { return 19 }
+        send(h, 0x104, 75, 0x20000001)
+        if !expect_alt_key(h, .KeyDown, 75) { return 19 }
         drain()
         // Balanced pointer press/release must not emit a spurious Cancel event.
         send(h, 0x201, 1, 0x000a000a)
@@ -155,7 +161,7 @@ pub fn main() -> u8 {
                 if e.kind == .Timeout { break }
                 if e.data.window != h { continue }
                 if e.kind == .Composition && e.text.is_empty() { saw_comp = true; break }
-                std.sys.Stdio.eprintln("step25 unexpected kind=${e.data.kind} text=${e.text}")
+                if e.kind == .Text || (e.kind == .Composition && e.text != "\u{4f60}\u{597d}") { return 25 }
             }
             if !saw_comp { return 25 }
             std.sys.Stdio.eprintln("SKIP nonempty GCS_RESULTSTR unavailable")
@@ -163,19 +169,24 @@ pub fn main() -> u8 {
         drain()
         // WM_SYSCHAR for non-space Alt shortcuts must be consumed without emitting Text or Menu.
         send(h, 0x106, 107)
-        if !expect_absent(h, .Text) { return 26 }
+        if !expect_absent(h, .Text, .Menu) { return 26 }
         drain()
-        // Non-SuiEvent Win32 messages (WM_TIMER) must not starve sui_next wait deadlines.
-        if TestHost.timer_spam(h, 1) != 1 { return 27 }
-        let t0 = std.perf.now_ns()
-        let timed_out = false
-        for _ in 0..8 {
-            let .Some(e) = salty.next_event(80) else { break }
-            if e.kind == .Timeout { timed_out = true; break }
+        // Both periodic timers and a queue that never empties must yield.
+        for mode in [1u32, 2] {
+            let failure: u8 = if mode == 1 { 27 } else { 28 }
+            if TestHost.timer_spam(h, mode) != 1 { return failure }
+            let t0 = std.perf.now_ns()
+            let timed_out = false
+            for _ in 0..8 {
+                let .Some(e) = salty.next_event(80) else { break }
+                if e.kind == .Timeout { timed_out = true; break }
+            }
+            let elapsed_ms = (std.perf.now_ns() - t0) / 1000000
+            let ticks = TestHost.timer_spam(h, 0)
+            std.sys.Stdio.eprintln("wait probe mode=$mode elapsed_ms=$elapsed_ms ticks=$ticks")
+            if !timed_out || elapsed_ms < 70 || elapsed_ms > 260 || ticks == 0 { return failure }
+            if mode == 2 && ticks >= 80 { return 28 }
         }
-        let elapsed_ms = (std.perf.now_ns() - t0) / 1000000
-        let ticks = TestHost.timer_spam(h, 0)
-        if !timed_out || elapsed_ms > 260 || ticks == 0 { return 27 }
         0
     }
 }

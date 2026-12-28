@@ -1,0 +1,301 @@
+namespace salty
+
+// Work in f64 up to the last conversion. Nonfinite axes cannot host children.
+priv fn finite_box(bounds: Rect) -> bool {
+    bounds.x.is_finite() && bounds.y.is_finite() &&
+        bounds.right().is_finite() && bounds.bottom().is_finite()
+}
+
+priv fn layout_box(bounds: Rect) -> Rect {
+    if !finite_box(bounds) { return Rect.new(0.0, 0.0, 0.0, 0.0) }
+    Rect.new(bounds.x, bounds.y, positive_size(bounds.w), positive_size(bounds.h))
+}
+
+/// Equal cells that adapt to a target minimum width. A zero column cap is unbounded.
+@derive(Copy)
+pub struct ResponsiveGrid {
+    pub columns: u64
+    pub rows: u64
+    priv count: u64
+    priv bounds: Rect
+    priv gap: f32
+}
+
+pub fn ResponsiveGrid.new(bounds: Rect, count: u64, min_width: f32,
+    gap: f32 = 0.0, max_columns: u64 = 0) -> ResponsiveGrid {
+    let area = layout_box(bounds)
+    let spacing = positive_size(gap).to_f64()
+    let minimum = positive_size(min_width).to_f64()
+    let columns = if max_columns == 0 { count } else { std.num.min(count, max_columns) }
+    if area.is_empty() {
+        columns = 0
+    } else if columns > 0 && minimum > 0.0 {
+        let fit = ((area.w.to_f64() + spacing) / (minimum + spacing)).floor()
+        if fit < columns.to_f64() { columns = std.num.max(1, fit.to_u64()) }
+    }
+    let rows = if columns == 0 { 0 } else { 1 + (count - 1) / columns }
+    ResponsiveGrid { columns, rows, count, bounds: area, gap: spacing.to_f32() }
+}
+
+pub fn ResponsiveGrid.cell(grid: ResponsiveGrid, index: u64) -> Rect {
+    if grid.columns == 0 || index >= grid.count {
+        return Rect.new(grid.bounds.x, grid.bounds.y, 0.0, 0.0)
+    }
+    grid_cell(grid.bounds, grid.columns, grid.rows, index % grid.columns, index / grid.columns, grid.gap)
+}
+
+/// A share of a grid axis with optional lower and upper size constraints.
+@derive(Copy)
+pub struct Track {
+    priv minimum: f64
+    priv maximum: f64
+    priv weight: f64
+}
+
+pub fn Track.fixed(length: f32) -> Track {
+    Track.minmax(length, length, 0.0)
+}
+
+pub fn Track.fr(weight: f32) -> Track {
+    Track.minmax(0.0, std.f32.MAX, weight)
+}
+
+pub fn Track.minmax(min_size: f32, max_size: f32, weight: f32 = 1.0) -> Track {
+    let minimum = positive_size(min_size).to_f64()
+    let maximum = std.num.max(minimum, positive_size(max_size).to_f64())
+    Track { minimum, maximum, weight: positive_size(weight).to_f64() }
+}
+
+@derive(Copy)
+priv struct TrackSpan {
+    priv start: f64 = 0.0
+    priv size: f64 = -1.0
+}
+
+// Solve sum(clamp(unit * weight, min, max)) == available. At any trial
+// unit we can safely freeze only bounds in the direction we must move.
+// A too-small unconstrained share may still grow when another track caps.
+priv fn distribute(mut spans: Vec<TrackSpan>, tracks: [Track], available: f64) {
+    for _ in 0..tracks.len() {
+        let remaining = available
+        let weight: f64 = 0.0
+        for i in 0..tracks.len() {
+            if spans[i].size < 0.0 { weight += tracks[i].weight }
+            else { remaining -= spans[i].size }
+        }
+        if weight == 0.0 { break }
+        let unit = remaining / weight
+        let used: f64 = 0.0
+        for i in 0..tracks.len() {
+            if spans[i].size < 0.0 {
+                let t = tracks[i]
+                used += std.num.clamp(unit * t.weight, t.minimum, t.maximum)
+            }
+        }
+        let frozen = false
+        for i in 0..tracks.len() {
+            if spans[i].size >= 0.0 { continue }
+            let t = tracks[i]
+            let value = unit * t.weight
+            if (used > remaining && value <= t.minimum) || (used < remaining && value >= t.maximum) {
+                spans[i].size = std.num.clamp(value, t.minimum, t.maximum)
+                frozen = true
+            }
+        }
+        if !frozen {
+            for i in 0..tracks.len() {
+                if spans[i].size < 0.0 {
+                    let t = tracks[i]
+                    spans[i].size = std.num.clamp(unit * t.weight, t.minimum, t.maximum)
+                }
+            }
+            break
+        }
+    }
+}
+
+priv fn grid_axis(length: f32, tracks: [Track], gap: f32) -> Vec<TrackSpan> {
+    let spans = Vec.filled<TrackSpan>(tracks.len(), .{})
+    if tracks.len() == 0 { return spans }
+    let minimum: f64 = 0.0
+    for t in tracks { minimum += t.minimum }
+    let extent = length.to_f64()
+    let gaps = (tracks.len() - 1).to_f64()
+    let spacing = if gaps == 0.0 { 0.0 } else {
+        std.num.min(positive_size(gap).to_f64(), std.num.max(0.0, extent - minimum) / gaps)
+    }
+    let available = extent - spacing * gaps
+    for i in 0..tracks.len() {
+        let t = tracks[i]
+        if minimum > extent { spans[i].size = extent * (t.minimum / minimum) }
+        else if t.weight == 0.0 || t.minimum == t.maximum { spans[i].size = t.minimum }
+    }
+    if minimum <= extent { distribute(mut spans, tracks, available) }
+    let cursor: f64 = 0.0
+    for i in 0..spans.len() {
+        spans[i].start = cursor
+        spans[i].size = std.num.clamp(spans[i].size, 0.0, extent - cursor)
+        cursor = std.num.min(extent, cursor + spans[i].size + spacing)
+    }
+    spans
+}
+
+/// Resolve independent row and column tracks once. Cell lookups are constant time.
+pub struct Grid {
+    priv bounds: Rect
+    priv columns: Vec<TrackSpan>
+    priv rows: Vec<TrackSpan>
+}
+
+pub fn Grid.new(bounds: Rect, columns: [Track], rows: [Track],
+    column_gap: f32 = 0.0, row_gap: f32 = 0.0) -> Grid {
+    let area = layout_box(bounds)
+    Grid { bounds: area, columns: grid_axis(area.w, columns, column_gap),
+        rows: grid_axis(area.h, rows, row_gap) }
+}
+
+priv fn span_size(axis: Vec<TrackSpan>, first: u64, count: u64) -> f32 {
+    let last = first + std.num.min(count, axis.len() - first) - 1
+    (axis[last].start + axis[last].size - axis[first].start).to_f32()
+}
+
+/// Zero-based indices. Spans include internal gaps and stop at the last track.
+pub fn Grid.cell(grid: Grid, column: u64, row: u64, column_span: u64 = 1, row_span: u64 = 1) -> Rect {
+    if column >= grid.columns.len() || row >= grid.rows.len() || column_span == 0 || row_span == 0 {
+        return Rect.new(grid.bounds.x, grid.bounds.y, 0.0, 0.0)
+    }
+    Rect.new((grid.bounds.x.to_f64() + grid.columns[column].start).to_f32(),
+        (grid.bounds.y.to_f64() + grid.rows[row].start).to_f32(),
+        span_size(grid.columns, column, column_span), span_size(grid.rows, row, row_span))
+}
+
+/// Desired size of an already measured chip, tag, button or other child.
+@derive(Copy)
+pub struct WrapItem {
+    pub width: f32
+    pub height: f32
+}
+
+pub fn WrapItem.new(width: f32, height: f32) -> WrapItem {
+    WrapItem { width, height }
+}
+
+@derive(Copy, Eq)
+pub enum Alignment { Start, Center, End }
+
+@derive(Copy, Eq)
+pub enum RowJustify { Start, Center, End, Between }
+
+pub struct WrappedRows {
+    pub items: Vec<Rect>
+    pub rows: u64
+    pub height: f32
+}
+
+priv fn alignment_offset(slack: f64, alignment: Alignment) -> f64 {
+    match alignment {
+        .Start => 0.0
+        .Center => slack * 0.5
+        .End => slack
+    }
+}
+
+/// Greedily wrap at the right edge. Return the full height for scrolling.
+/// Every input keeps its index, including zero-sized children.
+pub fn wrap_rows(bounds: Rect, items: [WrapItem], column_gap: f32 = 0.0, row_gap: f32 = 0.0,
+    justify: RowJustify = .Start, align: Alignment = .Start) -> WrappedRows {
+    let area = layout_box(bounds)
+    let boxes = Vec.filled<Rect>(items.len(), Rect.new(area.x, area.y, 0.0, 0.0))
+    let limit = area.w.to_f64()
+    let gap = positive_size(column_gap).to_f64()
+    let rows: u64 = 0
+    let height: f64 = 0.0
+    let end: u64 = 0
+    while end < items.len() && limit > 0.0 {
+        let start = end
+        let count: u64 = 0
+        let used: f64 = 0.0
+        let tallest: f64 = 0.0
+        while end < items.len() {
+            let w = std.num.min(positive_size(items[end].width), area.w)
+            let h = positive_size(items[end].height)
+            if w <= 0.0 || h <= 0.0 { end += 1; continue }
+            let next = used + w.to_f64() + if count > 0 { gap } else { 0.0 }
+            if next > limit { break }
+            boxes[end].w = w
+            boxes[end].h = h
+            tallest = std.num.max(tallest, h.to_f64())
+            used = next
+            count += 1
+            end += 1
+        }
+        if count == 0 { break }
+        if rows > 0 { height += positive_size(row_gap).to_f64() }
+        rows += 1
+        let spare = limit - used
+        let x = area.x.to_f64() + match justify {
+            .Start | .Between => 0.0
+            .Center => spare * 0.5
+            .End => spare
+        }
+        let spacing = if justify == .Between && count > 1 { gap + spare / (count - 1).to_f64() } else { gap }
+        for i in start..end {
+            if boxes[i].h <= 0.0 { continue }
+            boxes[i].x = x.to_f32()
+            let y = area.y.to_f64() + height + alignment_offset(tallest - boxes[i].h.to_f64(), align)
+            boxes[i].y = std.num.min(y, std.f32.MAX.to_f64()).to_f32()
+            boxes[i].h = std.num.min(boxes[i].h, std.f32.MAX - std.num.max(0.0, boxes[i].y))
+            x += boxes[i].w.to_f64() + spacing
+        }
+        height += tallest
+    }
+    WrappedRows { items: move boxes, rows, height: std.num.min(height, std.f32.MAX.to_f64()).to_f32() }
+}
+
+@derive(Copy, Eq)
+pub enum PopoverSide { Above, Below, Left, Right }
+
+@derive(Copy)
+pub struct Popover {
+    pub rect: Rect
+    pub side: PopoverSide
+}
+
+/// Prefer one side, flipping only when it does not fit and the opposite
+/// side has more room. Shrink along either axis to keep the overlay visible.
+pub fn popover(bounds: Rect, anchor: Rect, width: f32, height: f32,
+    preferred: PopoverSide = .Below, gap: f32 = 0.0, align: Alignment = .Start) -> Popover {
+    let area = layout_box(bounds)
+    if area.is_empty() || !finite_box(anchor) || positive_size(width) == 0.0 || positive_size(height) == 0.0 {
+        return Popover { rect: Rect.new(area.x, area.y, 0.0, 0.0), side: preferred }
+    }
+    let target = layout_box(anchor)
+    let vertical = preferred == .Above || preferred == .Below
+    let before = preferred == .Above || preferred == .Left
+    let pad = positive_size(gap).to_f64()
+    let start = if vertical { area.y } else { area.x }
+    let extent = if vertical { area.h } else { area.w }
+    let near = if vertical { target.y } else { target.x }
+    let far = if vertical { target.bottom() } else { target.right() }
+    let head = std.num.clamp(near.to_f64() - start.to_f64() - pad, 0.0, extent.to_f64())
+    let tail = std.num.clamp(start.to_f64() + extent.to_f64() - far.to_f64() - pad, 0.0, extent.to_f64())
+    let desired = positive_size(if vertical { height } else { width }).to_f64()
+    if before && head < desired && tail > head { before = false }
+    else if !before && tail < desired && head > tail { before = true }
+    let size = std.num.min(desired, if before { head } else { tail })
+    let pos = start.to_f64() + if before { head - size } else { extent.to_f64() - tail }
+    let cross_start = if vertical { area.x } else { area.y }
+    let cross_extent = if vertical { area.w } else { area.h }
+    let origin = if vertical { target.x } else { target.y }
+    let length = if vertical { target.w } else { target.h }
+    let cross_size = std.num.min(positive_size(if vertical { width } else { height }), cross_extent)
+    let cross = std.num.clamp(origin.to_f64() + alignment_offset(length.to_f64() - cross_size.to_f64(), align),
+        cross_start.to_f64(), cross_start.to_f64() + cross_extent.to_f64() - cross_size.to_f64())
+    if vertical {
+        Popover { rect: Rect.new(cross.to_f32(), pos.to_f32(), cross_size, size.to_f32()),
+            side: if before { .Above } else { .Below } }
+    } else {
+        Popover { rect: Rect.new(pos.to_f32(), cross.to_f32(), size.to_f32(), cross_size),
+            side: if before { .Left } else { .Right } }
+    }
+}

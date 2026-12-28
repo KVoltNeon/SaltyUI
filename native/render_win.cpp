@@ -8,15 +8,14 @@
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
+#include "window.h"
 
 extern "C" void sui_premium_reset_bitmaps(uint64_t hwnd);
 extern "C" void sui_premium_release(uint64_t hwnd);
 
 namespace {
 constexpr WCHAR key[] = L"SaltyUI.Render.Direct2D.v1";
-constexpr size_t labelSets = 64;
-constexpr size_t labelWays = 4;
-constexpr size_t labelSlots = labelSets * labelWays;
+constexpr size_t labelSlots = 256;
 
 template<class T> void drop(T *&p) {
     if (p) { p->Release(); p = nullptr; }
@@ -29,11 +28,13 @@ struct TextFormat {
 };
 
 // Cache shaped short labels independently of their origin and brush.
-// Bound both the number of retained layouts (64 sets x 4 ways LRU) and the UTF-8 key size.
+// Hash chains index a shared LRU pool. A crowded bucket can use free slots
+// anywhere in the pool, even when many labels share the same dimensions.
 struct Label {
     IDWriteTextLayout *layout;
+    Label *next;
     uint64_t stamp;
-    uint32_t weight, length;
+    uint32_t hash, weight, length;
     float w, h, size;
     char key[96];
 };
@@ -43,14 +44,20 @@ struct Surface {
     IDWriteFactory *write;
     ID2D1HwndRenderTarget *target;
     ID2D1SolidColorBrush *brush;
+    ID2D1StrokeStyle *roundStroke;
+    ID2D1PathGeometry *lastPath;
+    size_t pathBytes;
+    char pathKey[256];
     TextFormat formats[16];
     Label labels[labelSlots];
+    Label *buckets[labelSlots];
+    size_t labelCount;
     uint64_t labelClock;
     uint64_t frameId;
     unsigned next;
     unsigned depth;
     bool firstSoftwareFrame;
-    bool adaptive;
+    bool requestHardware;
     bool drawing;
     bool error;
     bool staleText;
@@ -92,13 +99,22 @@ Surface *surface(uint64_t hwnd) {
 void clearTextCache(Surface *s) {
     if (!s) return;
     for (auto &slot : s->labels) { drop(slot.layout); slot = {}; }
+    memset(s->buckets, 0, sizeof(s->buckets));
+    s->labelCount = 0;
     for (auto &slot : s->formats) { drop(slot.font); slot = {}; }
     s->labelClock = 0;
     s->next = 0;
 }
 
+void clearVectorCache(Surface *s) {
+    drop(s->lastPath);
+    drop(s->roundStroke);
+    s->pathBytes = 0;
+}
+
 void destroy(Surface *s) {
     if (!s) return;
+    clearVectorCache(s);
     drop(s->brush);
     drop(s->target);
     clearTextCache(s);
@@ -142,7 +158,27 @@ uint32_t hashLabel(const char *bytes, size_t n, uint32_t weight, float size, flo
         hash = (hash ^ ((v >> 16) & 255u)) * 16777619u;
         hash = (hash ^ ((v >> 24) & 255u)) * 16777619u;
     }
-    return hash;
+    return hash ^ (hash >> 16);
+}
+
+Label *cacheLabel(Surface *s, uint32_t hash) {
+    Label *slot;
+    if (s->labelCount < labelSlots) {
+        slot = &s->labels[s->labelCount++];
+    } else {
+        slot = s->labels;
+        for (auto &other : s->labels)
+            if (other.stamp < slot->stamp) slot = &other;
+        Label **link = &s->buckets[slot->hash % labelSlots];
+        while (*link != slot) link = &(*link)->next;
+        *link = slot->next;
+        drop(slot->layout);
+    }
+    slot->hash = hash;
+    auto &head = s->buckets[hash % labelSlots];
+    slot->next = head;
+    head = slot;
+    return slot;
 }
 
 // A software-first window owns one reference to a pending target. The worker
@@ -157,6 +193,8 @@ struct Upgrade {
     ID2D1HwndRenderTarget *target;
     ID2D1SolidColorBrush *brush;
     Upgrade *nextInFlight;
+    // Identity only. Never dereference the UI thread's surface on this worker.
+    HANDLE retrySurface;
 };
 
 SRWLOCK upgradeLock = SRWLOCK_INIT;
@@ -166,6 +204,9 @@ bool beginInFlight(Upgrade *p) {
     AcquireSRWLockExclusive(&upgradeLock);
     for (Upgrade *it = inFlightHead; it; it = it->nextInFlight) {
         if (it->win == p->win) {
+            // The replacement software surface cannot start a second worker
+            // until this one drains. Arrange a wake even if its scene is idle.
+            it->retrySurface = GetPropW(p->win, key);
             ReleaseSRWLockExclusive(&upgradeLock);
             return false;
         }
@@ -188,6 +229,8 @@ void endInFlight(Upgrade *p) {
         link = &(*link)->nextInFlight;
     }
     ReleaseSRWLockExclusive(&upgradeLock);
+    if (p->retrySurface && GetPropW(p->win, key) == p->retrySurface)
+        InvalidateRect(p->win, nullptr, FALSE);
 }
 
 void releaseUpgrade(Upgrade *p) {
@@ -238,23 +281,26 @@ DWORD WINAPI prepare(void *data) {
     return 0;
 }
 
-void prepareHardware(HWND win, D2D1_SIZE_U size) {
-    if (GetPropW(win, L"SaltyUI.Render.Pending")) return;
+// Only an outstanding worker needs another attempt. A failed driver or
+// allocation must leave a usable software surface without a busy retry loop.
+bool prepareHardware(HWND win, D2D1_SIZE_U size) {
+    if (GetPropW(win, L"SaltyUI.Render.Pending")) return true;
     auto p = (Upgrade *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(Upgrade));
-    if (!p) return;
+    if (!p) return true;
     p->win = win;
     p->size = size;
     p->refs = 2;
     if (!beginInFlight(p)) {
         HeapFree(GetProcessHeap(), 0, p);
-        return;
+        return false;
     }
     if (SetPropW(win, L"SaltyUI.Render.Pending", p)) {
-        if (QueueUserWorkItem(prepare, p, WT_EXECUTEDEFAULT)) return;
+        if (QueueUserWorkItem(prepare, p, WT_EXECUTEDEFAULT)) return true;
         RemovePropW(win, L"SaltyUI.Render.Pending");
     }
     endInFlight(p);
     HeapFree(GetProcessHeap(), 0, p);
+    return true;
 }
 
 // Exchange resources only between frames after verifying the hardware target
@@ -270,6 +316,7 @@ void applyHardware(HWND win, Surface *s, D2D1_SIZE_U size, float dpi) {
         if (sized) {
             p->target->SetDpi(dpi, dpi);
             sui_premium_reset_bitmaps((uint64_t)(uintptr_t)win);
+            clearVectorCache(s);
             drop(s->brush);
             drop(s->target);
             drop(s->d2d);
@@ -287,9 +334,9 @@ Surface *create(HWND win, D2D1_SIZE_U size) {
     if (!s) return nullptr;
     WCHAR mode[16] = {};
     DWORD length = GetEnvironmentVariableW(L"SALTY_D2D", mode, 16);
-    s->adaptive = (length == 0 && GetPropW(win, L"SaltyUI.Render.Adaptive")) ||
-                  (length == 8 && lstrcmpW(mode, L"adaptive") == 0);
-    auto type = s->adaptive || (length == 8 && lstrcmpW(mode, L"software") == 0)
+    s->requestHardware = (length == 0 && GetPropW(win, L"SaltyUI.Render.Adaptive")) ||
+                         (length == 8 && lstrcmpW(mode, L"adaptive") == 0);
+    auto type = s->requestHardware || (length == 8 && lstrcmpW(mode, L"software") == 0)
         ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_DEFAULT;
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &s->d2d)) ||
         !create_write(&s->write) ||
@@ -337,17 +384,26 @@ struct Measure {
     IDWriteFactory *write = nullptr;
     IDWriteTextFormat *font = nullptr;
     IDWriteTextLayout *layout = nullptr;
-    Measure(const Wide &value, float size, uint32_t weight) {
+    Measure(const Wide &value, float size, uint32_t weight, float w = 1000000.f, float h = 1000000.f,
+            bool centered = false) {
         if (!value.ptr) return;
         write = shared_write();
         if (!write) return;
         font = make_font(write, size, weight);
         if (!font) return;
-        if (FAILED(write->CreateTextLayout(value.ptr, value.len, font, 1000000.0f, 1000000.0f, &layout))) return;
-        if (FAILED(layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR))) drop(layout);
+        if (FAILED(write->CreateTextLayout(value.ptr, value.len, font, w, h, &layout))) return;
+        if (!centered && FAILED(layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR))) drop(layout);
     }
     ~Measure() { drop(layout); drop(font); }
 };
+
+bool caretPosition(IDWriteTextLayout *layout, UINT32 at, float w, SuiCaret &caret) {
+    DWRITE_HIT_TEST_METRICS hit = {};
+    if (FAILED(layout->HitTestTextPosition(at, FALSE, &caret.x, &caret.y, &hit))) return false;
+    if (w >= 1.f && caret.x > w - 1.f && caret.x <= w) caret.x = w - 1.f;
+    caret.height = hit.height;
+    return true;
+}
 
 struct EndTarget {
     ID2D1HwndRenderTarget *raw;
@@ -429,9 +485,10 @@ extern "C" uint32_t sui_render_end(uint64_t hwnd) {
         sui_render_release(hwnd);
         return (!hadError && scope.end.hr == D2DERR_RECREATE_TARGET) ? 2 : 0;
     }
+    if (surf->requestHardware)
+        surf->requestHardware = !prepareHardware((HWND)(uintptr_t)hwnd, surf->target->GetPixelSize());
     if (surf->firstSoftwareFrame) {
         surf->firstSoftwareFrame = false;
-        if (surf->adaptive) prepareHardware((HWND)(uintptr_t)hwnd, surf->target->GetPixelSize());
         SetTimer((HWND)(uintptr_t)hwnd, firstFrameTimer, 50, repaintAfterShow);
     }
     return !hadError;
@@ -463,16 +520,14 @@ extern "C" void sui_render_label(uint64_t hwnd, float x, float y, float w, float
     const auto flags = (D2D1_DRAW_TEXT_OPTIONS)(D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
     const auto origin = D2D1::Point2F(x, y);
     bool cache = bytes && n <= sizeof(Label::key);
-    size_t setBase = 0;
+    uint32_t hash = 0;
     if (cache) {
-        const uint32_t hv = hashLabel(bytes, n, weight, size, w, h);
-        setBase = ((hv ^ (hv >> 16) ^ (hv >> 8)) & (labelSets - 1)) * labelWays;
-        for (size_t i = 0; i < labelWays; ++i) {
-            auto &slot = s->labels[setBase + i];
-            if (slot.layout && slot.length == n && slot.weight == weight && slot.size == size &&
-                slot.w == w && slot.h == h && memcmp(slot.key, bytes, n) == 0) {
-                slot.stamp = ++s->labelClock;
-                s->target->DrawTextLayout(origin, slot.layout, s->brush, flags);
+        hash = hashLabel(bytes, n, weight, size, w, h);
+        for (auto slot = s->buckets[hash % labelSlots]; slot; slot = slot->next) {
+            if (slot->hash == hash && slot->length == n && slot->weight == weight && slot->size == size &&
+                slot->w == w && slot->h == h && memcmp(slot->key, bytes, n) == 0) {
+                slot->stamp = ++s->labelClock;
+                s->target->DrawTextLayout(origin, slot->layout, s->brush, flags);
                 return;
             }
         }
@@ -481,14 +536,10 @@ extern "C" void sui_render_label(uint64_t hwnd, float x, float y, float w, float
     auto font = get_font(s, size, weight);
     if (!font || !value.ptr) { s->error = true; return; }
     if (cache) {
-        Label *victim = &s->labels[setBase];
-        for (size_t i = 0; i < labelWays; ++i) {
-            auto &candidate = s->labels[setBase + i];
-            if (!candidate.layout) { victim = &candidate; break; }
-            if (candidate.stamp < victim->stamp) victim = &candidate;
-        }
-        drop(victim->layout);
-        if (SUCCEEDED(s->write->CreateTextLayout(value.ptr, value.len, font, w, h, &victim->layout))) {
+        IDWriteTextLayout *layout = nullptr;
+        if (SUCCEEDED(s->write->CreateTextLayout(value.ptr, value.len, font, w, h, &layout))) {
+            Label *victim = cacheLabel(s, hash);
+            victim->layout = layout;
             victim->length = (uint32_t)n;
             victim->weight = weight;
             victim->w = w; victim->h = h; victim->size = size;
@@ -546,6 +597,16 @@ extern "C" uint64_t sui_render_hit(const char *bytes, size_t n, float size, uint
 }
 
 
+extern "C" uint32_t sui_render_caret(float w, float h, const char *bytes, size_t n,
+        uint64_t byte, float size, uint32_t weight, SuiCaret *out) {
+    if (!out || (!bytes && n) || byte > n || n > INT_MAX || !(w > 0) || !(h > 0)) return 0;
+    Wide value(bytes, n);
+    Measure m(value, size, weight, w, h, true);
+    if (!m.layout) return 0;
+    UINT32 at = byte ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, (int)byte, nullptr, 0) : 0;
+    return (!byte || at) && caretPosition(m.layout, at, w, *out);
+}
+
 extern "C" void sui_render_mark(uint64_t hwnd, float x, float y, float w, float h,
         const char *bytes, size_t n, uint64_t first, uint64_t last, float size, uint32_t color, uint32_t weight) {
     Surface *s = surface(hwnd);
@@ -564,11 +625,10 @@ extern "C" void sui_render_mark(uint64_t hwnd, float x, float y, float w, float 
     s->brush->SetColor(rgba(color));
     s->target->PushAxisAlignedClip(D2D1::RectF(x, y, x + w, y + h), D2D1_ANTIALIAS_MODE_ALIASED);
     if (a == b) {
-        float px = 0, py = 0;
-        DWRITE_HIT_TEST_METRICS hit = {};
-        if (SUCCEEDED(layout->HitTestTextPosition(a, FALSE, &px, &py, &hit))) {
-            float left = x + (w >= 1.0f && px > w - 1.0f && px <= w ? w - 1.0f : px);
-            s->target->FillRectangle(D2D1::RectF(left, y + py, left + 1.0f, y + py + hit.height), s->brush);
+        SuiCaret caret = {};
+        if (caretPosition(layout, a, w, caret)) {
+            float left = x + caret.x, top = y + caret.y;
+            s->target->FillRectangle(D2D1::RectF(left, top, left + 1.f, top + caret.height), s->brush);
         } else s->error = true;
     } else {
         DWRITE_HIT_TEST_METRICS stackHits[8];

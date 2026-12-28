@@ -422,6 +422,25 @@ uint64_t sui_render_hit(const char *s, size_t n, float size, unsigned weight, fl
     g_object_unref(l);
     return result;
 }
+uint32_t sui_render_caret(float w, float h, const char *s, size_t n, uint64_t byte,
+                          float size, uint32_t weight, SuiCaret *out) {
+    if (!out || (!s && n) || !(w > 0) || !(h > 0) || byte > n || n > INT_MAX ||
+        (byte < n && ((unsigned char)s[byte] & 192) == 128)) return 0;
+    PangoLayout *l = layout(NULL, s, n, size, weight);
+    if (!l) return 0;
+    gboolean ok = pango_layout_get_line_count(l) == 1 && byte <= strlen(pango_layout_get_text(l));
+    if (ok) {
+        int height;
+        PangoRectangle r;
+        pango_layout_get_size(l, NULL, &height);
+        pango_layout_get_cursor_pos(l, (int)byte, &r, NULL);
+        out->x = r.x / (float)PANGO_SCALE;
+        out->y = (h - height / (float)PANGO_SCALE) * 0.5f + r.y / (float)PANGO_SCALE;
+        out->height = r.height / (float)PANGO_SCALE;
+    }
+    g_object_unref(l);
+    return ok;
+}
 static void paint_text(uint64_t id, float x, float y, float w, float h, const char *s, size_t n,
                        uint64_t a, uint64_t b, float size, uint32_t c, unsigned weight) {
     cairo_t *cr = context(id);

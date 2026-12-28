@@ -73,8 +73,40 @@ def probe(exe, folder, target):
             for x in (11, 81, 151, 221):
                 check(x, 11, (255, 255, 255))
 
+        def ramps():
+            # The two middle green samples lie on the same diagonal isocolor line.
+            check(11, 183, (255, 255, 255))
+            check(17, 189, (255, 0, 0), 6)
+            check(40, 212, (0, 255, 0), 14)
+            check(25, 227, (0, 255, 0), 14)
+            check(62, 234, (0, 0, 255), 6)
+            # Equal color at half of each ellipse radius. Outside uses the final stop.
+            check(81, 183, (255, 255, 255))
+            check(110, 212, (255, 0, 0), 32)
+            check(124, 212, (0, 255, 0), 20)
+            check(110, 219, (0, 255, 0), 32)
+            check(110, 232, (0, 0, 255), 6)
+            # Offset focus and a centered gradient outline with an untouched middle.
+            check(168, 212, (255, 0, 0), 32)
+            check(186, 212, (0, 255, 0), 24)
+            check(218, 212, (255, 0, 0), 6)
+            check(250, 182, (0, 255, 0), 12)
+            check(281, 212, (0, 0, 255), 6)
+            check(250, 212, (255, 255, 255))
+            # Gradient polygon with an even-odd hole, and an open gradient stroke.
+            check(16, 270, (255, 255, 255))
+            check(60, 300, (255, 255, 255))
+            check(60, 281, (0, 255, 0), 14)
+            check(26, 310, (255, 0, 0), 6)
+            check(96, 310, (0, 0, 255), 6)
+            check(196, 290, (255, 0, 0), 24)
+            check(226, 290, (0, 255, 0), 24)
+            check(260, 290, (0, 0, 255), 6)
+            check(226, 296, (255, 255, 255))
+
         wait_for(proc, lambda: rgb(40, 130) == (102, 51, 153))
         images()
+        ramps()
         check(250, 120, (0, 0, 0))
         check(110, 120, (255, 0, 255))
         check(155, 40, (230, 0, 25), 18)
@@ -88,6 +120,7 @@ def probe(exe, folder, target):
         send_key(hwnd, 116)
         wait_for(proc, lambda: rgb(250, 120) == (0, 255, 255))
         images()
+        ramps()
         post(hwnd, 0x10)
         assert proc.wait(timeout=8) == 0
         print(f"{target} paint, cover, cache replay, gradients, vectors, shadow and close passed at {scale:g}x")
@@ -122,6 +155,9 @@ TICK_COLORS = [(16, 32, 48), (32, 192, 64), (208, 128, 16), (128, 32, 208)]
 
 def probe_cache(exe, folder, target):
     write_solid_png(folder / "mutable.png", 64, 64, (0, 255, 0))
+    tiles = folder / "tiles"
+    tiles.mkdir()
+    write_solid_png(tiles / "first.png", 64, 64, (0, 255, 0))
     for i in range(48):
         write_solid_png(folder / f"small_{i}.png", 128, 128, small_color(i))
     for i, color in enumerate(BIG_COLORS):
@@ -165,6 +201,18 @@ def probe_cache(exe, folder, target):
         step(116)
         check(50, 50, (255, 0, 0))
 
+        # A directory watcher follows the old object when a package replaces
+        # its asset directory. Both the replacement and a later edit must show.
+        check(150, 50, (0, 255, 0))
+        tiles.rename(folder / "old-tiles")
+        tiles.mkdir()
+        write_solid_png(tiles / "first.png", 99, 99, (255, 0, 0))
+        step(116)
+        check(150, 50, (255, 0, 0))
+        write_solid_png(tiles / "first.png", 112, 112, (0, 0, 255))
+        step(116)
+        check(150, 50, (0, 0, 255))
+
         # 2. >32 unique images under 96 MiB (48 x 128x128 = 3 MiB) stay cached without thrashing.
         step(117)
         for i in (0, 15, 31, 32, 47):
@@ -194,6 +242,17 @@ def probe_cache(exe, folder, target):
         for idx, (x, y) in enumerate(quads):
             check(x, y, BIG_COLORS[4 + idx])
 
+        # No file remains to disguise a cache miss. Six 16 MiB bitmaps must
+        # remain resident, with the two least recently used slots evicted.
+        for i in range(8):
+            (folder / f"big_{i}.png").rename(folder / f"big_{i}.gone")
+        step(118)
+        for idx, (x, y) in enumerate(quads):
+            check(x, y, (255, 0, 255) if idx < 2 else BIG_COLORS[idx])
+        step(119)
+        for idx, (x, y) in enumerate(quads):
+            check(x, y, BIG_COLORS[4 + idx])
+
         # 5. Minimize with queued redraws + restore must not abort with exit code 3.
         send_key(hwnd, 116)
         post(hwnd, 0x0112, 0xF020, 0)
@@ -214,7 +273,7 @@ def probe_cache(exe, folder, target):
 
         post(hwnd, 0x10)
         assert proc.wait(timeout=8) == 0
-        print(f"{target} stale reload, 48-image cache, 128 MiB eviction, font invalidation and minimize/restore passed")
+        print(f"{target} overwrite, directory replacement, 48-image cache, exact 96 MiB LRU, font invalidation and minimize/restore passed")
     finally:
         if proc.poll() is None:
             proc.kill()

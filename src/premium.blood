@@ -26,6 +26,96 @@ pub fn Frame.gradient(mut f: Frame, rect: Rect, start: u32, end: u32, radius: f3
     f.scene.decorated(rect, if vertical { 3 } else { 2 }, first, start, end, radius, 0.0)
 }
 
+/// An RGBA color at a position in the closed interval [0, 1].
+@derive(Copy)
+pub struct GradientStop {
+    pub offset: f32
+    pub color: u32
+}
+
+pub fn GradientStop.new(offset: f32, color: u32) -> GradientStop {
+    GradientStop { offset, color }
+}
+
+priv fn write_stop(mut bytes: Vec<u8>, offset: f32, color: u32) {
+    bytes.push_u32_le(offset.to_bits())
+    bytes.push_u32_le(color)
+}
+
+@derive(Copy)
+priv enum RampPaint { Skip, Solid(u32), Gradient }
+
+// Validate before reserving scene storage. Rectangles and paths share a stream
+// of six floats, then (offset, RGBA) pairs. Pad omitted endpoints once here.
+priv fn record_ramp(mut bytes: Vec<u8>, kind: u32, a: Point, b: Point, focus: Point,
+    stops: [GradientStop], stroke: f32) -> RampPaint {
+    if !stroke.is_finite() || stroke < 0.0 ||
+        stops.len() == 0 || stops.len() > 32 || !a.x.is_finite() || !a.y.is_finite() ||
+        !b.x.is_finite() || !b.y.is_finite() || !focus.x.is_finite() || !focus.y.is_finite() { return .Skip }
+    let previous: f32 = 0.0
+    let visible = false
+    for stop in stops {
+        if !stop.offset.is_finite() || stop.offset < previous || stop.offset > 1.0 { return .Skip }
+        if (stop.color & 255) != 0 { visible = true }
+        previous = stop.offset
+    }
+    if !visible { return .Skip }
+    let collapsed = a.x == b.x && a.y == b.y
+    if kind == 6 {
+        if b.x < 0.0 || b.y < 0.0 { return .Skip }
+        collapsed = b.x == 0.0 || b.y == 0.0
+        if !collapsed {
+            let dx = (focus.x - a.x) / b.x
+            let dy = (focus.y - a.y) / b.y
+            if dx*dx + dy*dy >= 1.0 { return .Skip }
+        }
+    }
+    let last = stops[stops.len() - 1]
+    if stops.len() == 1 || collapsed {
+        if (last.color & 255) == 0 { return .Skip }
+        return .Solid(last.color)
+    }
+    for value in [a.x, a.y, b.x, b.y, focus.x, focus.y] {
+        bytes.push_u32_le(value.to_bits())
+    }
+    if stops[0].offset > 0.0 { write_stop(mut bytes, 0.0, stops[0].color) }
+    for stop in stops { write_stop(mut bytes, stop.offset, stop.color) }
+    if last.offset < 1.0 { write_stop(mut bytes, 1.0, last.color) }
+    .Gradient
+}
+
+priv fn Scene.color_ramp(mut s: Scene, rect: Rect, kind: u32, a: Point, b: Point, focus: Point,
+    stops: [GradientStop], radius: f32, stroke: f32) {
+    if !paintable(rect, radius) { return }
+    let first = s.bytes.len()
+    match record_ramp(mut s.bytes, kind, a, b, focus, stops, stroke) {
+        .Skip => return
+        .Solid(color) => {
+            if stroke > 0.0 { s.stroke(rect, color, radius, stroke) }
+            else { s.fill(rect, color, radius) }
+        }
+        .Gradient => s.decorated(rect, kind, first, 0, 0, radius, stroke)
+    }
+}
+
+/// Start and end are absolute DIPs. Use 1..32 stops in nondecreasing order.
+/// A positive stroke paints only the centered outline of the rounded rectangle.
+pub fn Frame.linear_gradient(mut f: Frame, rect: Rect, start: Point, end: Point,
+    stops: [GradientStop], radius: f32 = 0.0, stroke: f32 = 0.0) {
+    f.scene.color_ramp(rect, 5, start, end, start, stops, radius, stroke)
+}
+
+/// Radii are horizontal and vertical lengths in DIPs. The optional focus
+/// uses absolute DIPs and must lie strictly inside the ellipse.
+pub fn Frame.radial_gradient(mut f: Frame, rect: Rect, center: Point, radii: Point,
+    stops: [GradientStop], radius: f32 = 0.0, stroke: f32 = 0.0, focal: Option<Point> = .None) {
+    let focus = match focal {
+        .Some(p) => p
+        .None => center
+    }
+    f.scene.color_ramp(rect, 6, center, radii, focus, stops, radius, stroke)
+}
+
 /// Draw before the panel. Nested translucent fills sample a smooth falloff
 /// from the requested opacity at the edge to zero at the outer extent.
 pub fn Frame.shadow(mut f: Frame, rect: Rect, color: u32, radius: f32, blur: f32, offset_y: f32) {

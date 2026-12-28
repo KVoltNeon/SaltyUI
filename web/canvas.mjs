@@ -38,13 +38,94 @@ function vectorPath(context, bytes) {
     }
 }
 
+// A nonuniform canvas scale would also stretch a vector stroke. Rasterize
+// this one paint into an aligned temporary surface and stroke at normal scale.
+// Reuse the surface, without retaining the borrowed BLOOD bytes.
+const rampSurfaces = new WeakMap();
+function ellipsePattern(context, gradient, ax, ay, bx, by) {
+    const {width, height} = context.canvas;
+    let buffer = rampSurfaces.get(context);
+    if (!buffer || buffer.width !== width || buffer.height !== height) {
+        buffer = new OffscreenCanvas(width, height);
+        rampSurfaces.set(context, buffer);
+    }
+    const transform = context.getTransform();
+    const paint = buffer.getContext("2d");
+    paint.resetTransform();
+    paint.clearRect(0, 0, width, height);
+    paint.beginPath();
+    paint.rect(0, 0, width, height);
+    paint.setTransform(transform);
+    paint.translate(ax, ay);
+    paint.scale(bx, by);
+    paint.fillStyle = gradient;
+    paint.fill();
+    const pattern = context.createPattern(buffer, "no-repeat");
+    pattern.setTransform(transform.inverse());
+    return pattern;
+}
+
+function colorRamp(context, kind, x, y, w, h, bytes, radius, width, path) {
+    const n = bytes.byteLength;
+    if (n < 40 || n > 296 || n % 8) throw new Error("Invalid gradient length");
+    const data = new DataView(bytes.buffer, bytes.byteOffset, n);
+    const points = Array.from({length: 6}, (_, i) => data.getFloat32(i * 4, true));
+    if (!points.every(Number.isFinite)) throw new Error("Invalid gradient point");
+    const [ax, ay, bx, by, fx, fy] = points;
+    let previous = 0;
+    for (let i = 24; i < n; i += 8) {
+        const t = data.getFloat32(i, true);
+        if (!(t >= previous && t <= 1) || (i === 24 && t !== 0) || (i === n - 8 && t !== 1))
+            throw new Error("Invalid gradient stop");
+        previous = t;
+    }
+    let gradient;
+    if (kind === 5) {
+        if (ax === bx && ay === by) throw new Error("Invalid gradient axis");
+        gradient = context.createLinearGradient(ax, ay, bx, by);
+    } else {
+        const dx = (fx - ax) / bx, dy = (fy - ay) / by;
+        if (!(bx > 0 && by > 0 && dx * dx + dy * dy < 1)) throw new Error("Invalid gradient ellipse");
+        gradient = context.createRadialGradient(dx, dy, 0, 0, 0, 1);
+    }
+    for (let i = 24; i < n; i += 8)
+        gradient.addColorStop(data.getFloat32(i, true), color(data.getUint32(i + 4, true)));
+    if (path) {
+        vectorPath(context, path);
+        if (width > 0) {
+            context.lineWidth = width;
+            context.lineJoin = context.lineCap = "round";
+            context.strokeStyle = kind === 5 ? gradient : ellipsePattern(context, gradient, ax, ay, bx, by);
+            context.stroke();
+            return;
+        }
+    } else {
+        // Record both edges before scaling the gradient to keep the border uniform.
+        const d = width / 2;
+        context.roundRect(x - d, y - d, w + width, h + width, radius > 0 ? radius + d : 0);
+        if (width > 0 && width < w && width < h)
+            context.roundRect(x + d, y + d, w - width, h - width, Math.max(0, radius - d));
+    }
+    if (kind === 6) {
+        context.translate(ax, ay);
+        context.scale(bx, by);
+    }
+    context.fillStyle = gradient;
+    context.fill("evenodd");
+}
+
 export function paintPremium(context, kind, x, y, w, h, bytes, a, b, radius, width) {
     if (kind === 1) throw new Error("The Canvas host cannot load local image files");
-    if (kind !== 2 && kind !== 3 && kind !== 4) throw new Error("Unknown paint command " + kind);
+    if (![2, 3, 4, 5, 6, 7, 8].includes(kind)) throw new Error("Unknown paint command " + kind);
     context.save();
     try {
         context.beginPath();
-        if (kind === 4) {
+        if (kind === 7 || kind === 8) {
+            if (a < 0 || a >= bytes.length) throw new Error("Invalid gradient path length");
+            colorRamp(context, kind - 2, x, y, w, h, bytes.subarray(0, a), radius, width, bytes.subarray(a));
+        } else if (kind === 5 || kind === 6) {
+            colorRamp(context, kind, x, y, w, h, bytes, radius, width);
+        } else if (kind === 4) {
             vectorPath(context, bytes);
             if (a & 255) {
                 context.fillStyle = color(a);

@@ -1,0 +1,568 @@
+namespace salty.prism
+
+// An interactive instrument for exploring projected curves, light and timing.
+priv const TAU: f32 = 6.283185307
+priv const DURATION: u64 = 12000000000
+priv const TICK: u64 = 769
+priv const INK: u32 = 0xeff0f5ff
+priv const GRAY: u32 = 0xa1a3b0ff
+priv const RULE: u32 = 0x313137ff
+priv const LIME: u32 = 0xd0f887ff
+priv const BACK: u32 = 0x17171bff
+priv const PLAY: u64 = 1
+priv const RESET: u64 = 2
+priv const SEEK: u64 = 3
+priv const BLOOM: u64 = 4
+priv const REDUCE: u64 = 5
+priv const STAGE: u64 = 6
+priv const CONTROLS: u64 = 7
+priv const FIRST_FORM: u64 = 10
+priv const FIRST_INK: u64 = 20
+priv const FIRST_DIAL: u64 = 30
+
+priv fn box(x: f32, y: f32, w: f32, h: f32) -> salty.Rect { salty.Rect.new(x,y,w,h) }
+priv fn pt(x: f32, y: f32) -> salty.Point { salty.Point { x,y } }
+priv fn alpha(c: u32, a: u32) -> u32 { (c & 0xffffff00) | a }
+priv fn stop(t: f32, c: u32) -> salty.GradientStop { salty.GradientStop.new(t,c) }
+
+priv fn palette(i: u64) -> [u32; 5] {
+    match i {
+        1 => [0xffbd58ff,0xff6045ff,0xff388bff,0xa82ef9ff,0xffedbfff]
+        2 => [0x6dfed7ff,0x4ad9f6ff,0x2784ffff,0x2e40c9ff,0xb9fff4ff]
+        3 => [0xe7ff57ff,0x8bed72ff,0x04d5a5ff,0x018886ff,0xf9ffc9ff]
+        _ => [0x65f5ffff,0x448effff,0x8153ffff,0xfc67ddff,0xffd5aeff]
+    }
+}
+
+priv fn form_name(i: u64) -> str { match i { 1 => "Bloom", 2 => "Wave", _ => "Knot" } }
+priv fn ink_name(i: u64) -> str { match i { 1 => "Ember", 2 => "Glacier", 3 => "Citrus", _ => "Iris" } }
+
+priv struct Studio {
+    priv time: u64 = 0
+    priv last: u64 = 0
+    priv playing: bool = true
+    priv reduced: bool = false
+    priv glow: bool = true
+    priv controls: bool = false
+    priv form: u64 = 0
+    priv ink: u64 = 0
+    priv warp: f32 = 0.62
+    priv width: f32 = 0.58
+    priv density: f32 = 0.65
+    priv speed: f32 = 0.5
+    priv angle: f32 = 0.0
+    priv tilt: f32 = 0.0
+    priv drag: u64 = 0
+    priv pointer: salty.Point = .{ x: 0.0, y: 0.0 }
+    priv circle: salty.VectorPath
+    priv diamond: salty.VectorPath
+    priv pulse: salty.Keyframes
+    priv colors: salty.ColorTrack
+}
+
+priv fn spectrum(ink: u64) -> salty.ColorTrack {
+    let shades = palette(ink)
+    let color = salty.ColorTrack.new(shades[0])
+    let _ = color.key(0.2,shades[1])
+    let _ = color.key(0.43,shades[2])
+    let _ = color.key(0.67,shades[3])
+    let _ = color.key(0.82,shades[4])
+    let _ = color.key(1.0,shades[0])
+    move color
+}
+
+priv fn studio(reduced: bool) -> Studio {
+    let p = salty.VectorPath.new()
+    p.arc(pt(0.0,0.0),1.0,1.0,0.0,TAU)
+    p.close()
+    let q = salty.VectorPath.new()
+    q.move_to(1.0,0.0)
+    q.cubic_to(pt(1.0,0.17),pt(0.17,1.0),pt(0.0,1.0))
+    q.cubic_to(pt(-0.17,1.0),pt(-1.0,0.17),pt(-1.0,0.0))
+    q.cubic_to(pt(-1.0,-0.17),pt(-0.17,-1.0),pt(0.0,-1.0))
+    q.cubic_to(pt(0.17,-1.0),pt(1.0,-0.17),pt(1.0,0.0))
+    q.close()
+    let pulse = salty.Keyframes.new(0.0)
+    let _ = pulse.key(0.35,0.55,.EaseInOut)
+    let _ = pulse.key(0.60,0.05,.EaseInOut)
+    let _ = pulse.key(1.0,0.0,.EaseOut)
+    Studio { circle: move p, diamond: move q, pulse: move pulse, reduced, colors: spectrum(0) }
+}
+
+@derive(Copy)
+priv struct Center { priv x: f32, priv y: f32, priv z: f32 }
+
+priv fn locus(app: Studio, u: f32, phase: f32) -> Center {
+    let w = app.warp
+    let a = 3.0*u+phase
+    let (s,c) = u.sin_cos()
+    let d = 0.62 + (0.12+0.23*w) * a.cos()
+    if app.form == 1 {
+        let flower = 5.0*u+phase
+        let radius = 0.56 + (0.10+w*0.23)*flower.sin()
+        return Center { x: c*radius, y: s*radius, z: 0.39*flower.cos() }
+    }
+    if app.form == 2 {
+        return Center { x: 1.16*c, y: 0.5*(u*2.0+phase).sin()+0.18*w*a.cos(), z: 0.52*s }
+    }
+    let (sy,cx) = (2.0*u).sin_cos()
+    Center { x: d*cx, y: d*sy, z: (0.25+0.35*w)*a.sin() }
+}
+
+// Rotate the centerline in 3D, then project each normal plane into a 2D ellipse.
+priv fn turn(p: Center, s: f32, c: f32) -> Center {
+    Center { x: p.x, y: p.y*c-p.z*s, z: p.z*c+p.y*s }
+}
+
+priv fn sculpture(app: Studio, mut f: salty.Frame, area: salty.Rect) {
+    let mid = area.center()
+    let size = std.num.min(area.h,area.w*0.81)
+    let clock = salty.Timeline { duration_ns: DURATION, cycles: 0 }
+    let progress = clock.at(app.time).progress
+    let phase = TAU*progress
+    let tilt = app.tilt + 0.36 + 0.19*phase.sin()
+    let (sin,cos) = tilt.sin_cos()
+    let rotation = if app.form == 2 { app.angle - 0.22 } else { app.angle - 0.46 - phase }
+    let (sr,cr) = rotation.sin_cos()
+    let radius = size * (if app.form == 2 { 0.335 } else { 0.396 }) / (1.0+0.24*std.num.max(0.0,app.width-0.58))
+    let count = 72 + (app.density*238.0).to_u64()
+    let pitch = TAU/count.to_f32()
+    let step = 0.002
+    let pulse = app.pulse.sample(progress)
+    // Depth buckets keep translucent rings in a stable back-to-front painter order.
+    let depth: [u64; 32] = [0; 32]
+    let links: [u64; 312] = [0; 312]
+    let samples: [Center; 312] = [Center { x:0.0,y:0.0,z:0.0 }; 312]
+    for i in 0..count {
+        let p = turn(locus(app,i.to_f32()*pitch,phase),sin,cos)
+        samples[i] = p
+        let bin = std.num.clamp((p.z+1.0)*16.0,0.0,31.0).to_u64()
+        links[i] = depth[bin]
+        depth[bin] = i+1
+    }
+    for layer in 0..32u64 {
+        let cursor = depth[layer]
+        while cursor != 0 {
+            let i = cursor-1
+            cursor = links[i]
+            let u = i.to_f32()*pitch
+            let p = samples[i]
+            let before = turn(locus(app,u-step,phase),sin,cos)
+            let after = turn(locus(app,u+step,phase),sin,cos)
+            let dx = after.x-before.x
+            let dy = after.y-before.y
+            let dz = after.z-before.z
+            let xy = (dx*dx + dy*dy).sqrt()
+            let len = (xy*xy + dz*dz).sqrt()
+            if len < 0.000001 { continue }
+            let perspective = radius*(1.0+0.15*p.z)
+            let x = mid.x+perspective*(p.x*cr-p.y*sr)
+            let y = mid.y+perspective*(p.x*sr+p.y*cr)
+            let r = perspective*(0.103+0.32*app.width)*(1.0+0.17*(u*4.0+phase).cos())
+            let t = salty.Transform2D {}.scale(r,r*dz/len).rotate(dy.atan2(dx)+1.5707963+rotation).translate(x,y)
+            let offset = u / TAU + 0.13*phase.sin() + 0.14
+            let hue = app.colors.sample(offset-offset.floor())
+            let light = std.num.clamp(0.76+0.49*p.z+0.14*(u*7.0+phase).sin(),0.26,1.0)
+            let line = salty.mix_color(0x15102fff,hue,light*light)
+            let base = alpha(salty.mix_color(0x030416ff,hue,0.09*light),50)
+            let thick = (0.75+light*1.04)*std.num.min(1.3,size/540.0)
+            if app.glow {
+                let _ = f.morph(app.circle,app.diamond,pulse,base,alpha(line,35),thick*4.0,t)
+                let glint = salty.mix_color(line,0xffffffff,0.52*light)
+                let _ = f.linear_morph(app.circle,app.diamond,pulse,pt(x-0.5*r,y-r),pt(x+0.5*r,y+r),
+                    [stop(0.0,line),stop(0.27,glint),stop(0.39,line),stop(0.72,alpha(line,150)),stop(1.0,hue)],thick,t)
+            } else {
+                let _ = f.morph(app.circle,app.diamond,pulse,base,alpha(line,232),thick,t)
+            }
+        }
+    }
+}
+
+priv fn label(mut f: salty.Frame, s: str, x: f32, y: f32, w: f32, size: f32, ink: u32, weight: u32) {
+    f.scene.text(box(x,y-14.0,w,28.0),s,size,ink,weight)
+}
+
+priv fn focus(mut f: salty.Frame, id: u64, r: salty.Rect, radius: f32) {
+    if f.focused && f.focus == id {
+        f.scene.stroke(box(r.x-3.0,r.y-3.0,r.w+6.0,r.h+6.0),LIME,radius+3.0,1.5)
+    }
+}
+
+priv fn button(mut f: salty.Frame, id: u64, r: salty.Rect, name: str, radius: f32) {
+    if !f.target(id,r) { return }
+    let _ = f.access.add(id,.Button,name,"",r,.{focused: f.focused && f.focus == id})
+    focus(mut f,id,r,radius)
+}
+
+priv fn header(app: Studio, mut f: salty.Frame) {
+    let w = f.bounds.w
+    if !wide(f.bounds) {
+        let r = box(24.0,18.0,108.0,36.0)
+        let name = if app.controls { "Back to art" } else { "Controls" }
+        f.scene.fill(r,if f.hover == CONTROLS { 0x38383fff } else { 0x232328ff },9.0)
+        label(mut f,name,39.0,36.0,88.0,14.0,LIME,600)
+        button(mut f,CONTROLS,r,name,9.0)
+    } else {
+        let logo = box(24.0,20.0,32.0,32.0)
+        f.icon(logo,"M12 1L24 22H18L9 6Z M7 9L14 22H8L4 15Z M2.5 17L5 22H0Z",LIME,0.0)
+        label(mut f,"Prism",67.0,36.0,74.0,22.0,INK,700)
+        f.scene.line(148.5,25.0,148.5,48.0,RULE,1.0)
+        label(mut f,"Motion studio",168.0,37.0,130.0,14.0,GRAY,500)
+    }
+    let reset = box(w-233.0,18.0,94.0,36.0)
+    if w >= 406.0 {
+        f.scene.fill(reset,if f.hover == RESET { 0x38383fff } else { 0x232328ff },9.0)
+        f.scene.stroke(reset,0x414147ff,9.0,1.0)
+        f.icon(box(reset.x+14.0,28.0,16.0,16.0),"M3 11 A9 9 0 1 1 5 18 M3 4V11H10",INK,1.8)
+        label(mut f,"Reset",reset.x+39.0,36.0,52.0,14.0,INK,600)
+        button(mut f,RESET,reset,"Reset",9.0)
+    }
+    if w >= 285.0 {
+        let play = box(w-127.0,18.0,103.0,36.0)
+        f.scene.fill(play,if f.pressed == PLAY { 0xa9d464ff } else if f.hover == PLAY { 0xe2ffaaff } else { LIME },9.0)
+        let shape = if app.reduced { "M4 4L15 12L4 20Z M17 4H20V20H17Z" }
+            else if app.playing { "M5 4H10V20H5Z M14 4H19V20H14Z" } else { "M5 3L21 12L5 21Z" }
+        let text = if app.reduced { "Step" } else if app.playing { "Pause" } else { "Play" }
+        f.icon(box(play.x+18.0,27.0,18.0,18.0),shape,BACK,0.0)
+        label(mut f,text,play.x+43.0,36.0,58.0,14.0,BACK,650)
+        button(mut f,PLAY,play,text,9.0)
+    }
+    f.scene.line(0.0,71.5,w,71.5,RULE,1.0)
+}
+
+priv fn wide(bounds: salty.Rect) -> bool { bounds.w >= 774.0 && bounds.h >= 704.0 }
+priv fn art(bounds: salty.Rect) -> salty.Rect {
+    box(24.0,96.0,bounds.w - if wide(bounds) { 360.0 } else { 48.0 },bounds.h-200.0)
+}
+priv fn track(bounds: salty.Rect) -> salty.Rect {
+    let area = art(bounds)
+    box(area.x+63.0,area.bottom()+32.0,area.w-130.0,36.0)
+}
+
+priv fn canvas(app: Studio, mut f: salty.Frame) {
+    let area = art(f.bounds)
+    if area.is_empty() { return }
+    let shades = palette(app.ink)
+    let mid = area.center()
+    let r = std.num.min(area.h, area.w)*0.5
+    f.linear_gradient(area,pt(area.x,area.y),pt(area.right(),area.bottom()),[
+        stop(0.0,0x10131eff),stop(0.48,0x050609ff),stop(1.0,0x0c0b15ff)],16.0)
+    if app.glow {
+        let l = pt(mid.x-r*0.32,mid.y+r*0.23)
+        let h = pt(mid.x+r*0.45,mid.y-r*0.28)
+        f.radial_gradient(area,l,pt(r*1.3,r*1.1),[stop(0.0,alpha(shades[1],62)),stop(1.0,alpha(shades[1],0))],16.0)
+        f.radial_gradient(area,h,pt(r*1.3,r*1.1),[stop(0.0,alpha(shades[3],51)),stop(1.0,alpha(shades[3],0))],16.0)
+    }
+    f.scene.clip(box(area.x+1.0,area.y+1.0,area.w-2.0,area.h-2.0))
+    sculpture(app,mut f,area)
+    f.scene.unclip()
+    f.linear_gradient(area,pt(area.x,area.y),pt(area.right(),area.bottom()),[
+        stop(0.0,0xffffff44),stop(0.5,0xffffff10),stop(1.0,0xffffff33)],16.0,1.0)
+    if area.w >= 390.0 && area.h >= 300.0 {
+        let n = app.form+1
+        label(mut f,"0$n",area.x+24.0,area.y+30.0,26.0,13.0,GRAY,500)
+        f.scene.line(area.x+50.0,area.y+30.0,area.x+78.0,area.y+30.0,0xffffff62,1.0)
+        label(mut f,form_name(app.form),area.x+89.0,area.y+29.0,80.0,15.0,INK,600)
+        let y = area.bottom()-27.0
+        f.icon(box(area.x+23.0,y-8.0,16.0,16.0),"M3 12H21M12 3V21M7 8L3 12L7 16M17 8L21 12L17 16M8 7L12 3L16 7M8 17L12 21L16 17",GRAY,1.6)
+        label(mut f,"Drag to rotate",area.x+48.0,y,144.0,12.0,GRAY,500)
+        for i in 0..5u64 {
+            let x = area.right()-81.0+i.to_f32()*12.0
+            f.scene.fill(box(x,y-4.0,8.0,8.0),shades[i],4.0)
+        }
+    }
+    let _ = f.target(STAGE,area)
+    let _ = f.access.add(STAGE,.Slider,"Rotation","Use arrow keys",area,.{focused: f.focused && f.focus == STAGE})
+    focus(mut f,STAGE,area,16.0)
+}
+
+priv fn control_rect(bounds: salty.Rect, i: u64) -> salty.Rect {
+    if !wide(bounds) { return box(bounds.w*0.5-56.0,183.0+32.0*i.to_f32(),128.0,24.0) }
+    box(bounds.w-309.0,350.0+64.0*i.to_f32(),286.0,24.0)
+}
+
+priv fn value(app: Studio, i: u64) -> f32 {
+    match i { 0 => app.warp, 1 => app.width, 2 => app.density, _ => app.speed }
+}
+
+priv fn rail(mut f: salty.Frame, id: u64, rect: salty.Rect, ratio: f32, name: str, text: str) {
+    let x = rect.x+8.0
+    let y = rect.center().y
+    let w = rect.w-16.0
+    let end = x+w*ratio
+    f.scene.fill(box(x,y-2.0,w,4.0),0x3b3c45ff,2.0)
+    f.scene.fill(box(x,y-2.0,w*ratio,4.0),LIME,2.0)
+    let r: f32 = if f.hover == id || f.pressed == id { 8.0 } else { 6.5 }
+    f.scene.fill(box(end-r-2.0,y-r-2.0,r*2.0+4.0,r*2.0+4.0),BACK,r+2.0)
+    f.scene.fill(box(end-r,y-r,r*2.0,r*2.0),LIME,r)
+    let _ = f.target(id,rect)
+    let _ = f.access.add(id,.Slider,name,text,rect,.{focused: f.focused && f.focus == id})
+    focus(mut f,id,rect,5.0)
+}
+
+priv fn sidebar(app: Studio, mut f: salty.Frame) {
+    let compact = !wide(f.bounds)
+    let x = if compact { f.bounds.w*0.5-139.0 } else { f.bounds.w-302.0 }
+    let w = 278.0
+    let icons = ["M12 5C17 -1 22 9 15 14S0 13 4 9S20 4 18 15S5 23 8 10Z",
+        "M12 6C20 -4 27 15 17 12C26 20 9 28 12 17C4 27 -3 9 7 12C-1 5 15 -4 12 6Z",
+        "M2 13C6 1 9 1 12 12S18 23 22 11"]
+    if !compact { label(mut f,"Form",x,108.0,w,15.0,INK,600) }
+    let forms = salty.ResponsiveGrid.new(box(x,if compact { 82.0 } else { 134.0 },w,46.0),3,88.0,7.0)
+    for i in 0..3u64 {
+        let k = FIRST_FORM+i
+        let cell = forms.cell(i)
+        let active = app.form == i
+        let color = if active { LIME } else { GRAY }
+        f.scene.fill(cell,if active { 0x2d3525ff } else if f.hover == k { 0x36363eff } else { 0x222228ff },9.0)
+        f.scene.stroke(cell,if active { 0xcaf981ce } else { 0x3b3b43ff },9.0,1.0)
+        f.icon(box(cell.x+10.0,cell.y+14.0,18.0,18.0),icons[i],color,1.7)
+        label(mut f,form_name(i),cell.x+34.0,cell.y+23.0,52.0,13.0,color,600)
+        button(mut f,k,cell,form_name(i),9.0)
+    }
+    if !compact {
+        label(mut f,"Palette",x,215.0,135.0,15.0,INK,600)
+        label(mut f,ink_name(app.ink),x+225.0,215.0,52.0,13.0,GRAY,500)
+    }
+    let swatches = salty.ResponsiveGrid.new(box(x+2.0,if compact { 140.0 } else { 242.0 },w-4.0,32.0),4,61.0,10.0)
+    for i in 0..4u64 {
+        let colors = palette(i)
+        let cell = swatches.cell(i)
+        let k = FIRST_INK+i
+        f.linear_gradient(cell,pt(cell.x,cell.y),pt(cell.right(),cell.bottom()),[
+            stop(0.0,colors[0]),stop(0.3,colors[1]),stop(0.64,colors[2]),stop(1.0,colors[3])],7.0)
+        if app.ink == i || f.hover == k {
+            f.scene.stroke(box(cell.x-3.0,cell.y-3.0,67.0,38.0),if app.ink == i { INK } else { GRAY },10.0,1.5)
+        }
+        button(mut f,k,cell,ink_name(i),7.0)
+    }
+    if !compact { f.scene.line(x,304.5,x+w,304.5,RULE,1.0) }
+    let names = ["Twist","Thickness","Density","Speed"]
+    for i in 0..4u64 {
+        let rect = control_rect(f.bounds,i)
+        let y = if compact { rect.y+12.0 } else { rect.y-15.0 }
+        let raw = value(app,i)
+        let n = (raw*100.0).round().to_u64()
+        let speed = (25.0+raw*150.0).round().to_u64()
+        let frac = speed%100
+        let zero = if frac < 10 { "0" } else { "" }
+        let text = if i == 3 { "${speed/100}.$zero${frac}x" } else { "$n%" }
+        label(mut f,names[i],x,y,144.0,14.0,INK,500)
+        f.scene.fill(box(x+221.0,y-12.0,56.0,24.0),0x28282fff,6.0)
+        label(mut f,text,x+231.0,y,45.0,12.0,0xd8d9e1ff,550)
+        rail(mut f,FIRST_DIAL+i,rect,raw,names[i],text)
+    }
+    if !compact { f.scene.line(x,590.5,x+w,590.5,RULE,1.0) }
+    for i in 0..2u64 {
+        let id = if i == 0 { BLOOM } else { REDUCE }
+        let name = if i == 0 { "Ambient glow" } else { "Reduce motion" }
+        let on = if i == 0 { app.glow } else { app.reduced }
+        let y = if compact { 324.0+i.to_f32()*32.0 } else { 624.0+i.to_f32()*44.0 }
+        label(mut f,name,x,y,176.0,14.0,INK,500)
+        let _ = f.switch_control(id,box(x+239.0,y-10.5,39.0,21.0),name,on,
+            .{ theme: .{ accent: LIME, hovered: 0xe3ffaaff, pressed: 0xb4df77ff,
+                border: 0x484954ff, on_accent: 0x17171bff, focus: LIME } })
+    }
+}
+
+priv fn playback(app: Studio, mut f: salty.Frame) {
+    let r = track(f.bounds)
+    if r.w <= 40.0 { return }
+    let y = r.center().y
+    let value = app.time / 100000000
+    let z = if value < 100 { "0" } else { "" }
+    let text = "$z${value/10}.${value%10}s"
+    label(mut f,text,24.0,y,56.0,14.0,INK,600)
+    label(mut f,"12.0s",r.right()+26.0,y,50.0,14.0,GRAY,500)
+    for i in 0..49u64 {
+        let x = r.x+8.0+(r.w-16.0)*i.to_f32()/48.0
+        let tick: f32 = if i%4 == 0 { 7.0 } else { 3.0 }
+        f.scene.line(x,y-11.0,x,y-11.0-tick,0x63646eff,1.0)
+    }
+    rail(mut f,SEEK,r,app.time.to_f32()/DURATION.to_f32(),"Playhead",text)
+}
+
+priv fn edit(mut app: Studio, e: salty.Event, f: salty.Frame, key: u64) {
+    if key == STAGE {
+        if e.kind == .KeyDown {
+            match e.data.key {
+                37 => app.angle -= 0.12, 39 => app.angle += 0.12,
+                38 => app.tilt -= 0.12, 40 => app.tilt += 0.12,
+                36 => { app.angle = 0.0; app.tilt = 0.0 }
+                _ => {}
+            }
+        } else {
+            app.angle += (e.data.x-app.pointer.x)*0.009
+            app.tilt += (e.data.y-app.pointer.y)*0.009
+            app.pointer = pt(e.data.x,e.data.y)
+        }
+        return
+    }
+    let r = if key == SEEK { track(f.bounds) } else { control_rect(f.bounds,key-FIRST_DIAL) }
+    if r.w <= 16.0 { return }
+    let val = if key == SEEK { app.time.to_f32()/DURATION.to_f32() } else { value(app,key-FIRST_DIAL) }
+    let t = (e.data.x-r.x-8.0)/(r.w-16.0)
+    if e.kind == .KeyDown {
+        let step: f32 = if e.shift() { 0.1 } else { 0.01 }
+        t = match e.data.key {
+            37 | 40 => val-step, 38 | 39 => val+step, 36 => 0.0, 35 => 1.0, _ => return
+        }
+    }
+    if !t.is_finite() { return }
+    t = std.num.clamp(t,0.0,1.0)
+    if key == SEEK { app.time = (t.to_f64()*DURATION.to_f64()).to_u64() }
+    else if key == FIRST_DIAL { app.warp = t }
+    else if key == FIRST_DIAL+1 { app.width = t }
+    else if key == FIRST_DIAL+2 { app.density = t }
+    else { app.speed = t }
+}
+
+priv fn adjustable(key: u64) -> bool { key == SEEK || key == STAGE || (key >= FIRST_DIAL && key < FIRST_DIAL+4) }
+priv fn running(app: Studio) -> bool { app.playing && !app.reduced && app.drag != SEEK }
+
+impl salty.Application for Studio {
+    fn view(app: Studio, mut f: salty.Frame) {
+        header(app,mut f)
+        if app.controls && !wide(f.bounds) { sidebar(app,mut f); return }
+        if f.bounds.h > 230.0 {
+            canvas(app,mut f)
+            playback(app,mut f)
+        }
+        if wide(f.bounds) { sidebar(app,mut f) }
+    }
+
+    fn event(mut app: Studio, e: salty.Event, f: salty.Frame, mut out: salty.Commands) -> salty.Update {
+        let key = e.data.key
+        let was_running = running(app)
+        if e.kind == .Ready { app.last = e.time_ns }
+        else if e.kind == .Timeout && key == TICK {
+            if !running(app) { return .Quiet }
+            if e.time_ns >= app.last {
+                let dt = (e.time_ns-app.last).to_f64()*(0.25+app.speed.to_f64()*1.5)
+                let period = DURATION.to_f64()
+                app.time = (app.time+(dt-(dt/period).floor()*period).to_u64()) % DURATION
+                app.last = e.time_ns
+            }
+        } else if e.kind == .Down && adjustable(f.pressed) {
+            app.drag = f.pressed
+            app.pointer = pt(e.data.x,e.data.y)
+            edit(mut app,e,f,f.pressed)
+        } else if e.kind == .Move && app.drag != 0 {
+            let id = app.drag
+            edit(mut app,e,f,id)
+        } else if app.drag != 0 && (e.kind == .Up || e.kind == .Cancel || e.kind == .Blur) {
+            let id = app.drag
+            if e.kind == .Up { edit(mut app,e,f,id) }
+            if id == SEEK { app.last = e.time_ns }
+            app.drag = 0
+        } else if e.kind == .KeyDown && !e.alt() && !e.control() && adjustable(f.focus) && key >= 35 && key <= 40 {
+            edit(mut app,e,f,f.focus)
+            if f.focus == SEEK { app.last = e.time_ns }
+        } else if e.kind == .KeyDown && key == 27 && app.controls && !wide(f.bounds) {
+            app.controls = false
+        } else if e.kind == .Activate || (e.kind == .KeyDown && !e.alt() && !e.control() && !e.shift() &&
+            ((key == 32 && (f.focus == 0 || adjustable(f.focus))) || (key >= 49 && key <= 51))) {
+            if key == PLAY || (e.kind == .KeyDown && key == 32) {
+                if app.reduced { app.time = (app.time+DURATION/12)%DURATION }
+                else { app.playing = !app.playing }
+            } else if key == RESET {
+                let reduced = app.reduced
+                app = studio(reduced)
+                app.last = e.time_ns
+            } else if key == CONTROLS { app.controls = !app.controls }
+            else if key == BLOOM { app.glow = !app.glow }
+            else if key == REDUCE { app.reduced = !app.reduced }
+            else if key >= FIRST_FORM && key <= FIRST_FORM+2 { app.form = key-FIRST_FORM }
+            else if e.kind == .KeyDown && key >= 49 && key <= 51 { app.form = key-49 }
+            else if key >= FIRST_INK && key <= FIRST_INK+3 {
+                app.ink = key-FIRST_INK
+                app.colors = spectrum(app.ink)
+            }
+            else { return .Quiet }
+        } else { return .Quiet }
+        // Replacing a pending timer during a drag would defer every frame.
+        if running(app) && (!was_running || e.kind == .Ready || e.kind == .Timeout) {
+            if !was_running { app.last = e.time_ns }
+            out.send(.After { token: TICK, ms: 12 })
+        }
+        .Redraw
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, salty.Desktop, salty.Graphics, salty.Services } {
+        let app = studio((std.sys.Env.var("PRISM_REDUCED") ?? "") == "1")
+        salty.run(mut app, [salty.WindowSpec {
+            title: "Prism | SaltyUI", width: 1180, height: 760, background: BACK, instant: true
+        }])
+    }
+}
+
+test "Prism exposes live parameters and scrubs without rescheduling a reduced loop" {
+    let app = studio(true)
+    let f = salty.Frame.new(0,0,box(0.0,0.0,1180.0,760.0))
+    let out = salty.Commands.new()
+    salty.draw(app,mut f,salty.Packet { width:1180.0, height:760.0, scale:1.0 })
+    assert f.scene.is_balanced() && f.scene.len() > 500
+    assert f.access.len() == 17 && f.hit(1014.0,154.0) == FIRST_FORM+1
+    assert f.hit(1131.0,255.0) == FIRST_INK+3
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.Activate,data:salty.Packet {key:PLAY}},mut out)
+    assert app.time == DURATION/12 && out.items.is_empty()
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.Down,data:salty.Packet {key:1,x:432.0,y:706.0}},mut out)
+    assert app.drag == SEEK && app.time > DURATION/3 && app.time < DURATION*2/3
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.Cancel,data:salty.Packet {}},mut out)
+    assert app.drag == 0 && out.items.is_empty()
+}
+
+test "Prism clamps control drags and reflows onto a smaller stage" {
+    let app = studio(false)
+    let f = salty.Frame.new(0,0,box(0.0,0.0,1180.0,760.0))
+    let out = salty.Commands.new()
+    salty.draw(app,mut f,salty.Packet { width:1180.0,height:760.0,scale:1.0 })
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.Down,data:salty.Packet {key:1,x:900.0,y:362.0}},mut out)
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.Move,data:salty.Packet {x:1820.0,y:200.0}},mut out)
+    assert app.warp == 1.0
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.Up,data:salty.Packet {key:1,x:110.0,y:220.0}},mut out)
+    assert app.warp == 0.0 && app.drag == 0
+    salty.draw(app,mut f,salty.Packet { width:590.0,height:410.0,scale:1.0 })
+    assert f.scene.is_balanced() && f.hit(310.0,150.0) == STAGE && !f.access.contains(FIRST_DIAL)
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.KeyDown,data:salty.Packet { key:51 }},mut out)
+    assert app.form == 2
+}
+
+test "Prism keeps compact controls reachable and distinguishes Density from Space" {
+    let app = studio(false)
+    let f = salty.Frame.new(0,0,box(0.0,0.0,590.0,410.0))
+    let out = salty.Commands.new()
+    let size = salty.Packet {width:590.0,height:410.0,scale:1.0}
+    salty.draw(app,mut f,size)
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.Activate,data:salty.Packet {key:CONTROLS}},mut out)
+    salty.draw(app,mut f,size)
+    assert f.access.contains(REDUCE) && f.access.contains(FIRST_DIAL+3) && !f.access.contains(STAGE)
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.Down,data:salty.Packet {key:1,x:300.0,y:259.0}},mut out)
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.Up,data:salty.Packet {key:1,x:300.0,y:259.0}},mut out)
+    assert f.focus == FIRST_DIAL+2
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.KeyDown,data:salty.Packet {key:13}},mut out)
+    assert app.playing
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.KeyDown,data:salty.Packet {key:32}},mut out)
+    assert !app.playing
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.KeyDown,data:salty.Packet {key:27}},mut out)
+    assert !app.controls
+}
+
+test "Prism leaves the playback deadline intact during fast drags" {
+    let app = studio(false)
+    let f = salty.Frame.new(0,0,box(0.0,0.0,590.0,410.0))
+    let out = salty.Commands.new()
+    salty.draw(app,mut f,salty.Packet {width:590.0,height:410.0,scale:1.0})
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.Ready,data:salty.Packet {},time_ns:0},mut out)
+    assert out.items.len() == 1
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.Down,data:salty.Packet {key:1,x:260.0,y:150.0}},mut out)
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.Move,data:salty.Packet {x:280.0,y:150.0},time_ns:8000000},mut out)
+    assert app.drag == STAGE && out.items.len() == 1
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.Timeout,data:salty.Packet {key:TICK},time_ns:12000000},mut out)
+    assert app.time == 12000000 && out.items.len() == 2
+    app.speed = 0.25
+    let _ = salty.dispatch(mut app,mut f,salty.Event {kind:.Timeout,data:salty.Packet {key:TICK},time_ns:48012000000},mut out)
+    assert app.time == 6012000000
+}

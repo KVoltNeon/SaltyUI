@@ -76,6 +76,12 @@ const paint = {
         trace.push(["gradient", ...coords]);
         return { addColorStop(t, c) { trace.push(["stop", t, c]); } };
     },
+    createRadialGradient(...coords) {
+        trace.push(["radial", ...coords]);
+        return { addColorStop(t, c) { trace.push(["stop", t, c]); } };
+    },
+    translate(...args) { trace.push(["translate", ...args]); },
+    scale(...args) { trace.push(["scale", ...args]); },
     roundRect(...args) { trace.push(["round", ...args]); },
     moveTo(...args) { trace.push(["M", ...args]); },
     lineTo(...args) { trace.push(["L", ...args]); },
@@ -117,5 +123,40 @@ view.setFloat32(1, Infinity, true);
 assert.throws(() => draw(4, stream), /Non-finite/);
 assert.throws(() => draw(1), /local image/);
 assert.throws(() => draw(88), /Unknown paint/);
+const ramp = new Uint8Array(49).subarray(1);
+const buffer = new DataView(ramp.buffer, ramp.byteOffset, ramp.byteLength);
+[40, 12, 20, 10, 30, 12].forEach((p, i) => buffer.setFloat32(4*i, p, true));
+for (const [i, c] of [0xff0000ff, 0x00ff0080, 0x0000ffff].entries()) {
+    buffer.setFloat32(24 + 8*i, i/2, true);
+    buffer.setUint32(28 + 8*i, c, true);
+}
+draw(5, ramp);
+assert.deepEqual(trace.slice(0, 4), [
+    ["gradient", 40, 12, 20, 10], ["stop", 0, "#ff0000ff"],
+    ["stop", 0.5, "#00ff0080"], ["stop", 1, "#0000ffff"]
+]);
+draw(6, ramp);
+assert.deepEqual(trace[0], ["radial", -0.5, 0, 0, 0, 0, 1]);
+assert.deepEqual(trace.slice(4, 8), [
+    ["round", 4.25, 6.25, 91.5, 31.5, 8.75], ["round", 5.75, 7.75, 88.5, 28.5, 7.25],
+    ["translate", 40, 12], ["scale", 20, 10]
+]);
+assert.deepEqual(trace[8].slice(0, 2), ["fill", "evenodd"]);
+const combined = new Uint8Array(ramp.length + stream.length);
+combined.set(ramp);
+combined.set(stream, ramp.length);
+new DataView(combined.buffer).setFloat32(ramp.length + 1, 1, true);
+draw(7, combined, ramp.length);
+assert.deepEqual(trace.slice(4, 8), path);
+assert.equal(trace[8][0], "stroke");
+assert.deepEqual(trace[8].slice(2), [1.5, "round", "round"]);
+assert.throws(() => draw(8, ramp, ramp.length), /gradient path length/);
+assert.throws(() => draw(6, ramp.subarray(1)), /gradient length/);
+buffer.setFloat32(16, 61, true);
+assert.throws(() => draw(6, ramp), /gradient ellipse/);
+buffer.setFloat32(32, NaN, true);
+assert.throws(() => draw(5, ramp), /gradient stop/);
+buffer.setFloat32(0, Infinity, true);
+assert.throws(() => draw(5, ramp), /gradient point/);
 assert.equal(depth, 0);
 console.log("Canvas gradients, vectors and rejected paint commands passed.");

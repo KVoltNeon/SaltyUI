@@ -1,0 +1,182 @@
+namespace salty
+
+test "a delayed stagger can seek backwards and finish without visiting intermediate frames" {
+    let clock = Timeline { duration_ns: 1000, delay_ns: 100, stagger_ns: 30 }
+    let idle = clock.at(159, 2)
+    assert idle.waiting && idle.active && idle.progress == 0.0
+    assert clock.at(159, 1).progress > 0.0
+    let launch = clock.at(160, 2)
+    assert launch.active && !launch.waiting && launch.progress == 0.0
+    let end = clock.at(1160, 2)
+    assert !end.active && !end.waiting && end.progress == 1.0
+    assert !clock.at(std.u64.MAX, 2).active
+    assert clock.at(410, 2).progress == 0.25
+    assert clock.at(160, 2).cycle == 0
+}
+
+test "cycle boundaries, yoyo direction and reverse preserve endpoints" {
+    let clock = Timeline { duration_ns: 100, cycles: 2 }
+    assert clock.at(99).progress == 0.99
+    let second = clock.at(100)
+    assert second.progress == 0.0 && second.active && second.cycle == 1
+    assert clock.at(200).progress == 1.0 && !clock.at(200).active
+    clock.yoyo = true
+    assert clock.at(100).progress == 1.0
+    assert clock.at(175).progress == 0.25
+    assert clock.at(200).progress == 0.0 && !clock.at(200).active
+    clock.reverse = true
+    assert clock.at(0).progress == 1.0
+    assert clock.at(25).progress == 0.75
+    assert clock.at(100).progress == 0.0
+    assert clock.at(175).progress == 0.75
+    assert clock.at(200).progress == 1.0
+    clock.cycles = 0
+    assert clock.at(200).progress == 1.0 && clock.at(200).active
+    assert clock.at(300000000025).progress == 0.75
+}
+
+test "zero duration and reduced motion settle even when staggered or looping" {
+    let clock = Timeline { duration_ns: 50, delay_ns: 500, stagger_ns: 50, yoyo: true, cycles: 2 }
+    let settled = clock.at(0, 9, true)
+    assert settled.cycle == 1 && settled.progress == 0.0 && !settled.active && !settled.waiting
+    clock.cycles = 3
+    assert clock.at(0, 9, true).progress == 1.0
+    clock.cycles = 0
+    assert clock.at(0, 9, true).progress == 1.0
+    clock.duration_ns = 0
+    let instant = clock.at(std.u64.MAX)
+    assert !instant.active && instant.progress == 1.0 && instant.cycle == 0
+    clock.reverse = true
+    assert clock.at(0).progress == 0.0
+}
+
+test "large stagger and cycle schedules cannot wrap to earlier frames" {
+    let clock = Timeline { duration_ns: std.u64.MAX, delay_ns: 99, stagger_ns: std.u64.MAX, cycles: std.u64.MAX }
+    assert clock.at(0, std.u64.MAX).waiting
+    assert clock.at(std.u64.MAX, 1).waiting
+    clock.delay_ns = 0
+    assert clock.at(std.u64.MAX, 2).waiting
+    assert !clock.at(std.u64.MAX, 1).waiting
+    assert clock.at(std.u64.MAX).cycle == 1
+    clock.duration_ns = 1
+    assert clock.at(std.u64.MAX - 1).active
+    assert !clock.at(std.u64.MAX).active
+    clock.cycles = 0
+    assert clock.at(std.u64.MAX).cycle == std.u64.MAX
+}
+
+test "each arrival key eases its own segment and holds its value until the next change" {
+    let k = Keyframes.new(0.0)
+    assert k.sample(0.65) == 0.0
+    assert k.key(0.25, 8.0, .QuadIn)
+    assert k.key(0.50, 8.0)
+    assert k.key(0.75, -8.0, .QuadOut)
+    assert k.sample(-1.0) == 0.0 && k.sample(0.125) == 2.0
+    assert k.sample(0.25) == 8.0 && k.sample(0.375) == 8.0
+    assert k.sample(0.50) == 8.0 && k.sample(0.625) == -4.0
+    assert k.sample(0.75) == -8.0 && k.sample(1.0) == -8.0
+    assert k.sample(std.f32.INFINITY) == -8.0 && k.sample(std.f32.NAN) == 0.0
+    assert k.key(1.0, 2.0, .Overshoot)
+    assert k.sample(0.9375) > 2.0 && k.sample(1.0) == 2.0
+}
+
+test "invalid keys preserve the scalar curve and extreme overshoot saturates" {
+    let k = Keyframes.new(std.f32.NAN)
+    assert !k.key(0.0, 3.0) && !k.key(1.1, 3.0)
+    assert !k.key(0.5, std.f32.INFINITY) && !k.key(std.f32.NAN, 10.0)
+    assert k.key(0.5, 10.0)
+    assert !k.key(0.5, 2.0) && !k.key(0.4, 4.0)
+    assert k.sample(0.25) == 5.0 && k.sample(0.5) == 10.0
+    let limits = Keyframes.new(-std.f32.MAX)
+    assert limits.key(0.5, std.f32.MAX)
+    assert limits.key(1.0, -std.f32.MAX, .Overshoot)
+    assert limits.sample(0.25) == 0.0
+    assert limits.sample(0.875) == -std.f32.MAX
+}
+
+test "linear light and premultiplied alpha keep fades free of invisible color" {
+    assert mix_color(0x000000ff, 0xffffffff, 0.5) == 0xbcbcbcff
+    assert mix_color(0xff0000ff, 0x0000ff00, 0.5) == 0xff000080
+    assert mix_color(0xff000000, 0x00ff00ff, 0.5) == 0x00ff0080
+    assert mix_color(0x00000000, 0xffffff00, 0.5) == 0
+    assert mix_color(0x13335500, 0x22446600, std.f32.NAN) == 0x13335500
+    assert mix_color(0x13335500, 0x22446600, -1.0) == 0x13335500
+    assert mix_color(0x13335500, 0x22446600, 1.1) == 0x22446600
+}
+
+test "color tracks animate palettes with easing and hold exact stops" {
+    let color = ColorTrack.new(0x020407ff)
+    assert color.sample(0.9) == 0x020407ff
+    assert !color.key(0.0, 0xffffffff)
+    assert color.key(0.25, 0x777777ff)
+    assert color.key(0.75, 0xff9977ff, .QuadIn)
+    assert !color.key(0.5, 0) && !color.key(std.f32.NAN, 0)
+    assert color.sample(0.25) == 0x777777ff
+    assert color.sample(0.50) == mix_color(0x777777ff, 0xff9977ff, 0.25)
+    assert color.sample(0.75) == 0xff9977ff && color.sample(1.0) == 0xff9977ff
+    assert color.key(1.0, 0x12345600, .Overshoot)
+    assert color.sample(0.9375) == 0x12345600
+    assert color.sample(1.0) == 0x12345600
+}
+
+test "custom cubic timing inverts x, permits overshoot and agrees with named presets" {
+    // x(s) = s^3, y(s) = 1 - (1-s)^3. The midpoint of the parameter lies at x=1/8.
+    let cubic = TimingFunction.Cubic { x1: 0.0, y1: 1.0, x2: 0.0, y2: 1.0 }
+    assert cubic.eval(0.125) == .Some(0.875)
+    let .Some(tiny) = cubic.eval(1.0e-18f32) else { assert false; return }
+    assert (tiny - 0.000003).abs() < 1.0e-10f32
+    assert cubic.eval(-1.0) == .Some(0.0) && cubic.eval(2.0) == .Some(1.0)
+    let standard = TimingFunction.Cubic { x1: 0.42, y1: 0.0, x2: 0.58, y2: 1.0 }
+    for i in 0..=100u64 {
+        let p = i.to_f32() / 100.0
+        let .Some(y) = standard.eval(p) else { assert false; return }
+        assert (y - Easing.EaseInOut.eval(p)).abs() < 0.000001
+    }
+    let k = Keyframes.new(0.0)
+    assert k.key_with(0.5, 8.0, cubic)
+    assert k.sample(0.0625) == 7.0
+    assert k.key_with(1.0, 16.0, .Cubic { x1: 1.0, y1: 2.0, x2: 0.0, y2: 2.0 })
+    assert k.sample(0.75) == 21.0
+    assert k.sample(1.0) == 16.0
+}
+
+test "invalid timing leaves keys unchanged and steps hold until each boundary" {
+    let invalid = TimingFunction.Cubic { x1: 0.0, y1: 0.0, x2: 1.5, y2: 1.0 }
+    assert invalid.eval(1.0).is_none()
+    let k = Keyframes.new(2.0)
+    assert !k.key_with(0.5, 12.0, invalid)
+    assert !k.key_with(0.5, 12.0, .Cubic { x1: 0.0, y1: std.f32.NAN, x2: 1.0, y2: 0.5 })
+    assert !k.key_with(0.5, 12.0, .Steps(0))
+    assert k.key_with(0.5, 10.0, .Steps(4))
+    assert k.sample(0.124) == 2.0 && k.sample(0.125) == 4.0
+    assert k.sample(0.25) == 6.0 && k.sample(0.499) == 8.0
+    assert k.sample(0.5) == 10.0
+    let colors = ColorTrack.new(0x123456ff)
+    assert !colors.key_with(0.8, 0, invalid)
+    assert colors.key_with(0.5, 0xabcdef77, .Steps(1))
+    assert colors.sample(0.499) == 0x123456ff
+    assert colors.sample(0.5) == 0xabcdef77
+    let clock = Timeline { duration_ns: 1000, reverse: true }
+    assert colors.sample(clock.at(500).progress) == 0xabcdef77
+    assert colors.sample(clock.at(501).progress) == 0x123456ff
+}
+
+test "sampling a prepared timeline and tracks allocates no BLOOD heap memory" {
+    let clock = Timeline { duration_ns: 10000, cycles: 0, yoyo: true, stagger_ns: 130 }
+    let size = Keyframes.new(10.0)
+    assert size.key(0.5, 20.0, .EaseIn)
+    assert size.key_with(1.0, 0.0, .Cubic { x1: 0.1, y1: 0.75, x2: 0.2, y2: 0.9 })
+    let color = ColorTrack.new(0x111111ff)
+    assert color.key_with(1.0, 0x222222ff, .Steps(8))
+    let sum: f32 = 0.0
+    let channels: u64 = 0
+    let before = std.perf.heap_allocs()
+    for i in 0..256u64 {
+        let p = clock.at(i * 100, i % 3).progress
+        sum += size.sample(p)
+        channels += (color.sample(p) >> 24).to_u64()
+    }
+    let after = std.perf.heap_allocs()
+    assert sum > 0.0 && channels > 17 * 256
+    assert after == before
+}

@@ -1,0 +1,81 @@
+namespace salty
+
+test "affine composition follows call order and pointer coordinates round trip" {
+    let a = Transform2D {}.scale(2.0, 3.0).rotate(1.5707963).translate(10.0, 20.0)
+    let p = a.map(Point { x: 4.0, y: 5.0 })
+    assert (p.x + 5.0).abs() < 0.00001 && (p.y - 28.0).abs() < 0.00001
+    let .Some(inv) = a.inverse() else { assert false; return }
+    let q = inv.map(p)
+    assert (q.x - 4.0).abs() < 0.00001 && (q.y - 5.0).abs() < 0.00001
+    assert Transform2D { xx: 0.0 }.inverse().is_none()
+    assert Transform2D { tx: std.f32.NAN }.inverse().is_none()
+}
+
+test "path morph writes exact transformed endpoints and rejects incompatible shapes atomically" {
+    let a = VectorPath.new()
+    let b = VectorPath.new()
+    a.move_to(0.0, 0.0)
+    a.line_to(6.0, 4.0)
+    b.move_to(4.0, 8.0)
+    b.line_to(14.0, 12.0)
+    let f = Frame.new(0, 0, Rect.new(0.0,0.0,100.0,100.0))
+    assert f.morph(a,b,0.25,0,0xffffffff,2.0,Transform2D { tx: 12.0 })
+    let data = f.scene.bytes
+    assert data.len() == 18 && data[0] == 'M' && data[9] == 'L'
+    assert std.f32.from_bits(std.bytes.load_u32_le(data,1)) == 13.0
+    assert std.f32.from_bits(std.bytes.load_u32_le(data,14)) == 6.0
+    b.clear()
+    b.move_to(0.0, 0.0)
+    b.quad_to(Point { x: 3.0, y: 4.0 }, Point { x: 1.0, y: 1.0 })
+    assert !f.morph(a,b,0.5,0xffffffff)
+    assert !f.draw_path(b,0)
+    a.line_to(2.0,std.f32.INFINITY)
+    assert !f.draw_path(a,0xffffffff)
+    assert f.scene.bytes.len() == 18 && f.scene.len() == 1
+}
+
+test "negative arc spans four cubics and path storage survives multiple draws" {
+    let path = VectorPath.new()
+    let f = Frame.new(0, 0, Rect.new(0.0,0.0,100.0,100.0))
+    path.line_to(1.0, 0.0)
+    assert !f.draw_path(path,0xffffffff)
+    path.clear()
+    path.arc(Point { x: 4.0, y: 3.0 }, 2.0, 3.0, 0.0, -6.283185307)
+    path.close()
+    assert path.len() == 6 && f.draw_path(path,0x112233ff)
+    assert f.draw_path(path,0,0x123456ff,1.0,Transform2D { xx: 2.0 })
+    path.clear()
+    assert f.scene.len() == 2 && f.scene.bytes.len() == 220
+    assert f.scene.bytes[9] == 'C' && f.scene.bytes[109] == 'Z'
+    assert std.f32.from_bits(std.bytes.load_u32_le(f.scene.bytes,111)) == 12.0
+}
+
+test "large arc angles preserve quarter turns and close on the exact start point" {
+    let path = VectorPath.new()
+    path.arc(Point { x: 0.0, y: 0.0 }, 12.0, 12.0, 1.0e9, 6.283185307)
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 80.0, 80.0))
+    assert f.draw_path(path, 0xffffffff)
+    let data = f.scene.bytes
+    assert data.len() == 109
+    let x = std.f32.from_bits(std.bytes.load_u32_le(data, 1))
+    let y = std.f32.from_bits(std.bytes.load_u32_le(data, 5))
+    let qx = std.f32.from_bits(std.bytes.load_u32_le(data, 26))
+    let qy = std.f32.from_bits(std.bytes.load_u32_le(data, 30))
+    assert (qx + y).abs() < 0.0001 && (qy - x).abs() < 0.0001
+    assert std.bytes.load_u32_le(data, 101) == std.bytes.load_u32_le(data, 1)
+    assert std.bytes.load_u32_le(data, 105) == std.bytes.load_u32_le(data, 5)
+}
+
+test "linear morph rolls back its gradient and partial path on a command mismatch" {
+    let a = VectorPath.new()
+    let b = VectorPath.new()
+    a.move_to(0.0, 1.0)
+    b.move_to(0.0, 2.0)
+    a.line_to(10.0, 5.0)
+    b.quad_to(.{ x: 2.0, y: 3.0 }, .{ x: 9.0, y: 7.0 })
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 80.0, 80.0))
+    assert f.draw_path(a, 0, 0xffffffff)
+    let stops = [GradientStop.new(0.0, 0xff0000ff), GradientStop.new(1.0, 0x0000ffff)]
+    assert !f.linear_morph(a, b, 0.5, .{ x: 0.0, y: 0.0 }, .{ x: 10.0, y: 0.0 }, stops)
+    assert f.scene.len() == 1 && f.scene.bytes.len() == 18 && f.scene.bytes[9] == 'L'
+}

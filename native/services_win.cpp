@@ -239,6 +239,11 @@ public:
         children = next;
         count = size;
         focused = focus;
+        // Preserve precise changes for a single child and for keyboard focus.
+        // Bulk motion gets one client notification instead of a burst per row.
+        long moved = 0;
+        bool focusMoved = false;
+        bool trackBounds = queried && !reorder && IsWinEventHookInstalled(EVENT_OBJECT_LOCATIONCHANGE);
         if (reorder) NotifyWinEvent(EVENT_OBJECT_REORDER, hwnd, OBJID_CLIENT, CHILDID_SELF);
         else for (long i = 0; i < size; ++i) {
             if (wcscmp(next[i].name, old[i].name))
@@ -247,11 +252,16 @@ public:
                 NotifyWinEvent(EVENT_OBJECT_VALUECHANGE, hwnd, OBJID_CLIENT, i + 1);
             if (next[i].data.state != old[i].data.state)
                 NotifyWinEvent(EVENT_OBJECT_STATECHANGE, hwnd, OBJID_CLIENT, i + 1);
-            if (queried && i + 1 == focus &&
+            if (trackBounds &&
                 (next[i].data.x != old[i].data.x || next[i].data.y != old[i].data.y ||
-                next[i].data.width != old[i].data.width || next[i].data.height != old[i].data.height))
-                NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd, OBJID_CLIENT, i + 1);
+                next[i].data.width != old[i].data.width || next[i].data.height != old[i].data.height)) {
+                if (i + 1 == focus) focusMoved = true;
+                else moved = moved ? -1 : i + 1;
+            }
         }
+        if (moved) NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd, OBJID_CLIENT,
+                                  moved > 0 ? moved : CHILDID_SELF);
+        if (focusMoved) NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd, OBJID_CLIENT, focus);
         if ((reorder || oldFocus != focus) && GetFocus() == hwnd)
             NotifyWinEvent(EVENT_OBJECT_FOCUS, hwnd, OBJID_CLIENT, focus);
         free_children(old, oldCount);
@@ -360,12 +370,12 @@ public:
         HWND target = hwnd;
         if (id.lVal == 0) {
             SetFocus(target);
-            return S_OK;
+            return hwnd == target && GetFocus() == target ? S_OK : E_FAIL;
         }
         if (!focusable(id.lVal)) return E_INVALIDARG;
         WPARAM key = (WPARAM)children[id.lVal - 1].data.key;
         SetFocus(target);
-        if (!hwnd) return E_FAIL;
+        if (hwnd != target || GetFocus() != target) return E_FAIL;
         return PostMessageW(target, SUI_MSG_FOCUS_TARGET, key, 0) ? S_OK : E_FAIL;
     }
     HRESULT STDMETHODCALLTYPE accLocation(long *x, long *y, long *w, long *h, VARIANT id) override {

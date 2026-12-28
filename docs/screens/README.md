@@ -2,6 +2,12 @@
 
 These are client-area captures from the BLOOD executables on Windows 11 x64, using Direct2D and DirectWrite at 96 DPI. Each view uses the same [desktop API](../api.md). The examples ship with generated or embedded data.
 
+## Prism
+
+[Prism](../prism.md) at the beginning of the loop, with the Iris palette. Reproduce the three preset captures with `python -B tools/prism.py --capture` after building the GUI demos.
+
+![A projection of a twisted tube constructed from colored ring strokes](prism.png)
+
 ## Motion
 
 [Motion](../motion.md) uses the same spring API as the controls. [Watch the nine-second cycle](motion.gif) or [reproduce both recordings](../../tools/showcase/README.md).

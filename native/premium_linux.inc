@@ -10,9 +10,11 @@ void sui_render_premium(uint64_t id, uint32_t kind, float x, float y, float w, f
     cairo_t *cr = context(id);
     if (!cr || w <= 0 || h <= 0) return;
     cairo_save(cr);
-    if (kind == 4) {
+    int vector = kind == 7 || kind == 8;
+    if (vector && (!s || a >= n)) { cairo_restore(cr); return; }
+    if (kind == 4 || vector) {
         float p[6];
-        size_t i = 0;
+        size_t i = vector ? a : 0;
         while (i < n) {
             switch (next_segment(s, n, &i, p)) {
             case 'M': cairo_move_to(cr, p[0], p[1]); break;
@@ -23,15 +25,51 @@ void sui_render_premium(uint64_t id, uint32_t kind, float x, float y, float w, f
             }
         }
         cairo_set_fill_rule(cr, CAIRO_FILL_RULE_EVEN_ODD);
+        cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    }
+    if (kind == 4) {
         if (a & 255) { color(cr, a); cairo_fill_preserve(cr); }
         if ((b & 255) && width > 0) {
-            cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-            cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
             color(cr, b);
             cairo_set_line_width(cr, width);
             cairo_stroke(cr);
         }
         cairo_new_path(cr);
+    } else if (kind >= 5 && kind <= 8) {
+        uint32_t type = vector ? kind - 2 : kind;
+        SuiRamp ramp;
+        if (!read_ramp(s, vector ? a : n, type, &ramp)) {
+            cairo_new_path(cr);
+            cairo_restore(cr);
+            return;
+        }
+        const float *p = ramp.point;
+        cairo_pattern_t *pat;
+        if (type == 5) {
+            pat = cairo_pattern_create_linear(p[0], p[1], p[2], p[3]);
+        } else {
+            // Transform only the pattern so the rounded outline and its
+            // stroke keep their original proportions on eccentric ellipses.
+            double sx = 1.0 / p[2], sy = 1.0 / p[3];
+            pat = cairo_pattern_create_radial((p[4] - p[0])*sx, (p[5] - p[1])*sy, 0, 0, 0, 1);
+            cairo_matrix_t m;
+            cairo_matrix_init(&m, sx, 0, 0, sy, -p[0]*sx, -p[1]*sy);
+            cairo_pattern_set_matrix(pat, &m);
+        }
+        for (size_t i = 0; i < ramp.count; ++i)
+            add_color(pat, ramp.stops[i].position, ramp.stops[i].color);
+        cairo_pattern_set_extend(pat, CAIRO_EXTEND_PAD);
+        if (cairo_pattern_status(pat) == CAIRO_STATUS_SUCCESS) {
+            cairo_set_source(cr, pat);
+            if (!vector) round_box(cr, x, y, w, h, radius);
+            if (width > 0) {
+                cairo_set_line_width(cr, width);
+                cairo_stroke(cr);
+            } else cairo_fill(cr);
+        }
+        cairo_new_path(cr);
+        cairo_pattern_destroy(pat);
     } else {
         round_box(cr, x, y, w, h, radius);
         cairo_clip(cr);

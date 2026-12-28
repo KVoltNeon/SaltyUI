@@ -8,6 +8,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
+from io import StringIO
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOLS_DIR = REPO_ROOT / "tools"
@@ -72,7 +75,7 @@ class CheckChangedMappingTests(unittest.TestCase):
             by_name["blood-test"].argv,
             ["blood.exe", "test", "tests/premium_tests.blood", "tests/render/render_tests.blood"],
         )
-        self.assertIn("@('atlas','probe')", " ".join(by_name["build-demos"].argv))
+        self.assertIn("@('atlas','prism','probe')", " ".join(by_name["build-demos"].argv))
         skipped = {s.name: s for s in headless.skipped}
         self.assertIn("focused mode skips release packaging", skipped["release-verify"].reason)
         for gui_name in ("premium-pixels", "atlas-interaction", "atlas-lifetime"):
@@ -87,13 +90,67 @@ class CheckChangedMappingTests(unittest.TestCase):
         self.assertIn("premium-pixels", gui_names)
         self.assertIn("atlas-interaction", gui_names)
         self.assertIn("atlas-lifetime", gui_names)
-        # windows_gui.ps1 copies all 7 interactive demos, so --gui expands build-demos to include them.
+        # windows_gui.ps1 copies every interactive demo.
         self.assertIn(
-            "@('hello','editor','data','workspace','gallery','atlas','motion','probe')",
+            "@('hello','editor','data','workspace','gallery','atlas','motion','prism','probe')",
             gui_by_name["build-demos"].argv[-1],
         )
         self.assertLess(gui_names.index("build-demos"), gui_names.index("build-gui-copies"))
         self.assertLess(gui_names.index("build-gui-copies"), gui_names.index("atlas-interaction"))
+
+    def test_creative_modules_and_prism_share_fresh_gui_copies(self) -> None:
+        for module in ("timeline", "path"):
+            with self.subTest(module=module):
+                headless = self._plan([f"src/{module}.blood"])
+                selected = {c.name: c for c in headless.checks}
+                self.assertIn(f"tests/render/{module}_tests.blood", selected["blood-test"].argv)
+                self.assertIn("examples/prism.blood", selected["blood-test"].argv)
+                self.assertIn("'prism'", selected["build-demos"].argv[-1])
+                self.assertIn("prism-interaction", {s.name for s in headless.skipped})
+        for path in ("examples/prism.blood", "tools/prism.py", "src/timeline.blood", "src/path.blood"):
+            with self.subTest(path=path):
+                plan = self._plan([path], include_gui=True)
+                by_name = {c.name: c for c in plan.checks}
+                self.assertEqual(by_name["prism-interaction"].argv[-1], "tools/prism.py")
+                self.assertEqual(by_name["prism-interaction"].requires, "build-gui-copies")
+                self.assertEqual(by_name["build-gui-copies"].requires, "build-demos")
+                if path == "examples/prism.blood":
+                    self.assertIn(path, by_name["blood-test"].argv)
+        grouped = self._plan(["tools/windows_gui.ps1", "tools/prism.py"], include_gui=True)
+        by_name = {c.name: c for c in grouped.checks}
+        self.assertEqual(by_name["prism-interaction"].requires, "windows-gui-smoke")
+        self.assertNotIn("build-gui-copies", by_name)
+
+    def test_native_recovery_routing(self) -> None:
+        for path in ("tests/native/recovery.py", "native/render_win.cpp", "src/render.blood"):
+            with self.subTest(path=path):
+                selected = {c.name: c for c in self._plan([path], include_gui=True).checks}
+                self.assertEqual(selected["native-recovery"].argv[-3:], ["tests/native/recovery.py", "--blood", "blood.exe"])
+                self.assertTrue(selected["native-recovery"].gui)
+
+    def test_composition_and_shaped_caret_routes(self) -> None:
+        grid = {c.name: c for c in self._plan(["src/composition.blood"]).checks}
+        self.assertIn("tests/layout/composition_tests.blood", grid["blood-test"].argv)
+        self.assertIn("examples/prism.blood", grid["blood-test"].argv)
+        caret = {c.name: c for c in self._plan(["src/caret.blood"], include_gui=True).checks}
+        self.assertIn("tests/render/caret_tests.blood", caret["blood-test"].argv)
+        self.assertIn("tests/editor_caret_tests.blood", caret["blood-test"].argv)
+        self.assertIn("ime-probe", caret)
+        self.assertIn("windows-smoke", caret)
+
+    def test_bridge_checks_build_current_inputs_with_the_selected_compiler(self) -> None:
+        for inputs in (["web/bridge.blood.in"], ["web/build.mjs", "mobile/commands.c"]):
+            selected = {c.name: c for c in self._plan(inputs).checks}
+            self.assertEqual(list(selected), ["web-build", "web-test", "mobile-build", "mobile-bridge"])
+            self.assertEqual(selected["web-build"].argv, ["node", "web/build.mjs"])
+            self.assertEqual(selected["mobile-build"].argv, ["node", "mobile/build.mjs", "windows-x64"])
+            self.assertEqual(selected["web-test"].requires, "web-build")
+            self.assertEqual(selected["mobile-bridge"].requires, "mobile-build")
+            for name in ("web-build", "mobile-build"):
+                self.assertEqual(selected[name].env, {"BLOOD": "blood.exe"})
+        non_windows = self._plan(["mobile/commands.c"], is_windows=False)
+        self.assertEqual(non_windows.checks, [])
+        self.assertIn("mobile-bridge", {s.name for s in non_windows.skipped})
 
     def test_shared_core_and_manifest_trigger_broad_checks(self) -> None:
         for path in ("src/app.blood", "native/window.h", "package.blood", "workspace.blood", "build.ps1"):
@@ -203,19 +260,38 @@ class CheckChangedMappingTests(unittest.TestCase):
             "blood-test",
             "build-verify-smoke",
             "windows-gui-smoke",
+            "consumer-verify",
+            "software-smoke",
+            "ime-probe",
+            "premium-pixels",
+            "native-recovery",
+            "prism-interaction",
             "atlas-interaction",
             "atlas-lifetime",
+            "web-build",
+            "web-test",
+            "mobile-build",
+            "mobile-bridge",
             "release-verify",
             "release-verify-pinned",
             "inventory-check",
         ):
             self.assertIn(expected, names)
+        by_name = {c.name: c for c in full.checks}
+        self.assertEqual(by_name["software-smoke"].env, {"SALTY_D2D": "software"})
+        self.assertEqual(by_name["premium-pixels"].argv[-1], "both")
+        for check in full.checks:
+            if check.requires:
+                self.assertLess(names.index(check.requires), names.index(check.name))
 
         no_gui = self._plan([], include_gui=False, run_all=True, is_windows=True)
         no_gui_names = [c.name for c in no_gui.checks]
         self.assertIn("build-verify", no_gui_names)
         self.assertNotIn("atlas-interaction", no_gui_names)
         self.assertIn("atlas-interaction", {s.name for s in no_gui.skipped})
+        self.assertIn("consumer-verify", no_gui_names)
+        self.assertFalse(any(c.gui for c in no_gui.checks))
+        self.assertEqual({s.name for s in no_gui.skipped}, {c.name for c in full.checks if c.gui})
 
     def test_format_plan_prints_run_and_skip_reasons(self) -> None:
         plan = self._plan(["src/keymap.blood"])
@@ -273,6 +349,50 @@ class CheckChangedGitAndExecutionTests(unittest.TestCase):
                 found_from_base,
                 ["src/keymap.blood", "src/row_heights.blood", "tests/untracked_tests.blood"],
             )
+
+            # Renaming a source to a doc must keep the deleted source in the plan.
+            self._git(repo, "config", "diff.renames", "true")
+            (repo / "docs").mkdir()
+            self._git(repo, "mv", "src/keymap.blood", "docs/old.md")
+            found_rename = cc.discover_git_paths(repo, base="HEAD")
+            self.assertIn("src/keymap.blood", found_rename)
+            self.assertIn("docs/old.md", found_rename)
+            argv = next(c.argv for c in cc.build_plan(found_rename, root=repo).checks if c.name == "blood-test")
+            self.assertIn("tests/keymap_tests.blood", argv)
+
+    def test_unavailable_only_runs_are_incomplete_but_docs_and_empty_plans_are_valid(self) -> None:
+        for paths, expected in (([], 0), (["BOARD.md"], 0), (["tests/services/ime.blood.in"], 2),
+                                (["BOARD.md", "tests/native/recovery.py"], 2)):
+            with self.subTest(paths=paths), redirect_stderr(StringIO()) as stderr, redirect_stdout(StringIO()):
+                plan = cc.build_plan(paths, include_gui=False, is_windows=True)
+                self.assertEqual(cc.execute_plan(plan, REPO_ROOT, os.environ.copy()), expected)
+                self.assertEqual("INCOMPLETE" in stderr.getvalue(), expected == 2)
+
+    def test_zero_skipped_or_unrecognized_test_results_never_report_success(self) -> None:
+        for result, expected in (
+            ("ok listed=0 picked=0 executed=0 passed=0 failed=0 skipped=1 refused=0", 2),
+            ("ok listed=0 picked=1 executed=0 passed=1 failed=0 skipped=0 refused=0", 2),
+            ("", 2),
+            ("ok listed=0 picked=1 executed=0 passed=1 failed=0 skipped=0 refused=0 cached=1", 0),
+            ("ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0", 0),
+        ):
+            with self.subTest(result=result), redirect_stderr(StringIO()), redirect_stdout(StringIO()) as stdout:
+                check = cc.Check("blood-test", [sys.executable, "-c", f"print({result!r})"], "", [])
+                plan = cc.Plan("focused", [], [check], [], [])
+                self.assertEqual(cc.execute_plan(plan, REPO_ROOT, os.environ.copy()), expected)
+                self.assertEqual("PASS [blood-test]" in stdout.getvalue(), expected == 0)
+
+    def test_failed_build_prevents_stale_binary_test_even_with_keep_going(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="salty-cc-bridge-") as tmp:
+            root = Path(tmp)
+            plan = cc.build_plan(["mobile/commands.c"], root=root, is_windows=True)
+            build, test = plan.checks
+            plan.checks[0] = replace(build, argv=[sys.executable, "-c", "raise SystemExit(5)"])
+            plan.checks[1] = replace(test, argv=[sys.executable, "-c", "open('stale.txt', 'w').close()"])
+            with redirect_stderr(StringIO()) as stderr, redirect_stdout(StringIO()):
+                self.assertEqual(cc.execute_plan(plan, root, os.environ.copy(), keep_going=True), 5)
+            self.assertFalse((root / "stale.txt").exists())
+            self.assertIn("INCOMPLETE [mobile-bridge]", stderr.getvalue())
 
     def test_execute_plan_failure_propagation_and_keep_going(self) -> None:
         with tempfile.TemporaryDirectory(prefix="salty-cc-exec-") as tmp:

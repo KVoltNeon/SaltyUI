@@ -82,7 +82,7 @@ def starter(version, data):
 
 def windows(blood, source):
     files = {name: source[name] for name in NOTICES}
-    for demo in ("atlas", "motion", "data", "editor", "workspace", "hello", "gallery"):
+    for demo in ("atlas", "motion", "prism", "data", "editor", "workspace", "hello", "gallery"):
         files[demo + ".exe"] = (ROOT / "build/gui" / (demo + ".exe")).read_bytes()
     for i in range(7):
         name = f"assets/atlas/{i}.jpg"

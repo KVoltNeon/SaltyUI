@@ -33,11 +33,13 @@ and discarded before returning to BLOOD. The DOM exposes the switch label and ch
 state and supports keyboard focus. Size changes update the backing pixels and scale.
 
 The shared renderer imports `sui_render_premium` even for Lights. Canvas accepts
-rounded horizontal and vertical two-stop gradients, plus the [BLOOD path
+rounded two-stop gradients, custom multi-stop linear and elliptical gradients
+with offset highlights and centered borders, gradient vector fills and strokes, plus the [BLOOD path
 stream](../docs/premium-api.md) with even-odd fill and rounded stroke caps and joins.
 It reads unaligned little-endian float coordinates from the current WASM memory.
-The adapter throws on malformed path segments, unknown paint commands and local
-image requests. There is no browser image loader.
+The adapter throws on malformed paths or gradients, unknown paint commands and local
+image requests. There is no browser image loader. Radial path strokes require
+`OffscreenCanvas` and reuse one backing-store-sized paint surface per drawing context.
 
 ## Verification scope
 
@@ -50,7 +52,8 @@ or GPU resources. [The Node test](test.mjs) also checks the import, gradient
 coordinates, vector commands, alpha handling and rejection paths using a recording
 Canvas context. Lights itself emits no gradients or vectors. The browser check
 samples Lights pixels and the switch's checked attribute across keyboard and DOM
-activation. A screen reader was not exercised.
+activation. It also draws an offset elliptical gradient on a separate canvas
+and checks the highlight, corners and outline width. A screen reader was not exercised.
 
 This adapter handles one scene and one semantic control. It does not implement
 general application storage, multiple windows, IME, clipboard, WebGPU, WebGL,

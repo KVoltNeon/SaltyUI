@@ -72,28 +72,33 @@ void purge_kind(HWND hwnd, uint32_t kind) {
     }
 }
 
-void enqueue(HWND hwnd, uint32_t kind, uint64_t key = 0, int x = 0, int y = 0,
-             float delta = 0, const WCHAR *text = nullptr, int count = 0) {
+bool enqueue(HWND hwnd, uint32_t kind, uint64_t key = 0, int x = 0, int y = 0,
+             float delta = 0, const WCHAR *text = nullptr, int count = 0, uint32_t context = 0) {
     int n = count ? WideCharToMultiByte(CP_UTF8, 0, text, count, nullptr, 0, nullptr, nullptr) : 0;
+    if (count && !n) return false;
     RECT r = {};
     GetClientRect(hwnd, &r);
     float s = scale(hwnd);
-    uint32_t mods = (GetKeyState(VK_SHIFT) < 0 ? 1 : 0) |
+    uint32_t mods = context | (GetKeyState(VK_SHIFT) < 0 ? 1 : 0) |
                     (GetKeyState(VK_CONTROL) < 0 ? 2 : 0) | (GetKeyState(VK_MENU) < 0 ? 4 : 0);
     SuiEvent e = { (uint64_t)hwnd, key, kind, mods, x/s, y/s, r.right/s, r.bottom/s, s, delta };
     if ((kind == PAINT_FRAME || kind == POINTER_MOVE) && tail &&
         tail->event.window == e.window && tail->event.kind == kind) {
         tail->event = e;
-        return;
+        return true;
     }
     auto m = (Message *)calloc(1, sizeof(Message) + n);
-    if (!m) return;
+    if (!m) return false;
     m->event = e;
     m->len = n;
-    if (n) WideCharToMultiByte(CP_UTF8, 0, text, count, m->bytes, n, nullptr, nullptr);
+    if (n && WideCharToMultiByte(CP_UTF8, 0, text, count, m->bytes, n, nullptr, nullptr) != n) {
+        free(m);
+        return false;
+    }
     if (tail) tail->next = m;
     else head = m;
     tail = m;
+    return true;
 }
 
 void pop() {
@@ -145,7 +150,7 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
     }
     case SUI_MSG_ACTIVATE: enqueue(h, ACTIVATE, w); return 0;
     case SUI_MSG_FOCUS_TARGET:
-        if (w) enqueue(h, FOCUS_IN, w);
+        if (w && GetFocus() == h) enqueue(h, FOCUS_IN, w);
         return 0;
     case WM_NCDESTROY:
         RemovePropW(h, L"SaltyUI.Render.Adaptive");
@@ -249,9 +254,10 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
         enqueue(h, msg == WM_KEYDOWN ? KEY_DOWN : KEY_UP, w);
         return 0;
     case WM_SYSKEYDOWN: case WM_SYSKEYUP:
-        if (w != VK_PROCESSKEY)
-            enqueue(h, msg == WM_SYSKEYDOWN ? KEY_DOWN : KEY_UP, w);
+        if (w == VK_PROCESSKEY) return 0;
         if (w == VK_F4 || w == VK_SPACE || w == VK_TAB || w == VK_MENU) break;
+        enqueue(h, msg == WM_SYSKEYDOWN ? KEY_DOWN : KEY_UP, w, 0, 0, 0, nullptr, 0,
+                (l & (1L << 29)) ? 4u : 0u);
         return 0;
     case WM_SYSCHAR:
         if (w == ' ') break;
@@ -286,7 +292,7 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
             break;
         }
         HIMC ic = (l & (GCS_RESULTSTR | GCS_COMPSTR)) ? ImmGetContext(h) : nullptr;
-        bool cleared = false;
+        bool committed = false;
         if (ic) {
             if (l & GCS_RESULTSTR) {
                 LONG bytes = ImmGetCompositionStringW(ic, GCS_RESULTSTR, nullptr, 0);
@@ -294,13 +300,12 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
                     auto buf = (WCHAR *)calloc(1, (size_t)bytes + 2);
                     if (buf) {
                         LONG got = ImmGetCompositionStringW(ic, GCS_RESULTSTR, buf, bytes);
-                        if (got > 0) {
+                        if (got > 0 && got <= bytes && !(got & 1)) {
                             if (!(l & GCS_COMPSTR) && state && state->composing) {
                                 state->composing = false;
                                 enqueue(h, COMPOSING);
-                                cleared = true;
                             }
-                            enqueue(h, TEXT_INPUT, 0, 0, 0, 0, buf, got / 2);
+                            committed = enqueue(h, TEXT_INPUT, 0, 0, 0, 0, buf, got / 2);
                         }
                         free(buf);
                     }
@@ -312,7 +317,7 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
                     auto buf = (WCHAR *)calloc(1, (size_t)bytes + 2);
                     if (buf) {
                         LONG got = ImmGetCompositionStringW(ic, GCS_COMPSTR, buf, bytes);
-                        if (got >= 0) {
+                        if (got >= 0 && got <= bytes && !(got & 1)) {
                             if (state) state->composing = got > 0;
                             enqueue(h, COMPOSING, 0, 0, 0, 0, buf, got / 2);
                         }
@@ -322,12 +327,13 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
             }
             ImmReleaseContext(h, ic);
         }
-        if ((l & GCS_RESULTSTR) && !(l & GCS_COMPSTR) && !cleared && state && state->composing) {
+        if ((l & GCS_RESULTSTR) && !(l & GCS_COMPSTR) && state && state->composing) {
             state->composing = false;
             enqueue(h, COMPOSING);
         }
-        if (l & GCS_RESULTSTR) {
-            // Suppress DefWindowProcW's per-character WM_IME_CHAR/WM_CHAR decomposition.
+        if (committed) {
+            // Suppress duplicate WM_IME_CHAR only after queuing the complete result.
+            // Leave the default handler available if IMM32 retrieval failed.
             LPARAM rest = l & ~(GCS_RESULTSTR | GCS_RESULTCLAUSE | GCS_RESULTREADSTR | GCS_RESULTREADCLAUSE);
             return rest ? DefWindowProcW(h, msg, w, rest) : 0;
         }
@@ -467,69 +473,60 @@ extern "C" void sui_ime(uint64_t hwnd, float x, float y) {
 }
 
 extern "C" uint32_t sui_next(SuiEvent *event, uint32_t wait) {
-    MSG msg;
-    bool timerArmed = false;
-    bool hasDeadline = false;
-    LONGLONG deadline = 0;
+    // The budget starts before dispatch. Foreign window procedures may keep
+    // posting work without ever producing a SaltyUI event or an empty queue.
+    const bool finite = wait != INFINITE;
+    const bool timed = !head && finite && wait;
+    LARGE_INTEGER start = {};
+    bool precise = timed && qpcFreq.QuadPart > 0 && QueryPerformanceCounter(&start);
+    ULONGLONG startMillis = timed && !precise ? GetTickCount64() : 0;
+    bool armed = false;
+    unsigned dispatched = 0;
     while (!head) {
-        if (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        MSG msg;
+        bool pumped = PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE) != 0;
+        if (pumped) {
             if (msg.message == WM_QUIT) {
-                if (timerArmed) CancelWaitableTimer(waitTimer);
+                if (armed) CancelWaitableTimer(waitTimer);
                 return 0;
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
-        } else if (!head) {
-            if (wait == 0) { *event = {}; event->kind = IDLE; return 1; }
-            if (wait != INFINITE && waitTimer) {
-                if (!timerArmed) {
-                    LARGE_INTEGER due = {};
-                    due.QuadPart = -(LONGLONG)wait * 10000LL;
-                    if (SetWaitableTimer(waitTimer, &due, 0, nullptr, nullptr, FALSE)) {
-                        timerArmed = true;
-                    }
-                }
-                if (timerArmed) {
-                    DWORD r = MsgWaitForMultipleObjectsEx(1, &waitTimer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                    if (r == WAIT_OBJECT_0) { *event = {}; event->kind = IDLE; return 1; }
-                    if (r == WAIT_FAILED) { CancelWaitableTimer(waitTimer); return 0; }
-                    continue;
-                }
-            }
-            DWORD remaining = wait;
-            if (wait != INFINITE) {
-                if (!hasDeadline) {
-                    if (qpcFreq.QuadPart == 0) QueryPerformanceFrequency(&qpcFreq);
-                    LARGE_INTEGER now = {};
-                    if (qpcFreq.QuadPart > 0 && QueryPerformanceCounter(&now)) {
-                        LONGLONG sec = (LONGLONG)(wait / 1000u);
-                        LONGLONG rem = (LONGLONG)(wait % 1000u);
-                        LONGLONG maxSec = (0x7fffffffffffffffLL - now.QuadPart) / qpcFreq.QuadPart - 1;
-                        if (sec <= maxSec) {
-                            deadline = now.QuadPart + sec * qpcFreq.QuadPart +
-                                       (rem * qpcFreq.QuadPart + 999LL) / 1000LL;
-                            hasDeadline = true;
-                        }
-                    }
-                }
-                if (hasDeadline) {
-                    LARGE_INTEGER now = {};
-                    QueryPerformanceCounter(&now);
-                    LONGLONG left = deadline - now.QuadPart;
-                    if (left <= 0) { *event = {}; event->kind = IDLE; return 1; }
-                    LONGLONG ms = (left / qpcFreq.QuadPart) * 1000LL +
-                                  ((left % qpcFreq.QuadPart) * 1000LL + qpcFreq.QuadPart - 1LL) / qpcFreq.QuadPart;
-                    if (ms < 1) ms = 1;
-                    if (ms > (LONGLONG)wait) ms = (LONGLONG)wait;
-                    remaining = (DWORD)ms;
-                }
-            }
-            DWORD r = MsgWaitForMultipleObjectsEx(0, nullptr, remaining, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            if (r == WAIT_FAILED) return 0;
-            if (r == WAIT_TIMEOUT) { *event = {}; event->kind = IDLE; return 1; }
         }
+        if (head) break;
+        // A nonblocking poll may drain a short burst, but must yield to BLOOD.
+        if (pumped && (!finite || (!wait && ++dispatched < 64))) continue;
+        DWORD timeout = INFINITE;
+        if (finite) {
+            LONGLONG remaining = (LONGLONG)wait * 10000;
+            if (precise) {
+                LARGE_INTEGER now;
+                QueryPerformanceCounter(&now);
+                LONGLONG elapsed = now.QuadPart - start.QuadPart;
+                remaining -= elapsed / qpcFreq.QuadPart * 10000000 +
+                             elapsed % qpcFreq.QuadPart * 10000000 / qpcFreq.QuadPart;
+            } else if (timed) {
+                remaining -= (LONGLONG)(GetTickCount64() - startMillis) * 10000;
+            }
+            if (remaining <= 0) break;
+            if (pumped) continue;
+            if (!armed && waitTimer) {
+                LARGE_INTEGER due;
+                due.QuadPart = -remaining;
+                armed = SetWaitableTimer(waitTimer, &due, 0, nullptr, nullptr, FALSE) != 0;
+            }
+            if (!armed) timeout = (DWORD)((remaining + 9999) / 10000);
+        }
+        DWORD r = MsgWaitForMultipleObjectsEx(armed ? 1 : 0, armed ? &waitTimer : nullptr,
+                                              timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        if (r == WAIT_FAILED) {
+            if (armed) CancelWaitableTimer(waitTimer);
+            return 0;
+        }
+        if (r == WAIT_TIMEOUT || (armed && r == WAIT_OBJECT_0)) break;
     }
-    if (timerArmed) CancelWaitableTimer(waitTimer);
+    if (armed) CancelWaitableTimer(waitTimer);
+    if (!head) { *event = {}; event->kind = IDLE; return 1; }
     *event = head->event;
     return 1 + (uint32_t)head->len;
 }

@@ -10,6 +10,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import windows_smoke as smoke
+import prism
 from windows_smoke import click, pixel, post, wait_for, windows
 
 
@@ -52,6 +53,7 @@ def motion(proc, hwnd):
 DEMOS = {
     "atlas": ("Atlas | SaltyUI", atlas),
     "motion": ("Motion | SaltyUI", motion),
+    "prism": ("Prism | SaltyUI", prism.check),
     "hello": ("SaltyUI Lights", smoke.hello),
     "editor": ("SaltyUI Editor", smoke.editor),
     "data": ("SaltyUI Data", smoke.data),
@@ -72,7 +74,7 @@ def check(archive, folder):
     expected = set(copies) | set(notices) | {name + ".exe" for name in DEMOS}
     with zipfile.ZipFile(archive) as bundle:
         if sorted(bundle.namelist()) != sorted(expected) or any(not i.file_size for i in bundle.infolist()):
-            raise ValueError("Expected 7 demos, 7 photos, 7 notices and a readme, all nonempty")
+            raise ValueError("Expected 8 demos, 7 photos, 7 notices and a readme, all nonempty")
         for name, path in copies.items():
             expected_bytes = (smoke.ROOT / path).read_bytes()
             if name not in assets:

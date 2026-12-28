@@ -23,12 +23,52 @@ public static class SaltyAccessibilityProbe {
     [DllImport("user32.dll")]
     public static extern bool ShowWindowAsync(IntPtr window, int how);
     [DllImport("user32.dll")]
-    public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")]
     public static extern bool PostMessageW(IntPtr window, int message, IntPtr wParam, IntPtr lParam);
     [DllImport("oleacc.dll")]
     static extern int AccessibleObjectFromWindow(IntPtr window, uint objectId, ref Guid iid,
         [MarshalAs(UnmanagedType.Interface)] out IAccessible provider);
+    delegate void Listener(IntPtr hook, uint evt, IntPtr h, int obj, int child, uint thread, uint time);
+    [DllImport("user32.dll")]
+    static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, Listener callback,
+        uint pid, uint thread, uint flags);
+    [DllImport("user32.dll")]
+    static extern bool UnhookWinEvent(IntPtr hook);
+    [DllImport("user32.dll")]
+    static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll")]
+    static extern bool PeekMessageW(IntPtr msg, IntPtr h, uint min, uint max, uint remove);
+    [DllImport("user32.dll")]
+    static extern IntPtr DispatchMessageW(IntPtr msg);
+
+    // Out-of-context delivery needs a message pump on the registering thread.
+    public static void VerifyResize(object obj, IntPtr h, uint pid, int width) {
+        IAccessible client = (IAccessible)obj;
+        int x, y, w, height;
+        client.accLocation(out x, out y, out w, out height, 1);
+        int oldX = x;
+        bool moved = false;
+        Listener callback = delegate(IntPtr hook, uint evt, IntPtr window, int objId, int child,
+                                     uint thread, uint time) {
+            if (window == h && objId == -4 && child == 1) moved = true;
+        };
+        IntPtr msg = Marshal.AllocHGlobal(128);
+        IntPtr listener = SetWinEventHook(0x800B, 0x800B, IntPtr.Zero, callback, pid, 0, 0);
+        try {
+            if (listener == IntPtr.Zero || !SetWindowPos(h, IntPtr.Zero, 0, 0, width, 330, 0x16))
+                throw new Exception("Could not start the process-scoped MSAA resize check.");
+            DateTime deadline = DateTime.UtcNow.AddSeconds(3);
+            while (!moved && DateTime.UtcNow < deadline) {
+                while (PeekMessageW(msg, IntPtr.Zero, 0, 0, 1)) DispatchMessageW(msg);
+                System.Threading.Thread.Sleep(5);
+            }
+            client.accLocation(out x, out y, out w, out height, 1);
+            if (!moved || x == oldX) throw new Exception("Missing child location or WinEvent after resize.");
+        } finally {
+            if (listener != IntPtr.Zero) UnhookWinEvent(listener);
+            GC.KeepAlive(callback);
+            Marshal.FreeHGlobal(msg);
+        }
+    }
 
     public static IntPtr Find(uint pid) {
         IntPtr h = IntPtr.Zero;
@@ -99,6 +139,7 @@ try {
         Start-Sleep -Milliseconds 25
     }
     if ($null -eq $client) { throw 'The MSAA client did not report one child.' }
+    [SaltyAccessibilityProbe]::VerifyResize($client, $handle, $process.Id, 420)
     [SaltyAccessibilityProbe]::Verify($client)
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
     while ([DateTime]::UtcNow -lt $deadline -and ![SaltyAccessibilityProbe]::Checked($client)) {
@@ -107,14 +148,12 @@ try {
     if (![SaltyAccessibilityProbe]::Checked($client)) { throw 'MSAA default action did not check the switch.' }
     # Move focus to child 1 via MSAA accSelect(SELFLAG_TAKEFOCUS), then toggle with Space without Tab.
     [SaltyAccessibilityProbe]::FocusChild($client)
-    Start-Sleep -Milliseconds 80
-    if ([SaltyAccessibilityProbe]::GetForegroundWindow() -eq $handle) {
-        $deadline = [DateTime]::UtcNow.AddSeconds(3)
-        while ([DateTime]::UtcNow -lt $deadline -and ![SaltyAccessibilityProbe]::Focused($client)) {
-            Start-Sleep -Milliseconds 25
-        }
-        if (![SaltyAccessibilityProbe]::Focused($client)) { throw 'MSAA accSelect did not synchronize accFocus/STATE_SYSTEM_FOCUSED.' }
+    $deadline = [DateTime]::UtcNow.AddSeconds(3)
+    while ([DateTime]::UtcNow -lt $deadline -and ![SaltyAccessibilityProbe]::Focused($client)) {
+        Start-Sleep -Milliseconds 25
     }
+    if (![SaltyAccessibilityProbe]::Focused($client)) { throw 'MSAA accSelect did not synchronize accFocus/STATE_SYSTEM_FOCUSED.' }
+    [SaltyAccessibilityProbe]::VerifyResize($client, $handle, $process.Id, 520)
     [void][SaltyAccessibilityProbe]::PostMessageW($handle, 0x100, [IntPtr]32, [IntPtr]1)
     [void][SaltyAccessibilityProbe]::PostMessageW($handle, 0x101, [IntPtr]32, [IntPtr]1)
     $deadline = [DateTime]::UtcNow.AddSeconds(5)
@@ -134,7 +173,7 @@ try {
     if (![SaltyAccessibilityProbe]::Checked($client)) { throw 'Tab and Space did not re-check the switch.' }
     [void][SaltyAccessibilityProbe]::PostMessageW($handle, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
     if (!$process.WaitForExit(5000) -or $process.ExitCode -ne 0) { throw 'Lights did not close cleanly.' }
-    Write-Host 'MSAA name, role, state, bounds, hit test, accSelect focus, activation, keyboard toggle and clean exit passed.'
+    Write-Host 'MSAA name, role, state, bounds, hit test, location events, accSelect focus, activation, keyboard toggle and clean exit passed.'
 } finally {
     if ($null -ne $client) { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($client) }
     if (!$process.HasExited) {

@@ -70,3 +70,98 @@ test "gradient direction, clamped radii and shadow bounds survive command record
     f.shadow(r, 0x00000070, 8.0, 40.0, 6.0)
     assert f.scene.len() > 3 && f.scene.len() <= 26
 }
+
+test "custom ramps copy unaligned stop bytes, pad exterior colors and preserve hard edges" {
+    let r = Rect.new(20.0, 30.0, 80.0, 40.0)
+    let f = Frame.new(0, 0, r)
+    f.scene.text(r, "x", 14.0, 0xff00ffff, 400)
+    let stops = [GradientStop.new(0.25, 0x11223344), GradientStop.new(0.5, 0x804020ff),
+        GradientStop.new(0.5, 0xeeff00ff), GradientStop.new(0.75, 0x663399ff)]
+    f.linear_gradient(r, Point { x: 20.0, y: 30.0 }, Point { x: 100.0, y: 70.0 }, stops, 99.0, 2.0)
+    stops[0] = GradientStop.new(0.0, 0)
+    assert f.scene.commands[1] is .Premium { kind, first, last, radius, width, .. } &&
+        kind == 5 && first == 1 && last == 73 && radius == 20.0 && width == 2.0
+    let data = f.scene.bytes
+    assert stream_num(data, 1) == 20.0 && stream_num(data, 13) == 70.0
+    assert stream_num(data, 25) == 0.0 && stream_num(data, 33) == 0.25
+    assert std.bytes.load_u32_le(data, 29) == 0x11223344 && std.bytes.load_u32_le(data, 37) == 0x11223344
+    assert stream_num(data, 41) == 0.5 && stream_num(data, 49) == 0.5
+    assert std.bytes.load_u32_le(data, 45) == 0x804020ff && std.bytes.load_u32_le(data, 53) == 0xeeff00ff
+    assert stream_num(data, 65) == 1.0 && std.bytes.load_u32_le(data, 69) == 0x663399ff
+}
+
+test "radial ramps keep elliptical radii and absolute focal points" {
+    let r = Rect.new(5.0, 10.0, 60.0, 40.0)
+    let f = Frame.new(0, 0, r)
+    let radii = Point { x: 30.0, y: 20.0 }
+    let stops = [GradientStop.new(0.0, 0xffffffff), GradientStop.new(1.0, 0xffffff00)]
+    f.radial_gradient(r, r.center(), radii, stops, 8.0, 0.0, .Some(Point { x: 20.0, y: 25.0 }))
+    f.radial_gradient(r, r.center(), radii, stops)
+    assert f.scene.len() == 2 && f.scene.bytes.len() == 80
+    assert f.scene.commands[0] is .Premium { kind, radius, .. } && kind == 6 && radius == 8.0
+    let data = f.scene.bytes
+    assert stream_num(data, 0) == 35.0 && stream_num(data, 4) == 30.0
+    assert stream_num(data, 8) == 30.0 && stream_num(data, 12) == 20.0
+    assert stream_num(data, 16) == 20.0 && stream_num(data, 20) == 25.0
+    assert stream_num(data, 56) == 35.0 && stream_num(data, 60) == 30.0
+}
+
+test "gradient validation is atomic and accepts up to 32 user stops" {
+    let r = Rect.new(0.0, 0.0, 40.0, 30.0)
+    let f = Frame.new(0, 0, r)
+    let a = Point { x: 10.0, y: 5.0 }
+    let b = Point { x: 20.0, y: 10.0 }
+    let red = GradientStop.new(0.0, 0xff0000ff)
+    let blue = GradientStop.new(1.0, 0x0000ffff)
+    let empty: Vec<GradientStop> = []
+    f.linear_gradient(r, a, b, empty)
+    f.linear_gradient(r, a, b, [blue, red])
+    f.linear_gradient(r, a, b, [red, blue], 1.0, -1.0)
+    f.linear_gradient(r, a, b, [GradientStop.new(0.0, 0xff000000), GradientStop.new(1.0, 0x0000ff00)])
+    f.radial_gradient(r, a, b, [red, blue], 0.0, 0.0, .Some(Point { x: 30.0, y: 5.0 }))
+    f.radial_gradient(r, a, Point { x: -1.0, y: 1.0 }, [red, blue])
+    for bad in [std.f32.NAN, std.f32.INFINITY, -0.01f32, 1.01f32] {
+        f.linear_gradient(r, a, b, [red, GradientStop.new(bad, blue.color)])
+    }
+    f.radial_gradient(r, a, Point { x: 2.0, y: std.f32.INFINITY }, [red, blue])
+    let many = Vec.filled<GradientStop>(33, red)
+    f.linear_gradient(r, a, b, many)
+    assert f.scene.len() == 0 && f.scene.bytes.is_empty()
+    for i in 0..32u64 { many[i] = GradientStop.new((i + 1).to_f32() / 33.0, red.color) }
+    f.linear_gradient(r, a, b, many[0..32])
+    assert f.scene.len() == 1 && f.scene.bytes.len() == 24 + 34 * 8
+    f.scene.clear()
+    f.linear_gradient(r, a, a, [red, blue], 5.0, 2.0)
+    f.radial_gradient(r, a, b, [red])
+    f.radial_gradient(r, a, Point { x: 0.0, y: 1.0 }, [red, blue])
+    assert f.scene.commands[0] is .Box { color, stroke, .. } && color == blue.color && stroke == 2.0
+    assert f.scene.commands[1] is .Box { color, .. } && color == red.color
+    assert f.scene.commands[2] is .Box { color, .. } && color == blue.color
+    assert f.scene.len() == 3 && f.scene.bytes.is_empty()
+}
+
+test "gradient vector paths transform only the shape and roll back a failed transform" {
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 80.0, 40.0))
+    let a = Point { x: 5.0, y: 5.0 }
+    let b = Point { x: 10.0, y: 20.0 }
+    let stops = [GradientStop.new(0.0, 0xff0000ff), GradientStop.new(1.0, 0x00ff00ff)]
+    let path = VectorPath.new()
+    assert !f.linear_path(path, a, b, stops)
+    path.move_to(1.0, 2.0)
+    path.line_to(5.0, 9.0)
+    assert f.linear_path(path, a, b, stops, 2.0, Transform2D {}.translate(3.0, 4.0))
+    assert f.scene.commands[0] is .Premium { kind, first, last, a: prefix, width, .. } &&
+        kind == 7 && first == 0 && last == 58 && prefix == 40 && width == 2.0
+    let bytes = f.scene.bytes
+    assert stream_num(bytes, 0) == 5.0 && stream_num(bytes, 4) == 5.0
+    assert bytes[40] == 'M' && stream_num(bytes, 41) == 4.0 && stream_num(bytes, 45) == 6.0
+    assert bytes[49] == 'L' && stream_num(bytes, 50) == 8.0 && stream_num(bytes, 54) == 13.0
+    assert f.radial_path(path, a, b, stops)
+    assert f.scene.commands[1] is .Premium { kind, .. } && kind == 8
+    assert f.linear_path(path, a, a, stops, 3.0)
+    assert f.scene.commands[2] is .Premium { kind, b: color, .. } && kind == 4 && color == 0x00ff00ff
+    assert !f.linear_path(path, a, b, stops, -1.0)
+    assert !f.radial_path(path, a, b, stops, 0.0, .{}, .Some(Point { x: 90.0, y: 50.0 }))
+    assert !f.linear_path(path, a, b, stops, 0.0, Transform2D {}.scale(1.0e38, 1.0))
+    assert f.scene.len() == 3 && f.scene.bytes.len() == 134
+}

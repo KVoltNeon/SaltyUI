@@ -566,6 +566,23 @@ uint64_t sui_render_hit(const char *bytes, size_t count, float size, uint32_t we
     }
 }
 
+uint32_t sui_render_caret(float w, float h, const char *bytes, size_t count, uint64_t byte,
+                          float size, uint32_t weight, SuiCaret *out) {
+    @autoreleasepool {
+        if (!out || (!bytes && count) || !(w > 0) || !(h > 0) || byte > count) return 0;
+        NSString *before = decode(bytes, byte);
+        if (!before) return 0;
+        SuiMetrics metrics;
+        CTLineRef line = createLine(decode(bytes, count), size, weight, &metrics);
+        if (!line) return 0;
+        out->x = count ? CTLineGetOffsetForStringIndex(line, before.length, NULL) : 0;
+        out->y = (h - metrics.height) * 0.5f;
+        out->height = metrics.height;
+        CFRelease(line);
+        return 1;
+    }
+}
+
 void sui_render_label(uint64_t token, float x, float y, float w, float h,
                       const char *bytes, size_t count, float size, uint32_t color, uint32_t weight) {
     @autoreleasepool {

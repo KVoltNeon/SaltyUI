@@ -7,10 +7,12 @@ void sui_render_premium(uint64_t id_, uint32_t kind, float x, float y, float w, 
         CGContextRef ctx = view.drawing;
         if (!ctx || w <= 0 || h <= 0) return;
         CGContextSaveGState(ctx);
-        if (kind == 4) {
+        BOOL vector = kind == 7 || kind == 8;
+        if (vector && (!s || a >= n)) { CGContextRestoreGState(ctx); return; }
+        if (kind == 4 || vector) {
             CGContextBeginPath(ctx);
             float p[6];
-            size_t i = 0;
+            size_t i = vector ? a : 0;
             while (i < n) {
                 switch (next_segment(s, n, &i, p)) {
                     case 'M': CGContextMoveToPoint(ctx, p[0], p[1]); break;
@@ -20,19 +22,28 @@ void sui_render_premium(uint64_t id_, uint32_t kind, float x, float y, float w, 
                     default: CGContextBeginPath(ctx); CGContextRestoreGState(ctx); return;
                 }
             }
+            CGContextSetLineJoin(ctx, kCGLineJoinRound);
+            CGContextSetLineCap(ctx, kCGLineCapRound);
+        }
+        if (kind == 4) {
             ink(ctx, a);
             CGContextSetRGBStrokeColor(ctx, (b>>24)/255., ((b>>16)&255)/255., ((b>>8)&255)/255., (b&255)/255.);
             CGContextSetLineWidth(ctx, width);
-            CGContextSetLineJoin(ctx, kCGLineJoinRound);
-            CGContextSetLineCap(ctx, kCGLineCapRound);
             CGContextDrawPath(ctx, (b&255) && width > 0 ? kCGPathEOFillStroke : kCGPathEOFill);
         } else {
-            CGRect rect = CGRectMake(x, y, w, h);
-            CGPathRef mask = CGPathCreateWithRoundedRect(rect, radius, radius, NULL);
-            if (!mask) { CGContextRestoreGState(ctx); return; }
-            CGContextAddPath(ctx, mask);
-            CGPathRelease(mask);
-            CGContextClip(ctx);
+            if (!vector) {
+                CGRect rect = CGRectMake(x, y, w, h);
+                CGPathRef mask = CGPathCreateWithRoundedRect(rect, radius, radius, NULL);
+                if (!mask) { CGContextRestoreGState(ctx); return; }
+                CGContextAddPath(ctx, mask);
+                CGPathRelease(mask);
+            }
+            if (kind >= 5 && kind <= 8 && width > 0) {
+                CGContextSetLineWidth(ctx, width);
+                CGContextReplacePathWithStrokedPath(ctx);
+            }
+            if (vector && width == 0) CGContextEOClip(ctx);
+            else CGContextClip(ctx);
             if (kind == 1 && n && n < 32768 && !memchr(s, 0, n)) {
                 NSString *path = decode(s, n);
                 if (!view.pictures) {
@@ -65,6 +76,38 @@ void sui_render_premium(uint64_t id_, uint32_t kind, float x, float y, float w, 
                     CGContextDrawLinearGradient(ctx, gradient, CGPointMake(x,y),
                         CGPointMake(kind == 2 ? x+w : x, kind == 3 ? y+h : y), 0);
                     CGGradientRelease(gradient);
+                }
+            } else if (kind >= 5 && kind <= 8) {
+                uint32_t type = vector ? kind - 2 : kind;
+                SuiRamp ramp;
+                if (!read_ramp(s, vector ? a : n, type, &ramp)) { CGContextRestoreGState(ctx); return; }
+                CGFloat colors[4 * SUI_MAX_STOPS], locations[SUI_MAX_STOPS];
+                for (size_t i = 0; i < ramp.count; ++i) {
+                    uint32_t c = ramp.stops[i].color;
+                    locations[i] = ramp.stops[i].position;
+                    colors[4*i] = (c >> 24)/255.;
+                    colors[4*i+1] = ((c >> 16)&255)/255.;
+                    colors[4*i+2] = ((c >> 8)&255)/255.;
+                    colors[4*i+3] = (c&255)/255.;
+                }
+                CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                if (space) {
+                    CGGradientRef gradient = CGGradientCreateWithColorComponents(space, colors, locations, ramp.count);
+                    CGColorSpaceRelease(space);
+                    if (gradient) {
+                        const float *p = ramp.point;
+                        CGGradientDrawingOptions pad = kCGGradientDrawsBeforeStartLocation | kCGGradientDrawsAfterEndLocation;
+                        if (type == 5) {
+                            CGContextDrawLinearGradient(ctx, gradient, CGPointMake(p[0], p[1]),
+                                                        CGPointMake(p[2], p[3]), pad);
+                        } else {
+                            CGContextTranslateCTM(ctx, p[0], p[1]);
+                            CGContextScaleCTM(ctx, p[2], p[3]);
+                            CGPoint focus = CGPointMake((p[4] - p[0])/p[2], (p[5] - p[1])/p[3]);
+                            CGContextDrawRadialGradient(ctx, gradient, focus, 0, CGPointZero, 1, pad);
+                        }
+                        CGGradientRelease(gradient);
+                    }
                 }
             }
         }

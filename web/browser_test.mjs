@@ -16,7 +16,8 @@ const body = new Map(Object.keys(types).map(path => [
     path, readFileSync(new URL("." + (path === "/" ? "/index.html" : path), import.meta.url))
 ]));
 const test = `<!doctype html><main>pending</main><iframe src="/" width="320" height="200"></iframe>
-<script>
+<script type="module">
+import { paintPremium } from '/canvas.mjs';
 const result = document.querySelector('main');
 const frame = document.querySelector('iframe');
 const timer = setInterval(() => {
@@ -37,6 +38,48 @@ const timer = setInterval(() => {
         check(true, '33,173,136,255');
         control.click();
         check(false, '255,255,255,255');
+        // Exercise an offset elliptical gradient on a separate canvas.
+        // This stream uses the same unaligned bytes as the scene arena.
+        const target = document.createElement("canvas").getContext("2d");
+        const ramp = new Uint8Array(49).subarray(1);
+        const data = new DataView(ramp.buffer, ramp.byteOffset, ramp.byteLength);
+        [60, 50, 40, 20, 40, 50].forEach((v, i) => data.setFloat32(i*4, v, true));
+        for (const [i, c] of [0xff0000ff, 0x00ff00ff, 0x0000ffff].entries()) {
+            data.setFloat32(24 + 8*i, i/2, true);
+            data.setUint32(28 + 8*i, c, true);
+        }
+        function sample(x, y, expected) {
+            const actual = target.getImageData(x, y, 1, 1).data;
+            if (expected.some((v, i) => Math.abs(actual[i] - v) > 24))
+                throw Error('Custom gradient ' + [x, y] + ' was ' + actual);
+        }
+        paintPremium(target, 6, 10, 10, 100, 80, ramp, 0, 0, 12, 0);
+        sample(11, 11, [0, 0, 0, 0]);
+        sample(40, 50, [255, 0, 0, 255]);
+        sample(70, 50, [0, 255, 0, 255]);
+        sample(60, 79, [0, 0, 255, 255]);
+        target.clearRect(0, 0, 120, 100);
+        paintPremium(target, 6, 10, 10, 100, 80, ramp, 0, 0, 12, 6);
+        sample(8, 50, [0, 0, 255, 255]);
+        sample(60, 12, [0, 0, 255, 255]);
+        sample(14, 50, [0, 0, 0, 0]);
+        sample(60, 14, [0, 0, 0, 0]);
+        sample(60, 50, [0, 0, 0, 0]);
+        const line = new Uint8Array(ramp.length + 18);
+        line.set(ramp);
+        const shape = new DataView(line.buffer);
+        for (const [i, op, x] of [[48, 77, 10], [57, 76, 100]]) {
+            shape.setUint8(i, op);
+            shape.setFloat32(i+1, x, true);
+            shape.setFloat32(i+5, 50, true);
+        }
+        target.clearRect(0, 0, 120, 100);
+        target.scale(1.5, 1.5);
+        paintPremium(target, 8, 0, 0, 120, 100, line, ramp.length, 0, 0, 6);
+        sample(60, 75, [255, 0, 0, 255]);
+        sample(105, 75, [0, 255, 0, 255]);
+        sample(105, 81, [0, 0, 0, 0]);
+        sample(146, 78, [0, 0, 255, 255]);
         result.dataset.status = 'passed';
         result.textContent = 'Canvas pixels and accessible toggle passed';
     } catch (e) { result.textContent = e.message; }

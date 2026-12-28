@@ -19,10 +19,12 @@ struct FileStamp {
 
 struct DirWatch {
     WCHAR *dirPath;
-    size_t length;
-    HANDLE notify;
-    uint64_t gen;
+    size_t length, refs;
+    HANDLE notify, parent;
+    BY_HANDLE_FILE_INFORMATION id;
+    uint64_t gen, incarnation;
     uint64_t polledFrame;
+    ULONGLONG checkedAt;
 };
 
 struct ImageEntry {
@@ -34,7 +36,7 @@ struct ImageEntry {
     uint64_t stamp;
     uint64_t checkedFrame;
     int dirIndex;
-    uint64_t checkedDirGen;
+    uint64_t checkedDirGen, incarnation;
     FileStamp file;
 };
 
@@ -45,7 +47,6 @@ struct ImageCache {
     size_t capacity;
     size_t count;
     DirWatch dirs[maxDirWatches];
-    size_t dirCount;
 };
 
 bool statFile(const WCHAR *widePath, FileStamp &out) {
@@ -93,67 +94,109 @@ WCHAR *parentDirectory(const WCHAR *widePath, size_t &outLen) {
     return full;
 }
 
+void closeNotice(HANDLE &notice) {
+    if (notice) FindCloseChangeNotification(notice);
+    notice = nullptr;
+}
+
+bool readDirectoryId(const WCHAR *path, BY_HANDLE_FILE_INFORMATION &id) {
+    HANDLE h = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool valid = GetFileInformationByHandle(h, &id) && (id.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY);
+    CloseHandle(h);
+    return valid;
+}
+
+// A notification follows the directory object through a rename. Watch its
+// parent too so a newly installed directory at the same path is visible.
+void bindDirectory(DirWatch &d) {
+    closeNotice(d.parent);
+    closeNotice(d.notify);
+    size_t length = 0;
+    if (auto parent = parentDirectory(d.dirPath, length)) {
+        d.parent = FindFirstChangeNotificationW(parent, FALSE, FILE_NOTIFY_CHANGE_DIR_NAME);
+        if (d.parent == INVALID_HANDLE_VALUE) d.parent = nullptr;
+        HeapFree(GetProcessHeap(), 0, parent);
+    }
+    d.notify = FindFirstChangeNotificationW(d.dirPath, FALSE,
+        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
+    if (d.notify == INVALID_HANDLE_VALUE) d.notify = nullptr;
+    if (!readDirectoryId(d.dirPath, d.id)) closeNotice(d.notify);
+    ++d.incarnation;
+}
+
+bool pollNotice(HANDLE &notice) {
+    if (!notice) return false;
+    DWORD state = WaitForSingleObject(notice, 0);
+    if (state == WAIT_TIMEOUT) return false;
+    if (state != WAIT_OBJECT_0 || !FindNextChangeNotification(notice)) closeNotice(notice);
+    return true;
+}
+
 void pollDirWatch(DirWatch &d, uint64_t frameId) {
-    if (d.notify == INVALID_HANDLE_VALUE || !d.notify || d.polledFrame == frameId) return;
+    if (d.polledFrame == frameId) return;
     d.polledFrame = frameId;
-    bool changed = false;
-    for (int tries = 0; tries < 64 && WaitForSingleObject(d.notify, 0) == WAIT_OBJECT_0; ++tries) {
-        changed = true;
-        if (!FindNextChangeNotification(d.notify)) {
-            FindCloseChangeNotification(d.notify);
-            d.notify = INVALID_HANDLE_VALUE;
-            break;
+    bool changed = pollNotice(d.notify);
+    // Recheck identity periodically for changes above the watched parent.
+    // Without a parent watch, check once per active frame instead.
+    ULONGLONG now = GetTickCount64();
+    if (pollNotice(d.parent) || !d.parent || now - d.checkedAt >= 500) {
+        d.checkedAt = now;
+        BY_HANDLE_FILE_INFORMATION id = {};
+        if (!d.notify || !readDirectoryId(d.dirPath, id) ||
+            id.dwVolumeSerialNumber != d.id.dwVolumeSerialNumber ||
+            id.nFileIndexHigh != d.id.nFileIndexHigh || id.nFileIndexLow != d.id.nFileIndexLow) {
+            bindDirectory(d);
+            changed = true;
         }
     }
     if (changed) ++d.gen;
 }
 
-int watchDirectory(ImageCache *cache, const WCHAR *widePath, uint64_t frameId, uint64_t &outGen) {
-    outGen = 0;
+int watchDirectory(ImageCache *cache, const WCHAR *widePath, uint64_t frameId) {
     size_t dirLen = 0;
     WCHAR *dir = parentDirectory(widePath, dirLen);
     if (!dir) return -1;
-    for (size_t i = 0; i < cache->dirCount; ++i) {
+    int freeIndex = -1;
+    for (size_t i = 0; i < maxDirWatches; ++i) {
         auto &d = cache->dirs[i];
+        if (!d.refs) { freeIndex = (int)i; continue; }
         if (d.length == dirLen &&
             CompareStringOrdinal(d.dirPath, (int)d.length, dir, (int)dirLen, TRUE) == CSTR_EQUAL) {
             HeapFree(GetProcessHeap(), 0, dir);
-            if (d.notify == INVALID_HANDLE_VALUE || !d.notify) return -1;
             pollDirWatch(d, frameId);
-            if (d.notify == INVALID_HANDLE_VALUE) return -1;
-            outGen = d.gen;
+            ++d.refs;
             return (int)i;
         }
     }
-    if (cache->dirCount >= maxDirWatches) {
+    if (freeIndex < 0) {
         HeapFree(GetProcessHeap(), 0, dir);
         return -1;
     }
-    HANDLE notify = FindFirstChangeNotificationW(
-        dir, FALSE,
-        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE);
-    if (notify == INVALID_HANDLE_VALUE) {
-        HeapFree(GetProcessHeap(), 0, dir);
-        return -1;
-    }
-    size_t idx = cache->dirCount++;
-    cache->dirs[idx] = {dir, dirLen, notify, 0, frameId};
-    outGen = 0;
-    return (int)idx;
+    auto &d = cache->dirs[freeIndex];
+    d.dirPath = dir;
+    d.length = dirLen;
+    d.refs = 1;
+    d.polledFrame = frameId;
+    d.checkedAt = GetTickCount64();
+    bindDirectory(d);
+    return freeIndex;
 }
 
-void closeDirWatches(ImageCache *cache) {
-    for (size_t i = 0; i < cache->dirCount; ++i) {
-        auto &d = cache->dirs[i];
-        if (d.notify && d.notify != INVALID_HANDLE_VALUE) FindCloseChangeNotification(d.notify);
-        if (d.dirPath) HeapFree(GetProcessHeap(), 0, d.dirPath);
-        d = {};
-    }
-    cache->dirCount = 0;
+void releaseDirectory(ImageCache *cache, int index) {
+    if (index < 0) return;
+    auto &d = cache->dirs[index];
+    if (--d.refs) return;
+    closeNotice(d.notify);
+    closeNotice(d.parent);
+    HeapFree(GetProcessHeap(), 0, d.dirPath);
+    d = {};
 }
 
 void discardImage(ImageCache *cache, ImageEntry &e) {
     if (e.brush) {
+        releaseDirectory(cache, e.dirIndex);
         cache->pixels -= (uint64_t)e.width * e.height;
         if (cache->count) --cache->count;
     }
@@ -278,31 +321,18 @@ ImageEntry *findImage(Surface *s, HWND hwnd, const char *bytes, size_t n) {
     for (size_t i = 0; i < cache->capacity; ++i) {
         auto &e = cache->entries[i];
         if (!e.brush || e.length != n || memcmp(bytes, e.path, n) != 0) continue;
-        bool needStat = false;
-        if (e.dirIndex >= 0 && (size_t)e.dirIndex < cache->dirCount) {
-            auto &d = cache->dirs[e.dirIndex];
-            if (d.notify && d.notify != INVALID_HANDLE_VALUE) {
-                pollDirWatch(d, s->frameId);
-                if (d.notify == INVALID_HANDLE_VALUE) {
-                    e.dirIndex = -1;
-                    needStat = e.checkedFrame != s->frameId;
-                } else if (e.checkedDirGen != d.gen) {
-                    e.checkedDirGen = d.gen;
-                    needStat = true;
-                }
-            } else {
-                e.dirIndex = -1;
-                needStat = e.checkedFrame != s->frameId;
-            }
-        } else {
-            needStat = e.checkedFrame != s->frameId;
-        }
-        if (needStat) {
+        auto d = e.dirIndex < 0 ? nullptr : &cache->dirs[e.dirIndex];
+        if (d) pollDirWatch(*d, s->frameId);
+        if (e.checkedFrame != s->frameId &&
+            (!d || !d->notify || e.checkedDirGen != d->gen || !e.file.valid)) {
             e.checkedFrame = s->frameId;
             FileStamp current = {};
-            if (statFile(e.widePath, current) && !sameStamp(e.file, current)) {
-                discardImage(cache, e);
-                break;
+            if (statFile(e.widePath, current)) {
+                if (!sameStamp(e.file, current) || (d && d->incarnation != e.incarnation)) {
+                    discardImage(cache, e);
+                    break;
+                }
+                if (d) e.checkedDirGen = d->gen;
             }
         }
         e.stamp = ++cache->clock;
@@ -314,17 +344,19 @@ ImageEntry *findImage(Surface *s, HWND hwnd, const char *bytes, size_t n) {
     if (!widePath) return nullptr;
     memcpy(widePath, value.ptr, value.len * sizeof(WCHAR));
     widePath[value.len] = 0;
-    uint64_t dirGen = 0;
-    int dirIndex = watchDirectory(cache, widePath, s->frameId, dirGen);
+    // Pin the watch through makeRoom, which may evict its last older entry.
+    int dirIndex = watchDirectory(cache, widePath, s->frameId);
     UINT w = 0, h = 0;
     FileStamp fileStamp = {};
     auto brush = uploadImage(s, cache, widePath, w, h, fileStamp);
     if (!brush) {
+        releaseDirectory(cache, dirIndex);
         HeapFree(GetProcessHeap(), 0, widePath);
         return nullptr;
     }
     auto owned = (char *)HeapAlloc(GetProcessHeap(), 0, n);
     if (!owned) {
+        releaseDirectory(cache, dirIndex);
         drop(brush);
         HeapFree(GetProcessHeap(), 0, widePath);
         return nullptr;
@@ -332,6 +364,7 @@ ImageEntry *findImage(Surface *s, HWND hwnd, const char *bytes, size_t n) {
     memcpy(owned, bytes, n);
     ImageEntry *slot = findEmptySlot(cache);
     if (!slot) {
+        releaseDirectory(cache, dirIndex);
         drop(brush);
         HeapFree(GetProcessHeap(), 0, owned);
         HeapFree(GetProcessHeap(), 0, widePath);
@@ -339,16 +372,17 @@ ImageEntry *findImage(Surface *s, HWND hwnd, const char *bytes, size_t n) {
     }
     cache->pixels += (uint64_t)w * h;
     ++cache->count;
-    *slot = {owned, widePath, n, brush, w, h, ++cache->clock, s->frameId, dirIndex, dirGen, fileStamp};
+    auto d = dirIndex < 0 ? nullptr : &cache->dirs[dirIndex];
+    *slot = {owned, widePath, n, brush, w, h, ++cache->clock, s->frameId, dirIndex,
+             d ? d->gen : 0, d ? d->incarnation : 0, fileStamp};
     return slot;
 }
 
-void paintVector(Surface *s, const char *p, size_t n, uint32_t fill, uint32_t stroke, float width) {
-    if (!p || !n) return;
+ID2D1PathGeometry *makeVector(Surface *s, const char *p, size_t n) {
     ID2D1PathGeometry *path = nullptr;
     ID2D1GeometrySink *sink = nullptr;
-    if (FAILED(s->d2d->CreatePathGeometry(&path))) return;
-    if (FAILED(path->Open(&sink))) { drop(path); return; }
+    if (FAILED(s->d2d->CreatePathGeometry(&path))) return nullptr;
+    if (FAILED(path->Open(&sink))) { drop(path); return nullptr; }
     sink->SetFillMode(D2D1_FILL_MODE_ALTERNATE);
     bool figure = false, valid = true;
     size_t offset = 0;
@@ -372,23 +406,40 @@ void paintVector(Surface *s, const char *p, size_t n, uint32_t fill, uint32_t st
         else { valid = false; break; }
     }
     if (figure) sink->EndFigure(D2D1_FIGURE_END_OPEN);
-    if (SUCCEEDED(sink->Close()) && valid) {
-        if (fill & 255) {
-            s->brush->SetColor(rgba(fill));
-            s->target->FillGeometry(path, s->brush);
-        }
-        if ((stroke & 255) && width > 0) {
-            ID2D1StrokeStyle *style = nullptr;
-            auto props = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-                             D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
-            s->d2d->CreateStrokeStyle(props, nullptr, 0, &style);
-            s->brush->SetColor(rgba(stroke));
-            s->target->DrawGeometry(path, s->brush, width, style);
-            drop(style);
+    if (FAILED(sink->Close()) || !valid) drop(path);
+    drop(sink);
+    return path;
+}
+
+void paintVector(Surface *s, const char *p, size_t n, uint32_t fill, uint32_t stroke, float width,
+                 ID2D1Brush *ramp = nullptr) {
+    if (!p || !n) return;
+    // Adjacent paints often share a contour. Never retain borrowed scene bytes.
+    auto path = s->lastPath;
+    if (s->pathBytes != n || memcmp(s->pathKey, p, n) != 0) {
+        path = makeVector(s, p, n);
+        if (!path) return;
+        if (n <= sizeof(s->pathKey)) {
+            drop(s->lastPath);
+            s->lastPath = path;
+            memcpy(s->pathKey, p, n);
+            s->pathBytes = n;
         }
     }
-    drop(sink);
-    drop(path);
+    if (ramp ? width == 0 : (fill & 255) != 0) {
+        if (!ramp) s->brush->SetColor(rgba(fill));
+        s->target->FillGeometry(path, ramp ? ramp : s->brush);
+    }
+    if ((ramp || (stroke & 255)) && width > 0) {
+        if (!s->roundStroke) {
+            auto props = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                             D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+            s->d2d->CreateStrokeStyle(props, nullptr, 0, &s->roundStroke);
+        }
+        if (!ramp) s->brush->SetColor(rgba(stroke));
+        s->target->DrawGeometry(path, ramp ? ramp : s->brush, width, s->roundStroke);
+    }
+    if (path != s->lastPath) drop(path);
 }
 }
 
@@ -404,7 +455,6 @@ extern "C" void sui_premium_release(uint64_t hwnd) {
     auto cache = (ImageCache *)RemovePropW((HWND)(uintptr_t)hwnd, imageKey);
     if (!cache) return;
     for (size_t i = 0; i < cache->capacity; ++i) discardImage(cache, cache->entries[i]);
-    closeDirWatches(cache);
     if (cache->entries) HeapFree(GetProcessHeap(), 0, cache->entries);
     drop(cache->factory);
     HeapFree(GetProcessHeap(), 0, cache);
@@ -435,4 +485,36 @@ extern "C" void sui_render_premium(uint64_t hwnd, uint32_t kind, float x, float 
         drop(brush);
         drop(colors);
     } else if (kind == 4) paintVector(s, bytes, n, a, b, width);
+    else if (kind >= 5 && kind <= 8) {
+        bool vector = kind >= 7;
+        if (vector && a >= n) return;
+        uint32_t type = vector ? kind - 2 : kind;
+        SuiRamp ramp;
+        if (!read_ramp(bytes, vector ? a : n, type, &ramp)) return;
+        D2D1_GRADIENT_STOP stops[SUI_MAX_STOPS];
+        for (size_t i = 0; i < ramp.count; ++i)
+            stops[i] = {ramp.stops[i].position, rgba(ramp.stops[i].color)};
+        ID2D1GradientStopCollection *colors = nullptr;
+        if (FAILED(s->target->CreateGradientStopCollection(stops, (UINT32)ramp.count, &colors))) return;
+        const float *p = ramp.point;
+        ID2D1LinearGradientBrush *linear = nullptr;
+        ID2D1RadialGradientBrush *radial = nullptr;
+        ID2D1Brush *brush = nullptr;
+        if (type == 5) {
+            auto props = D2D1::LinearGradientBrushProperties(D2D1::Point2F(p[0], p[1]),
+                                                             D2D1::Point2F(p[2], p[3]));
+            if (SUCCEEDED(s->target->CreateLinearGradientBrush(props, colors, &linear))) brush = linear;
+        } else {
+            auto props = D2D1::RadialGradientBrushProperties(D2D1::Point2F(p[0], p[1]),
+                D2D1::Point2F(p[4] - p[0], p[5] - p[1]), p[2], p[3]);
+            if (SUCCEEDED(s->target->CreateRadialGradientBrush(props, colors, &radial))) brush = radial;
+        }
+        if (brush) {
+            if (vector) paintVector(s, bytes + a, n - a, 0, 0, width, brush);
+            else if (width > 0) s->target->DrawRoundedRectangle(r, brush, width);
+            else s->target->FillRoundedRectangle(r, brush);
+        }
+        drop(brush);
+        drop(colors);
+    }
 }

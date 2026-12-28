@@ -1,0 +1,247 @@
+namespace salty
+
+/// Stateless play time shared by any number of tracks. Each cycle traverses
+/// the duration once. Zero cycles loops indefinitely. Delay is applied once.
+@derive(Copy)
+pub struct Timeline {
+    pub duration_ns: u64
+    pub delay_ns: u64 = 0
+    pub stagger_ns: u64 = 0
+    pub cycles: u64 = 1
+    pub yoyo: bool = false
+    pub reverse: bool = false
+}
+
+@derive(Copy)
+pub struct TimelineSample {
+    pub progress: f32
+    pub cycle: u64
+    pub active: bool
+    pub waiting: bool = false
+}
+
+priv fn Timeline.backwards(clock: Timeline, cycle: u64) -> bool {
+    clock.reverse != (clock.yoyo && cycle % 2 == 1)
+}
+
+/// Sample any timestamp, including an earlier one when scrubbing. A reduced
+/// or zero-duration loop settles at the end of its first traversal.
+pub fn Timeline.at(clock: Timeline, elapsed_ns: u64, index: u64 = 0, reduced: bool = false) -> TimelineSample {
+    let length = clock.duration_ns
+    let last = if clock.cycles > 0 { clock.cycles - 1 } else { 0 }
+    let end = if clock.backwards(last) { 0.0f32 } else { 1.0f32 }
+    if reduced || length == 0 {
+        return TimelineSample { progress: end, cycle: last, active: false }
+    }
+    // Compare before multiplying. Even extremely long schedules cannot wrap.
+    let delay = clock.delay_ns
+    let gap = clock.stagger_ns
+    if elapsed_ns < delay || (gap > 0 && index > (elapsed_ns - delay) / gap) {
+        return TimelineSample {
+            progress: if clock.reverse { 1.0 } else { 0.0 }
+            cycle: 0, active: true, waiting: true
+        }
+    }
+    let local = elapsed_ns - delay - gap * index
+    let cycle = local / length
+    if clock.cycles > 0 && cycle >= clock.cycles {
+        return TimelineSample { progress: end, cycle: last, active: false }
+    }
+    let offset = local % length
+    let position = if clock.backwards(cycle) { length - offset } else { offset }
+    TimelineSample { progress: (position.to_f64() / length.to_f64()).to_f32(), cycle, active: true }
+}
+
+/// Timing for one keyframe interval. Cubic x coordinates must be in [0,1].
+/// A step changes at its right edge. A single step holds until the next key.
+@derive(Copy)
+pub enum TimingFunction {
+    Preset { easing: Easing }
+    Cubic { x1: f32, y1: f32, x2: f32, y2: f32 }
+    Steps { count: u32 }
+}
+
+priv fn TimingFunction.valid(timing: TimingFunction) -> bool {
+    match timing {
+        .Preset { .. } => true
+        .Steps { count } => count != 0
+        .Cubic { x1, y1, x2, y2 } =>
+            x1 >= 0.0 && x1 <= 1.0 && x2 >= 0.0 && x2 <= 1.0 && y1.is_finite() && y2.is_finite()
+    }
+}
+
+/// Invert a custom cubic once for both y controls. Horner coefficients avoid
+/// rebuilding the x polynomial on each Newton step. If the tangent is flat
+/// or the update leaves the bracket, bisect instead.
+priv fn cubic_parameter(x: f64, x1: f64, x2: f64) -> f64 {
+    let c = 3.0 * x1
+    let b = 3.0 * x2 - 2.0 * c
+    let a = 1.0 - b - c
+    let low: f64 = 0.0
+    // The x coordinate is at least s^3 for valid controls. This tighter
+    // upper bound helps when both x controls and the requested time are tiny.
+    let high = if x < 0.000000001 { x.pow(1.0/3.0) * 1.000001 } else { 1.0 }
+    let s = x
+    for _ in 0..40 {
+        let error = ((a*s + b)*s + c)*s - x
+        if error.abs() <= 0.000000000000001 * x { break }
+        if error > 0.0 { high = s } else { low = s }
+        let dx = (3.0*a*s + 2.0*b)*s + c
+        let next = if dx > 0.0 { s - error/dx } else { low }
+        s = if next > low && next < high { next } else { (low + high)*0.5 }
+    }
+    s
+}
+
+priv fn TimingFunction.apply(timing: TimingFunction, x: f32) -> f32 {
+    if !(x > 0.0) { return 0.0 }
+    if x >= 1.0 { return 1.0 }
+    match timing {
+        .Preset { easing } => easing.eval(x)
+        .Steps { count } => {
+            let n = count.to_f64()
+            ((x.to_f64() * n).floor() / n).to_f32()
+        }
+        .Cubic { x1, y1, x2, y2 } => {
+            let s = cubic_parameter(x.to_f64(), x1.to_f64(), x2.to_f64())
+            let u = 1.0 - s
+            (3.0*u*s*(u*y1.to_f64() + s*y2.to_f64()) + s*s*s).to_f32()
+        }
+    }
+}
+
+/// Return None for an invalid timing function. NaN progress selects the start.
+pub fn TimingFunction.eval(timing: TimingFunction, progress: f32) -> Option<f32> {
+    if timing.valid() { .Some(timing.apply(progress)) } else { .None }
+}
+
+@derive(Copy)
+priv struct AnimationKey<T> {
+    priv at: f32
+    priv value: T
+    priv timing: TimingFunction = .Preset(.Linear)
+}
+
+/// Return the last key at or before the playhead and the eased fraction
+/// toward the next key. The samples own no copy of the key list.
+priv fn segment<T>(keys: Vec<AnimationKey<T>>, progress: f32) -> (u64, f32) {
+    if !(progress > 0.0) { return (0, 0.0) }
+    let low: u64 = 0
+    let high = keys.len() - 1
+    if progress >= keys[high].at { return (high, 0.0) }
+    while high - low > 1 {
+        let mid = low + (high - low) / 2
+        if progress < keys[mid].at { high = mid } else { low = mid }
+    }
+    let t = (progress - keys[low].at) / (keys[high].at - keys[low].at)
+    (low, keys[high].timing.apply(t))
+}
+
+/// A scalar curve with normalized key positions, reusable across timelines.
+pub struct Keyframes {
+    priv keys: Vec<AnimationKey<f32>>
+}
+
+pub fn Keyframes.new(value: f32) -> Keyframes {
+    let first = if value.is_finite() { value } else { 0.0 }
+    Keyframes { keys: [AnimationKey<f32> { at: 0.0, value: first }] }
+}
+
+/// Append a finite value at a strictly later normalized position.
+/// The easing belongs to the segment ending at this key.
+pub fn Keyframes.key(mut track: Keyframes, at: f32, value: f32, easing: Easing = .Linear) -> bool {
+    track.key_with(at, value, .Preset(easing))
+}
+
+pub fn Keyframes.key_with(mut track: Keyframes, at: f32, value: f32, timing: TimingFunction) -> bool {
+    if !value.is_finite() || !timing.valid() || !(at > track.keys[track.keys.len() - 1].at && at <= 1.0) { return false }
+    track.keys.push(AnimationKey<f32> { at, value, timing })
+    true
+}
+
+pub fn Keyframes.sample(track: Keyframes, progress: f32) -> f32 {
+    let (i, t) = segment(track.keys, progress)
+    let a = track.keys[i].value
+    if t == 0.0 { return a }
+    let b = track.keys[i + 1].value
+    if t == 1.0 { return b }
+    let x = a.to_f64() + (b.to_f64() - a.to_f64()) * t.to_f64()
+    std.num.clamp(x, -std.f32.MAX.to_f64(), std.f32.MAX.to_f64()).to_f32()
+}
+
+// Store linear-light RGB premultiplied by alpha in byte units. Interpolating
+// an invisible stop this way prevents its hue bleeding into a visible edge.
+@derive(Copy)
+priv struct LinearColor {
+    priv rgba: u32
+    priv r: f32
+    priv g: f32
+    priv b: f32
+    priv a: f32
+}
+
+priv fn decode_srgb(byte: u32) -> f32 {
+    let c = byte.to_f32() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).pow(2.4) }
+}
+
+priv fn encode_srgb(linear: f32) -> u32 {
+    let c = std.num.clamp(linear, 0.0, 1.0)
+    let encoded = if c <= 0.0031308 { 12.92 * c } else { 1.055 * c.pow(1.0 / 2.4) - 0.055 }
+    (encoded * 255.0).round().to_u32()
+}
+
+priv fn LinearColor.new(rgba: u32) -> LinearColor {
+    let a = (rgba & 255).to_f32()
+    LinearColor {
+        rgba, a
+        r: decode_srgb(rgba >> 24) * a
+        g: decode_srgb((rgba >> 16) & 255) * a
+        b: decode_srgb((rgba >> 8) & 255) * a
+    }
+}
+
+priv fn interpolate_color(a: LinearColor, b: LinearColor, t: f32) -> u32 {
+    if !(t > 0.0) || a.rgba == b.rgba { return a.rgba }
+    if t >= 1.0 { return b.rgba }
+    let u = 1.0 - t
+    let alpha = a.a * u + b.a * t
+    let byte = alpha.round().to_u32()
+    if byte == 0 { return 0 }
+    let r = encode_srgb((a.r * u + b.r * t) / alpha)
+    let g = encode_srgb((a.g * u + b.g * t) / alpha)
+    let blue = encode_srgb((a.b * u + b.b * t) / alpha)
+    (r << 24) | (g << 16) | (blue << 8) | byte
+}
+
+/// Blend two 0xRRGGBBAA colors in premultiplied linear light.
+pub fn mix_color(a: u32, b: u32, progress: f32) -> u32 {
+    if !(progress > 0.0) || a == b { return a }
+    if progress >= 1.0 { return b }
+    interpolate_color(LinearColor.new(a), LinearColor.new(b), progress)
+}
+
+/// A palette or animated color track. Decode each sRGB stop once on insertion.
+pub struct ColorTrack {
+    priv keys: Vec<AnimationKey<LinearColor>>
+}
+
+pub fn ColorTrack.new(rgba: u32) -> ColorTrack {
+    ColorTrack { keys: [AnimationKey<LinearColor> { at: 0.0, value: LinearColor.new(rgba) }] }
+}
+
+pub fn ColorTrack.key(mut track: ColorTrack, at: f32, rgba: u32, easing: Easing = .Linear) -> bool {
+    track.key_with(at, rgba, .Preset(easing))
+}
+
+pub fn ColorTrack.key_with(mut track: ColorTrack, at: f32, rgba: u32, timing: TimingFunction) -> bool {
+    if !timing.valid() || !(at > track.keys[track.keys.len() - 1].at && at <= 1.0) { return false }
+    track.keys.push(AnimationKey<LinearColor> { at, value: LinearColor.new(rgba), timing })
+    true
+}
+
+pub fn ColorTrack.sample(track: ColorTrack, progress: f32) -> u32 {
+    let (i, t) = segment(track.keys, progress)
+    if t <= 0.0 { return track.keys[i].value.rgba }
+    interpolate_color(track.keys[i].value, track.keys[i + 1].value, t)
+}

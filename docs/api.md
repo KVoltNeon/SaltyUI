@@ -76,13 +76,19 @@ Manual control keys are positive integers below 2^63. Zero means absent. [Frame.
 | Ime | Set a logical composition position. Native support varies. |
 | After | Request a Timeout with a token and delay in milliseconds. The most recent deadline for the same window and token wins. The loop gives native input and paint a turn between due timers. |
 
-[Document](../src/document.blood) uses LF text and UTF-8 byte offsets. Extended grapheme boundaries come from the pinned BLOOD standard library. Selection, movement, clipboard commands, typing and deletion live in the model. Undo keeps up to 64 complete versions. The editor is a small-file demo. Full-document scans, history size and publishing the full text to accessibility limit large-file use. The example displays preedit separately and anchors IME to the current line. It does not support a full marked-range protocol or soft wrapping.
+[Document](../src/document.blood) uses LF text and UTF-8 byte offsets. Extended grapheme boundaries come from the pinned BLOOD standard library. Selection, movement, clipboard commands, typing and deletion live in the model. Undo keeps up to 64 complete versions. The editor is a small-file demo. Full-document scans, history size and publishing the full text to accessibility limit large-file use. The example displays preedit separately and anchors IME to the visible caret only while the document has focus. It does not support a full marked-range protocol or soft wrapping.
+
+[`text_caret(rect, value, byte, size, weight)`](../src/caret.blood) returns an optional one-DIP insertion bar at a UTF-8 boundary in a complete shaped line. It needs `Graphics`. The bar is in scene coordinates before clipping. Use `Document` movement for grapheme boundaries. Embedded line breaks, invalid offsets and failed layouts return `.None`.
+
+Use `Scene.ime_caret` with the same arguments as `Scene.caret` for the active editor. It records a normal caret and remembers the last accepted mark without copying its text again. `Scene.ime_bounds()` intersects its bar with the line and enclosing clips. A new frame or modal resets the anchor. After a focused window presents, the runner positions IME at the lower left of the visible bar. The manual `.Ime` command remains available for custom placements.
 
 [visible_rows_at](../src/layout.blood) accepts a double-precision scroll position. For large coordinates, subtract `range.origin` in f64 before converting local positions to f32. The half-open interval includes requested overscan. The [million-row example](../examples/data.blood) materializes its visible cells from stable record IDs.
 
 ## Native boundary
 
 [window.h](../native/window.h) and [Packet](../src/window.blood) describe the same 48-byte record. Position and dimensions are logical pixels. Modifiers use bit 0 for Shift, bit 1 for Control or the mapped platform shortcut, bit 2 for Alt. Wheel values are host-normalized steps. Text and file drops are UTF-8. A slice lowers to a borrowed pointer plus a native size. The host holds a queued payload until take copies and removes it. Size zero from next signals termination. Other sizes equal the payload length plus one. No native provider may retain a borrowed BLOOD buffer after return.
+
+The desktop graphics call `uint32_t sui_render_caret(float w, float h, const char *bytes, size_t n, uint64_t byte, float size, uint32_t weight, SuiCaret *out)` borrows a complete UTF-8 line and a caller-owned output record for the duration of the call. Success returns 1 and writes three consecutive floats for x, y and height in logical pixels relative to the line box. A return value of 0 leaves the output unspecified. DirectWrite uses UTF-16 positions, Core Text uses string indices and Pango uses byte indices. [Geometry tests](../tests/render/caret_tests.blood) and the [Editor focus test](../tests/editor_caret_tests.blood) have local Windows coverage. Linux and macOS placement still need native verification.
 
 | Service | Responsibility | Implementations |
 | --- | --- | --- |

@@ -8,6 +8,11 @@ typedef struct SuiEvent {
     float x, y, width, height, scale, delta;
 } SuiEvent;
 
+// Shaped insertion bar relative to the text box, in DIPs. No retained data.
+typedef struct SuiCaret {
+    float x, y, height;
+} SuiCaret;
+
 enum SuiKind {
     PAINT_FRAME = 1, REQUEST_CLOSE, POINTER_DOWN, POINTER_UP, POINTER_MOVE, WHEEL,
     KEY_DOWN, KEY_UP, TEXT_INPUT, FOCUS_IN, FOCUS_OUT, MENU, DROP_PATH, ACTIVATE,
