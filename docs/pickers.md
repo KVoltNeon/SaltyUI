@@ -69,7 +69,9 @@ python -B tools/check_changed.py --paths tests/picker_tests.blood --run
 
 The [headless fixtures](../tests/picker_tests.blood) cover 100 open/filter/choose-or-cancel cycles each with motion on and reduced. Each run produces 50 commits, zero commits on cancel, three background targets after dismissal and no outstanding animation deadline after settling. The [Atlas traces](../examples/atlas.blood) reproduced both baseline faults before the fix. The Down key produced a 96 DIP page target and the dismissing heart press saved the item. Both traces now pass. The [native harness](../tools/premium/interaction.py) also checks these interactions.
 
-The [MSAA probe](../tests/services/picker.ps1) passed on Windows for the collapsed button, expanded list, editor and six list items, a disabled item without a default action and a choice committed via the default action and still selected on reopening. These checks concern the public MSAA snapshot. No screen reader, ATK or AppKit result is inferred. See the [semantic ABI](services.md#native-boundary).
+The [MSAA probe](../tests/services/picker.ps1) passed on Windows for the collapsed button, expanded list, editor and six list items, a disabled item without a default action and a choice committed via the default action and still selected on reopening.
+
+Separate [AppKit](../tests/services/picker_appkit.m) and [ATK](../tests/services/picker_atk.c) probes passed in [desktop CI](validation.md#published-v030). Both exercise native roles, state, activation and rejection of stale actions after collapse. These checks cover the [semantic ABI](services.md#native-boundary). Screen-reader sessions remain unverified.
 
 ### Reference cases
 

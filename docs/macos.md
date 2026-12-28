@@ -1,9 +1,11 @@
 # macOS host
 
 [desktop_mac.m](../native/desktop_mac.m) binds the desktop, graphics and services
-interfaces to AppKit, Core Graphics, Core Text and QuartzCore. The Windows development
-host has no Apple SDK. The symbol list matches the external operations declared by
-BLOOD. The [macOS 15 job](https://github.com/KVoltNeon/SaltyUI/actions/runs/52220463973/job/161484925785) compiled the demos, passed the native probe and ran the test suite. Interactive verification remains open.
+interfaces to AppKit, Core Graphics, Core Text and QuartzCore. The
+[macOS 26.7.3 arm64 job](https://github.com/KVoltNeon/SaltyUI/actions/runs/52374898952/job/162000316256)
+passed 241 BLOOD tests, the native and timer fairness probes and the AppKit picker
+probe. It built all eight v0.3.0 demos. See the [release verification record](validation.md#published-v030)
+for the source revision and cross-platform archive comparison.
 
 ## Building on a Mac
 
@@ -17,10 +19,17 @@ xcrun clang -fobjc-arc -Wall -Wextra -fsyntax-only native/desktop_mac.m
 blood check
 blood lint
 blood test
+bash tests/services/picker.sh
 mkdir -p build
 blood build salty.hello.main --release -o build/lights
 ./build/lights
 ```
+
+The [AppKit picker probe](../tests/services/picker_appkit.m) publishes a test
+accessibility tree to a native view. It checks roles, focus, selection and
+expansion, rejects a disabled row, and requires one activation for an enabled
+row. After collapse the old row must reject another press. VoiceOver and live
+input method checks remain manual.
 
 ## Ownership and coverage
 

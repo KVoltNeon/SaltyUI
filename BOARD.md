@@ -16,7 +16,9 @@ Use `build/rc-0.3.0-final` for the unsigned release files. All 13 window-free in
 
 The original proposal below remains the acceptance baseline on `plan/0.3.0`. Start with the [packaged photo counter](tests/consumer/starter.blood.in) to exercise the public API. The separate `validation/0.3.0` branch is for CI.
 
-The downloaded starter passed offline and public upgrade and rollback restored all 39 managed files. Final Mac CI was queued at publication. Live CJK composition, screen-reader sessions, original-laptop foreground measurements, physical high-refresh and mixed-DPI displays remain unverified. No new upstream subsystem is marked verified.
+[Desktop CI](https://github.com/KVoltNeon/SaltyUI/actions/runs/52374898952) passed on Windows, Ubuntu and macOS 26. The [Apple Silicon job](https://github.com/KVoltNeon/SaltyUI/actions/runs/52374898952/job/162000316256) passed all 241 BLOOD tests, built all eight demos and verified AppKit picker actions. All three hosts produced matching library and starter digests. Only the workflow changed from the v0.3.0 tag.
+
+The downloaded starter passed offline and public upgrade and rollback restored all 39 managed files. Live CJK composition, screen-reader sessions, original-laptop foreground measurements, physical high-refresh and mixed-DPI displays remain unverified. No new upstream subsystem is marked verified.
 
 ## v0.3.0 proposal · Responsive controls and motion
 
@@ -75,7 +77,7 @@ The [Windows cache probe](docs/premium-api.md) now cycles 128 MiB through a 96 M
 | Verified | Headless event paths and fixed-row boundary tests within the current API | [Replay](tests/replay_tests.blood), [table](examples/data.blood), [layout](tests/layout/layout_tests.blood) | Replay matching end-to-end scenarios with both upstream applications and compare outputs. |
 | Verified | Windows x64 reference samples for geometry and motion | [GPUI](tools/comparison/gpui/README.md), [Rune](tools/comparison/rune/README.md) | Extend the 100 rectangle pairs, three ported tests and 114 motion observations to additional types and targets. |
 | Partial | [Variable-height lists](docs/row_heights.md) and [keyboard chords](docs/keymap.md) | [Row and anchor tests](tests/layout/row_heights_tests.blood), [key sequences](tests/keymap_tests.blood) | Compare more upstream cases and integrate pending key replay with platform IME. |
-| Partial | Native macOS, Linux X11 and Wayland | [v0.2.0 CI](https://github.com/KVoltNeon/SaltyUI/actions/runs/52255677709), [Linux](docs/linux.md), [macOS](docs/macos.md) | Run interactive service, resize, IME, drag and accessibility cases on each host. |
+| Partial | Native macOS, Linux X11 and Wayland | [v0.3.0 CI](https://github.com/KVoltNeon/SaltyUI/actions/runs/52374898952), [Linux](docs/linux.md), [macOS](docs/macos.md) | Run interactive service, resize, IME, drag and screen-reader cases on each host. |
 | Partial | WebAssembly, UIKit and Android | [Browser](web/README.md), [mobile](mobile/README.md) | Replace the one-example bridge with a general host, then run more than one view on real devices. |
 | Partial | Parity matrix | [Rune](inventory/rune/README.md), [GPUI](inventory/gpui/README.md), [summary](inventory/README.md) | Resolve parser recovery, macro expansion, visibility and behavioral contracts. A passing demo cannot verify an upstream subsystem. |
 | Partial | Timing and resource measurements | [Benchmark report](docs/benchmarks.md) | Add matched frame and allocator probes to each external build. Explain handle drift and run multi-hour sessions. |
