@@ -75,7 +75,13 @@ The button keeps the same key when the label changes. Its [headless test](tests/
 
 ## Build from source
 
-The framework and desktop examples use BLOOD 0.0.25. The [native bindings](docs/render.md) call the host windowing, text and graphics APIs. Building an app requires a native toolchain. Rust and Cargo are used only for optional upstream comparisons.
+Use BLOOD 0.0.25 and the native toolchain for your platform. GitHub's language breakdown currently omits `.blood` files.
+
+| Source | What runs there |
+| --- | --- |
+| [Framework](src) · [Examples](examples) · [Updater](tools/release/salty.blood.in) | BLOOD handles application logic, layout, input, drawing commands, animation and package updates. |
+| [Platform bindings](native) | C++ calls Win32, Direct2D and DirectWrite. Objective-C calls Cocoa and Core Graphics. C connects to GTK, Cairo and Pango. |
+| [Maintainer tools](tools) | Python and PowerShell automate packaging, capture and testing. Rust and Cargo build the optional Rune and GPUI comparisons. |
 
 **[Windows](docs/toolchain.md)** · Install LLVM, Visual Studio C++ Build Tools and a Windows SDK. The build script verifies the compiler download and keeps it outside the repository.
 

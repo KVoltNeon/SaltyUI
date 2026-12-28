@@ -37,6 +37,10 @@ An unpaced occlusion experiment did not observe the next pixel in time. The pace
 
 On the software target, rapid inspector creation sometimes left wallpaper pixels visible after two successful EndDraw calls. The immediate Direct2D window state was normal. A manual invalidation made the pixels appear. The software backend now requests one additional paint after 50 ms on a new surface and cancels the timer on teardown. Five consecutive workspace runs passed per mode, each with five new windows, without test-driven invalidation. The cause of the lost initial presentation is still uncertain. This mitigation changes the early software frame count and needs checking on other hardware.
 
+## SaltyUI v0.1.0
+
+[Desktop run 52227710080](https://github.com/KVoltNeon/SaltyUI/actions/runs/52227710080) on [d7641c2](https://github.com/KVoltNeon/SaltyUI/commit/d7641c2c8d96896be91ac786cdcc7dabc588fa65) passed 90 tests each on Windows, Ubuntu and macOS. The packaged sample on each host passed offline install, local builds, a simulated upgrade, rollback, checksum rejection and edited-file protection. Each host generated the same library SHA-256, `d4e727b84f4c85c0b2183a4b162733d895be4c8d36e61cb342934398a95d843d`. The Android, iOS and web steps exercised the existing Lights hosts. [Release verification commands](../tools/release/README.md)
+
 ## Atlas build matrix
 
 [Run 52225021901](https://github.com/KVoltNeon/SaltyUI/actions/runs/52225021901) at `1994a4b` passed on Windows, macOS and Linux with Atlas included in the build. The native probe submits a JPEG request, two-stop gradient, path, shadow and mixed-script text. It checks command count and presentation success. Missing images silently leave their placeholder, so cross-host image pixel tests are still needed. The [Windows comparison and checks](atlas.md) use real screens. The iOS, Android and WebAssembly checks on this run cover the smaller Lights hosts. Mobile rejects the new drawing command. The browser supports gradients and vector paths, and refuses local-file images.

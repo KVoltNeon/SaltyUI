@@ -15,6 +15,11 @@ SOURCE = re.compile(r"(?:src/[A-Za-z0-9_]+\.blood|native/[A-Za-z0-9_]+\.(?:c|cpp
 NOTICES = {"LICENSE", "NOTICE.md", "RUNE-LICENSE", "GPUI-LICENSE", "BLOOD-LICENSE"}
 
 
+def source_bytes(path):
+    # Match .gitattributes even in a checkout with pre-existing CRLF files.
+    return path.read_bytes().replace(b"\r\n", b"\n")
+
+
 def local_files(root):
     text = (root / "package.blood").read_text(encoding="utf-8")
     if "toolchain:" in text:
@@ -24,12 +29,12 @@ def local_files(root):
         for path in sorted((root / name).iterdir()):
             key = path.relative_to(root).as_posix()
             if SOURCE.fullmatch(key):
-                files[key] = path.read_bytes()
+                files[key] = source_bytes(path)
     for name, path in {"LICENSE": "LICENSE", "NOTICE.md": "NOTICE.md",
                        "RUNE-LICENSE": "inventory/rune/LICENSE",
                        "GPUI-LICENSE": "inventory/gpui/notices/LICENSE-APACHE",
                        "BLOOD-LICENSE": "tools/toolchain/BLOOD-LICENSE"}.items():
-        files[name] = (root / path).read_bytes()
+        files[name] = source_bytes(root / path)
     files["NOTICE.md"] = re.sub(
         rb"\]\((?!https://|LICENSE\))",
         b"](https://github.com/KVoltNeon/SaltyUI/blob/main/", files["NOTICE.md"],
@@ -63,15 +68,15 @@ def archive(files, compressed=False):
 def starter(version, data):
     digest = sha256(data).hexdigest()
     return archive({
-        "workspace.blood": (TEMPLATES / "workspace.blood.in").read_bytes(),
-        "desk/main.blood": (TEMPLATES / "main.blood.in").read_bytes(),
-        "desk/package.blood": (TEMPLATES / "package.blood.in").read_bytes(),
-        "salty.blood": (ROOT / "tools/release/salty.blood.in").read_bytes(),
+        "workspace.blood": source_bytes(TEMPLATES / "workspace.blood.in"),
+        "desk/main.blood": source_bytes(TEMPLATES / "main.blood.in"),
+        "desk/package.blood": source_bytes(TEMPLATES / "package.blood.in"),
+        "salty.blood": source_bytes(ROOT / "tools/release/salty.blood.in"),
         "salty.lock": f"{version} {digest}\n".encode(),
         ".salty-cache/" + digest + ".tar": data,
         ".gitignore": b"/salty/\n/.salty-cache/\n/.blood/\n/build/\n/counter\n/counter.exe\n",
-        "LICENSE": (ROOT / "LICENSE").read_bytes(),
-        "README.md": (ROOT / "tools/release/starter.md").read_bytes(),
+        "LICENSE": source_bytes(ROOT / "LICENSE"),
+        "README.md": source_bytes(ROOT / "tools/release/starter.md"),
     })
 
 
@@ -84,7 +89,7 @@ def windows(blood, source):
         files[name] = (ROOT / name).read_bytes()
     for name in ("LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt"):
         files["BLOOD-" + name] = (blood / name).read_bytes()
-    files["Read me.txt"] = (ROOT / "tools/release/demos.txt").read_bytes()
+    files["Read me.txt"] = source_bytes(ROOT / "tools/release/demos.txt")
     return archive(files, compressed=True)
 
 
