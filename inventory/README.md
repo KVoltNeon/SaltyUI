@@ -18,13 +18,14 @@ Use Python 3.11 or newer to search the tables without installing parser packages
 | [rune/features.tsv](rune/features.tsv) | 619 | 619 | 0 | 0 | 0 |
 | [rune/implementations.tsv](rune/implementations.tsv) | 21,216 | 21,216 | 0 | 0 | 0 |
 | [rune/internal-fields.tsv](rune/internal-fields.tsv) | 73,325 | 73,325 | 0 | 0 | 0 |
-| [rune/internal.tsv](rune/internal.tsv) | 121,652 | 121,652 | 0 | 0 | 0 |
+| [rune/internal.tsv](rune/internal.tsv) | 121,656 | 121,656 | 0 | 0 | 0 |
 | [rune/macros.tsv](rune/macros.tsv) | 2,926 | 2,926 | 0 | 0 | 0 |
-| [rune/members.tsv](rune/members.tsv) | 60,218 | 60,217 | 0 | 0 | 1 |
+| [rune/members.tsv](rune/members.tsv) | 60,297 | 60,296 | 0 | 0 | 1 |
 | [rune/packages.tsv](rune/packages.tsv) | 153 | 142 | 11 | 0 | 0 |
 | [rune/platforms.tsv](rune/platforms.tsv) | 13 | 6 | 7 | 0 | 0 |
-| [rune/public.tsv](rune/public.tsv) | 104,973 | 104,950 | 14 | 0 | 9 |
-| [rune/widgets.tsv](rune/widgets.tsv) | 4,402 | 4,402 | 0 | 0 | 0 |
+| [rune/public.tsv](rune/public.tsv) | 88,884 | 88,854 | 21 | 0 | 9 |
+| [rune/trait-members.tsv](rune/trait-members.tsv) | 16,684 | 16,684 | 0 | 0 | 0 |
+| [rune/widgets.tsv](rune/widgets.tsv) | 3,845 | 3,845 | 0 | 0 | 0 |
 | [gpui/gpui-companions.tsv](gpui/gpui-companions.tsv) | 1,800 | 1,800 | 0 | 0 | 0 |
 | [gpui/gpui-core.tsv](gpui/gpui-core.tsv) | 4,254 | 4,247 | 7 | 0 | 0 |
 | [gpui/gpui-docs.tsv](gpui/gpui-docs.tsv) | 128 | 128 | 0 | 0 | 0 |
@@ -48,7 +49,7 @@ Use Python 3.11 or newer to search the tables without installing parser packages
 | [gpui/zed-theme.tsv](gpui/zed-theme.tsv) | 791 | 791 | 0 | 0 | 0 |
 | [gpui/zed-ui.tsv](gpui/zed-ui.tsv) | 3,959 | 3,959 | 0 | 0 | 0 |
 | [gpui/zed-workspace.tsv](gpui/zed-workspace.tsv) | 4,024 | 4,024 | 0 | 0 | 0 |
-| Total | 496,157 | 496,039 | 104 | 1 | 13 |
+| Total | 496,278 | 496,153 | 111 | 1 | 13 |
 
 ## Mapped contracts
 
@@ -89,6 +90,11 @@ Use Python 3.11 or newer to search the tables without installing parser packages
 | [rune platform Win32](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-window/src/win32/mod.rs#L1) | partial | [native/window_win.cpp](../native/window_win.cpp) native/render_win.cpp, native/services_win.cpp | [examples/probe.blood](../examples/probe.blood) | Direct2D. Missing DX12, raw input, fullscreen, advanced overlays and full IME validation. |
 | [rune platform Android](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune/android/src/main/java/dev/rune/RuneView.kt#L1) | partial | [mobile/android/Lights.java](../mobile/android/Lights.java) | [mobile/android-ci.sh](../mobile/android-ci.sh) | Single switch ABI. Full native services and Android device tests missing. |
 | [rune platform iOS](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/ios/RuneView/Sources/RuneView/RuneHostView.swift#L1) | partial | [mobile/ios/main.m](../mobile/ios/main.m) | [mobile/ios-ci.sh](../mobile/ios-ci.sh) | Single UIKit switch. Device, lifecycle and general windowing tests missing. |
+| [rune fn El::key](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-el/src/el.rs#L706) | partial | [src/state.blood](../src/state.blood) Ids.claim | [tests/state_tests.blood](../tests/state_tests.blood) | Explicit scoped keys. Memo dependencies and retained node integration pending. |
+| [rune fn El::focusable](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-el/src/el/focus.rs#L766) | partial | [src/app.blood](../src/app.blood) Frame.target | [tests/services/widgets_tests.blood](../tests/services/widgets_tests.blood) | Missing explicit tab order and scoped focus contract. |
+| [rune fn El::on_press](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-el/src/el/handlers/press_drag.rs#L35) | partial | [src/app.blood](../src/app.blood) dispatch | [tests/services/widgets_tests.blood](../tests/services/widgets_tests.blood) | Activation through window event handling. Missing handler chaining and capture modes. |
+| [rune fn Tx::wake_at](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-el/src/el/tx.rs#L575) | partial | [src/effects.blood](../src/effects.blood) Timers | [tests/document_tests.blood](../tests/document_tests.blood) | Relative deferred commands. Runtime deadline equivalence pending. |
+| [rune fn El::virtual_rows](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-el/src/el/virtual_rows/builders.rs#L108) | partial | [src/layout.blood](../src/layout.blood) visible_rows | [tests/layout/layout_tests.blood](../tests/layout/layout_tests.blood) | Fixed-height visible range. Missing keyed build callbacks and estimation corrections. |
 | [rune fn Keymap::new](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-el/src/input/keymap.rs#L202) | partial | [src/keymap.blood](../src/keymap.blood) Keymap.new | [tests/keymap_tests.blood](../tests/keymap_tests.blood) | Numeric keys and actions, explicit scope and priority. No predicate language, platform normalization or IME replay pipeline. |
 | [rune fn Keymap::bind](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-el/src/input/keymap.rs#L212) | partial | [src/keymap.blood](../src/keymap.blood) Keymap.bind | [tests/keymap_tests.blood](../tests/keymap_tests.blood) | Numeric keys and actions, explicit scope and priority. No predicate language, platform normalization or IME replay pipeline. |
 | [rune fn Keymap::chord_timeout](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-el/src/input/keymap.rs#L428) | partial | [src/keymap.blood](../src/keymap.blood) Keymap.new | [tests/keymap_tests.blood](../tests/keymap_tests.blood) | Numeric keys and actions, explicit scope and priority. No predicate language, platform normalization or IME replay pipeline. |
@@ -96,6 +102,8 @@ Use Python 3.11 or newer to search the tables without installing parser packages
 | [rune fn ChordMachine::pending_len](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-el/src/input/keymap/machine.rs#L192) | partial | [src/keymap.blood](../src/keymap.blood) Keymap.pending_len | [tests/keymap_tests.blood](../tests/keymap_tests.blood) | Numeric keys and actions, explicit scope and priority. No predicate language, platform normalization or IME replay pipeline. |
 | [rune fn ChordMachine::pending_deadline](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-el/src/input/keymap/machine.rs#L198) | partial | [src/keymap.blood](../src/keymap.blood) Keymap.pending_deadline | [tests/keymap_tests.blood](../tests/keymap_tests.blood) | Numeric keys and actions, explicit scope and priority. No predicate language, platform normalization or IME replay pipeline. |
 | [rune fn ChordMachine::step](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-el/src/input/keymap/machine.rs#L259) | partial | [src/keymap.blood](../src/keymap.blood) Keymap.press | [tests/keymap_tests.blood](../tests/keymap_tests.blood) | Numeric keys and actions, explicit scope and priority. No predicate language, platform normalization or IME replay pipeline. |
+| [rune fn App<S>::window](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-host/src/app.rs#L594) | partial | [src/app.blood](../src/app.blood) WindowSpec | [examples/probe.blood](../examples/probe.blood) | Initial window specifications. Missing dynamic typed window handles. |
+| [rune fn App<S>::run](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-host/src/app/run.rs#L325) | partial | [src/app.blood](../src/app.blood) run | [examples/hello.blood](../examples/hello.blood) | Desktop entry only. Lifecycle, restart, task and shutdown parity pending. |
 | [rune const Easing::LINEAR](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-motion/src/easing.rs#L26) | verified | [src/motion.blood](../src/motion.blood) Easing.Linear | [tests/rune_parity_tests.blood](../tests/rune_parity_tests.blood) | Windows x64 preset, nine progress samples at eighths. Exact positions and pre-completion slope. No other curve or runtime behavior implied. |
 | [rune const Easing::EASE](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-motion/src/easing.rs#L27) | verified | [src/motion.blood](../src/motion.blood) Easing.Ease | [tests/rune_parity_tests.blood](../tests/rune_parity_tests.blood) | Windows x64 preset, nine progress samples at eighths. Position within 0.00001 and slope within 0.0001. No other curve or runtime behavior implied. |
 | [rune const Easing::EASE_IN](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-motion/src/easing.rs#L28) | verified | [src/motion.blood](../src/motion.blood) Easing.EaseIn | [tests/rune_parity_tests.blood](../tests/rune_parity_tests.blood) | Windows x64 preset, nine progress samples at eighths. Position within 0.00001 and slope within 0.0001. No other curve or runtime behavior implied. |
