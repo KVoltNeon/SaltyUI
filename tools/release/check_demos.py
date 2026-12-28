@@ -1,0 +1,113 @@
+"""Exercise a trusted Windows demo ZIP on a visible 1280x900 or larger 96 DPI desktop."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import windows_smoke as smoke
+from windows_smoke import click, pixel, post, wait_for, windows
+
+
+def atlas(proc, hwnd):
+    # Distinct warm and cool markers in the hero and both rows of photos.
+    markers = [(850, 194, 0, 2, 45), (231, 584, 2, 0, 12), (580, 656, 0, 2, 25),
+               (897, 580, 2, 0, 10), (90, 792, 1, 0, 2), (490, 792, 0, 2, 35),
+               (1020, 792, 2, 1, 3)]
+
+    def loaded():
+        for x, y, high, low, gap in markers:
+            rgb = pixel(hwnd, x, y).to_bytes(4, "little")
+            if rgb[high] <= rgb[low] + gap:
+                return False
+        return True
+
+    wait_for(proc, loaded)
+    click(hwnd, 1000, 36)
+    wait_for(proc, lambda: pixel(hwnd, 966, 36) == 0x6AF8D6)
+
+
+def motion(proc, hwnd):
+    # The 504px timeline advances 56px/s. Seek to the midpoint while paused.
+    def filled(x):
+        return pixel(hwnd, x, 442) == 0xE34B59
+
+    wait_for(proc, lambda: filled(152))
+    click(hwnd, 43, 442)
+    click(hwnd, 380, 442)
+    wait_for(proc, lambda: filled(380) and not filled(396))
+    time.sleep(.45)
+    if not filled(380) or filled(396):
+        raise RuntimeError("Motion did not hold the paused seek position")
+    click(hwnd, 43, 442)
+    wait_for(proc, lambda: filled(410))
+    click(hwnd, 89, 442)
+    wait_for(proc, lambda: filled(130) and not filled(180))
+
+
+DEMOS = {
+    "atlas": ("Atlas | SaltyUI", atlas),
+    "motion": ("Motion | SaltyUI", motion),
+    "hello": ("SaltyUI Lights", smoke.hello),
+    "editor": ("SaltyUI Editor", smoke.editor),
+    "data": ("SaltyUI Data", smoke.data),
+    "workspace": ("SaltyUI Workspace", smoke.workspace),
+    "gallery": ("SaltyUI Gallery", smoke.gallery),
+}
+
+
+def check(archive, folder):
+    assets = {f"assets/atlas/{i}.jpg" for i in range(7)}
+    copies = {name: name for name in assets | {"LICENSE"}}
+    copies.update({"RUNE-LICENSE": "inventory/rune/LICENSE", "Read me.txt": "tools/release/demos.txt",
+                   "GPUI-LICENSE": "inventory/gpui/notices/LICENSE-APACHE",
+                   "BLOOD-LICENSE": "tools/toolchain/BLOOD-LICENSE"})
+    notices = {"NOTICE.md": ("SaltyUI", "Rune", "GPUI", "BLOOD"),
+               "BLOOD-THIRD-PARTY-NOTICES.md": ("Copyright", "Apache", "MIT"),
+               "BLOOD-UNICODE-LICENSE.txt": ("Unicode", "Copyright")}
+    expected = set(copies) | set(notices) | {name + ".exe" for name in DEMOS}
+    with zipfile.ZipFile(archive) as bundle:
+        if sorted(bundle.namelist()) != sorted(expected) or any(not i.file_size for i in bundle.infolist()):
+            raise ValueError("Expected 7 demos, 7 photos, 7 notices and a readme, all nonempty")
+        for name, path in copies.items():
+            if bundle.read(name) != (smoke.ROOT / path).read_bytes():
+                raise ValueError(f"Archive copy differs from this checkout: {name}")
+        for name, terms in notices.items():
+            text = bundle.read(name).decode("utf-8")
+            if not all(term in text for term in terms):
+                raise ValueError(f"Incomplete notice: {name}")
+        bundle.extractall(folder)
+
+    env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE",
+                                            "LOCALAPPDATA", "APPDATA") if key in os.environ}
+    env["PATH"] = str(Path(env["SYSTEMROOT"]) / "System32")
+    for name, (title, test) in DEMOS.items():
+        proc = subprocess.Popen([folder / (name + ".exe")], cwd=folder, env=env)
+        try:
+            hwnd = wait_for(proc, lambda: windows(proc.pid).get(title))
+            if smoke.user.GetDpiForWindow(hwnd) != 96:
+                raise RuntimeError("Set the test display to 100% scaling")
+            test(proc, hwnd)
+            for window in windows(proc.pid).values():
+                post(window, 0x10)
+            if proc.wait(8):
+                raise RuntimeError(f"{name} exited with {proc.returncode}")
+            print("PASS", name, flush=True)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path)
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("windows_smoke requires enabled assertions")
+    with tempfile.TemporaryDirectory(prefix="SaltyUI demos ") as temp:
+        check(args.archive, Path(temp))

@@ -1,0 +1,281 @@
+// Run from the starter directory with BLOOD 0.0.25.
+// blood run salty.blood -- sync | offline | local ../SaltyUI | update v0.1.0
+namespace saltytool
+
+priv const BASE: str = "https://github.com/KVoltNeon/SaltyUI/releases/download"
+priv const LIMIT: u64 = 8388608
+priv const CACHE: str = ".salty-cache"
+priv const MARK: str = ".salty-managed"
+
+priv struct Pin { priv tag: str, priv hash: str }
+
+priv fn require(ok: bool, message: str) fails { std.sys.IoError } {
+    if !ok { fail std.sys.io(.Invalid, message) }
+}
+
+priv fn digest(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn version(tag: str) -> bool {
+    if tag.len() < 6 || tag.len() > 48 || tag.byte(0) != 'v' { return false }
+    let dots: u64 = 0
+    let digits: u64 = 0
+    for i in 1..tag.len() {
+        let b = tag.byte(i)
+        if b >= '0' && b <= '9' { digits += 1 }
+        else if b == '.' && digits > 0 { dots += 1; digits = 0 }
+        else { return false }
+    }
+    dots == 2 && digits > 0
+}
+
+priv fn checksum(hash: str) -> bool { hash.len() == 64 && std.enc.is_lower_hex(hash) }
+
+priv fn file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let meta = std.sys.Fs.stat(path)?
+    require(meta.kind == .File && meta.len <= LIMIT, "Expected a regular file up to 8 MiB at $path")?
+    std.sys.Fs.read(path)?
+}
+
+priv fn text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = file(path)?
+    let decoded: Option<str> = try std.text.from_utf8(bytes)
+    let .Some(value) = move decoded else { fail std.sys.io(.Invalid, "Invalid UTF-8 at $path") }
+    move value
+}
+
+priv fn lock() -> Pin needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines = std.text.lines(text("salty.lock")?)
+    require(lines.len() == 1, "Expected one line in salty.lock")?
+    let parts = std.text.split(lines[0], " ")
+    require(parts.len() == 2 && version(parts[0]) && checksum(parts[1]), "Malformed salty.lock")?
+    Pin { tag: parts[0].clone(), hash: parts[1].clone() }
+}
+
+priv fn run(argv: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.argv_command(argv)
+    command.timeout_ns = 60000000000
+    let result = std.sys.Process.run_status(command)?
+    require(!result.timed_out && result.status is .Code(0), "${argv[0]} failed. ${result.stderr}")?
+}
+
+priv fn fetch(tag: str, name: str, dest: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    run(["curl", "-q", "--proto", "=https", "--proto-redir", "=https", "-fsSL",
+         "--max-time", "45", "--max-filesize", "8388608", "--output", dest.clone(), "$BASE/$tag/$name"])?
+}
+
+priv fn update(tag: str, temp: str) -> Pin needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    require(version(tag), "Use an explicit tag such as v0.1.0")?
+    let sums = "$temp/SHA256SUMS"
+    fetch(tag, "SHA256SUMS", sums)?
+    let suffix = "  SaltyUI-$tag.tar"
+    let hash = ""
+    for line in std.text.lines(text(sums)?) {
+        if std.text.ends_with(line, suffix) {
+            require(hash.is_empty() && line.len() == 64 + suffix.len(), "Invalid or duplicate release checksum")?
+            hash = line[0..64].clone()
+        }
+    }
+    require(checksum(hash), "Missing or invalid checksum for SaltyUI-$tag.tar")?
+    if std.sys.Fs.exists("salty.lock")? {
+        let old = lock()?
+        require(old.tag != tag || old.hash == hash, "Refusing a changed checksum for $tag")?
+    }
+    Pin { tag: tag.clone(), hash: move hash }
+}
+
+priv fn source(folder: str, name: str) -> bool {
+    let parts = std.text.split(name, ".")
+    if parts.len() != 2 || parts[0].is_empty() { return false }
+    for i in 0..parts[0].len() {
+        let c = parts[0].byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') { return false }
+    }
+    let ext = parts[1]
+    if folder == "src" { return ext == "blood" }
+    folder == "native" && (ext == "cpp" || ext == "c" || ext == "h" || ext == "inc" || ext == "m")
+}
+
+priv fn top(name: str) -> bool {
+    name == "package.blood" || name == "NOTICE.md" || name == "LICENSE" ||
+        name == "BLOOD-LICENSE" || name == "RUNE-LICENSE" || name == "GPUI-LICENSE"
+}
+
+// Accept only package.py's flat, regular-file USTAR format. Reject links,
+// extension headers, prefix paths and duplicate names. Write only the validated
+// member bytes to a new private directory, ignoring archive ownership and mode.
+priv fn unpack(data: [u8], next: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if data.len() > LIMIT || data.len() % 512 != 0 { return false }
+    for dir in ["src", "native"] { std.sys.Fs.create_dir_mode("$next/$dir", 448)? }
+    let seen = Set.new<str>()
+    let pos = 0u64
+    while pos < data.len() && data[pos] != 0 {
+        if data[pos+156] != '0' || data[pos+345] != 0 || data[pos+135] != 0 ||
+            !std.bytes.starts_with(data[pos+257..], "ustar\u{0}00") { return false }
+        let sum = 0u64
+        for i in pos..pos+512 {
+            sum += if i >= pos+148 && i < pos+156 { 32 } else { data[i].to_u64() }
+        }
+        let expected = 0u64
+        for i in pos+148..pos+154 {
+            if data[i] < '0' || data[i] > '7' { return false }
+            expected = expected * 8 + (data[i] - 48).to_u64()
+        }
+        if sum != expected { return false }
+        let end = pos
+        while end < pos+100 && data[end] != 0 { end += 1 }
+        let name = std.text.from_utf8_slice(data[pos..end]) ?? ""
+        let pair = std.text.split(name, "/")
+        if !top(name) && !(pair.len() == 2 && source(pair[0], pair[1])) { return false }
+        let key = std.text.lower(name)
+        if seen.contains(key) { return false }
+        seen.insert(move key)
+        let size = 0u64
+        for i in pos+124..pos+135 {
+            if data[i] < '0' || data[i] > '7' { return false }
+            size = size * 8 + (data[i] - 48).to_u64()
+        }
+        pos += 512
+        if pos + size > data.len() { return false }
+        std.sys.Fs.write("$next/$name", data[pos..pos+size].to_vec())?
+        pos += (size + 511) / 512 * 512
+    }
+    if pos + 1024 > data.len() { return false }
+    for i in pos..data.len() { if data[i] != 0 { return false } }
+    seen.contains("rune-license") && seen.contains("blood-license") && seen.contains("gpui-license")
+}
+
+priv fn release(pin: Pin, offline: bool, temp: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cached = "$CACHE/${pin.hash}.tar"
+    let input = "$temp/package.tar"
+    let hit = std.sys.Fs.exists(cached)?
+    if !hit {
+        require(!offline, "Offline cache miss at $cached")?
+        fetch(pin.tag, "SaltyUI-${pin.tag}.tar", input)?
+    }
+    let data = file(if hit { cached } else { input })?
+    require(digest(data) == pin.hash, "SHA-256 mismatch for ${pin.tag}. Check $cached")?
+    require(unpack(data, "$temp/next")?, "Unexpected release archive structure")?
+    let manifest = text("$temp/next/package.blood")?
+    let number = pin.tag[1..pin.tag.len()]
+    require(manifest.contains("version: \"$number\""), "Manifest does not match ${pin.tag}")?
+    if !hit { std.sys.Fs.rename(input, cached)? }
+}
+
+priv fn local(root: str, next: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for name in ["package.blood", "LICENSE", "NOTICE.md"] {
+        std.sys.Fs.write("$next/$name", file("$root/$name")?)?
+    }
+    for dir in ["src", "native"] {
+        std.sys.Fs.create_dir_mode("$next/$dir", 448)?
+        for entry in std.sys.Fs.list("$root/$dir")? {
+            if source(dir, entry.name) {
+                let name = "$dir/${entry.name}"
+                std.sys.Fs.write("$next/$name", file("$root/$name")?)?
+            }
+        }
+    }
+}
+
+// Include every ordinary file and reject extra directories, unrepresentable
+// names and symbolic links. SystemFs returns entries in sorted order.
+priv fn fingerprint(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let hashes = ""
+    for dir in ["", "src", "native"] {
+        let folder = if dir.is_empty() { root.clone() } else { "$root/$dir" }
+        require(std.sys.Fs.stat(folder)?.kind == .Dir, "Expected a directory at $folder")?
+        let listing = std.sys.Fs.list_lossless(folder)?
+        require(listing.invalid.is_empty(), "Unrecognized file name in $folder")?
+        for entry in listing.entries {
+            let name = entry.name
+            if dir.is_empty() && (name == "src" || name == "native" || name == MARK) { continue }
+            let path = "$folder/$name"
+            require((dir.is_empty() && top(name)) || source(dir, name), "Unexpected file at $path")?
+            let hash = digest(file(path)?)
+            hashes.push("$hash  $dir/$name\n")
+        }
+    }
+    digest(hashes)
+}
+
+priv fn install(next: str, backup: str, pending: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let manifest = text("$next/package.blood")?
+    require(manifest.contains("name: \"salty\"") && !manifest.contains("toolchain:"), "Expected a SaltyUI workspace package")?
+    for name in ["LICENSE", "NOTICE.md", "src/app.blood", "native/window_win.cpp"] {
+        require(std.sys.Fs.stat("$next/$name")?.kind == .File, "Incomplete SaltyUI package")?
+    }
+    let signature = fingerprint(next)?
+    std.sys.write_text("$next/$MARK", "$signature\n")?
+    let exists = std.sys.Fs.exists("salty")?
+    if exists {
+        let warning = "Refusing to replace unmanaged or edited salty/. Move it aside first"
+        require(std.sys.Fs.stat("salty")?.kind == .Dir && std.sys.Fs.exists("salty/$MARK")?, warning)?
+        let current = fingerprint("salty")?
+        require(text("salty/$MARK")? == "$current\n", warning)?
+        if signature == current {
+            if !pending.is_empty() { std.sys.write_text("salty.lock", pending)? }
+            return
+        }
+        std.sys.Fs.rename("salty", backup)?
+    }
+    let result = try std.sys.Fs.rename(next, "salty")
+    if result.is_err() {
+        if exists { std.sys.Fs.rename(backup, "salty")? }
+        fail std.sys.io(.Invalid, "Unable to install SaltyUI")
+    }
+    // SystemFs.write uses a sibling temporary file and atomic rename. Keep the
+    // previous package until the pin is committed, so failures can roll back.
+    if !pending.is_empty() {
+        let saved = try std.sys.write_text("salty.lock", pending)
+        if saved.is_err() {
+            std.sys.Fs.rename("salty", next)?
+            if exists { std.sys.Fs.rename(backup, "salty")? }
+            fail std.sys.io(.Invalid, "Unable to write salty.lock")
+        }
+    }
+    if exists { let _ = try std.sys.Fs.remove_tree(backup) }
+}
+
+priv fn cleanup(temp: str) needs { std.sys.Fs } {
+    // A failed rollback must never erase the prior package.
+    let backup: Option<bool> = try std.sys.Fs.exists("$temp/previous")
+    if backup is .Some(false) { let _ = try std.sys.Fs.remove_tree(temp) }
+}
+
+priv fn sync(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    require(std.sys.Fs.exists("workspace.blood")?, "Run this command from the starter workspace")?
+    require(args.len() == 1 && (args[0] == "offline" || args[0] == "sync") ||
+            args.len() == 2 && (args[0] == "local" || args[0] == "update") && !args[1].is_empty(),
+            "Use sync, offline, local PATH or update vX.Y.Z")?
+    if !std.sys.Fs.exists(CACHE)? { std.sys.Fs.create_dir_mode(CACHE, 448)? }
+    require(std.sys.Fs.stat(CACHE)?.kind == .Dir, "Expected a real directory at $CACHE")?
+    let temp = "$CACHE/stage-${std.perf.now_ns()}"
+    std.sys.Fs.create_dir_mode(temp, 448)?
+    defer cleanup(temp)
+    let next = "$temp/next"
+    std.sys.Fs.create_dir_mode(next, 448)?
+    if args[0] == "local" {
+        local(args[1], next)?
+        install(next, "$temp/previous", "")?
+        return "SaltyUI local ${args[1]} (pin unchanged)"
+    }
+    let pin = if args[0] == "update" { update(args[1], temp)? } else { lock()? }
+    release(pin, args[0] == "offline", temp)?
+    let pending = if args[0] == "update" { "${pin.tag} ${pin.hash}\n" } else { "" }
+    install(next, "$temp/previous", pending)?
+    "SaltyUI ${pin.tag}  SHA-256 ${pin.hash}"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let message = sync(std.os.args())?
+            std.sys.Stdio.write_out("$message\n")?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                let _ = try std.sys.Stdio.write_err_bytes("SaltyUI failed. $path ($kind)\n")
+                1
+            }
+        }
+    }
+}
