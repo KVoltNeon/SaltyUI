@@ -1,0 +1,164 @@
+namespace salty
+
+/// Use the same host key codes and exact modifier mask as KeyBinding.
+@derive(Copy, Eq)
+pub struct Keystroke {
+    pub key: u64
+    pub modifiers: u64
+}
+
+pub fn Keystroke.new(key: u64, modifiers: u64) -> Keystroke {
+    Keystroke { key, modifiers }
+}
+
+/// Forward Replay to ordinary key handling without passing it through this map again.
+@derive(Copy, Eq)
+pub enum KeyResult { Action { id: u64 }, Replay { stroke: Keystroke } }
+
+@derive(Copy)
+priv struct ScopedKey {
+    priv scope: u64
+    priv action: u64
+    priv priority: i32
+}
+
+priv struct KeySequence {
+    priv keys: Vec<Keystroke>
+    priv bindings: Vec<ScopedKey>
+}
+
+@derive(Copy)
+priv struct KeyMatch {
+    priv action: u64 = 0
+    priv depth: u64 = 0
+    priv priority: i32 = std.i32.MIN
+    priv length: u64 = 0
+}
+
+/// One map per window. The caller supplies a clock and the current enabled focus route.
+pub struct Keymap {
+    priv sequences: Vec<KeySequence>
+    priv scopes: Vec<u64>
+    priv pending: Vec<Keystroke>
+    priv timeout: u64
+    priv now: u64 = 0
+    priv due: u64 = 0
+}
+
+/// Zero selects one second. std.u64.MAX keeps a prefix pending until explicitly resolved.
+pub fn Keymap.new(timeout_ns: u64) -> Keymap {
+    let timeout = if timeout_ns == 0 { 1000000000 } else { timeout_ns }
+    Keymap { sequences: [], scopes: [], pending: [], timeout }
+}
+
+pub fn Keymap.cancel(mut map: Keymap) { map.pending.clear() }
+
+pub fn Keymap.pending_len(map: Keymap) -> u64 { map.pending.len() }
+
+pub fn Keymap.pending_deadline(map: Keymap) -> Option<u64> {
+    if map.pending.is_empty() || map.timeout == std.u64.MAX { .None } else { .Some(map.due) }
+}
+
+/// The first stroke supplies the scope and action. An empty suffix binds a single key.
+/// A successful edit cancels pending input. Sequences longer than 64 strokes are rejected.
+pub fn Keymap.bind(mut map: Keymap, first: KeyBinding, follow: Vec<Keystroke>, priority: i32) -> bool {
+    if follow.len() >= 64 { return false }
+    map.cancel()
+    let keys: Vec<Keystroke> = [Keystroke.new(first.key, first.modifiers)]
+    keys.append_copy(follow)
+    let rule = ScopedKey { scope: first.scope, action: first.action, priority }
+    for sequence in mut map.sequences {
+        if sequence.keys == keys {
+            sequence.bindings.push(rule)
+            return true
+        }
+    }
+    map.sequences.push(KeySequence { keys: move keys, bindings: [rule] })
+    true
+}
+
+priv fn outranks(a: KeyMatch, b: KeyMatch) -> bool {
+    a.priority > b.priority || (a.priority == b.priority && a.depth >= b.depth)
+}
+
+/// A later rule wins an exact tie. Action zero masks only this complete sequence.
+priv fn KeySequence.winner(sequence: KeySequence, scopes: Vec<u64>) -> KeyMatch {
+    let best = KeyMatch {}
+    for rule in sequence.bindings {
+        for depth in 0..scopes.len() {
+            if rule.scope == scopes[depth] {
+                let candidate = KeyMatch { action: rule.action, depth, priority: rule.priority, length: sequence.keys.len() }
+                if outranks(candidate, best) { best = candidate }
+                break
+            }
+        }
+    }
+    best
+}
+
+priv fn same_prefix(a: Vec<Keystroke>, b: Vec<Keystroke>) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Consume the longest completed prefix on mismatch, then retry its suffix.
+/// With no completed prefix replay one stroke and try again, preserving input order.
+priv fn Keymap.resolve(mut map: Keymap, flush: bool, mut results: Vec<KeyResult>) {
+    while !map.pending.is_empty() {
+        let completed = KeyMatch {}
+        let longer = KeyMatch {}
+        for sequence in map.sequences {
+            if !same_prefix(sequence.keys, map.pending) { continue }
+            let best = sequence.winner(map.scopes)
+            if best.action == 0 { continue }
+            if best.length <= map.pending.len() {
+                if best.length > completed.length { completed = best }
+            } else if outranks(best, longer) { longer = best }
+        }
+        if !flush && longer.length > 0 && outranks(longer, completed) {
+            map.due = map.now + std.num.min(map.timeout, std.u64.MAX - map.now)
+            return
+        }
+        if completed.length != 0 {
+            results.push(.Action(completed.action))
+            map.pending.drop_front(completed.length)
+        } else {
+            results.push(.Replay(map.pending[0]))
+            map.pending.drop_front(1)
+        }
+    }
+}
+
+priv fn Keymap.prepare(mut map: Keymap, tree: InputTree, focus: u64, now_ns: u64, mut results: Vec<KeyResult>) {
+    map.now = std.num.max(map.now, now_ns)
+    let path: Vec<u64> = [0]
+    for step in tree.route(focus) {
+        if step.capture { path.push(step.id) }
+    }
+    if focus != 0 && path.len() == 1 { path.clear() }
+    if map.scopes != path {
+        map.cancel()
+        map.scopes = move path
+    }
+    if map.pending_deadline() is .Some(due) && due <= map.now {
+        map.resolve(true, mut results)
+    }
+}
+
+/// Always settle an expired prefix before treating the arriving key as new input.
+pub fn Keymap.press(mut map: Keymap, tree: InputTree, focus: u64, stroke: Keystroke, now_ns: u64) -> Vec<KeyResult> {
+    let results: Vec<KeyResult> = []
+    map.prepare(tree, focus, now_ns, mut results)
+    map.pending.push(stroke)
+    map.resolve(false, mut results)
+    results
+}
+
+/// Poll on a deadline or a focus change. An early or stale wake cannot force a flush.
+pub fn Keymap.tick(mut map: Keymap, tree: InputTree, focus: u64, now_ns: u64) -> Vec<KeyResult> {
+    let results: Vec<KeyResult> = []
+    if !map.pending.is_empty() { map.prepare(tree, focus, now_ns, mut results) }
+    results
+}

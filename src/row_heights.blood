@@ -1,0 +1,161 @@
+namespace salty
+
+/// Fixed row order, measured or estimated heights. A zero-height row is collapsed.
+/// The leaves store individual heights. Each parent stores the sum of its children.
+pub struct RowHeights {
+    priv count: u64
+    priv base: u64
+    priv sums: Vec<f64>
+}
+
+pub fn RowHeights.new(count: u64, estimate: f32) -> RowHeights {
+    let base: u64 = 1
+    while base < count { base *= 2 }
+    let sums = Vec.filled<f64>(base * 2, 0.0)
+    let h = positive_size(estimate).to_f64()
+    if h > 0.0 {
+        for i in 0..count { sums[base + i] = h }
+        let i = base
+        while i > 1 {
+            i -= 1
+            sums[i] = sums[i * 2] + sums[i * 2 + 1]
+        }
+    }
+    RowHeights { count, base, sums }
+}
+
+pub fn RowHeights.len(rows: RowHeights) -> u64 { rows.count }
+
+pub fn RowHeights.total(rows: RowHeights) -> f64 { rows.sums[1] }
+
+/// Missing rows have zero height. Use len() to distinguish them from collapsed rows.
+pub fn RowHeights.height(rows: RowHeights, index: u64) -> f32 {
+    if index < rows.count { rows.sums[rows.base + index].to_f32() } else { 0.0 }
+}
+
+/// Reject invalid measurements without changing the index. Recompute parents to
+/// avoid accumulating rounding error from repeatedly adding measurement deltas.
+pub fn RowHeights.set(mut rows: RowHeights, index: u64, height: f32) -> bool {
+    if index >= rows.count || !height.is_finite() || height < 0.0 { return false }
+    let i = rows.base + index
+    if rows.sums[i] == height.to_f64() { return true }
+    rows.sums[i] = height.to_f64()
+    while i > 1 {
+        i /= 2
+        rows.sums[i] = rows.sums[i * 2] + rows.sums[i * 2 + 1]
+    }
+    true
+}
+
+/// Sum of heights before index, clamped to the content extent.
+pub fn RowHeights.top(rows: RowHeights, index: u64) -> f64 {
+    if index >= rows.count { return rows.total() }
+    let i: u64 = 1
+    let start: u64 = 0
+    let span = rows.base
+    let sum: f64 = 0.0
+    while span > 1 {
+        span /= 2
+        i *= 2
+        if index >= start + span {
+            sum += rows.sums[i]
+            start += span
+            i += 1
+        }
+    }
+    sum
+}
+
+// The top edge includes a row starting exactly there. The bottom edge excludes
+// that same row. Opposite tie directions also skip collapsed runs at either edge.
+priv fn seek_row(rows: RowHeights, offset: f64, right_bias: bool) -> u64 {
+    let i: u64 = 1
+    let start: f64 = 0.0
+    while i < rows.base {
+        i *= 2
+        let split = start + rows.sums[i]
+        if offset > split || (right_bias && offset == split) {
+            start = split
+            i += 1
+        }
+    }
+    std.num.min(rows.count - 1, i - rows.base)
+}
+
+priv fn clamp_origin(offset: f64, limit: f64) -> f64 {
+    if offset.is_finite() { std.num.clamp(offset, 0.0, limit) } else { 0.0 }
+}
+
+/// Half-open range. Expand by pixel overdraw first, then by extra row indices.
+pub fn RowHeights.visible(rows: RowHeights, offset: f64, viewport: f32, overscan: u64,
+    overdraw: f32 = 0.0) -> RowRange {
+    let extent = positive_size(viewport).to_f64()
+    let total = rows.total()
+    if extent == 0.0 || total == 0.0 {
+        return RowRange { first: 0, end: 0, offset: 0.0, origin: 0.0 }
+    }
+    let origin = clamp_origin(offset, std.num.max(0.0, total - extent))
+    let margin = positive_size(overdraw).to_f64()
+    let first = seek_row(rows, std.num.max(0.0, origin - margin), true)
+    let last = seek_row(rows, std.num.min(total, origin + extent + margin), false)
+    padded_rows(first, std.num.max(first, last) + 1, rows.count, overscan, origin)
+}
+
+/// Keep the same row at the top across a batch of size changes.
+@derive(Copy)
+pub struct RowAnchor {
+    pub index: u64
+    pub within: f64
+    priv fraction: f64
+    priv at_end: bool
+}
+
+@derive(Copy)
+pub enum AnchorMode {
+    Absolute
+    Proportional
+    FollowEnd
+}
+
+pub fn RowHeights.anchor(rows: RowHeights, offset: f64, viewport: f32) -> Option<RowAnchor> {
+    let range = rows.visible(offset, viewport, 0)
+    if range.first == range.end { return .None }
+    let index = range.first
+    let height = rows.height(index).to_f64()
+    if height <= 0.0 { return .None }
+    let within = std.num.clamp(range.origin - rows.top(index), 0.0, height)
+    let at_end = range.origin >= rows.total() - viewport.to_f64()
+    .Some(RowAnchor { index, within, fraction: within / height, at_end })
+}
+
+/// Absolute mode preserves the inset in pixels. Proportional mode preserves
+/// its fraction. FollowEnd uses the new tail when already at the old tail.
+pub fn RowHeights.restore(rows: RowHeights, anchor: RowAnchor, viewport: f32, mode: AnchorMode) -> f64 {
+    let extent = positive_size(viewport).to_f64()
+    if extent == 0.0 { return 0.0 }
+    let limit = std.num.max(0.0, rows.total() - extent)
+    let height = rows.height(anchor.index).to_f64()
+    let within = match mode {
+        .Absolute => std.num.min(height, anchor.within)
+        .Proportional => height * anchor.fraction
+        .FollowEnd => {
+            if anchor.at_end { return limit }
+            std.num.min(height, anchor.within)
+        }
+    }
+    clamp_origin(rows.top(anchor.index) + within, limit)
+}
+
+/// Scroll the minimum distance to show the requested row. A row taller than
+/// the viewport aligns its top edge. Missing and collapsed rows leave it alone.
+pub fn RowHeights.reveal(rows: RowHeights, index: u64, offset: f64, viewport: f32) -> f64 {
+    let extent = positive_size(viewport).to_f64()
+    if extent == 0.0 { return 0.0 }
+    let limit = std.num.max(0.0, rows.total() - extent)
+    let current = clamp_origin(offset, limit)
+    let height = rows.height(index).to_f64()
+    if height == 0.0 { return current }
+    let top = rows.top(index)
+    if top < current || height >= extent { return std.num.min(top, limit) }
+    std.num.min(limit, std.num.max(current, top + height - extent))
+}

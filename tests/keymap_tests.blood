@@ -1,0 +1,145 @@
+namespace salty
+
+priv fn keymap_tree(parent: u64) -> InputTree {
+    let tree = InputTree.new()
+    let rect = Rect.new(0.0, 0.0, 100.0, 80.0)
+    assert tree.add(parent, 0, rect, .Passive)
+    assert tree.add(20, parent, rect, .Focusable)
+    assert tree.add(30, parent, rect, .Disabled)
+    tree
+}
+
+test "single strokes respect InputTree priority, modifiers, masks and explicit overrides" {
+    let tree = keymap_tree(10)
+    let map = Keymap.new(0)
+    let rules: Vec<KeyBinding> = [
+        KeyBinding.new(0, 75, 2, 1),
+        KeyBinding.new(20, 75, 2, 2),
+        KeyBinding.new(10, 75, 2, 3),
+        KeyBinding.new(20, 75, 2, 4),
+    ]
+    for rule in rules { assert map.bind(rule, [], 0) }
+    let k = Keystroke.new(75, 2)
+    for focus in [0u64, 10u64, 20u64] {
+        assert map.press(tree, focus, k, 0)[0] == .Action(tree.action(rules, focus, 75, 2))
+    }
+    let shifted = Keystroke.new(75, 3)
+    assert map.press(tree, 20, shifted, 0)[0] == .Replay(shifted)
+    assert map.bind(KeyBinding.new(20, 75, 2, 0), [], 0)
+    assert map.press(tree, 20, k, 0)[0] == .Replay(k)
+    assert map.bind(KeyBinding.new(0, 75, 2, 5), [], 1)
+    assert map.press(tree, 20, k, 0)[0] == .Action(5)
+    assert map.press(tree, 30, k, 0)[0] == .Replay(k)
+    assert map.press(tree, 99, k, 0)[0] == .Replay(k)
+}
+
+test "longer binding supersedes a pending shortcut before the deadline" {
+    let tree = keymap_tree(10)
+    let map = Keymap.new(200)
+    let k = Keystroke.new(75, 2)
+    let c = Keystroke.new(67, 2)
+    assert map.bind(KeyBinding.new(20, 75, 2, 7), [c], 0)
+    assert map.bind(KeyBinding.new(20, 75, 2, 6), [], 0)
+    assert map.press(tree, 20, k, 100).is_empty()
+    assert map.pending_len() == 1 && map.pending_deadline() == .Some(300)
+    assert map.tick(tree, 20, 299).is_empty()
+    assert map.press(tree, 20, c, 299)[0] == .Action(7)
+    assert map.pending_len() == 0 && map.pending_deadline().is_none()
+    assert map.tick(tree, 20, 300).is_empty()
+    assert map.press(tree, 20, k, 400).is_empty()
+    assert map.tick(tree, 20, 600)[0] == .Action(6)
+    assert map.tick(tree, 20, 601).is_empty()
+    assert map.press(tree, 20, k, 700).is_empty()
+    let late = map.press(tree, 20, c, 900)
+    assert late.len() == 2 && late[0] == .Action(6) && late[1] == .Replay(c)
+}
+
+test "lower ranked or masked continuations do not delay a local key" {
+    let tree = keymap_tree(10)
+    let map = Keymap.new(100)
+    let k = Keystroke.new(75, 2)
+    let c = Keystroke.new(67, 2)
+    assert map.bind(KeyBinding.new(20, 75, 2, 1), [], 0)
+    assert map.bind(KeyBinding.new(0, 75, 2, 2), [c], 0)
+    assert map.press(tree, 20, k, 0)[0] == .Action(1)
+    assert map.bind(KeyBinding.new(0, 75, 2, 2), [c], 1)
+    assert map.press(tree, 20, k, 1).is_empty()
+    assert map.press(tree, 20, c, 2)[0] == .Action(2)
+    assert map.bind(KeyBinding.new(10, 75, 2, 0), [c], 1)
+    assert map.press(tree, 20, k, 3)[0] == .Action(1)
+}
+
+test "a mismatch replays the first key and retries an overlapping suffix" {
+    let tree = keymap_tree(10)
+    let map = Keymap.new(100)
+    let a = Keystroke.new(65, 0)
+    let b = Keystroke.new(66, 0)
+    let c = Keystroke.new(67, 0)
+    let d = Keystroke.new(68, 0)
+    assert map.bind(KeyBinding.new(0, 65, 0, 1), [b, c], 0)
+    assert map.bind(KeyBinding.new(0, 66, 0, 2), [d], 0)
+    assert map.press(tree, 20, a, 1).is_empty()
+    assert map.press(tree, 20, b, 70).is_empty()
+    assert map.tick(tree, 20, 101).is_empty()
+    let result = map.press(tree, 20, d, 120)
+    assert result.len() == 2 && result[0] == .Replay(a) && result[1] == .Action(2)
+    assert map.press(tree, 20, a, 121).is_empty()
+    assert map.press(tree, 20, b, 122).is_empty()
+    let expired = map.tick(tree, 20, 222)
+    assert expired.len() == 2 && expired[0] == .Replay(a) && expired[1] == .Replay(b)
+}
+
+test "longest completed prefix dispatches before retrying the unmatched suffix" {
+    let tree = keymap_tree(10)
+    let map = Keymap.new(100)
+    let a = Keystroke.new(65, 0)
+    let b = Keystroke.new(66, 0)
+    let c = Keystroke.new(67, 0)
+    let d = Keystroke.new(68, 0)
+    assert map.bind(KeyBinding.new(0, 65, 0, 1), [], 0)
+    assert map.bind(KeyBinding.new(0, 65, 0, 2), [b], 0)
+    assert map.bind(KeyBinding.new(0, 65, 0, 3), [b, c, c], 0)
+    assert map.bind(KeyBinding.new(0, 68, 0, 4), [], 0)
+    for key in [a, b, c] { assert map.press(tree, 20, key, 100).is_empty() }
+    let result = map.press(tree, 20, d, 101)
+    assert result.len() == 3
+    assert result[0] == .Action(2) && result[1] == .Replay(c) && result[2] == .Action(4)
+}
+
+test "a route change, editing bindings or explicit cancellation drops pending keys" {
+    let tree = keymap_tree(10)
+    let moved = keymap_tree(11)
+    let map = Keymap.new(0)
+    let a = Keystroke.new(65, 0)
+    let b = Keystroke.new(66, 0)
+    assert map.bind(KeyBinding.new(0, 65, 0, 1), [b], 0)
+    assert map.press(tree, 20, a, 100).is_empty()
+    assert map.pending_deadline() == .Some(1000000100)
+    assert map.press(moved, 20, b, 101)[0] == .Replay(b)
+    assert map.press(tree, 20, a, 102).is_empty()
+    assert map.tick(tree, 10, 103).is_empty() && map.pending_len() == 0
+    assert map.press(tree, 20, a, 104).is_empty()
+    map.cancel()
+    assert map.pending_len() == 0
+    assert map.press(tree, 20, a, 105).is_empty()
+    assert map.bind(KeyBinding.new(20, 66, 0, 2), [], 0)
+    assert map.press(tree, 20, b, 106)[0] == .Action(2)
+}
+
+test "sequence length bound, indefinite waits and saturating deadlines" {
+    let tree = InputTree.new()
+    let key = Keystroke.new(65, 0)
+    let map = Keymap.new(std.u64.MAX)
+    let binding = KeyBinding.new(0, 65, 0, 7)
+    assert map.bind(binding, Vec.filled<Keystroke>(63, key), 0)
+    for i in 0..63 { assert map.press(tree, 0, key, i).is_empty() }
+    assert !map.bind(binding, Vec.filled<Keystroke>(64, key), 0)
+    assert map.pending_len() == 63 && map.pending_deadline().is_none()
+    assert map.tick(tree, 0, std.u64.MAX).is_empty()
+    assert map.press(tree, 0, key, std.u64.MAX)[0] == .Action(7)
+    let timed = Keymap.new(10)
+    assert timed.bind(binding, [key], 0)
+    assert timed.press(tree, 0, key, std.u64.MAX - 1).is_empty()
+    assert timed.pending_deadline() == .Some(std.u64.MAX)
+    assert timed.tick(tree, 0, std.u64.MAX)[0] == .Replay(key)
+}

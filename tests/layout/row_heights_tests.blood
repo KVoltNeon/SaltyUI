@@ -1,0 +1,129 @@
+namespace salty
+
+test "variable rows handle empty and collapsed lists" {
+    let empty = RowHeights.new(0, 12.0)
+    assert empty.len() == 0 && empty.total() == 0.0
+    assert empty.visible(4.0, 8.0, 100).end == 0
+    assert empty.anchor(0.0, 8.0).is_none()
+    assert !empty.set(0, 1.0)
+    let rows = RowHeights.new(5, -5.0)
+    assert rows.visible(0.0, 9.0, 2).end == 0
+    assert rows.set(1, 5.0) && rows.set(3, 6.0)
+    let first = rows.visible(-5.0, 5.0, 0)
+    assert first.first == 1 && first.end == 2 && first.origin == 0.0
+    let last = rows.visible(80.0, 6.0, 0)
+    assert last.first == 3 && last.end == 4 && last.origin == 5.0
+    let all = rows.visible(0.0, 99.0, std.u64.MAX)
+    assert all.first == 0 && all.end == 5
+    assert rows.visible(1.0, 0.0, 2).end == 0
+    assert rows.top(2) == 5.0 && rows.top(3) == 5.0
+    assert rows.top(std.u64.MAX) == 11.0 && rows.height(5) == 0.0
+    assert !rows.set(2, -7.0) && !rows.set(std.u64.MAX, 1.0)
+    assert !rows.set(1, std.f32.NAN) && !rows.set(3, std.f32.INFINITY)
+    assert rows.visible(std.f64.NAN, 2.0, 0).origin == 0.0
+    assert rows.visible(1.0, std.f32.INFINITY, 0).end == 0
+    assert rows.total() == 11.0
+}
+
+test "variable rows combine pixel overdraw and index overscan without moving the viewport" {
+    let rows = RowHeights.new(8, 20.0)
+    assert rows.set(1, 1.0) && rows.set(2, 1.0) && rows.set(4, 5.0)
+    let padded = rows.visible(22.0, 20.0, 0, 2.0)
+    assert padded.first == 1 && padded.end == 5 && padded.origin == 22.0
+    let extra = rows.visible(22.0, 20.0, 1, 2.0)
+    assert extra.first == 0 && extra.end == 6 && extra.origin == 22.0
+}
+
+test "variable rows cover exact boundaries across updates" {
+    let rows = RowHeights.new(1, 7.0)
+    let one = rows.visible(1.0, 2.0, 0)
+    assert one.first == 0 && one.end == 1 && one.origin == 1.0
+    assert rows.set(0, 0.0) && rows.visible(0.0, 7.0, 1).end == 0
+    let items = RowHeights.new(7, 3.5)
+    assert items.set(0, 1.25) && items.set(1, 8.25) && items.set(3, 0.0)
+    assert items.top(2) == 9.5 && items.height(3) == 0.0
+    let range = items.visible(9.5, 3.5, 0)
+    assert range.first == 2 && range.end == 3
+    let padded = items.visible(9.5, 3.5, 2)
+    assert padded.first == 0 && padded.end == 5
+    let partial = items.visible(9.25, 4.0, 0)
+    assert partial.first == 1 && partial.end == 5
+}
+
+test "variable row index matches a linear scan after repeated changes" {
+    let rows = RowHeights.new(23, 4.0)
+    let heights = Vec.filled<f32>(23, 4.0)
+    for pass in 0..46 {
+        let index = pass * 17 % 23
+        let next = (pass % 11).to_f32() * 0.75
+        heights[index] = next
+        assert rows.set(index, next)
+        let top: f64 = 0.0
+        for i in 0..heights.len() {
+            assert rows.top(i) == top
+            top += heights[i].to_f64()
+        }
+        assert rows.total() == top
+        for y in 0..32 {
+            let origin = std.num.min(y.to_f64() * 3.5, top - 7.5)
+            let range = rows.visible(origin, 7.5, 0)
+            let cursor: f64 = 0.0
+            let first = heights.len()
+            let end: u64 = 0
+            for i in 0..heights.len() {
+                let bottom = cursor + heights[i].to_f64()
+                if bottom > cursor && bottom > origin && cursor < origin + 7.5 {
+                    first = std.num.min(first, i)
+                    end = i + 1
+                }
+                cursor = bottom
+            }
+            assert range.first == first && range.end == end
+        }
+    }
+}
+
+test "variable row anchors survive batched measurement and tail growth" {
+    let rows = RowHeights.new(10, 20.0)
+    let .Some(anchor) = rows.anchor(45.0, 40.0) else { assert false; return }
+    assert anchor.index == 2 && anchor.within == 5.0
+    assert rows.set(0, 25.0) && rows.set(1, 15.0) && rows.set(2, 40.0)
+    assert rows.restore(anchor, 40.0, .Absolute) == 45.0
+    assert rows.restore(anchor, 40.0, .Proportional) == 50.0
+    assert rows.set(0, 40.0)
+    assert rows.restore(anchor, 40.0, .FollowEnd) == 60.0
+    assert rows.set(2, 0.0)
+    assert rows.restore(anchor, 40.0, .Absolute) == 55.0
+    let .Some(tail) = rows.anchor(1000.0, 40.0) else { assert false; return }
+    let old_end = rows.total() - 40.0
+    assert rows.set(9, 90.0)
+    assert rows.restore(tail, 40.0, .FollowEnd) == rows.total() - 40.0
+    assert rows.restore(tail, 40.0, .Absolute) == old_end
+}
+
+test "variable row reveal moves minimally and clamps the final row" {
+    let rows = RowHeights.new(10, 20.0)
+    assert rows.reveal(1, 10.0, 50.0) == 10.0
+    assert rows.reveal(0, 10.0, 50.0) == 0.0
+    assert rows.reveal(5, 10.0, 50.0) == 70.0
+    assert rows.reveal(9, 10.0, 50.0) == 150.0
+    assert rows.reveal(10, 10.0, 50.0) == 10.0
+    assert rows.set(4, 80.0)
+    assert rows.reveal(4, 110.0, 50.0) == 80.0
+    assert rows.reveal(4, 20.0, 0.0) == 0.0
+}
+
+test "a million variable rows retain fractional offsets beyond f32 precision" {
+    let rows = RowHeights.new(1000000, 36.0)
+    assert rows.set(1, 36.25) && rows.set(500000, 35.875)
+    assert rows.total() == 36000000.125
+    let range = rows.visible(32400000.375, 72.0, 0)
+    assert range.first == 900000 && range.end == 900003
+    assert range.origin == 32400000.375
+    assert rows.top(range.first) - range.origin == -0.25
+    let .Some(anchor) = rows.anchor(range.origin, 72.0) else { assert false; return }
+    assert rows.set(42, 40.5)
+    assert rows.restore(anchor, 72.0, .Absolute) == 32400004.875
+    let last = rows.visible(40000000.0, 72.0, 0)
+    assert last.first == 999998 && last.end == 1000000
+}
