@@ -28,6 +28,20 @@ Keep these files in your app repository.
 
 For an existing workspace, add the `salty` member and reproduce the path dependency relative to your app package. Keep the existing entry point and any other dependencies. Check the [independent client](../tests/consumer/README.md) for capability and entry requirements.
 
+## Pin v0.1.0 for releases
+
+Commit the starter's `salty.blood` and [`salty.lock`](../tools/release/salty.lock) in the app workspace root. The lock pins v0.1.0 and the SHA-256 of the library TAR. The app can stay on that release as development continues in a sibling SaltyUI checkout.
+
+Run these steps in order and **stop if any command fails**. Substitute your app's entry point and output name for the counter.
+
+~~~sh
+blood run salty.blood -- sync
+blood test
+blood build desk.main --release -o counter.exe
+~~~
+
+`sync` restores the locked files after local development. The compiler's `--release` flag alone still builds whatever is staged. Reserve `update` for deliberate version changes.
+
 ## Switch between releases and local development
 
 | Goal | Run at the app workspace root |
@@ -38,7 +52,7 @@ For an existing workspace, add the `salty` member and reproduce the path depende
 | Pin a published release | `blood run salty.blood -- update v0.1.0` |
 | Return to the committed version after a local experiment | `blood run salty.blood -- sync` |
 
-Local mode copies the library sources, native bindings, manifest and notices into the generated member. Run it again after editing the checkout, then rebuild the app. The local snapshot remains active until another staging command replaces it. It leaves the pin unchanged. **Run sync before release builds** so local edits cannot leak into the app. Plain `blood build` uses whatever is currently staged.
+Local mode copies the library sources, native bindings, manifest and notices into the generated member. Run it again after editing the checkout, then rebuild the app. The local snapshot remains active until another staging command replaces it. It leaves the pin unchanged.
 
 The updater refuses to replace an unmanaged or locally edited `salty/` directory. Move that directory aside and keep any work you need. Make framework changes in your separate checkout. Use a single updater at a time per workspace.
 

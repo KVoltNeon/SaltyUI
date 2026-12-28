@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import zipfile
 
@@ -18,7 +19,7 @@ def check(ok, message):
         raise RuntimeError(message)
 
 
-def exercise(root, compiler, published):
+def exercise(root, compiler, published, pinned=False):
     version, assets = package.make(root / "release")
     work = root / "starter"
     with zipfile.ZipFile(root / "release" / f"SaltyUI-Starter-{version}.zip") as bundle:
@@ -45,6 +46,27 @@ def exercise(root, compiler, published):
     def sync(*args, refusal=None):
         blood("run", "salty.blood", "--", *args, refusal=refusal)
 
+    if pinned:
+        # Exercise the consumer's committed pin even as the framework advances.
+        cache.unlink()
+        pin = Path(__file__).with_name("salty.lock").read_bytes()
+        lock.write_bytes(pin)
+        sync("local", str(package.ROOT))
+        sync("sync")
+        tag, digest = pin.decode("ascii").split()
+        fetched = work / ".salty-cache" / (digest + ".tar")
+        check(lock.read_bytes() == pin and sha256(fetched.read_bytes()).hexdigest() == digest,
+              "Release pin changed or incorrect archive fetched")
+        with tarfile.open(fetched) as bundle:
+            expected = {entry.name: bundle.extractfile(entry).read() for entry in bundle}
+        staged = {p.relative_to(library).as_posix(): p.read_bytes() for p in library.rglob("*")
+                  if p.is_file() and p.name != ".salty-managed"}
+        check(staged == expected, "Staged files differ from the pinned release")
+        blood("test")
+        blood("build", "desk.main", "--release", "-o", "pinned.exe")
+        print(f"Consumer release build passed with {tag}")
+        return
+
     if published:
         cache.unlink()
         sync("sync")
@@ -53,7 +75,6 @@ def exercise(root, compiler, published):
     sync("offline")
     blood("check")
     blood("test")
-    blood("build", "desk.main", "-o", "pinned.exe")
     source = root / "local checkout"
     source.mkdir()
     for folder in ("src", "native"):
@@ -75,7 +96,8 @@ def exercise(root, compiler, published):
     check(lock.read_bytes() == orig and target.read_bytes() == initial + marker, "Failed sync changed client")
     cache.write_bytes(tar)
     sync("sync")
-    check(target.read_bytes() == initial, "Failed to restore the release")
+    check(target.read_bytes() == initial and lock.read_bytes() == orig, "Failed to restore the release")
+    blood("build", "desk.main", "--release", "-o", "pinned.exe")
 
     # Two local file:// fixtures exercise update and rollback before any tag goes live.
     # Only the scratch copy can download from this temporary directory.
@@ -115,7 +137,9 @@ def exercise(root, compiler, published):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--blood", default="blood")
-    parser.add_argument("--published", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--published", action="store_true", help="Compare this checkout with its release")
+    mode.add_argument("--pinned", action="store_true", help="Build against the committed consumer lock")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="salty-consumer-") as folder:
-        exercise(Path(folder).resolve(), args.blood, args.published)
+        exercise(Path(folder).resolve(), args.blood, args.published, args.pinned)

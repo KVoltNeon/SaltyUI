@@ -8,6 +8,8 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 [Release](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.1.0) · [Using another checkout or release](docs/updates.md) · [Release procedure](tools/release/README.md) · [Animation recordings](tools/showcase/README.md)
 
+The [consumer release lock](tools/release/salty.lock) pins the published v0.1.0 TAR independently of current development. On Windows x64 with BLOOD 0.0.25, `python -B tools/release/verify.py --pinned` restored the exact published files after staging a local checkout, passed the Counter test and built the release executable. [Release steps](docs/updates.md#pin-v010-for-releases)
+
 The app-facing updater is BLOOD. It keeps an explicit digest in the consuming project, switches between local and published library snapshots and can rebuild offline from a cached package. Windows checks cover a separate Counter app, a simulated upgrade and rollback, edited source protection, malformed packages and corrupted downloads. The independent application is the verification target. No consumer project was changed.
 
 The Windows x64 test host passed 90 framework tests including five Motion cases and 27 Atlas interactions. The release ZIP contains seven unsigned demos. At 96 DPI the extracted programs loaded artwork, responded to input and exited with only System32 on the child PATH. Review [release tests](tools/release/README.md) when changing the archive format. Keep published digests stable. Future work includes simultaneous updater runs, interrupted filesystem operations, signed releases, clean-machine installers and interactive validation on other hosts.

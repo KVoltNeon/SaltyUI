@@ -4,6 +4,10 @@ The app-facing [updater](salty.blood.in) is a BLOOD script. Python 3.11+ is used
 
 ## Verify
 
+To test the [consumer pin](salty.lock), run `python -B tools/release/verify.py --pinned`. This stages the local checkout in a sample app, syncs from a cold cache, compares every staged file with the pinned archive, runs the app test and builds with `--release`. The consumer lock changes only on a deliberate upgrade. New framework packages continue to generate their own starter locks.
+
+To test the current framework checkout, run
+
 ~~~sh
 python -B tools/release/verify.py
 ~~~
