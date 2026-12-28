@@ -1,0 +1,206 @@
+namespace salty
+
+priv fn disclosure_page(open: bool, stack: bool) -> View {
+    let items = View.column("items",[
+        View.button("first","First",.{ length: 48.0 }),
+        View.field("query",Field.new(59),"Search",.{ length: 48.0 })
+    ])
+    let children: Vec<View> = [
+        View.button("trigger","Show",.{ length: 30.0 }).identified("expand"),
+        View.reveal("drawer",open,move items,.{},"expand"),
+        View.button("after","Next",.{ length: 32.0 }).identified("next")
+    ]
+    if stack { View.stack("page",move children,.{ gap: 10.0 }) }
+    else { View.column("page",move children,.{ gap: 10.0 }) }
+}
+
+priv fn disclosure_at(mut f: Frame, open: bool, stack: bool, now: u64) -> f32 {
+    f.begin_at(.{ width: 320.0, height: 250.0 },now)
+    assert f.mount(disclosure_page(open,stack))
+    f.commit()
+    assert f.scene.is_balanced() && f.issue().is_none()
+    let .Some(after) = f.target_bounds(f.identified("next")) else { assert false; return 0.0 }
+    for node in f.snapshot().nodes {
+        if node.name == "drawer" {
+            assert node.bounds.bottom() <= after.y
+            assert (after.y - 40.0 - node.bounds.h * (106.0 / 96.0)).abs() < 0.01
+        }
+        if node.name == "first" || node.name == "query" {
+            assert !node.visible || node.clip.bottom() <= after.y
+            assert node.bounds.h == 48.0
+        }
+    }
+    after.y
+}
+
+test "a keyed reveal shares one height and gap across nested measurement and reversal" {
+    for stack in [false,true] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,250.0))
+        f.enable_inspection(true)
+        assert disclosure_at(mut f,false,stack,0) == 40.0
+        assert disclosure_at(mut f,true,stack,10000000) == 40.0
+        assert f.hit(10.0,44.0) == f.identified("next")
+        assert f.target_bounds(59) is .Some(box) && box.is_empty()
+        let halfway = disclosure_at(mut f,true,stack,30000000)
+        assert halfway > 40.0 && halfway < 146.0
+        assert f.animation.layers.live.len() == 1
+        assert f.hit(10.0,44.0) == f.path(["page","drawer","items","first"])
+        assert f.hit(10.0,halfway+1.0) == f.identified("next")
+        assert f.request_focus(59)
+        assert disclosure_at(mut f,false,stack,30000000) == halfway
+        assert f.focus == f.identified("expand") && !f.access.contains(59)
+        assert f.hit(10.0,44.0) == 0 && f.target_bounds(59).is_none()
+        let closing = disclosure_at(mut f,false,stack,90000000)
+        assert closing > 40.0 && closing < halfway
+        assert disclosure_at(mut f,true,stack,90000000) == closing
+        assert disclosure_at(mut f,true,stack,300000000) == 146.0
+        assert f.hit(10.0,96.0) == 59 && !f.animating()
+        f.set_reduced_motion(true)
+        assert disclosure_at(mut f,false,stack,310000000) == 40.0
+        assert !f.animating() && f.animation_deadline().is_none()
+    }
+}
+
+test "a measured stack preserves the outgoing clip and closes its last gap" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,250.0))
+    f.enable_inspection(true)
+    for now in [0u64,10000000,80000000,220000000] {
+        f.begin_at(.{ width: 320.0, height: 250.0 },now)
+        let panel = View.reveal("extra",now == 0,View.button("details","Details",.{ length: 70.0 }))
+        let group = View.stack("group",[View.space("top",.{ length: 24.0 }),move panel],.{ gap: 12.0, clip: true })
+        assert f.mount(View.column("outer",[move group,View.button("end","Next")]))
+        f.commit()
+        let .Some(end) = f.target_bounds(f.path(["outer","end"])) else { assert false; return }
+        if now <= 10000000 { assert end.y == 106.0 }
+        else if now == 80000000 {
+            assert end.y > 24.0 && end.y < 106.0
+            let painted = false
+            for node in f.snapshot().nodes {
+                if node.name == "details" {
+                    painted = node.visible && node.exiting && node.clip.bottom() <= end.y
+                }
+            }
+            assert painted && f.hit(10.0,end.y+1.0) == f.path(["outer","end"])
+        } else { assert end.y == 24.0 && !f.animating() }
+    }
+}
+
+test "a row reveals a fixed width without shrinking the child's layout" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,100.0))
+    f.enable_inspection(true)
+    for now in [0u64,10000000,80000000,220000000] {
+        f.begin_at(.{ width: 320.0, height: 100.0 },now)
+        let drawer = View.reveal("drawer",now == 0,View.button("inside","Inside"),.{ length: 140.0 })
+        assert f.mount(View.row("group",[View.button("play","Play"),move drawer],.{ gap: 20.0 }))
+        f.commit()
+        let .Some(play) = f.target_bounds(f.path(["group","play"])) else { assert false; return }
+        if now <= 10000000 { assert play.w == 160.0 }
+        else if now == 80000000 {
+            assert play.w > 160.0 && play.w < 320.0
+            for node in f.snapshot().nodes {
+                if node.name == "inside" {
+                    assert node.bounds.w == 140.0 && node.clip.x >= play.right() && node.exiting
+                }
+            }
+        } else { assert play.w == 320.0 && !f.animating() }
+    }
+}
+
+test "a measured row releases a closed drawer's height and gives its width and gap back to wrapped text" {
+    for wrapped in [false,true] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,380.0))
+        for now in [0u64,10000000,70000000,250000000,400000000] {
+            f.begin_at(.{ width: 320.0, height: 380.0 },now)
+            let open = now == 10000000 || now == 70000000
+            let label = if wrapped { View.body("a","This label must wrap at exactly the width left beside the drawer. It should shrink again after the drawer closes.") }
+                else { View.button("a","A") }
+            let drawer = View.reveal("d",open,View.space("tall",.{ length: 200.0 }),.{ length: 100.0 })
+            let row = View.row("r",[move label,move drawer],.{ gap: 16.0 })
+            let expected = f.content_height(row.children[0],320.0)
+            assert f.mount(View.stack("s",[move row,View.button("after","Next")],.{ gap: 10.0 }))
+            f.commit()
+            let .Some(after) = f.target_bounds(f.path(["s","after"])) else { assert false; return }
+            if now == 70000000 || now == 250000000 { assert after.y >= 210.0 }
+            else { assert after.y == expected + 10.0 && after.y < 210.0 }
+        }
+    }
+}
+
+test "a natural reveal measures its own nested reveal through close and rest" {
+    for stack in [false,true] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,300.0))
+        for now in [0u64,10000000,70000000,200000000,210000000,280000000,400000000] {
+            f.begin_at(.{ width: 320.0, height: 300.0 },now)
+            let inner = View.reveal("inner",now > 0 && now <= 200000000,View.space("tall",.{ length: 200.0 }))
+            let outer = View.reveal("outer",true,move inner)
+            let children: Vec<View> = [move outer,View.button("after","Next")]
+            let page = if stack { View.stack("s",move children,.{ gap: 10.0 }) }
+                else { View.column("s",move children,.{ gap: 10.0 }) }
+            assert f.mount(page)
+            f.commit()
+            let .Some(after) = f.target_bounds(f.path(["s","after"])) else { assert false; return }
+            if now == 0 || now == 10000000 || now == 400000000 { assert after.y == 0.0 }
+            else if now == 200000000 || now == 210000000 { assert after.y == 210.0 }
+            else { assert after.y > 0.0 && after.y < 210.0 }
+            if now == 400000000 { assert !f.animating() && f.animation_deadline().is_none() }
+            else if now > 0 { assert f.animation.layers.live.len() == 2 }
+        }
+    }
+}
+
+test "a measured column skips empty panels between weighted children" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,250.0))
+    f.begin_at(.{ width: 320.0, height: 250.0 },0)
+    let panel = View.reveal("outer",true,View.reveal("inner",false,View.space("tall",.{ length: 200.0 })))
+    let page = View.column("page",[
+        View.button("first","First"),move panel,View.button("next","Next",.{ grow: 2.0 })
+    ],.{ gap: 10.0 })
+    let expected = f.content_height(page.children[0],320.0) + f.content_height(page.children[2],320.0) + 10.0
+    assert f.content_height(page,320.0) == expected
+    assert f.mount(page)
+    f.commit()
+    let .Some(first) = f.target_bounds(f.path(["page","first"])) else { assert false; return }
+    let .Some(next) = f.target_bounds(f.path(["page","next"])) else { assert false; return }
+    assert first.h == 80.0 && next.y == 90.0 && next.h == 160.0
+}
+
+test "a collapsed column cannot schedule an unseen descendant" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,300.0))
+    for now in [0u64,10000000,250000000] {
+        f.begin_at(.{ width: 320.0, height: 300.0 },now)
+        let inner = View.reveal("inner",now == 250000000,View.button("secret","Secret")).identified("inner-panel")
+        let content = View.column("content",[move inner])
+        let outer = View.reveal("outer",now == 0,move content)
+        assert f.mount(View.column("root",[move outer,View.button("end","Next")]))
+        f.commit()
+        if now == 250000000 {
+            assert !f.animating() && f.animation_deadline().is_none()
+            assert f.animation.layers.live.is_empty() && f.identified("inner-panel") == 0
+        }
+    }
+}
+
+test "expanded enabled pickers alone can reserve the popup during a drawer handoff" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,400.0))
+    let inner = Picker.new(31,32)
+    let sibling = Picker.new(41,42)
+    assert inner.add(33,"Inside") && sibling.add(43,"Outside")
+    inner.show()
+    for now in [0u64,10000000,180000000,200000000,400000000,600000000] {
+        f.begin_at(.{ width: 320.0, height: 400.0 },now)
+        let expanded = now == 0 || now >= 200000000
+        let disabled = now == 600000000
+        if expanded && !disabled { sibling.close() } else { sibling.show() }
+        let group = View.stack("items",[View.picker("inside",inner,"Inside")],.{ disabled })
+        let drawer = View.reveal("drawer",expanded,move group)
+        let root = View.stack("page",[move drawer,View.picker("outside",sibling,"Outside")])
+        assert root.valid() && f.mount(root)
+        f.commit()
+        let trigger: u64 = if expanded && !disabled { 31 } else { 41 }
+        assert f.popup_trigger() == trigger && f.access.contains(trigger+2)
+        assert !f.access.contains(if trigger == 31 { 43 } else { 33 })
+    }
+    let duplicate = View.reveal("closed",false,View.picker("inside",inner,"Inside"))
+    let tree = View.stack("page",[move duplicate,View.field("other",Field.new(33),"Other")])
+    assert tree.issue() is .Some(error) && error.property == "key"
+}

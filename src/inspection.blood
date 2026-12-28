@@ -1,0 +1,262 @@
+namespace salty
+
+/// Public values are owned by the snapshot. Editing a snapshot never edits the app.
+pub struct ControlInfo {
+    pub key: u64
+    pub parent: u64 = 0
+    pub name: str
+    pub role: str
+    pub label: str
+    pub state: u32 = 0
+    pub bounds: Rect
+    pub target: Rect
+    pub hit: Rect
+    pub clip: Rect
+    pub visible: bool = true
+    pub exiting: bool = false
+    pub moving: bool = false
+    pub enabled: bool = false
+    /// Pointer dispatch cannot reach the center of the clipped hit rectangle.
+    pub blocked: bool = false
+    pub modal_blocked: bool = false
+    pub focused: bool = false
+    pub shortened: bool = false
+    pub estimated: bool = false
+    pub intrinsic: f32 = 0.0
+    pub available: f32 = 0.0
+    pub source: str = "theme"
+    pub action: str = ""
+}
+
+/// A layout diagnostic without copying the control's caption or value.
+pub fn ControlInfo.explain(info: ControlInfo) -> str {
+    if info.intrinsic <= 0.0 {
+        return "${info.name} occupies ${info.bounds.w} by ${info.bounds.h} DIP"
+    }
+    let method = if info.estimated { "estimated" } else { "measured" }
+    let fit = if info.shortened { "shortened" } else { "full text" }
+    "${info.name} needs ${info.intrinsic} DIP ($method), receives ${info.available} DIP, $fit"
+}
+
+pub struct UiSnapshot {
+    pub window: u64
+    pub revision: u64
+    pub time_ns: u64
+    pub animating: bool
+    pub deadline: Option<u64>
+    pub nodes: Vec<ControlInfo>
+}
+
+pub fn Frame.enable_inspection(mut f: Frame, enabled: bool) {
+    f.recording = enabled
+    if !enabled { f.details.clear() }
+}
+
+pub fn Frame.revision(f: Frame) -> u64 { f.revision }
+
+priv fn same_box(a: Rect, b: Rect) -> bool {
+    a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
+}
+
+priv fn record_view(mut f: Frame, v: View, key: u64, parent: u64, target: Rect, rect: Rect,
+    clip: Rect, fit: Option<TextFit>, exiting: bool) {
+    if !f.recording { return }
+    let name = if v.explicit_id { v.logical.clone() } else { v.name.clone() }
+    let label = if v.kind is .Field | .Picker { "" } else { v.caption.clone() }
+    let info = ControlInfo { key, parent, name: move name, label: move label, role: view_role(v),
+        target, bounds: rect, hit: Rect.new(0.0,0.0,0.0,0.0), clip, exiting,
+        moving: !same_box(target,rect), visible: !clip.intersect(rect).is_empty() }
+    if v.style.color != 0 || v.style.fill != 0 || v.style.text.color != 0 { info.source = "override" }
+    if fit is .Some(t) {
+        info.shortened = t.shortened
+        info.estimated = t.estimated
+        info.intrinsic = t.intrinsic
+        info.available = inset(rect,v.style.padding).w
+    }
+    f.details.push(move info)
+}
+
+priv fn role_name(role: u32) -> str {
+    match role {
+        1 => "button"
+        2 => "text"
+        3 => "editor"
+        4 => "checkbox"
+        5 => "list"
+        6 => "item"
+        7 => "link"
+        8 => "slider"
+        _ => "window"
+    }
+}
+
+priv fn append_direct(mut items: Vec<ControlInfo>, f: Frame) {
+    let pos: u64 = 0
+    for entry in f.access.entries {
+        let start = pos
+        while pos < f.access.strings.len() && f.access.strings.byte(pos) != 0 { pos += 1 }
+        let end = pos
+        pos += 1
+        // Never copy the value, document contents or composition text.
+        while pos < f.access.strings.len() && f.access.strings.byte(pos) != 0 { pos += 1 }
+        pos += 1
+        let found = for item in items { if item.key == entry.key { break true } } else { false }
+        if found { continue }
+        let bytes: Vec<u8> = []
+        if entry.role != 3 { for i in start..end { bytes.push(f.access.strings.byte(i)) } }
+        let label = std.text.from_utf8_lossy(bytes)
+        let box = Rect.new(entry.x,entry.y,entry.width,entry.height)
+        items.push(ControlInfo { key: entry.key, name: label.clone(), label: move label,
+            role: role_name(entry.role), bounds: box, target: box, hit: Rect.new(0.0,0.0,0.0,0.0), clip: f.bounds })
+    }
+}
+
+priv fn resolve_info(mut info: ControlInfo, f: Frame) {
+    let key = info.key
+    info.focused = f.focus == key
+    if !info.modal_blocked && !info.exiting && f.access.entry(key) is .Some(entry) {
+        info.state = entry.state
+        info.enabled = (entry.state & 2) == 0
+        if f.access.actionable(key) { info.action = "activate" }
+        else if entry.role == 8 && info.enabled { info.action = "range" }
+        else if entry.role == 3 && info.enabled { info.action = "text" }
+    }
+    if info.modal_blocked || info.exiting {
+        info.blocked = true
+        info.focused = false
+    } else if f.target_bounds(key) is .Some(hit) {
+        info.hit = hit
+        let p = hit.center()
+        info.blocked = hit.is_empty() || f.hit(p.x,p.y) != key
+    } else if info.role == "button" || info.role == "switch" || info.role == "checkbox" ||
+        info.role == "slider" || info.role == "editor" || info.role == "picker" {
+        info.blocked = true
+    }
+    // Direct controls may use the animated rectangle for both paint and hit.
+    // Ignore unrelated subparts such as a slider knob owned by the same key.
+    for track in f.animation.boxes.live {
+        // Keyed layout already recorded a window-space destination. Its own
+        // animation track can be relative to another moving ancestor.
+        if info.parent != 0 || track.key != key { continue }
+        let m = track.value
+        let .Some(current) = f.animated_rect(key,track.id) else { continue }
+        // Widget clipping may round the far edge when computing its width.
+        let box = info.bounds
+        if (box.x-current.x).abs() > 0.001 || (box.y-current.y).abs() > 0.001 ||
+            (box.w-current.w).abs() > 0.001 || (box.h-current.h).abs() > 0.001 { continue }
+        info.target = Rect.new(m.x.target,m.y.target,m.w.target,m.h.target)
+        if m.x.active() || m.y.active() || m.w.active() || m.h.active() { info.moving = true }
+        break
+    }
+    for track in f.animation.scalars.live { if track.key == key && track.value.active() { info.moving = true } }
+    for track in f.animation.layers.live { if track.key == key && track.value.active() { info.moving = true } }
+    for track in f.animation.colors.live {
+        let m = track.value
+        if track.key == key && (m.r.active() || m.g.active() || m.b.active() || m.a.active()) { info.moving = true }
+    }
+}
+
+/// Call after commit. Capture is opt-in for every window, including direct controls.
+pub fn Frame.snapshot(f: Frame) -> UiSnapshot {
+    let nodes: Vec<ControlInfo> = []
+    if f.recording {
+        nodes = f.details.clone()
+        append_direct(mut nodes, f)
+        for node in mut nodes { resolve_info(mut node, f) }
+    }
+    UiSnapshot { window: f.index, revision: f.revision, time_ns: f.time_ns, animating: f.animating(),
+        deadline: f.animation_deadline(), nodes: move nodes }
+}
+
+priv fn below(nodes: Vec<ControlInfo>, key: u64, ancestor: u64) -> bool {
+    let id = key
+    for _level in 0..98 {
+        if id == ancestor { return true }
+        if id == 0 { return false }
+        let next = 0u64
+        for node in nodes { if node.key == id { next = node.parent; break } }
+        id = next
+    }
+    false
+}
+
+/// Match one name within a named ancestor. Missing and ambiguous names never pick the first row.
+pub fn UiSnapshot.locate(s: UiSnapshot, name: str, within: str = "") -> Option<u64> {
+    if name.is_empty() { return .None }
+    let scope = 0u64
+    if !within.is_empty() {
+        for node in s.nodes {
+            if node.name == within {
+                if scope != 0 { return .None }
+                scope = node.key
+            }
+        }
+        if scope == 0 { return .None }
+    }
+    let key = 0u64
+    for node in s.nodes {
+        if node.name == name && (scope == 0 || below(s.nodes,node.parent,scope)) {
+            if key != 0 { return .None }
+            key = node.key
+        }
+    }
+    if key == 0 { .None } else { .Some(key) }
+}
+
+pub fn Frame.locate(f: Frame, name: str, within: str = "") -> Option<u64> {
+    f.snapshot().locate(name,within)
+}
+
+pub fn UiSnapshot.subtree(s: UiSnapshot, root: u64) -> UiSnapshot {
+    let nodes: Vec<ControlInfo> = []
+    for node in s.nodes {
+        if below(s.nodes, node.key, root) { nodes.push(node.clone()) }
+    }
+    UiSnapshot { window: s.window, revision: s.revision, time_ns: s.time_ns,
+        animating: s.animating, deadline: s.deadline, nodes: move nodes }
+}
+
+priv fn json_rect(r: Rect) -> str {
+    let values: Vec<f32> = [r.x,r.y,r.w,r.h]
+    std.json.encode(values)
+}
+
+priv fn node_json(n: ControlInfo) -> str {
+    let s = "{\"key\":\"${n.key}\",\"parent\":\"${n.parent}\",\"name\":${std.json.encode(n.name)}"
+    s.push(",\"role\":${std.json.encode(n.role)},\"label\":${std.json.encode(n.label)},\"state\":${n.state}")
+    s.push(",\"bounds\":${json_rect(n.bounds)},\"target\":${json_rect(n.target)},\"hit\":${json_rect(n.hit)},\"clip\":${json_rect(n.clip)}")
+    s.push(",\"visible\":${n.visible},\"exiting\":${n.exiting},\"moving\":${n.moving},\"focused\":${n.focused}")
+    s.push(",\"enabled\":${n.enabled},\"blocked\":${n.blocked},\"modal_blocked\":${n.modal_blocked}")
+    s.push(",\"shortened\":${n.shortened},\"estimated\":${n.estimated}")
+    s.push(",\"intrinsic\":${std.json.encode(n.intrinsic)},\"available\":${std.json.encode(n.available)}")
+    s.push(",\"source\":${std.json.encode(n.source)},\"action\":${std.json.encode(n.action)}}")
+    move s
+}
+
+/// Include added, changed and removed IDs, preserving full 64-bit identity.
+pub fn UiSnapshot.changed(s: UiSnapshot, before: UiSnapshot) -> Vec<u64> {
+    let keys: Vec<u64> = []
+    for node in s.nodes {
+        let equal = false
+        for old in before.nodes {
+            if old.key == node.key && before.window == s.window { equal = node_json(old) == node_json(node); break }
+        }
+        if !equal { keys.push(node.key) }
+    }
+    for old in before.nodes {
+        let found = for node in s.nodes { if old.key == node.key { break true } } else { false }
+        if !found { keys.push(old.key) }
+    }
+    move keys
+}
+
+pub fn UiSnapshot.json(s: UiSnapshot) -> str {
+    let text = "{\"window\":${s.window},\"revision\":${s.revision},\"time_ns\":${s.time_ns},\"animating\":${s.animating}"
+    text.push(",\"deadline\":${std.json.encode(s.deadline)},\"nodes\":[")
+    for i in 0..s.nodes.len() {
+        if i != 0 { text.push(",") }
+        text.push(node_json(s.nodes[i]))
+    }
+    text.push("]}")
+    move text
+}

@@ -21,7 +21,7 @@ from verify import BASE, check
 OLD = "v0.2.0"
 OLD_SHA = "bcd44ae712d423aa05168259ecbea20dc69470378a9d6c75ca539ed4ab5d2446"
 STARTER_SHA = "906298075327581edffa59b48121f2f608eddc67551d79558a50fbad363ab1a2"
-CURRENT = "v0.3.0"
+CURRENT = "v0.4.0"
 
 
 def stage_candidate(directory, digest, mirror):
@@ -86,9 +86,9 @@ def verify_install(work, version, digest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--candidate", type=Path, metavar="DIR", help="Local v0.3.0 distribution")
+    source.add_argument("--candidate", type=Path, metavar="DIR", help="Local v0.4.0 distribution")
     source.add_argument("--published", action="store_true", help="Test both public release downloads")
-    parser.add_argument("--sha256", metavar="HEX", help="Expected v0.3.0 library SHA-256")
+    parser.add_argument("--sha256", metavar="HEX", help="Expected v0.4.0 library SHA-256")
     parser.add_argument("--blood", default="blood")
     args = parser.parse_args()
     if (args.candidate is None) != (args.sha256 is None):

@@ -1,0 +1,165 @@
+namespace salty
+
+test "custom labels align to shaped bounds and report the first baseline" {
+    let area = Rect.new(10.0, 5.0, 90.0, 30.0)
+    let f = Frame.new(0, 0, area)
+    let guess = f.fit_text(area, "3:27")
+    assert guess.estimated && f.scene.len() == 0
+    f.set_label_metrics("3:27", 14.0, 400, .{ width: 32.0, height: 16.0, baseline: 12.0 })
+    let duration = f.label(area, "3:27", .{ align: .End, vertical: .End })
+    assert !duration.estimated && !duration.shortened && duration.lines == 1
+    assert duration.intrinsic == 32.0 && duration.baseline == 31.0
+    assert duration.bounds.x == 68.0 && duration.bounds.y == 19.0
+    assert duration.bounds.right() == area.right() && duration.bounds.bottom() == area.bottom()
+    let centered = f.fit_text(area, "3:27", .{ align: .Center })
+    assert centered.bounds.x == 39.0 && centered.baseline == 24.0
+    let hidden = f.fit_text(Rect.new(0.0,0.0,0.0,18.0), "3:27")
+    assert hidden.shortened && hidden.intrinsic == 32.0 && hidden.lines == 0
+    f.begin_at(.{ width: 100.0, height: 40.0, scale: 2.0 }, 100)
+    assert f.fit_text(area, "3:27").estimated
+}
+
+test "ellipses retain whole graphemes and the full keyed name" {
+    let area = Rect.new(0.0, 0.0, 28.0, 40.0)
+    for prefix in ["e\u{301}", "👩‍💻", "🇨🇦", "界", "س"] {
+        let title = "${prefix}LONG"
+        let shown = "${prefix}…"
+        let f = Frame.new(0, 0, area)
+        f.set_label_metrics(title, 14.0, 400, .{ width: 100.0, height: 20.0, baseline: 15.0 })
+        f.set_label_metrics(shown, 14.0, 400, .{ width: 24.0, height: 20.0, baseline: 15.0 })
+        f.set_label_metrics("…", 14.0, 400, .{ width: 8.0, height: 20.0, baseline: 15.0 })
+        assert f.mount(View.text("title", title))
+        f.commit()
+        let key = f.path(["title"])
+        assert f.access.contains(key)
+        assert f.access.strings.len() == title.len() + 2
+        assert f.scene.bytes.len() == shown.len()
+        for i in 0..shown.len() { assert f.scene.bytes[i] == shown.byte(i) }
+        let fit = f.fit_text(area, title)
+        assert fit.shortened && fit.intrinsic == 100.0 && fit.bounds.w == 24.0
+        let tiny = f.label(Rect.new(0.0, 0.0, 4.0, 20.0), title)
+        assert tiny.shortened && tiny.lines == 0 && tiny.bounds.is_empty()
+    }
+}
+
+test "unbroken labels wrap at cluster boundaries and explicit lines stay separate" {
+    let box = Rect.new(0.0, 0.0, 36.0, 140.0)
+    let f = Frame.new(0, 0, box)
+    let fit = f.label(box,"abcdefghij\r\nxy", .{ overflow: .Wrap })
+    assert fit.lines == 4 && !fit.shortened
+    assert fit.intrinsic > box.w && fit.bounds.w <= box.w
+    let short = f.label(Rect.new(0.0, 0.0, 36.0, 40.0), "abcdefghij", .{ overflow: .Wrap })
+    assert short.shortened && short.lines == 2
+    assert f.scene.is_balanced()
+}
+
+test "layout includes the trailing cluster even when no complete emoji fits" {
+    let area = Rect.new(0.0,0.0,8.0,60.0)
+    let f = Frame.new(0,0,area)
+    let fit = f.label(area,"👩‍💻", .{ overflow: .Wrap })
+    assert fit.shortened && fit.lines == 1 && f.scene.bytes.len() == "👩‍💻".len()
+    assert f.scene.is_balanced()
+}
+
+test "clip paints a full mixed script label and wrap measures the same input" {
+    let area = Rect.new(0.0,0.0,100.0,25.0)
+    let f = Frame.new(0,0,area)
+    let title = "الساحل 川 e\u{301} 東京 2031"
+    let fit = f.label(area,title,.{ overflow: .Clip })
+    assert fit.shortened && fit.bounds.w == 100.0
+    assert f.scene.bytes.len() == title.len() && f.scene.is_balanced()
+    let wrapped = f.fit_text(Rect.new(0.0,0.0,100.0,220.0), title,.{ overflow: .Wrap })
+    assert wrapped.lines > 1 && !wrapped.shortened
+}
+
+priv fn form_view(field: Field, picker: Picker) -> View {
+    View.stack("form", [
+        View.section("filters","Filters",[
+            View.field("query",field,"Search"),
+            View.picker("photo",picker,"Photo","Find a photo")
+        ]),
+        View.actions("tools", [
+            View.button("reset","Reset filters",.{ intent: .Secondary }),
+            View.button("save","Save")
+        ])
+    ], .{ padding: 16.0 })
+}
+
+test "measured form reflows in source order with its editor state and focus" {
+    let field = Field.new(20, "draft")
+    let picker = Picker.new(21, 22)
+    let _ = picker.add(101,"Beach")
+    for theme in [WidgetTheme.light(), WidgetTheme.dark(), WidgetTheme.light().compact(), WidgetTheme.dark().compact()] {
+        for width in [360.0f32, 768.0f32, 1280.0f32] {
+            for scale in [1.0f32, 2.0f32] {
+                let area = Rect.new(0.0, 0.0, width, 620.0)
+                let f = Frame.new(0, 0, area)
+                f.focused = true
+                f.set_label_width("Reset filters", theme.size, 600, 111.0 * scale)
+                f.set_label_width("Save", theme.size, 600, 47.0 * scale)
+                let form = form_view(field, picker)
+                let h = f.content_height(form, width, theme)
+                assert h < area.h && h >= theme.height * 3.0
+                assert f.mount(form, theme)
+                f.commit()
+                let save = f.path(["form", "tools", "save"])
+                let reset = f.path(["form", "tools", "reset"])
+                assert f.tab_order().len() == 4
+                assert f.tab_order()[0] == 20 && f.tab_order()[1] == 21
+                assert f.tab_order()[2] == reset && f.tab_order()[3] == save
+                let .Some(a) = f.target_bounds(reset) else { assert false; return }
+                let .Some(b) = f.target_bounds(save) else { assert false; return }
+                assert b.right() == width - 16.0 && b.h == theme.height
+                assert (b.y > a.y) == (width == 360.0 && scale == 2.0)
+                assert !b.intersects(a)
+            }
+        }
+    }
+}
+
+test "grid fits content at each breakpoint" {
+    for w in [360.0f32, 768.0f32, 1280.0f32] {
+        let area = Rect.new(0.0, 0.0, w, 300.0)
+        let f = Frame.new(0, 0, area)
+        let grid = View.grid("cards", 330.0, [
+            View.button("a","A"), View.button("b","B"), View.button("c","C")
+        ])
+        assert f.mount(grid)
+        f.commit()
+        let .Some(a) = f.target_bounds(f.path(["cards","a"])) else { assert false; return }
+        let .Some(b) = f.target_bounds(f.path(["cards","b"])) else { assert false; return }
+        let .Some(c) = f.target_bounds(f.path(["cards","c"])) else { assert false; return }
+        assert (a.y == b.y) == (w >= 768.0)
+        assert (a.y == c.y) == (w >= 1280.0)
+        assert !a.intersects(b) && !b.intersects(c)
+    }
+}
+
+test "a keyed picker overlays later siblings and restores tab order on dismiss" {
+    let area = Rect.new(0.0,0.0,360.0,500.0)
+    let f = Frame.new(0,0,area)
+    let field = Field.new(20)
+    let picker = Picker.new(21,22)
+    let _ = picker.add(101,"Beach")
+    picker.show()
+    f.set_reduced_motion(true)
+    assert f.mount(form_view(field,picker))
+    f.commit()
+    let save = f.path(["form","tools","save"])
+    assert f.path(["form","filters","photo"]) == 21
+    assert f.path(["form","filters","query"]) == 20
+    assert f.popup_trigger() == 21 && f.access.contains(101)
+    assert !f.access.contains(save) && !f.tab_order().contains(save)
+    picker.close()
+    f.begin_at(.{ width: 360.0, height: 500.0 }, 200000000)
+    assert f.mount(form_view(field,picker))
+    f.commit()
+    assert f.popup_trigger() == 0 && f.tab_order().contains(save) && f.focus == 21
+}
+
+test "an invalid grid or ambiguous action group fails at its own declaration" {
+    assert !View.grid("error", 0.0, []).valid()
+    assert !View.actions("double", [View.button("play","Play"),View.button("save","Save")]).valid()
+    assert !View.actions("none", [View.button("later","Later",.{ intent: .Quiet })]).valid()
+    assert !View.actions("nested", [View.button("submit","Send"), View.text("text","Note")]).valid()
+}

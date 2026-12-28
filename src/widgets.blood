@@ -1,13 +1,15 @@
 namespace salty
-
 /// Shared timings in seconds. Immediate presses never wait for a tween.
 @derive(Copy)
 pub struct WidgetMotion {
+    pub enter_ms: u32 = 160
+    pub exit_ms: u32 = 110
     pub hover: f32 = 0.10
     pub release: f32 = 0.12
     pub check: f32 = 0.14
     pub tabs: f32 = 0.18
     pub layout: f32 = 0.22
+    pub pulse: f32 = 0.24
     pub toggle: Curve = .Spring { seconds: 0.24, bounce: 0.10 }
 }
 
@@ -89,12 +91,14 @@ pub struct WidgetStyle {
     pub disabled: bool = false
     /// Persistent button selection is separate from the transient pointer press.
     pub selected: bool = false
+    /// Icon toggles animate the glyph while keeping the target steady.
+    pub pulse: bool = false
     /// Center the checkbox or switch in its whole target, keeping its accessible name.
     pub hide_label: bool = false
 }
 
 priv fn is_focused(f: Frame, key: u64, style: WidgetStyle) -> bool {
-    !style.disabled && f.has_focus(key)
+    !f.paint_only && !style.disabled && f.has_focus(key)
 }
 
 priv fn focus_radius(rect: Rect, ring: Rect, base_radius: f32) -> f32 {
@@ -133,6 +137,7 @@ priv fn paint_focus(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle) {
 
 priv fn register_widget(mut f: Frame, key: u64, rect: Rect, role: AccessibleRole,
     label: str, value: str, style: WidgetStyle, checked: bool) -> bool {
+    if f.paint_only { return true }
     if key == 0 || f.access.contains(key) || label.contains("\u{0}") || value.contains("\u{0}") { return false }
     let visible = f.bounds.intersect(rect)
     if visible.w <= 0.0 || visible.h <= 0.0 { return false }
@@ -188,7 +193,7 @@ priv fn top_edge(mut f: Frame, rect: Rect, radius: f32, color: u32) {
     }
 }
 
-priv fn button_face(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle) -> (u32, Rect) {
+priv fn button_face(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle, row_marker: bool = false) -> (u32, Rect) {
     let t = style.theme
     let (bg, fg) = button_colors(f, key, style)
     let curve = tint_curve(f, key, t)
@@ -200,15 +205,20 @@ priv fn button_face(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle) -> (
         f.scene.fill(Rect.new(rect.x, rect.y + 1.5, rect.w, rect.h), t.shadow, t.radius)
     }
     f.scene.fill(rect, fill, t.radius)
-    if raised { top_edge(mut f, rect, t.radius, if down { t.shadow } else { t.highlight }) }
-    if style.intent == .Secondary {
+    if raised && style.intent == .Secondary { top_edge(mut f, rect, t.radius, if down { t.shadow } else { t.highlight }) }
+    if style.intent == .Secondary && t.border != 0 {
         let outline = if style.disabled { t.divider } else if style.selected { text } else { t.border }
         f.scene.stroke(inset(rect, 0.5), outline, std.num.max(0.0, t.radius - 0.5), 1.0)
     }
     // Selection has a shape cue even on a monochrome display.
-    if style.selected && rect.h >= t.size + 9.0 && rect.w >= 12.0 {
-        let w = std.num.min(16.0, rect.w * 0.4)
-        f.scene.fill(Rect.new(rect.center().x - w * 0.5, rect.bottom() - 4.0, w, 2.0), text, 1.0)
+    if style.selected && !style.pulse && rect.h >= t.size + 9.0 && rect.w >= 12.0 {
+        if row_marker && rect.w > rect.h * 3.0 {
+            let h = std.num.min(26.0, rect.h * 0.5)
+            f.scene.fill(Rect.new(rect.x + 1.0, rect.center().y - h * 0.5, 3.0, h), text, 1.5)
+        } else {
+            let w = std.num.min(16.0, rect.w * 0.4)
+            f.scene.fill(Rect.new(rect.center().x - w * 0.5, rect.bottom() - 4.0, w, 2.0), text, 1.0)
+        }
     }
     let content = rect
     if down && !f.reduced_motion && rect.h > t.size + 4.0 {
@@ -219,63 +229,122 @@ priv fn button_face(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle) -> (
 }
 
 priv fn centered_label(mut f: Frame, rect: Rect, label: str, size: f32, color: u32, weight: u32) {
-    let w = f.label_width(label, size, weight)
-    let pad = std.num.max(0.0, (rect.w - w) * 0.5)
+    let width = f.label_width(label, size, weight)
+    if width > rect.w {
+        let _ = f.label(rect, label, .{ size, color, weight, align: .Center })
+        return
+    }
+    let pad = (rect.w - width) * 0.5
     f.scene.text(Rect.new(rect.x + pad, rect.y, rect.w - pad, rect.h), label, size, color, weight)
+}
+
+priv fn has_name(label: str) -> bool {
+    let chars = std.text.chars(label)
+    while chars.next() is .Some(c) {
+        if c > 32 && c != 127 && c != 0x200b && c != 0xfeff && !std.text.is_whitespace(c) { return true }
+    }
+    false
+}
+
+// Single registration and face for all button content. Only the owning button
+// participates in focus, tooltip routing and accessibility.
+priv fn start_button(mut f: Frame, key: u64, rect: Rect, label: str, style: WidgetStyle, row_marker: bool = false) -> Option<(u32, Rect)> {
+    if !has_name(label) || !paintable(rect, style.theme.radius) ||
+        !register_widget(mut f, key, rect, .Button, label, "", style, false) { return .None }
+    .Some(button_face(mut f, key, rect, style, row_marker))
+}
+
+priv fn end_button(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle, hint: str = "") {
+    if !hint.is_empty() && !style.disabled { f.tooltip(key, rect, hint, style.theme) }
+    paint_focus(mut f, key, rect, style)
 }
 
 /// Registration returns false on invalid or duplicate identity, or no visible area.
 /// Handle Event.kind == .Activate with Event.data.key == key to perform the action.
 pub fn Frame.button(mut f: Frame, key: u64, rect: Rect, label: str, style: WidgetStyle = .{}) -> bool {
-    if !register_widget(mut f, key, rect, .Button, label, "", style, false) { return false }
-    let (color, content) = button_face(mut f, key, rect, style)
+    let .Some((color, content)) = start_button(mut f, key, rect, label, style) else { return false }
     centered_label(mut f, content, label, style.theme.size, color, 600)
-    paint_focus(mut f, key, rect, style)
+    end_button(mut f, key, rect, style)
     true
 }
 
-priv fn has_name(label: str) -> bool {
-    for i in 0..label.len() {
-        if label.byte(i) > 32 { return true }
-    }
-    false
+priv fn selection_scale(mut f: Frame, key: u64, style: WidgetStyle) -> f32 {
+    if !style.pulse { return 1.0 }
+    let value = f.transition(key, .Pulse, if style.selected { 1.0 } else { 0.0 }, style.theme)
+    1.0 + 1.6 * value * (1.0 - value)
 }
 
-priv fn icon_action(mut f: Frame, key: u64, rect: Rect, label: str, path: str,
-    style: WidgetStyle, caption: bool) -> bool {
-    if !has_name(label) || path.is_empty() || !register_widget(mut f, key, rect, .Button, label, "", style, false) {
-        return false
-    }
+priv fn icon_control(mut f: Frame, key: u64, rect: Rect, label: str, icon: Icon,
+    style: WidgetStyle, caption: bool, hint: str) -> bool {
+    if !icon.valid() || hint.contains("\u{0}") { return false }
+    let .Some((color, content)) = start_button(mut f, key, rect, label, style) else { return false }
+    icon_content(mut f,key,rect,content,label,icon,style,caption,hint,color)
+}
+
+priv fn icon_content(mut f: Frame, key: u64, rect: Rect, content: Rect, label: str, icon: Icon,
+    style: WidgetStyle, caption: bool, hint: str, color: u32) -> bool {
     let t = style.theme
-    let (color, content) = button_face(mut f, key, rect, style)
-    let d = std.num.min(t.size + 4.0, std.num.min(rect.w, rect.h))
+    let d = std.num.min(icon.diameter(t), std.num.min(rect.w, rect.h))
     let c = content.center()
     let width = if caption { f.label_width(label, t.size, 600) } else { 0.0 }
     let combined = d + t.gap + width
-    let show = caption && combined + t.padding <= rect.w
-    let x = c.x - (if show { combined } else { d }) * 0.5
-    f.icon(Rect.new(x, c.y - d * 0.5, d, d), path, color, if style.selected { 2.0 } else { 1.7 })
+    let show = caption && combined + t.padding <= content.w
+    let cell = content
     if show {
-        let left = x + d + t.gap
+        cell.x = c.x - combined * 0.5
+        cell.w = d
+        let left = cell.right() + t.gap
         f.scene.text(Rect.new(left, content.y, rect.right() - left, content.h), label, t.size, color, 600)
-    } else if !style.disabled {
-        f.tooltip(key, rect, label, style.theme)
     }
-    paint_focus(mut f, key, rect, style)
-    true
+    let scale = selection_scale(mut f, key, style)
+    let ok = paint_icon(mut f, cell, icon, style, color, scale)
+    end_button(mut f, key, rect, style, if !show && hint.is_empty() { label } else { hint })
+    ok
+}
+
+// The legacy path overloads borrow the frame's scratch capacity in turn,
+// even when consecutive controls use different glyphs and stroke weights.
+priv fn path_control(mut f: Frame, key: u64, rect: Rect, label: str, path: str,
+    style: WidgetStyle, caption: bool) -> bool {
+    let icon = Icon { supplied: true, data: std.mem.replace(mut f.icon_scratch, []),
+        style: .{ stroke: if style.selected { 2.0 } else { 1.7 } } }
+    parse_icon(path, mut icon.data)
+    let ok = icon_control(mut f, key, rect, label, icon, style, caption, "")
+    f.icon_scratch = move icon.data
+    ok
 }
 
 /// The visible icon is a stroked 24-unit SVG path. Its accessible name doubles as a tooltip.
 pub fn Frame.icon_button(mut f: Frame, key: u64, rect: Rect, label: str, path: str,
     style: WidgetStyle = .{}) -> bool {
-    icon_action(mut f, key, rect, label, path, style, false)
+    path_control(mut f, key, rect, label, path, style, false)
 }
 
 /// Center a leading icon and measured caption together. When space is tight,
 /// keep the same target, icon and accessible name, and move the caption to a tooltip.
 pub fn Frame.button_with_icon(mut f: Frame, key: u64, rect: Rect, label: str, path: str,
     style: WidgetStyle = .{}) -> bool {
-    icon_action(mut f, key, rect, label, path, style, true)
+    path_control(mut f, key, rect, label, path, style, true)
+}
+
+pub fn Frame.icon_action(mut f: Frame, key: u64, rect: Rect, label: str, icon: Icon,
+    style: WidgetStyle = .{}, hint: str = "") -> bool {
+    icon_control(mut f, key, rect, label, icon, style, false, hint)
+}
+
+pub fn Frame.icon_label(mut f: Frame, key: u64, rect: Rect, label: str, icon: Icon,
+    style: WidgetStyle = .{}, hint: str = "") -> bool {
+    icon_control(mut f, key, rect, label, icon, style, true, hint)
+}
+
+pub fn Frame.icon_toggle(mut f: Frame, key: u64, rect: Rect, label: str, selected: bool,
+    off: Icon, on: Icon, style: WidgetStyle = .{}, hint: str = "") -> bool {
+    if !off.valid() || !on.valid() { return false }
+    let resolved = style
+    resolved.selected = selected
+    resolved.pulse = true
+    if selected { f.icon_action(key, rect, label, on, resolved, hint) }
+    else { f.icon_action(key, rect, label, off, resolved, hint) }
 }
 
 priv fn control_label(mut f: Frame, rect: Rect, offset: f32, label: str, style: WidgetStyle) {

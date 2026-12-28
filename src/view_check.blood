@@ -1,0 +1,199 @@
+namespace salty
+
+/// A rejected declaration identifies the local control and how to repair it.
+pub struct ViewIssue {
+    pub path: str
+    pub property: str
+    pub reason: str
+}
+
+priv fn bad_view(name: str, property: str, reason: str) -> Option<ViewIssue> {
+    .Some(ViewIssue { path: name.clone(), property: property.clone(), reason: reason.clone() })
+}
+
+priv fn style_ok(s: Style) -> bool {
+    s.length.is_finite() && s.grow.is_finite() && s.min_size.is_finite() && s.max_size.is_finite() &&
+        s.gap.is_finite() && s.padding.is_finite() && s.border_width.is_finite() && s.radius.is_finite() &&
+        s.size.is_finite() && s.text.size.is_finite() && s.min_size <= s.max_size &&
+        s.gap >= 0.0 && s.padding >= 0.0 && s.min_size >= 0.0 && s.grow >= 0.0
+}
+
+// Reserve declaration keys in a separate namespace from render paths. Even
+// closed panels and clipped editors must agree across mount calls this pass.
+priv fn reserve_view(mut live: Map<str,u64>, move token: str) -> bool {
+    if live.contains(token) { return false }
+    live.insert(move token,1)
+    true
+}
+
+priv fn editor_slot(mut live: Map<str,u64>, key: u64) -> bool {
+    key > 0 && key < 0x8000000000000000 && reserve_view(mut live,"?editor/$key")
+}
+
+priv fn validate_tree(v: View, mut live: Map<str,u64>, depth: u64, interactive: bool = true) -> Option<ViewIssue> {
+    if depth > 96 { return bad_view(v.name,"children","Reduce nesting to 96 levels") }
+    if v.name.is_empty() || v.name.contains("\u{0}") {
+        return bad_view(v.name,"name","Give each child a nonempty local name without NUL")
+    }
+    if v.explicit_id && (!has_name(v.logical) || v.logical.contains("\u{0}") || !reserve_view(mut live,"?id/${v.logical}")) {
+        return bad_view(v.name,"identity","Supply a unique ID including the item and part")
+    }
+    if v.caption.contains("\u{0}") || v.hint.contains("\u{0}") {
+        return bad_view(v.name,"label","Remove NUL from the label or hint")
+    }
+    if !style_ok(v.style) { return bad_view(v.name,"style","Use finite sizes, ordered limits and nonnegative gaps") }
+    if v.kind is .Icon | .VisualButton | .Button | .Checkbox(_) | .Switch(_) | .Slider { .. } | .Field | .Picker && !has_name(v.caption) {
+        if !(v.kind is .Field | .Picker) || !has_name(v.hint) {
+            return bad_view(v.name,"label","Give this control a visible or accessible name")
+        }
+    }
+    if v.kind is .Reveal { .. } && v.children.len() != 1 {
+        return bad_view(v.name,"children","Keep exactly one child inside a reveal")
+    }
+    if (v.kind is .Icon | .Glyph || v.icon.present()) && !v.icon.valid() {
+        return bad_view(v.name,"icon","Use a valid path, positive view box and visible fill or stroke")
+    }
+    if v.kind is .Artwork && !v.children.is_empty() && !visual_content(v.children[0]) {
+        return bad_view(v.name,"children","Use decorative content over artwork")
+    }
+    if v.kind is .Artwork && (v.path.is_empty() || v.path.contains("\u{0}")) {
+        return bad_view(v.name,"artwork","Supply a nonempty local artwork path")
+    }
+    if v.kind is .Actions && !valid_actions(v) {
+        return bad_view(v.name,"intent","Choose exactly one primary button in an action group")
+    }
+    if v.form_field {
+        let issue = check_form_field(v)
+        if issue.is_some() { return move issue }
+    }
+    if v.segmented {
+        let issue = segment_issue(v)
+        if issue.is_some() { return move issue }
+    }
+    if v.kind is .Grid { minimum } && (!minimum.is_finite() || minimum <= 0.0) {
+        return bad_view(v.name,"minimum","Use a positive finite minimum column width")
+    }
+    if v.kind is .Slider { value, min, max, step } && (!value.is_finite() || !(max-min).is_finite() ||
+        min >= max || !step.is_finite() || step <= 0.0) {
+        return bad_view(v.name,"range","Supply a finite value, increasing limits and a positive step")
+    }
+    if v.kind is .Field | .Picker {
+        if !editor_slot(mut live,editor_key(v)) {
+            return bad_view(v.name,"key","Give each field and picker a separate positive app key")
+        }
+    }
+    // Only an enabled, expanded branch can own a popup. Declaration keys
+    // stay reserved even when the controls are hidden or painting an exit.
+    let active = interactive && !v.style.disabled && !(v.kind is .Reveal(false))
+    if v.picker_data is .Some(picker) {
+        if v.placeholder.contains("\u{0}") {
+            return bad_view(v.name,"search","Remove NUL from the picker's search label")
+        }
+        if active && picker.open && !reserve_view(mut live,"?open") {
+            return bad_view(v.name,"open","Open only one picker at a time")
+        }
+        if picker.field.key != 0 && !editor_slot(mut live,picker.field.key) {
+            return bad_view(v.name,"key","Give the search field its own app key or use zero for a menu")
+        }
+        for choice in picker.choices {
+            if !editor_slot(mut live,choice.id) {
+                return bad_view(v.name,"key","Give each picker choice a unique positive app key")
+            }
+        }
+    }
+    if !v.message.is_empty() && !(v.kind is .Button | .VisualButton | .Icon | .Checkbox(_) | .Switch(_) | .Slider { .. } | .Field | .Picker) {
+        return bad_view(v.name,"action","Bind an action to the interactive parent")
+    }
+    if !v.children.is_empty() {
+        let names = Set.new<str>()
+        for child in v.children {
+            if !names.insert(child.name.clone()) {
+                return bad_view(v.name,"children","Duplicate child '${child.name}'. Give siblings unique names")
+            }
+            let issue = validate_tree(child,mut live,depth+1,active)
+            if move issue is .Some(error) {
+                error.path = "${v.name}/${error.path}"
+                return .Some(move error)
+            }
+        }
+    }
+    if v.kind is .VisualButton && (v.children.len() != 1 || !visual_content(v.children[0])) {
+        return bad_view(v.name,"children","Place independent actions alongside this button")
+    }
+    .None
+}
+
+/// Check the complete description without painting or registering any hit targets.
+pub fn View.issue(v: View) -> Option<ViewIssue> {
+    let live = Map.new<str,u64>()
+    validate_tree(v,mut live,0)
+}
+
+pub fn View.valid(v: View) -> bool { v.issue().is_none() }
+
+/// Return the first diagnostic from this paint, including rejected mount calls.
+pub fn Frame.issue(f: Frame) -> Option<ViewIssue> {
+    if f.failure is .Some(i) { return bad_view(i.path,i.property,i.reason) }
+    .None
+}
+
+priv fn identity_token(v: View, slot: str) -> str {
+    let role = view_role(v)
+    "!${slot.len()}:$slot/$role/${v.message}"
+}
+
+/// Logical identity can move. The public path still describes current placement.
+/// Separate type and action identity prevents pointer-up from crossing a replacement.
+priv fn claim_view(mut f: Frame, parent: u64, v: View) -> Option<u64> {
+    let name = v.name
+    let path = "$parent/$name"
+    if f.ids.live.contains(path) { return .None }
+    let slot = if v.explicit_id { "@${v.logical}" } else { "#$path" }
+    if v.explicit_id && f.ids.live.contains(slot) { return .None }
+    let token = identity_token(v,slot)
+    let id = f.ids.keys.get(token) ?? 0
+    let editor = editor_key(v)
+    if editor != 0 {
+        // A field keeps its app key even on replacement. Only the published
+        // declaration can transfer an active press across a corrective pass.
+        if editor == f.pressed {
+            let original = if f.saved_keys is .Some(keys) { keys.get(token) ?? 0 } else { id }
+            if original != editor { f.pressed = 0 }
+        }
+        f.ids.live.insert("#editor/$path",editor)
+        id = editor
+    } else if id == 0 {
+        id = f.ids.next | 0x8000000000000000
+        f.ids.next += 1
+    }
+    f.ids.live.insert(move token, id)
+    if v.explicit_id { f.ids.live.insert(move slot,id) }
+    f.ids.live.insert(move path,id)
+    .Some(id)
+}
+
+/// Resolve a stable ID on the current window without any ancestor paths.
+pub fn Frame.identified(f: Frame, id: str) -> u64 { f.ids.keys.get("@$id") ?? 0 }
+
+priv fn view_role(v: View) -> str {
+    match v.kind {
+        .Button | .Icon | .VisualButton => "button"
+        .Checkbox(_) => "checkbox"
+        .Switch(_) => "switch"
+        .Slider { .. } => "slider"
+        .Field => "editor"
+        .Picker => "picker"
+        .Text => "text"
+        .Badge => "badge"
+        .Glyph => "glyph"
+        .Artwork => "artwork"
+        .Space => "space"
+        .Reveal { .. } => "reveal"
+        .Stack => "stack"
+        .Grid { .. } => "grid"
+        .Toolbar => "toolbar"
+        .Actions => "actions"
+        .Column => "column"
+        .Row => if v.segmented { "segmented" } else { "row" }
+    }
+}

@@ -1,6 +1,7 @@
 """Test a clean consumer. Run with --published to fetch the real GitHub release."""
 import argparse
 from hashlib import sha256
+import io
 import os
 from pathlib import Path
 import shutil
@@ -9,6 +10,7 @@ import tarfile
 import tempfile
 import zipfile
 
+import catalog
 import package
 
 BASE = "https://github.com/KVoltNeon/SaltyUI/releases/download"
@@ -17,6 +19,14 @@ BASE = "https://github.com/KVoltNeon/SaltyUI/releases/download"
 def check(ok, message):
     if not ok:
         raise RuntimeError(message)
+
+
+def synthetic_files(tar, version, fake, marker):
+    with tarfile.open(fileobj=io.BytesIO(tar), mode="r:") as bundle:
+        files = {entry.name: bundle.extractfile(entry).read() for entry in bundle if entry.isfile()}
+    files["package.blood"] = files["package.blood"].replace(version[1:].encode(), fake[1:].encode())
+    files["src/app.blood"] += marker
+    return files
 
 
 def exercise(root, compiler, published, pinned=False):
@@ -31,6 +41,7 @@ def exercise(root, compiler, published, pinned=False):
     cache = work / ".salty-cache" / (sha256(tar).hexdigest() + ".tar")
     check(orig == f"{version} {sha256(tar).hexdigest()}\n".encode(), "Starter pin mismatch")
     check(cache.read_bytes() == tar, "Mismatched archives")
+    catalog.verify_starter(work, version, tar)
     env = os.environ.copy()
     env.pop("BLOOD_DB", None)
 
@@ -50,6 +61,7 @@ def exercise(root, compiler, published, pinned=False):
         # Exercise the consumer's committed pin even as the framework advances.
         # Use only the public API that existed at v0.1.0 for the legacy Counter.
         (work / "desk/main.blood").write_bytes(package.source_bytes(package.TEMPLATES / "main.blood.in"))
+        (work / "desk/recipes.blood").unlink()
         cache.unlink()
         pin = Path(__file__).with_name("salty.lock").read_bytes()
         lock.write_bytes(pin)
@@ -116,9 +128,7 @@ def exercise(root, compiler, published, pinned=False):
         (path / "SHA256SUMS").write_bytes(f"{sha256(data).hexdigest()}  {name}\n".encode())
 
     fake = "v0.99.1"
-    files = package.local_files(package.ROOT)
-    files["package.blood"] = files["package.blood"].replace(version[1:].encode(), fake[1:].encode())
-    files["src/app.blood"] += marker
+    files = synthetic_files(tar, version, fake, marker)
     fixture(version, tar)
     fixture(fake, package.runtime(files))
     sync("update", fake)

@@ -1,0 +1,116 @@
+namespace salty
+
+/// Attach a local message to this control. Use an app enum deriving std.Json.
+/// Messages are owned values. No model borrows or native handles cross a paint.
+pub fn View.on<T: std.Json>(move v: View, message: T) -> View {
+    v.message = std.json.encode(message)
+    move v
+}
+
+priv fn check_bindings<T: std.Json>(v: View, depth: u64) -> Option<ViewIssue> {
+    if depth > 96 { return bad_view(v.name,"children","Reduce nesting to 96 levels") }
+    if v.message.is_empty() {
+        if v.kind is .Button | .VisualButton | .Icon | .Checkbox(_) | .Switch(_) | .Slider { .. } {
+            return bad_view(v.name,"action","Attach the app action with .on(...)")
+        }
+    } else {
+        let action: Option<T> = try std.json.decode<T>(v.message)
+        if action.is_none() { return bad_view(v.name,"action","Bind a message that decodes to the app action type") }
+    }
+    for child in v.children {
+        let issue = check_bindings<T>(child,depth+1)
+        if move issue is .Some(error) {
+            error.path = "${v.name}/${error.path}"
+            return .Some(move error)
+        }
+    }
+    .None
+}
+
+/// Require a local action on buttons, toggles and sliders. Validate all supplied
+/// bindings against T, including optional field and picker messages, before paint.
+pub fn Frame.mount_actions<T: std.Json>(mut f: Frame, root: View, theme: WidgetTheme = .{}) -> bool {
+    if f.failure.is_some() { return false }
+    let issue = check_bindings<T>(root,0)
+    if issue.is_some() {
+        f.failure = move issue
+        return false
+    }
+    f.mount(root,theme)
+}
+
+/// Stable within one window across reparenting. Include the repeated item's ID.
+pub fn View.identified(move v: View, id: str) -> View {
+    v.logical = id.clone()
+    v.explicit_id = true
+    move v
+}
+
+priv struct Route {
+    priv key: u64
+    priv message: str
+    priv range: Option<f32> = .None
+    priv boolean: bool = false
+    priv editor: bool = false
+}
+
+pub enum Change {
+    Press
+    Checked(bool)
+    Range(f32)
+    Text(str)
+}
+
+pub struct ActionEvent<T> {
+    pub action: T
+    pub key: u64
+    pub change: Change
+}
+
+/// Match only semantic activation. Raw pointer and key events cannot trigger it twice.
+pub fn Frame.action<T: std.Json>(f: Frame, e: Event) -> Option<T> {
+    if e.kind != .Activate || !f.access.actionable(e.data.key) { return .None }
+    for route in f.routes {
+        if route.key == e.data.key {
+            let msg: Option<T> = try std.json.decode<T>(route.message)
+            return move msg
+        }
+    }
+    .None
+}
+
+/// Resolve changes using the committed control geometry. Text contains the
+/// single-line insertion from committed text or paste, excluding IME preedit.
+/// Keep document selection, composition and text editing with Field.handle.
+pub fn Frame.change<T: std.Json>(f: Frame, e: Event) -> Option<ActionEvent<T>> {
+    for route in f.routes {
+        let key = route.key
+        let change = Change.Press
+        if route.range is .Some(value) {
+            let .Some(next) = f.slider_change(key, e, value) else { continue }
+            change = .Range(next)
+        } else if route.editor {
+            if key != f.focus || !(e.kind is .Text | .Paste) || field_hit(f,key).is_none() { continue }
+            let text = single_line(e.text)
+            if text.is_empty() { continue }
+            change = .Text(move text)
+        } else {
+            if key != e.data.key || e.kind != .Activate || !f.access.actionable(key) { continue }
+            if route.boolean && f.access.entry(key) is .Some(entry) {
+                change = .Checked((entry.state & 4) == 0)
+            }
+        }
+        let msg: Option<T> = try std.json.decode<T>(route.message)
+        let .Some(action) = move msg else { return .None }
+        return .Some(ActionEvent<T> { action: move action, key, change: move change })
+    }
+    .None
+}
+
+priv fn bind_action(mut f: Frame, v: View, key: u64) {
+    if v.message.is_empty() || !f.order.contains(key) { return }
+    let route = Route { key, message: v.message.clone(), boolean: v.kind is .Checkbox(_) | .Switch(_),
+        editor: v.kind is .Field }
+    if v.kind is .Slider { value, .. } { route.range = .Some(value) }
+    f.routes.push(move route)
+}

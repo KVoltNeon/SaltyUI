@@ -2,6 +2,95 @@
 
 This is an engineering preview. A successful build, an executed host test, a model assertion and an upstream comparison answer different questions. This document records each separately.
 
+## Running checks after an edit
+
+Use `python -B tools/check_changed.py --plan` and `python -B tools/check_changed.py --run` while editing. Use `--base REF` to include committed changes since a revision or `--paths FILE ...` to select specific inputs. Add `--gui` for matched desktop interactions.
+
+Run integration once on the release sources with BLOOD 0.0.25. On Windows use an unobstructed 96 DPI desktop.
+
+~~~powershell
+python -B tools/check_changed.py --all --plan
+python -B tools/check_changed.py --all --run
+~~~
+
+The runner prints elapsed time per check and the three slowest commands. Up to three headless processes can run together. The repository's compiler commands share a single queue. ABI, consumer, release and bridge builds use independent workspaces. Use `--jobs 1` for serial execution and streaming logs. Each bridge test waits for its own build. After a failure the runner drains active commands and returns a nonzero status. `--keep-going` runs the remaining independent checks.
+
+Windows runs each desktop command alone after headless work finishes. To split the run across desktop sessions, use `--all --no-gui --run` followed by `--all --gui-only --run` on the same sources. The desktop pass rebuilds its demos to avoid testing stale binaries. After a successful headless run you can repeat the desktop pass independently. Keep timing measurements separate from compilation and other validation work.
+
+## Local 0.4.0 checks
+
+### Reading preferences and starter
+
+On Windows 11 build 26300 x64 at 96 DPI with BLOOD 0.0.25, `python -B tools/check_changed.py --all --run` passed **24 of 24 integration checks in 151.9 seconds**. All 319 BLOOD tests, 81 Python tests and four offline starter tests passed. All 13 demos built. The starter catalog covers 31 public `View` constructors. [Starter recipes](../tests/consumer/recipes.blood.in) · [Package verifier](../tools/release/verify.py)
+
+All 11 apps in the local Windows ZIP passed a separate [live desktop check](../tools/release/check_demos.py). In [Reading preferences](../examples/preferences.blood), keyboard input switched the theme from light to dark and back to light.
+
+The public v0.2.0 starter upgraded to the local v0.4.0 candidate. The rollback fetched the published v0.2.0 package and restored all 39 files, including the manifest. Run the [upgrade check](../tools/release/upgrade.py) against that candidate with `python -B tools/release/upgrade.py --candidate build/rune-release --sha256 7338cf6e47651c0bc538c432e35ec1c243cc656da5a0c0008f2232c03cc6ed22`.
+
+The 16 offscreen samples tracked the Save button from y = 411 to y = 481 DIPs. The driver reported zero motion issues and the scene was at rest at 2350 ms. Reproduce with LLVM and FFmpeg on PATH.
+
+~~~powershell
+python -B tools/premium/offscreen.py --app examples/preferences.blood --factory 'preferences()' --scene reader-motion --width 860 --height 560 --times-ms 0 300 324 352 400 500 750 766 790 827 882 1000 1150 1185 1240 2350 --click 300 320 140 --click 750 182 372 --click 1150 720 42 --watch save --max-step 44
+~~~
+
+Check Tab entry and arrow activation with the [segmented tests](../tests/segmented_tests.blood), error and help priority with the [field tests](../tests/form_field_tests.blood) and interrupted sizing with the [reflow tests](../tests/reflow_tests.blood). The app tests simulate input at 360 and 860 DIPs. [Segmented choices](segmented.md) · [Labeled controls](form-field.md) · [Reveal capture commands](reflow.md)
+
+### Earlier 0.4.0 integration run
+
+The unreleased checkout passed **24 of 24 integration checks in 108.4 seconds** on a warmed Windows 11 build 26300 x64 host at 96 DPI with BLOOD 0.0.25, LLVM 23.1.6 and Windows PowerShell 5.1. All 292 BLOOD tests and 73 Python tests passed. All ten demos extracted from the local ZIP passed live desktop checks, including theme switching. Repackaging after the parallel build produced a byte-identical demo ZIP.
+
+The [quick performance run](quick-perf.md) with offscreen capture took 13.139 seconds warm. All 133 tests passed. The run covered 500 profile frames and eight timed reveal samples with zero reported issues.
+
+The [package verifier](../tools/release/verify.py) extracted a clean starter, validated its runtime digest and regenerated `components.json` from the shipped sources and recipes. The offline starter compiled and passed three tests covering the [photo counter](../tests/consumer/starter.blood.in), [transport and control recipes](../tests/consumer/recipes.blood.in). The catalog covers 29 public `View` constructors. [Generation](../tools/release/catalog.py) · [Inventory and stale recipe checks](../tests/tools/test_catalog.py)
+
+~~~powershell
+python -B tools/check_changed.py --all --run
+python -B tools/premium/quick.py --with-offscreen
+python -B -m unittest discover -s tests/tools -p test_catalog.py
+python -B tools/release/verify.py
+~~~
+
+### Build and focused check timings
+
+The [build script](../build.ps1) accepts `-Jobs 1`, `-Jobs 2` or `-Jobs 3`. One worker builds sequentially. Parallel workers each use a separate compiler slot. All 12 default demo executables had matching SHA-256 hashes across serial and three-worker scratch builds. PowerShell's `Measure-Command` measured elapsed wall time for each invocation. The warm row uses the final repeat with each mode's compiler stores populated.
+
+| Work | One worker | Three workers |
+| --- | ---: | ---: |
+| Twelve demos, cold compiler stores | 48.88 s | 21.08 s |
+| Twelve demos, warm compiler stores | 25.14 s | 12.36 s |
+| Three focused validation paths | 5.0 s | 2.6 s |
+
+Use two fresh scratch copies of the same sources with `BLOOD_DB` unset. Run one job count per copy from its root and repeat it in place for the warm measurement. Compare the 12 executable hashes by file name. The [build script](../build.ps1) uses a separate compiler slot per parallel worker. Run the two focused commands sequentially. [Check selection](../tools/check_changed.py)
+
+~~~powershell
+Measure-Command { .\build.ps1 -Jobs 1 }
+Measure-Command { .\build.ps1 -Jobs 3 }
+Get-FileHash -Algorithm SHA256 -Path build\*.exe | Sort-Object Path
+
+$inputsToCheck = @('tests/tools/test_check_changed.py', 'tests/toolchain/main.blood.in', 'tools/premium/report.py')
+python -B tools/check_changed.py --paths @inputsToCheck --jobs 1 --run
+python -B tools/check_changed.py --paths @inputsToCheck --jobs 3 --run
+~~~
+
+For runtime measurements, see [windowless performance checks](quick-perf.md) and [inspection cost on a ten-node panel](inspection-cost.md).
+
+## Replay a packaged application on Windows
+
+Use [offscreen.py](../tools/premium/offscreen.py) with BLOOD 0.0.25, LLVM and FFmpeg on PATH. The scratch workspace links this checkout's Direct2D software renderer to a 96 DPI WIC bitmap. It uses the [consumer manifest](../tests/consumer/package.blood.in) for downstream applications. Supply the entry source, its sibling BLOOD files and an expression that constructs the initial application. The [motion fixture](../tools/premium/reveal.blood.in) supplies the default `scene()` factory.
+
+~~~powershell
+python -B tools/premium/offscreen.py --app tests/consumer/main.blood.in --factory 'Counter {}' --width 220 --height 96 --scene count --times-ms 0 16 80 316 --click 16 35 32
+python -B tools/premium/offscreen.py --app tools/premium/reveal.blood.in --scene reveal --width 280 --height 80 --times-ms 0 16 56 96 136 176 216 316 --click 16 35 32 --watch 42
+~~~
+
+The runner builds once and samples up to 16 poses starting at zero. Repeat `--click MS X Y` for additional clicks. Each dispatch uses the prior frame for hit testing. The resulting paint happens at the supplied time. Set the initial background in the view. The driver supplies graphics and records queued UI state without starting the desktop host or processing external service replies.
+
+Open `build/offscreen/reveal-280x80-strip.png`. The adjacent JSON pairs each PNG with its control tree, time, bitmap digest, host, font, rendering path and scale. The synthetic clock measures sampled poses. Use separate live measurements for compositor pacing.
+
+`--watch` requires one name or numeric key. It checks visibility, identity, sampled movement, step size, overshoot and rest. The report identifies the control and time of each failure. When a sibling moves with an expanding or collapsing panel, its bounds can match the layout target at every sample. Capture two consecutive steps in the same direction to show an intermediate pose on each leg of the motion.
+
+Set `--max-step` in DIPs for the chosen interval. Use `--allow-overshoot` for springs or `--reduced --allow-snap` for an intentional instant change. Inspect the strip for paint-only changes such as tint.
+
 ## Published v0.3.0
 
 [SaltyUI v0.3.0](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.3.0) points to [44a17bd](https://github.com/KVoltNeon/SaltyUI/commit/44a17bd4a5e10aa1254263fa40157a950a14751d). All four public downloads matched the staged bytes. [SHA256SUMS](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.3.0/SHA256SUMS) has SHA-256 `f828a9d25016a4669b4c6593b5fda9a4bf6f9bd3c05257e19f59f666c6c5cd5d`.

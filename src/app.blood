@@ -39,7 +39,23 @@ pub struct Frame {
     priv desktop_reduced: bool = false
     priv animation: FrameAnimation
     priv metrics: LabelMetrics
+    priv icon_scratch: Vec<u8> = []
+    priv popup_request: Option<PickerOverlay> = .None
+    priv details: Vec<ControlInfo> = []
+    priv recording: bool = false
+    priv paint_only: bool = false
+    priv panels: Vec<Panel> = []
+    priv pending_panels: Vec<Panel> = []
+    priv saved: Vec<Publication> = []
+    priv before_paint: Option<PaintState> = .None
+    priv saved_keys: Option<Map<str,u64>> = .None
+    priv mounted: bool = false
+    priv staging: bool = false
+    priv failure: Option<ViewIssue> = .None
+    priv routes: Vec<Route> = []
+    priv revision: u64 = 0
     priv sliders: Vec<Slider>
+    priv segments: Vec<Vec<u64>> = []
     priv ready: bool = false
     priv space_activation: bool = false
     priv background: u32 = 0xf7f9fcff
@@ -86,6 +102,8 @@ pub fn Frame.key(mut f: Frame, parent: u64, name: str) -> Option<u64> {
 /// Lookup reads the committed tree used by the input dispatcher.
 pub fn Frame.find_key(f: Frame, parent: u64, name: str) -> Option<u64> {
     let .Some(id) = f.ids.lookup(parent, name) else { return .None }
+    if id >= 0x8000000000000000 { return .Some(id) }
+    if f.ids.keys.contains("#editor/$parent/$name") { return .Some(id) }
     .Some(id | 0x8000000000000000)
 }
 
@@ -111,20 +129,15 @@ pub fn Frame.begin(mut f: Frame, data: Packet) {
 }
 
 pub fn Frame.begin_at(mut f: Frame, data: Packet, time_ns: u64) {
+    stage_paint(mut f)
+    f.mounted = false
     f.time_ns = std.num.max(f.time_ns, time_ns)
     f.reduced_motion = f.prefers_reduced_motion()
+    f.failure = .None
     begin_animation(mut f.animation)
-    f.hint_request = .None
     f.focus_scope = 0
     reset_popup(mut f)
-    f.fields.clear()
-    f.composing_field = 0
-    f.tab_exclusions.clear()
-    f.sliders.clear()
-    f.scene.clear()
-    f.access.clear()
-    f.order.clear()
-    f.boxes.clear()
+    clear_display(mut f)
     f.bounds = Rect.new(0.0, 0.0, data.width, data.height)
     f.scale = data.scale
     begin_label_metrics(mut f.metrics, f.scale)
@@ -155,11 +168,14 @@ pub fn Frame.request_focus(mut f: Frame, key: u64) -> bool {
 /// A modal layer keeps the painted background but replaces its tab order,
 /// pointer targets and accessibility snapshot for the rest of this frame.
 pub fn Frame.begin_modal(mut f: Frame) {
+    if f.recording { for detail in mut f.details { detail.modal_blocked = true } }
     f.hint_request = .None
     f.scene.ime_target = 0
     f.fields.clear()
     f.composing_field = 0
+    f.routes.clear()
     f.sliders.clear()
+    f.segments.clear()
     f.tab_exclusions.clear()
     f.popup = .None
     f.order.clear()
@@ -168,6 +184,18 @@ pub fn Frame.begin_modal(mut f: Frame) {
 }
 
 pub fn Frame.commit(mut f: Frame) {
+    if f.failure.is_some() {
+        reject_paint(mut f)
+        return
+    }
+    f.staging = false
+    f.before_paint = .None
+    f.saved_keys = .None
+    f.revision += 1
+    restore_panel_focus(mut f)
+    let previous = std.mem.replace(mut f.panels, [])
+    previous.clear()
+    f.panels = std.mem.replace(mut f.pending_panels, move previous)
     commit_hint(mut f)
     commit_animation(mut f.animation, f.time_ns)
     f.ids.commit()
@@ -196,7 +224,7 @@ pub trait Application {
 }
 
 /// Apply a single input without touching the native queue. Activation is
-/// synthesized only for a matching press and release, Enter or Space.
+/// synthesized for a matching press and release, Enter, Space or segment navigation.
 pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Commands) -> Update {
     let hint_changed = track_pointer(mut f,e)
     // The closing paint can expose a new target between a press and its release.
@@ -284,11 +312,12 @@ pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Com
                         let closing = layer
                         closing.restore = if e.shift() { layer.before } else { layer.after }
                         f.popup = .Some(closing)
-                    } else { f.focus = next_tab(f, f.focus, e.shift()) }
+                    } else { f.focus = next_tab(f, segment_anchor(f), e.shift()) }
                     f.pending_focus = .None
                 }
-                if !e.shift() && f.pending_focus.is_none() && (e.data.key == 13 || e.data.key == 32) {
-                    activate = f.focus
+                if !e.shift() && f.pending_focus.is_none() {
+                    if e.data.key == 13 || e.data.key == 32 { activate = f.focus }
+                    else if segment_step(f, e.data.key) is .Some(next) { activate = next }
                 }
             }
         }
@@ -297,8 +326,10 @@ pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Com
     let update = app.event(e, f, mut out)
     if e.kind == .Close && update != .Veto { return .Close }
     if activate != 0 && update == .Quiet {
-        if e.kind == .KeyDown && e.data.key == 32 {
-            f.space_activation = f.access.is_button(activate)
+        if e.kind == .KeyDown {
+            // A handled navigation key belongs to the app. Move only for activation.
+            f.focus = activate
+            if e.data.key == 32 { f.space_activation = f.access.is_button(activate) }
         }
         let data = e.data
         data.key = activate
@@ -362,11 +393,18 @@ priv fn draw_native<A: Application>(app: A, mut f: Frame, packet: Packet, time_n
         f.desktop_reduced = Desktop.reduced_motion() != 0
         if !f.desktop_reduced { f.set_refresh_rate(Desktop.refresh_hz(f.handle)) }
     }
+    draw_measured(app,mut f,packet,time_ns)
+}
+
+priv fn draw_measured<A: Application>(app: A, mut f: Frame, packet: Packet, time_ns: u64)
+    needs { Graphics } {
     let input = saved_input(f)
     layout_at(app,mut f,packet,time_ns,input)
-    if resolve_labels(mut f) {
+    for _pass in 0..8 {
+        if f.failure.is_some() || !resolve_labels(mut f) { break }
         // Keep the provisional path ids. Discard its motion targets so a new
         // element mounts at the measured rectangle, never the estimate.
+        retry_ids(mut f)
         restore_input(mut f,input)
         layout_at(app,mut f,packet,time_ns,input)
     }

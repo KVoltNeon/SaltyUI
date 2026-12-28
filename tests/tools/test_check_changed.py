@@ -7,7 +7,9 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Barrier, Lock
 import unittest
+from unittest.mock import patch
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from io import StringIO
@@ -31,6 +33,26 @@ class CheckChangedMappingTests(unittest.TestCase):
             run_all=run_all,
             is_windows=is_windows,
         )
+
+    def test_bindings_follow_action_mount_and_disclosure_changes(self) -> None:
+        for module in ("actions", "view_check", "transitions", "transaction", "inspection",
+                       "interaction", "view", "widgets"):
+            with self.subTest(module=module):
+                plan = self._plan([f"src/{module}.blood"])
+                self.assertEqual(plan.mode, "focused")
+                check = next(c for c in plan.checks if c.name == "blood-test")
+                self.assertIn("tests/binding_tests.blood", check.argv)
+
+    def test_quick_and_inspection_tools_have_focused_checks(self) -> None:
+        quick = self._plan(["tools/premium/quick.py"], include_gui=True)
+        self.assertEqual([c.name for c in quick.checks], ["tools-unittest"])
+        for path in ("tools/bench/inspection.py", "tools/bench/inspection.blood.in"):
+            with self.subTest(path=path):
+                plan = self._plan([path])
+                self.assertEqual(plan.mode, "focused")
+                self.assertEqual([c.name for c in plan.checks], ["inspection-cost"])
+                self.assertEqual(plan.checks[0].argv, [sys.executable, "-B", "tools/bench/inspection.py",
+                                                       "--blood", "blood.exe"])
 
     def test_focused_row_heights_mapping(self) -> None:
         plan = self._plan(["src/row_heights.blood"])
@@ -92,7 +114,7 @@ class CheckChangedMappingTests(unittest.TestCase):
         self.assertIn("atlas-lifetime", gui_names)
         # windows_gui.ps1 copies every interactive demo.
         self.assertIn(
-            "@('hello','editor','data','workspace','gallery','atlas','motion','prism','probe')",
+            "@('hello','editor','data','workspace','gallery','atlas','motion','prism','console','library','preferences','probe')",
             gui_by_name["build-demos"].argv[-1],
         )
         self.assertLess(gui_names.index("build-demos"), gui_names.index("build-gui-copies"))
@@ -258,9 +280,11 @@ class CheckChangedMappingTests(unittest.TestCase):
             "blood-check",
             "blood-lint",
             "blood-test",
-            "build-verify-smoke",
+            "toolchain-verify",
+            "build-smoke",
             "windows-gui-smoke",
             "consumer-verify",
+            "offscreen-scene",
             "software-smoke",
             "ime-probe",
             "picker-probe",
@@ -279,6 +303,10 @@ class CheckChangedMappingTests(unittest.TestCase):
         ):
             self.assertIn(expected, names)
         by_name = {c.name: c for c in full.checks}
+        self.assertIn("-Smoke", by_name["build-smoke"].argv)
+        self.assertNotIn("-Verify", by_name["build-smoke"].argv)
+        self.assertFalse(by_name["offscreen-scene"].gui)
+        self.assertEqual([c.name for c in full.checks if c.gui], names[names.index("build-smoke"):])
         self.assertEqual(by_name["software-smoke"].env, {"SALTY_D2D": "software"})
         self.assertEqual(by_name["premium-pixels"].argv[-1], "both")
         for check in full.checks:
@@ -287,12 +315,50 @@ class CheckChangedMappingTests(unittest.TestCase):
 
         no_gui = self._plan([], include_gui=False, run_all=True, is_windows=True)
         no_gui_names = [c.name for c in no_gui.checks]
-        self.assertIn("build-verify", no_gui_names)
+        self.assertIn("build-demos", no_gui_names)
+        self.assertIn("toolchain-verify", no_gui_names)
+        self.assertIn("offscreen-scene", no_gui_names)
+        self.assertFalse(any("-Verify" in c.argv for c in no_gui.checks))
         self.assertNotIn("atlas-interaction", no_gui_names)
         self.assertIn("atlas-interaction", {s.name for s in no_gui.skipped})
         self.assertIn("consumer-verify", no_gui_names)
         self.assertFalse(any(c.gui for c in no_gui.checks))
         self.assertEqual({s.name for s in no_gui.skipped}, {c.name for c in full.checks if c.gui})
+
+    def test_offscreen_scene_reused_between_focused_and_all(self) -> None:
+        focused = self._plan(["tools/premium/offscreen.py"], include_gui=False, is_windows=True)
+        focused_by_name = {c.name: c for c in focused.checks}
+        self.assertEqual(list(focused_by_name), ["tools-unittest", "offscreen-scene"])
+
+        full = self._plan([], include_gui=True, run_all=True, is_windows=True)
+        no_gui = self._plan([], include_gui=False, run_all=True, is_windows=True)
+        all_check = {c.name: c for c in full.checks}["offscreen-scene"]
+        no_gui_check = {c.name: c for c in no_gui.checks}["offscreen-scene"]
+
+        self.assertEqual(all_check, replace(focused_by_name["offscreen-scene"], triggers=["--all"]))
+        self.assertEqual(no_gui_check, all_check)
+        self.assertFalse(all_check.gui)
+        self.assertIn("tools/premium/offscreen.py", all_check.argv)
+        self.assertIn("tools/premium/reveal.blood.in", all_check.argv)
+
+        non_windows_all = self._plan([], include_gui=False, run_all=True, is_windows=False)
+        self.assertNotIn("offscreen-scene", {c.name for c in non_windows_all.checks})
+        self.assertIn("offscreen-scene", {s.name for s in non_windows_all.skipped})
+
+        non_windows_focused = self._plan(["tools/premium/reveal.blood.in"], include_gui=False, is_windows=False)
+        self.assertEqual([c.name for c in non_windows_focused.checks], ["tools-unittest"])
+        self.assertTrue(any("Direct2D WIC" in note for note in non_windows_focused.notes))
+
+    @unittest.skipUnless(os.name == "nt", "Desktop-only runs require Windows")
+    def test_gui_only_rebuilds_prerequisites_and_matches_desktop_suite(self) -> None:
+        with redirect_stdout(StringIO()) as output:
+            self.assertEqual(cc.main(["--all", "--gui-only", "--plan", "--json"]), 0)
+        plan = json.loads(output.getvalue())
+        self.assertEqual(plan["mode"], "gui-only")
+        full = self._plan([], include_gui=True, run_all=True, is_windows=True)
+        self.assertEqual([step["name"] for step in plan["checks"]], [c.name for c in full.checks if c.gui])
+        self.assertIn("offscreen-scene", {step["name"] for step in plan["skipped"]})
+        self.assertIn("-Smoke", plan["checks"][0]["argv"])
 
     def test_format_plan_prints_run_and_skip_reasons(self) -> None:
         plan = self._plan(["src/keymap.blood"])
@@ -303,6 +369,212 @@ class CheckChangedMappingTests(unittest.TestCase):
         self.assertIn("triggered by: src/keymap.blood", text)
         self.assertIn("Checks skipped", text)
         self.assertIn("full-blood-test", text)
+
+    def test_segmented_form_field_flow_and_transitions_focused_routing(self) -> None:
+        segmented = self._plan(["src/segmented.blood"], include_gui=True)
+        self.assertEqual(segmented.mode, "focused")
+        self.assertEqual([c.name for c in segmented.checks], ["blood-check", "blood-lint", "blood-test", "build-demos"])
+        seg_by_name = {c.name: c for c in segmented.checks}
+        self.assertEqual(
+            seg_by_name["blood-test"].argv,
+            [
+                "blood.exe",
+                "test",
+                "examples/preferences.blood",
+                "tests/dispatch_tests.blood",
+                "tests/segmented_tests.blood",
+                "tests/view_tests.blood",
+            ],
+        )
+        self.assertIn("@('preferences')", seg_by_name["build-demos"].argv[-1])
+        self.assertIn("desktop-gui-checks", {s.name for s in segmented.skipped})
+
+        form_field = self._plan(["src/form_field.blood"], include_gui=True)
+        self.assertEqual(form_field.mode, "focused")
+        self.assertEqual([c.name for c in form_field.checks], ["blood-check", "blood-lint", "blood-test", "build-demos"])
+        ff_by_name = {c.name: c for c in form_field.checks}
+        self.assertEqual(
+            ff_by_name["blood-test"].argv,
+            [
+                "blood.exe",
+                "test",
+                "examples/preferences.blood",
+                "tests/flow_tests.blood",
+                "tests/form_field_tests.blood",
+                "tests/picker_tests.blood",
+                "tests/view_tests.blood",
+            ],
+        )
+        self.assertIn("@('preferences')", ff_by_name["build-demos"].argv[-1])
+        self.assertIn("desktop-gui-checks", {s.name for s in form_field.skipped})
+
+        flow = self._plan(["src/flow.blood"])
+        self.assertEqual(flow.mode, "focused")
+        flow_by_name = {c.name: c for c in flow.checks}
+        for test_path in (
+            "tests/flow_tests.blood",
+            "tests/form_field_tests.blood",
+            "tests/segmented_tests.blood",
+            "tests/reflow_tests.blood",
+            "examples/console.blood",
+            "examples/preferences.blood",
+        ):
+            self.assertIn(test_path, flow_by_name["blood-test"].argv)
+        self.assertIn("@('console','library','preferences')", flow_by_name["build-demos"].argv[-1])
+        self.assertIn("picker-probe", {s.name for s in flow.skipped})
+
+        transitions = self._plan(["src/transitions.blood"])
+        self.assertEqual(transitions.mode, "focused")
+        tr_by_name = {c.name: c for c in transitions.checks}
+        for test_path in (
+            "tests/reflow_tests.blood",
+            "tests/binding_tests.blood",
+            "tests/render/animation_tests.blood",
+            "examples/preferences.blood",
+        ):
+            self.assertIn(test_path, tr_by_name["blood-test"].argv)
+        self.assertNotIn("tests/segmented_tests.blood", tr_by_name["blood-test"].argv)
+        self.assertNotIn("tests/form_field_tests.blood", tr_by_name["blood-test"].argv)
+        self.assertIn("@('console','library','preferences')", tr_by_name["build-demos"].argv[-1])
+
+    def test_new_control_tests_and_preferences_demo_inline_routing(self) -> None:
+        for test_path in (
+            "tests/segmented_tests.blood",
+            "tests/form_field_tests.blood",
+            "tests/reflow_tests.blood",
+        ):
+            with self.subTest(path=test_path):
+                plan = self._plan([test_path], include_gui=True)
+                self.assertEqual(plan.mode, "focused")
+                self.assertEqual([c.name for c in plan.checks], ["blood-check", "blood-lint", "blood-test"])
+                self.assertEqual(plan.checks[2].argv, ["blood.exe", "test", test_path])
+                skipped = {s.name for s in plan.skipped}
+                self.assertIn("example-builds", skipped)
+                self.assertIn("desktop-gui-checks", skipped)
+
+        win_pref = self._plan(["examples/preferences.blood"], include_gui=True, is_windows=True)
+        self.assertEqual(win_pref.mode, "focused")
+        self.assertEqual([c.name for c in win_pref.checks], ["blood-check", "blood-lint", "blood-test", "build-demos"])
+        win_by_name = {c.name: c for c in win_pref.checks}
+        self.assertEqual(win_by_name["blood-test"].argv, ["blood.exe", "test", "examples/preferences.blood"])
+        self.assertIn("@('preferences')", win_by_name["build-demos"].argv[-1])
+        self.assertIn("desktop-gui-checks", {s.name for s in win_pref.skipped})
+
+        non_win_pref = self._plan(["examples/preferences.blood"], is_windows=False)
+        self.assertEqual(non_win_pref.mode, "focused")
+        self.assertEqual(
+            [c.name for c in non_win_pref.checks],
+            ["blood-check", "blood-lint", "blood-test", "build-demo-preferences"],
+        )
+        non_win_by_name = {c.name: c for c in non_win_pref.checks}
+        self.assertEqual(
+            non_win_by_name["build-demo-preferences"].argv,
+            ["blood.exe", "build", "salty.preferences.main", "-o", "build/preferences"],
+        )
+
+        normalized = self._plan(["examples\\preferences.blood", "src\\segmented.blood"])
+        self.assertEqual(normalized.mode, "focused")
+        self.assertEqual(normalized.changed_paths, ["examples/preferences.blood", "src/segmented.blood"])
+
+    def test_view_keyboard_motion_and_recipe_starter_triggers(self) -> None:
+        for path in ("src/view.blood", "src/view_check.blood"):
+            with self.subTest(view_module=path):
+                plan = self._plan([path])
+                self.assertEqual(plan.mode, "focused")
+                by_name = {c.name: c for c in plan.checks}
+                for expected in (
+                    "tests/segmented_tests.blood",
+                    "tests/form_field_tests.blood",
+                    "tests/reflow_tests.blood",
+                    "examples/preferences.blood",
+                ):
+                    self.assertIn(expected, by_name["blood-test"].argv)
+                self.assertIn("'preferences'", by_name["build-demos"].argv[-1])
+
+        for path in ("src/transaction.blood", "src/widgets.blood"):
+            with self.subTest(control_module=path):
+                plan = self._plan([path])
+                self.assertEqual(plan.mode, "focused")
+                by_name = {c.name: c for c in plan.checks}
+                self.assertIn("tests/segmented_tests.blood", by_name["blood-test"].argv)
+                self.assertIn("tests/form_field_tests.blood", by_name["blood-test"].argv)
+
+        for path in ("src/field.blood", "src/picker.blood", "src/popup.blood"):
+            with self.subTest(editor_module=path):
+                plan = self._plan([path])
+                self.assertEqual(plan.mode, "focused")
+                argv = {c.name: c for c in plan.checks}["blood-test"].argv
+                self.assertIn("tests/form_field_tests.blood", argv)
+                self.assertNotIn("tests/segmented_tests.blood", argv)
+                self.assertNotIn("tests/reflow_tests.blood", argv)
+
+        keyboard = self._plan(["src/input.blood"])
+        self.assertEqual(keyboard.mode, "focused")
+        kb_argv = {c.name: c for c in keyboard.checks}["blood-test"].argv
+        self.assertIn("tests/segmented_tests.blood", kb_argv)
+        self.assertNotIn("tests/form_field_tests.blood", kb_argv)
+        self.assertNotIn("tests/reflow_tests.blood", kb_argv)
+
+        for path in ("src/animation.blood", "src/motion.blood"):
+            with self.subTest(motion_module=path):
+                plan = self._plan([path])
+                self.assertEqual(plan.mode, "focused")
+                argv = {c.name: c for c in plan.checks}["blood-test"].argv
+                self.assertIn("tests/segmented_tests.blood", argv)
+                self.assertIn("tests/reflow_tests.blood", argv)
+                self.assertNotIn("tests/form_field_tests.blood", argv)
+
+        for path in ("tests/consumer/recipes.blood.in", "tests/consumer/starter.blood.in"):
+            for win in (True, False):
+                with self.subTest(template=path, is_windows=win):
+                    plan = self._plan([path], is_windows=win)
+                    self.assertEqual(plan.mode, "focused")
+                    self.assertEqual([c.name for c in plan.checks], ["tools-unittest", "release-verify"])
+                    self.assertEqual(
+                        plan.checks[1].argv,
+                        [sys.executable, "-B", "tools/release/verify.py", "--blood", "blood.exe"],
+                    )
+                    skipped = {s.name for s in plan.skipped}
+                    self.assertIn("consumer-verify", skipped)
+                    self.assertIn("blood-test", skipped)
+
+        catalog_plan = self._plan(["tools/release/catalog.py"])
+        self.assertEqual(
+            [c.name for c in catalog_plan.checks],
+            ["tools-unittest", "release-verify", "release-verify-pinned"],
+        )
+
+    def test_unrelated_focused_routes_are_not_broadened_by_new_controls(self) -> None:
+        new_targets = (
+            "tests/segmented_tests.blood",
+            "tests/form_field_tests.blood",
+            "tests/reflow_tests.blood",
+            "examples/preferences.blood",
+        )
+        for path in (
+            "src/row_heights.blood",
+            "src/keymap.blood",
+            "src/typography.blood",
+            "src/timeline.blood",
+            "src/document.blood",
+            "src/work.blood",
+            "src/edits.blood",
+            "src/composition.blood",
+            "src/icons.blood",
+            "src/layout.blood",
+        ):
+            with self.subTest(path=path):
+                plan = self._plan([path])
+                self.assertEqual(plan.mode, "focused")
+                by_name = {c.name: c for c in plan.checks}
+                for target in new_targets:
+                    self.assertNotIn(target, by_name["blood-test"].argv)
+                if "build-demos" in by_name:
+                    self.assertNotIn("'preferences'", by_name["build-demos"].argv[-1])
+
+        layout_gui = self._plan(["src/layout.blood"], include_gui=True)
+        layout_demos = {c.name: c for c in layout_gui.checks}["build-demos"].argv[-1]
+        self.assertNotIn("'preferences'", layout_demos)
 
 
 class CheckChangedGitAndExecutionTests(unittest.TestCase):
@@ -383,6 +655,44 @@ class CheckChangedGitAndExecutionTests(unittest.TestCase):
                 self.assertEqual(cc.execute_plan(plan, REPO_ROOT, os.environ.copy()), expected)
                 self.assertEqual("PASS [blood-test]" in stdout.getvalue(), expected == 0)
 
+    def test_isolated_builds_overlap_but_gui_and_workspace_have_exclusive_access(self) -> None:
+        barrier = Barrier(2, timeout=5)
+        lock = Lock()
+        active = set()
+        finished = []
+
+        def fake_run(check, root, env, capture):
+            with lock:
+                if check.gui:
+                    self.assertFalse(active)
+                if check.name not in cc.ISOLATED_CHECKS:
+                    self.assertFalse(active - cc.ISOLATED_CHECKS)
+                if check.requires:
+                    self.assertIn(check.requires, finished)
+                active.add(check.name)
+            if check.name in ("blood-check", "web-build"):
+                barrier.wait()
+            with lock:
+                active.remove(check.name)
+                finished.append(check.name)
+            return 0, "", 0.1
+
+        checks = [
+            cc.Check("blood-check", [], "", []),
+            cc.Check("blood-lint", [], "", []),
+            cc.Check("web-build", [], "", []),
+            cc.Check("web-test", [], "", [], requires="web-build"),
+            cc.Check("windows-smoke", [], "", [], gui=True),
+            cc.Check("picker-probe", [], "", [], gui=True),
+            cc.Check("mobile-build", [], "", []),
+        ]
+        plan = cc.Plan("focused", [], checks, [], [])
+        with patch.object(cc, "_run_check", fake_run), redirect_stdout(StringIO()) as log:
+            self.assertEqual(cc.execute_plan(plan, REPO_ROOT, {}, jobs=3), 0)
+        self.assertEqual(finished[-3:], ["windows-smoke", "picker-probe", "mobile-build"])
+        self.assertCountEqual(finished, [c.name for c in checks])
+        self.assertIn("7/7 checks passed", log.getvalue())
+
     def test_failed_build_prevents_stale_binary_test_even_with_keep_going(self) -> None:
         with tempfile.TemporaryDirectory(prefix="salty-cc-bridge-") as tmp:
             root = Path(tmp)
@@ -391,7 +701,7 @@ class CheckChangedGitAndExecutionTests(unittest.TestCase):
             plan.checks[0] = replace(build, argv=[sys.executable, "-c", "raise SystemExit(5)"])
             plan.checks[1] = replace(test, argv=[sys.executable, "-c", "open('stale.txt', 'w').close()"])
             with redirect_stderr(StringIO()) as stderr, redirect_stdout(StringIO()):
-                self.assertEqual(cc.execute_plan(plan, root, os.environ.copy(), keep_going=True), 5)
+                self.assertEqual(cc.execute_plan(plan, root, os.environ.copy(), keep_going=True, jobs=3), 5)
             self.assertFalse((root / "stale.txt").exists())
             self.assertIn("INCOMPLETE [mobile-bridge]", stderr.getvalue())
 

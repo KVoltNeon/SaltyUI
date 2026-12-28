@@ -13,7 +13,7 @@ try {
     $objcopy = (Get-Command llvm-objcopy.exe -CommandType Application).Source
     $readobj = (Get-Command llvm-readobj.exe -CommandType Application).Source
     New-Item -Path 'build\gui' -ItemType Directory -Force | Out-Null
-    foreach ($name in 'hello', 'data', 'workspace', 'editor', 'gallery', 'atlas', 'motion', 'prism') {
+    foreach ($name in 'hello', 'data', 'workspace', 'editor', 'gallery', 'atlas', 'motion', 'prism', 'console', 'library', 'preferences') {
         $source = "build\$name.exe"
         $dest = "build\gui\$name.exe"
         if (!(Test-Path -LiteralPath $source)) { throw "Build the examples first. Missing $source" }

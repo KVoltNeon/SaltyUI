@@ -5,6 +5,8 @@
 
 **SaltyUI 0.3.0** · [Release checks](docs/release-candidate-0.3.0.md) · [Screens and recordings](docs/appearance-0.3.md) · [Managed motion](docs/motion.md) · [Controls](docs/view.md) · [Searchable picker](docs/pickers.md)
 
+**Local 0.4.0 (not yet released)** · [App authoring](docs/authoring.md) · [Migration](docs/migration.md) · [Buttons and icons](docs/controls.md) · [Flow and typography](docs/flow.md) · [Bounded edits](docs/edits.md)
+
 <p align="center">
   <a href="examples/gallery.blood"><img src="docs/screens/030/release/gallery-1280-light.png" width="900" alt="Gallery with appearance controls, a preset editor, adjustable spring preview and component search"></a>
 </p>
@@ -64,6 +66,12 @@ Both recordings show real Windows clients. Motion plays one nine-second cycle at
 
 [Gallery](examples/gallery.blood) demonstrates interruptible springs and theming. [Lights](examples/hello.blood) shows a small custom switch. [All screenshots](docs/screens/README.md)
 
+Build these examples from the **unreleased 0.4.0 checkout** with `.\build.ps1 -Demos preferences,library,console` on Windows. To build just the preferences app with BLOOD, run `blood build salty.preferences.main`.
+
+- [Reading preferences](examples/preferences.blood) updates a chapter preview as you change text size, search editions or edit the heading. Try the [segmented buttons](docs/segmented.md) with the arrow keys, clear the [required field](docs/form-field.md) and open the [reading details](docs/reflow.md).
+- [Vesper](examples/library.blood) combines transport controls, composable rows and an animated queue. Keep `assets/atlas` beside the executable.
+- [Archive log](examples/console.blood) uses a responsive grid, a searchable region picker and visual rows to inspect incidents.
+
 ## Start an app
 
 Extract the [starter](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.3.0/SaltyUI-Starter-v0.3.0.zip) into an empty folder. With BLOOD 0.0.25 and your [platform tools](#build-from-source) installed, run these commands there.
@@ -88,7 +96,7 @@ let _ = f.mount_at(bar,salty.Rect.new(20.0,20.0,width,h),t)
 
 The [starter](tests/consumer/starter.blood.in) keeps the same control keys when the toolbar wraps. Its headless test reverses the theme switch, filters the photo picker and checks that the animation clock settles.
 
-[Local development, updates and rollback](docs/updates.md) · [Application walkthrough](docs/api.md) · [Moving a feature from Rune or GPUI](docs/migration.md)
+[Local development, updates and rollback](docs/updates.md) · [Application walkthrough](docs/api.md) · [App authoring (local 0.4.0, unreleased)](docs/authoring.md) · [Migration](docs/migration.md) · [Consumer recipes](tests/consumer/recipes.blood.in)
 
 ## Build from source
 
@@ -121,10 +129,11 @@ blood build salty.motion.main -o motion
 
 | Area | Guides |
 | --- | --- |
+| Author (local 0.4.0, unreleased) | [App authoring](docs/authoring.md) · [Migration](docs/migration.md) · [Buttons and icons](docs/controls.md) · [Flow and typography](docs/flow.md) · [Bounded edits](docs/edits.md) |
 | Compose | [Views and styles](docs/view.md) · [Layout and events](docs/layout.md) · [Variable-height lists](docs/row_heights.md) |
 | Draw | [Rendering](docs/render.md) · [Images and paths](docs/premium-api.md) · [Motion](docs/motion.md) |
 | Interact | [Controls and system services](docs/services.md) · [Keyboard shortcuts](docs/keymap.md) · [Async work](docs/work.md) |
-| Test | [Platform checks](docs/validation.md) · [Benchmarks](docs/benchmarks.md) · [Atlas measurements](docs/atlas.md) |
+| Test | [Platform checks](docs/validation.md) · [Quick perf feedback](docs/quick-perf.md) · [Benchmarks](docs/benchmarks.md) · [Atlas measurements](docs/atlas.md) |
 
 SaltyUI is **experimental**. APIs may change before 1.0. Windows has the most interactive testing. macOS and Linux have native builds, while [mobile](mobile/README.md) and [web](web/README.md) currently host only the Lights example. [Coverage](inventory/README.md) tracks work toward Rune and GPUI behavior. [Open issues and priorities](BOARD.md) include text input, accessibility and large image collections.
 

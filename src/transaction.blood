@@ -1,0 +1,105 @@
+namespace salty
+
+// Reuse two display lists for keyed layouts. A speculative label or hover
+// rebuild must not replace the last good publication. Direct drawing without
+// mounted views keeps the existing single-buffer fast path.
+priv struct Publication {
+    priv scene: Scene
+    priv access: AccessibilityTree
+    priv order: Vec<u64> = []
+    priv boxes: Vec<Rect> = []
+    priv routes: Vec<Route> = []
+    priv sliders: Vec<Slider> = []
+    priv segments: Vec<Vec<u64>> = []
+    priv fields: Vec<FieldHit> = []
+    priv details: Vec<ControlInfo> = []
+    priv tabs: Vec<u64> = []
+}
+
+@derive(Copy)
+priv struct PaintState {
+    priv input: PaintInput
+    priv playing: bool
+    priv waiting: Option<u64>
+    priv composing: u64
+    priv bounds: Rect
+    priv scale: f32
+    priv time_ns: u64
+    priv background: u32
+}
+
+priv fn swap_display(mut f: Frame) {
+    std.mem.swap(mut f.scene,mut f.saved[0].scene)
+    std.mem.swap(mut f.access,mut f.saved[0].access)
+    std.mem.swap(mut f.order,mut f.saved[0].order)
+    std.mem.swap(mut f.boxes,mut f.saved[0].boxes)
+    std.mem.swap(mut f.routes,mut f.saved[0].routes)
+    std.mem.swap(mut f.sliders,mut f.saved[0].sliders)
+    std.mem.swap(mut f.segments,mut f.saved[0].segments)
+    std.mem.swap(mut f.fields,mut f.saved[0].fields)
+    std.mem.swap(mut f.details,mut f.saved[0].details)
+    std.mem.swap(mut f.tab_exclusions,mut f.saved[0].tabs)
+}
+
+priv fn clear_display(mut f: Frame) {
+    f.details.clear()
+    f.pending_panels.clear()
+    f.hint_request = .None
+    f.popup_request = .None
+    f.fields.clear()
+    f.composing_field = 0
+    f.tab_exclusions.clear()
+    f.routes.clear()
+    f.sliders.clear()
+    f.segments.clear()
+    f.scene.clear()
+    f.access.clear()
+    f.order.clear()
+    f.boxes.clear()
+}
+
+priv fn stage_paint(mut f: Frame) {
+    // Hover and measurement retries belong to the original transaction.
+    if f.before_paint.is_some() { return }
+    f.before_paint = .Some(PaintState { input: saved_input(f), playing: f.animation.playing,
+        waiting: f.animation.waiting, composing: f.composing_field, bounds: f.bounds,
+        scale: f.scale, time_ns: f.time_ns, background: f.background })
+    if !f.mounted { return }
+    if f.saved.is_empty() {
+        f.saved.push(Publication { scene: Scene.new(), access: AccessibilityTree.new() })
+    }
+    swap_display(mut f)
+    f.staging = true
+}
+
+// The first corrective pass can promote fresh keys for remeasurement. Keep
+// the previously published mapping until the final candidate is accepted.
+priv fn retry_ids(mut f: Frame) {
+    if f.saved_keys.is_none() {
+        f.saved_keys = .Some(std.mem.replace(mut f.ids.keys,Map.new()))
+    }
+    f.ids.commit()
+}
+
+priv fn reject_paint(mut f: Frame) {
+    if f.staging { swap_display(mut f) }
+    else { clear_display(mut f) }
+    if std.mem.replace(mut f.saved_keys,.None) is .Some(keys) { f.ids.keys = move keys }
+    f.ids.live = Map.new()
+    if f.before_paint is .Some(state) {
+        restore_input(mut f,state.input)
+        f.composing_field = state.composing
+        f.bounds = state.bounds
+        f.scale = state.scale
+        f.time_ns = state.time_ns
+        f.background = state.background
+        f.animation.playing = state.playing
+        f.animation.waiting = state.waiting
+    } else {
+        begin_animation(mut f.animation)
+        f.popup = .None
+    }
+    f.before_paint = .None
+    f.mounted = f.staging
+    f.staging = false
+}

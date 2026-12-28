@@ -1,0 +1,250 @@
+namespace salty
+
+test "custom paths stay clipped inside their target even at default size" {
+    let box = Rect.new(4.0, 6.0, 38.0, 38.0)
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 320.0, 64.0))
+    assert f.icon_action(8, box, "Long", Icon.outline("M0 12 H200"))
+    let clipped = false
+    let found = false
+    for command in f.scene.commands {
+        if command is .Clip(area) { clipped = area.x == box.x && area.w == box.w }
+        if command is .Premium { kind, .. } && kind == 4 { assert clipped; found = true }
+    }
+    assert found && f.scene.is_balanced() && f.hit(45.0, 24.0) == 0
+}
+
+test "cover overlays reject actions and keep their captions decorative" {
+    let f = Frame.new(0,0, Rect.new(0.0,0.0,100.0,60.0))
+    assert !f.mount(View.poster("art","local.jpg",View.button("nested","Play")))
+    assert f.access.len() == 0 && f.scene.len() == 0
+    f.commit()
+    f.begin(.{ width: 100.0, height: 60.0 })
+    assert f.mount(View.poster("art","local.jpg",View.text("stamp","EP")))
+    f.commit()
+    assert f.access.len() == 0 && f.tab_order().is_empty() && f.scene.is_balanced()
+}
+
+priv fn track_content() -> View {
+    View.row("parts", [
+        View.artwork("cover", "fixture.png", .{ length: 48.0, radius: 7.0 }),
+        View.column("copy", [
+            View.text("title", "Evergreen", .{ weight: 600 }),
+            View.text("artist", "Mori", .{ size: 12.0 })
+        ]),
+        View.badge("time", "3:08", .{ length: 54.0 }),
+        View.glyph("play", Icon.play(), .{ length: 32.0 })
+    ], .{ gap: 6.0, padding: 6.0 })
+}
+
+test "visual buttons own one target and one semantic node across all content" {
+    for direct in [true, false] {
+        let bounds = Rect.new(0.0, 0.0, 320.0, 60.0)
+        let f = Frame.new(0, 0, bounds)
+        if direct {
+            assert f.visual_button(71, bounds, "Play Evergreen by Mori", track_content())
+        } else {
+            assert f.mount(View.visual_button("track", "Play Evergreen by Mori", track_content()))
+        }
+        f.commit()
+        let key = if direct { 71 } else { f.path(["track"]) }
+        assert key > 0 && f.access.len() == 1 && f.access.actionable(key)
+        assert f.tab_order().len() == 1 && f.tab_order()[0] == key
+        for x in [2.0f32, 28.0, 68.0, 247.0, 305.0] {
+            assert f.hit(x, 14.0) == key && f.hit(x, 42.0) == key
+        }
+        assert f.hit(bounds.right(), 25.0) == 0
+        let image = false
+        let glyph = false
+        for command in f.scene.commands {
+            if command is .Premium { kind, .. } {
+                if kind == 1 { image = true }
+                if kind == 4 { glyph = true }
+            }
+        }
+        assert image && glyph && f.scene.is_balanced()
+    }
+}
+
+test "custom icons and builtins validate before direct control registration" {
+    let r = Rect.new(0.0, 0.0, 62.0, 32.0)
+    let f = Frame.new(0, 0, r)
+    assert !f.icon_button(1, r, "Add", "not-a-path")
+    assert !f.icon_action(1, r, " ", Icon.play())
+    assert !f.icon_action(1, r, "Next", Icon.outline("M0 0 L3 4", -1.0))
+    assert !f.icon_action(1, r, "Next", Icon.new("M2 2 L9 9", .{ size: -1.0 }))
+    assert !f.icon_action(1, r, "Next", Icon.new("M2 2 L9 9", .{ fill: false, stroke: 0.0 }))
+    assert !f.icon_action(1, r, "Next", Icon.new("M2 2 L9 9", .{ view_box: Rect.new(0.0, 0.0, 0.0, 9.0) }))
+    assert !f.icon_toggle(1, r, "Save", false, Icon.heart(), Icon.filled("bad"))
+    assert f.scene.len() == 0 && f.access.len() == 0 && f.hit(10.0, 10.0) == 0
+    let glyph = Icon.new("M0 0 L32 8 L0 16 Z", .{ fill: true, stroke: 1.5, size: 24.0,
+        view_box: Rect.new(0.0, 0.0, 32.0, 16.0), color: .Custom(0x995566ff) })
+    assert glyph.valid() && f.icon_action(1, r, "Next", glyph)
+    let found = false
+    for command in f.scene.commands {
+        if command is .Premium { kind, first, rect, a, b, width, .. } && kind == 4 {
+            assert rect.w == 24.0 && rect.h == 24.0 && rect.x == 19.0 && rect.y == 4.0
+            assert std.f32.from_bits(std.bytes.load_u32_le(f.scene.bytes, first + 5)) == 10.0
+            assert a == 0x995566ff && b == a && width == 1.5
+            found = true
+        }
+    }
+    assert found
+}
+
+@derive(Copy)
+priv struct TrackProbe {
+    priv calls: u64 = 0
+    priv key: u64 = 0
+}
+
+impl Application for TrackProbe {
+    fn view(_app: TrackProbe, mut f: Frame) {
+        assert f.mount(View.visual_button("track", "Play Evergreen", track_content(), .{ selected: true }, "Listen"))
+    }
+    fn event(mut app: TrackProbe, e: Event, _f: Frame, mut _out: Commands) -> Update {
+        if e.kind == .Activate { app.calls += 1; app.key = e.data.key }
+        .Quiet
+    }
+}
+
+test "artwork title artist badge and glyph route pointer and keyboard exactly once" {
+    let app = TrackProbe {}
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 320.0, 60.0))
+    let out = Commands.new()
+    draw_at(app, mut f, .{ width: 320.0, height: 60.0 }, 0)
+    let key = f.path(["track"])
+    let .Some(node) = f.access.entry(key) else { assert false; return }
+    assert (node.state & 8) == 8 && f.tab_order().len() == 1
+    for x in [28.0f32, 105.0, 245.0, 300.0] {
+        let prior = app.calls
+        let click = Packet { key: 1, x, y: 30.0 }
+        let _ = dispatch(mut app, mut f, Event { kind: .Down, data: click }, mut out)
+        assert f.focus == key && f.pressed == key && app.calls == prior
+        let _ = dispatch(mut app, mut f, Event { kind: .Up, data: click }, mut out)
+        assert app.key == key && app.calls == prior + 1
+    }
+    for code in [13u64, 32] {
+        let prior = app.calls
+        let _ = dispatch(mut app, mut f, Event { kind: .KeyDown, data: .{ key: code } }, mut out)
+        assert app.calls == prior + 1 && app.key == key
+    }
+    let _ = dispatch(mut app, mut f, Event { kind: .Activate, data: .{ key } }, mut out)
+    assert app.calls == 7
+    let _ = dispatch(mut app, mut f, Event { kind: .Activate, data: .{ key: f.path(["track","parts","cover"]) } }, mut out)
+    assert app.calls == 7
+}
+
+test "nested buttons and bad visual descendants fail before registration" {
+    let r = Rect.new(0.0, 0.0, 300.0, 48.0)
+    let f = Frame.new(0, 0, r)
+    assert !f.visual_button(57, r, "Play", View.row("body", [View.button("other", "More")]))
+    assert !f.visual_button(57, r, "Play", View.glyph("bad", Icon.outline("not-a-path")))
+    assert !f.visual_button(57, r, "Play", View.artwork("bad", ""))
+    assert !f.visual_button(57, r, "Play", View.row("body", [View.space("x"), View.space("x")]))
+    assert !f.icon_action(57, r, "\u{a0}\u{2003}", Icon.play())
+    assert f.scene.len() == 0 && f.access.len() == 0
+    let tree = View.row("bar", [View.button("ok", "Accept"),
+        View.visual_button("track", "Play", View.column("info", [View.text("title","Song"), View.checkbox("bad","Save",false)]))])
+    assert !f.mount(tree)
+    assert f.scene.len() == 0 && f.access.len() == 0 && f.hit(10.0, 10.0) == 0
+}
+
+test "press disabled and inherited foreground flow through custom contents" {
+    let r = Rect.new(0.0, 0.0, 270.0, 56.0)
+    for theme in [WidgetTheme.light(), WidgetTheme.dark()] {
+        for disabled in [false, true] {
+            let f = Frame.new(0, 0, r)
+            f.hover = 42
+            f.pressed = 42
+            let row = View.row("parts", [View.glyph("icon", Icon.pause(), .{ length: 34.0 }), View.text("title", "Pause")])
+            assert f.visual_button(42, r, "Pause", row, .{ theme, disabled })
+            f.commit()
+            assert f.access.len() == 1 && f.access.actionable(42) == !disabled
+            assert f.hit(28.0, 14.0) == (if disabled { 0 } else { 42 })
+            let text = false
+            let path = false
+            let fg = if disabled { theme.disabled } else { theme.on_accent }
+            for command in f.scene.commands {
+                if command is .Text { color, .. } { assert color == fg; text = true }
+                if command is .Premium { a, rect, .. } {
+                    assert a == fg && rect.center().y == (if disabled { 28.0 } else { 29.0 })
+                    path = true
+                }
+            }
+            assert text && path
+        }
+    }
+}
+
+test "compact and comfortable rectangular transport centers glyphs without enlarging targets" {
+    for theme in [WidgetTheme.light().compact(), WidgetTheme.dark().comfortable()] {
+        for narrow in [true, false] {
+            let r = Rect.new(0.0, 0.0, if narrow { 12.0 } else { 62.0 }, theme.height)
+            for playing in [false, true] {
+                let f = Frame.new(0, 0, r)
+                let icon = if playing { Icon.pause() } else { Icon.play() }
+                assert f.mount(View.icon_action("play", if playing { "Pause" } else { "Play" }, icon), theme)
+                f.commit()
+                let key = f.path(["play"])
+                assert f.hit(r.w - 0.01, 1.0) == key && f.hit(r.w, 1.0) == 0
+                let seen = false
+                for command in f.scene.commands {
+                    if command is .Premium { rect, a, b, .. } {
+                        assert a == theme.on_accent && b == 0
+                        assert rect.center().x == r.center().x && rect.center().y == r.center().y
+                        assert rect.w == rect.h && rect.w == std.num.min(r.w, theme.size + 4.0)
+                        seen = true
+                    }
+                }
+                assert seen
+            }
+        }
+    }
+}
+
+priv fn sample_heart(mut f: Frame, time: u64, selected: bool) -> f32 {
+    f.begin_at(.{ width: 38.0, height: 38.0 }, time)
+    let heart = Icon.heart()
+    let filled = Icon.heart_filled()
+    heart.style.size = 20.0
+    filled.style.size = 20.0
+    assert f.mount(View.icon_toggle("save", "Save", selected, heart, filled, .{ intent: .Quiet }))
+    f.commit()
+    let key = f.path(["save"])
+    assert key != 0 && f.hit(0.0,0.0) == key && f.hit(37.99,37.99) == key
+    assert f.hit(38.0, 22.0) == 0 && f.hit(20.0, 38.0) == 0
+    assert f.access.entry(key) is .Some(node) && node.width == 38.0 && node.height == 38.0 &&
+        ((node.state & 8) != 0) == selected
+    for command in f.scene.commands {
+        if command is .Premium { rect, a, b, .. } {
+            assert (a != 0) == selected && (b != 0) != selected
+            assert rect.center().x == 19.0 && rect.center().y == 19.0
+            return rect.w
+        }
+    }
+    0.0
+}
+
+test "Save pulses keep 38 DIP semantics through reversal stalls reduction and retirement" {
+    for hz in [60u32, 120] {
+        let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 38.0, 38.0))
+        f.set_refresh_rate(hz)
+        assert sample_heart(mut f, 0, false) == 20.0 && !f.animating()
+        assert sample_heart(mut f, 1, true) == 20.0 && f.animating()
+        assert sample_heart(mut f, 1+1000000000/hz.to_u64(), true) > 20.0
+        let mid = sample_heart(mut f, 120000001, true)
+        assert mid >= 27.9 && mid <= 28.1
+        assert sample_heart(mut f, 120000001, false) == mid
+        assert sample_heart(mut f, 220000001, false) < mid
+        f.set_reduced_motion(true)
+        assert sample_heart(mut f, 221000001, false) == 20.0 && !f.animating()
+        assert f.animation_deadline().is_none()
+        f.set_reduced_motion(false)
+        assert sample_heart(mut f, 225000001, true) == 20.0 && f.animating()
+        assert sample_heart(mut f, 475000001, true) == 20.0 && !f.animating()
+        assert sample_heart(mut f, 475000002, false) == 20.0 && f.animating()
+        f.begin_at(.{ width: 38.0, height: 38.0 }, 490000000)
+        f.commit()
+        assert !f.animating() && f.animation_deadline().is_none() && f.animation_count() == 0
+    }
+}

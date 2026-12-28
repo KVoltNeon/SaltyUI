@@ -67,6 +67,45 @@ def motion(proc, hwnd):
     wait_for(proc, lambda: filled(130) and not filled(180))
 
 
+def wait_canvas(proc, hwnd, x, y, color, name):
+    try:
+        wait_for(proc, lambda: pixel(hwnd, x, y) == color)
+    except TimeoutError as err:
+        raise RuntimeError(
+            f"{name} at {smoke.rect(hwnd)} expected {color:#x} at ({x}, {y}), saw {pixel(hwnd, x, y):#x}"
+        ) from err
+
+
+def console(proc, hwnd):
+    # Start in light mode (0xeff4f2ff), then click the dark-mode switch at (316, 30) (width 896).
+    wait_canvas(proc, hwnd, 8, 8, 0xf2f4ef, "Archive log")
+    width, _ = smoke.rect(hwnd)
+    if width != 896:
+        raise RuntimeError(f"Archive log expected width 896, got {smoke.rect(hwnd)}")
+    click(hwnd, 316, 30)
+    wait_canvas(proc, hwnd, 8, 8, 0x201c07, "Archive log")
+
+
+def library(proc, hwnd):
+    # Start in dark mode (0x131516ff), then click the rightmost 38x38 masthead theme button.
+    wait_canvas(proc, hwnd, 8, 8, 0x161513, "Vesper")
+    w, h = smoke.rect(hwnd)
+    narrow = w < 760
+    margin = 16.0 if narrow else min(78.0, w * 0.055)
+    pad = 0.0 if narrow else (4.0 if (w < 900 or h < 720) else 14.0)
+    click(hwnd, round(w - margin - pad - 19.0), round(margin * 0.5 + pad + 19.0))
+    wait_canvas(proc, hwnd, 8, 8, 0xeef4f7, "Vesper")
+
+
+def preferences(proc, hwnd):
+    wait_canvas(proc, hwnd, 8, 8, 0xe1edf3, "Reading preferences")
+    smoke.send_key(hwnd, 9)  # Tab to Dark mode.
+    smoke.send_key(hwnd, 32)
+    wait_canvas(proc, hwnd, 8, 8, 0x111315, "Reading preferences")
+    smoke.send_key(hwnd, 32)
+    wait_canvas(proc, hwnd, 8, 8, 0xe1edf3, "Reading preferences")
+
+
 DEMOS = {
     "atlas": ("Atlas | SaltyUI", atlas),
     "motion": ("Motion | SaltyUI", motion),
@@ -76,6 +115,9 @@ DEMOS = {
     "data": ("SaltyUI Data", smoke.data),
     "workspace": ("SaltyUI Workspace", smoke.workspace),
     "gallery": ("SaltyUI Gallery", smoke.gallery),
+    "console": ("Archive log", console),
+    "library": ("Vesper | Music Library", library),
+    "preferences": ("Reading preferences", preferences),
 }
 
 
@@ -91,7 +133,7 @@ def check(archive, folder, *, isolated=False):
     expected = set(copies) | set(notices) | {name + ".exe" for name in DEMOS}
     with zipfile.ZipFile(archive) as bundle:
         if sorted(bundle.namelist()) != sorted(expected) or any(not i.file_size for i in bundle.infolist()):
-            raise ValueError("Expected 8 demos, 7 photos, 7 notices and a readme, all nonempty")
+            raise ValueError(f"Expected {len(DEMOS)} demos, 7 photos, 7 notices and a readme, all nonempty")
         for name, path in copies.items():
             expected_bytes = (smoke.ROOT / path).read_bytes()
             if name not in assets:

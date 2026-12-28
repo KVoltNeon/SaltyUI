@@ -1,0 +1,294 @@
+namespace salty
+
+@derive(std.Json)
+priv enum DemoAction { Save(u64), Toggle, Gain, Search }
+
+priv struct AuthorStudy {
+    priv last: u64 = 0
+    priv hits: u64 = 0
+    priv open: bool = false
+    priv narrow: bool = false
+    priv disabled: bool = false
+    priv bad: bool = false
+}
+
+priv fn queue_row(id: u64, disabled: bool) -> View {
+    View.row("row-$id",[
+        View.icon_toggle("save","Save",false,Icon.heart(),Icon.heart_filled(),.{ disabled })
+            .on(DemoAction.Save(id)).identified("save-$id")
+    ])
+}
+
+impl Application for AuthorStudy {
+    fn view(app: AuthorStudy, mut f: Frame) {
+        let items = View.column("items", [queue_row(41,app.disabled),queue_row(42,app.disabled)])
+        let panel = View.reveal("panel",app.open,move items,.{},"trigger")
+        let title = if app.narrow { "small" } else { "large" }
+        if app.bad {
+            let _ = f.mount(View.column(title, [
+                View.button("first","First"), View.icon_button("add","  ","M2 12 H22")
+            ]))
+            return
+        }
+        let _ = f.mount(View.column(title,[
+            View.button("show","Queue",.{ length: 40.0 }).on(DemoAction.Toggle).identified("trigger"),
+            move panel
+        ]))
+    }
+
+    fn event(mut app: AuthorStudy, e: Event, f: Frame, mut _out: Commands) -> Update {
+        let .Some(action) = f.action<DemoAction>(e) else { return .Quiet }
+        match action {
+            .Save(id) => { app.hits += 1; app.last = id }
+            .Toggle => app.open = !app.open
+            _ => return .Quiet
+        }
+        .Redraw
+    }
+}
+
+priv fn test_packet() -> Packet { Packet { width: 360.0, height: 260.0 } }
+
+test "local typed actions survive reparenting and expire on replacement" {
+    let app = AuthorStudy { open: true }
+    let f = Frame.new(1,0,Rect.new(0.0,0.0,360.0,260.0))
+    f.enable_inspection(true)
+    let out = Commands.new()
+    draw_at(app,mut f,test_packet(),0)
+    draw_at(app,mut f,test_packet(),500000000)
+    let before = f.snapshot()
+    let key = f.identified("save-42")
+    assert key != 0 && before.locate("save-42","row-42") == .Some(key)
+    assert before.subtree(key).nodes.len() == 1
+    assert interact(mut app,mut f,mut out,before,"save-42",.Click) is .Delivered(.Redraw)
+    assert f.focus == key && app.hits == 1 && app.last == 42
+    app.narrow = true
+    draw_at(app,mut f,test_packet(),550000000)
+    assert f.focus == key && f.identified("save-42") == key
+    let now = f.snapshot()
+    assert !now.changed(before).is_empty()
+    let parsed: Option<std.json.Value> = try std.json.decode<std.json.Value>(now.json())
+    assert parsed.is_some()
+    assert interact(mut app,mut f,mut out,before,"save-42") == .Stale
+    assert interact(mut app,mut f,mut out,now,"save-41") is .Delivered(.Redraw)
+    assert app.hits == 2 && app.last == 41
+    let _ = dispatch(mut app,mut f,Event { kind: .KeyDown, data: .{ key: 32 } },mut out)
+    let _ = dispatch(mut app,mut f,Event { kind: .Text, data: .{}, text: " " },mut out)
+    assert app.hits == 3 && app.last == 42
+    app.disabled = true
+    draw_at(app,mut f,test_packet(),600000000)
+    let disabled = f.snapshot()
+    assert interact(mut app,mut f,mut out,disabled,"save-42") == .Disabled
+    assert app.hits == 3
+}
+
+test "incompatible replacement cancels captured pointer and stale activation" {
+    let app = AuthorStudy {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,260.0))
+    let out = Commands.new()
+    assert f.mount(View.button("item","Play").on(DemoAction.Save(1)))
+    f.commit()
+    let old = f.path(["item"])
+    let point = Packet { x: 20.0, y: 15.0, key: 1 }
+    let _ = dispatch(mut app,mut f,Event { kind: .Down, data: point },mut out)
+    assert f.pressed == old
+    f.begin(test_packet())
+    assert f.mount(View.checkbox("item","Repeat",false).on(DemoAction.Save(2)))
+    f.commit()
+    assert f.focus == 0 && f.pressed == 0 && f.path(["item"]) != old
+    let _ = dispatch(mut app,mut f,Event { kind: .Up, data: point },mut out)
+    let _ = dispatch(mut app,mut f,Event { kind: .Activate, data: .{ key: old } },mut out)
+    assert app.hits == 0
+}
+
+test "invalid edits restore a whole committed frame and its actions" {
+    let app = AuthorStudy { open: true }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,260.0))
+    let out = Commands.new()
+    f.enable_inspection(true)
+    draw_at(app,mut f,test_packet(),0)
+    let snapshot = f.snapshot()
+    let count = f.scene.len()
+    let key = f.identified("save-42")
+    app.bad = true
+    draw_at(app,mut f,test_packet(),10000000)
+    assert f.issue() is .Some(problem) && problem.property == "label" && problem.path == "large/add"
+    assert snapshot.json() == f.snapshot().json() && f.scene.len() == count && f.identified("save-42") == key
+    assert interact(mut app,mut f,mut out,snapshot,"save-42") is .Delivered(.Redraw)
+    assert app.hits == 1 && app.last == 42 && out.items.is_empty()
+    app.bad = false
+    draw_at(app,mut f,test_packet(),500000000)
+    assert f.issue().is_none() && f.revision() == snapshot.revision+1
+}
+
+test "invalid paths names actions and identities fail before painting" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,260.0))
+    assert !f.mount(View.row("tools",[View.button("valid","Save"),View.icon_button("bad","Add","not-a-path")]))
+    assert f.issue() is .Some(problem) && problem.path == "tools/bad" && problem.property == "icon"
+    assert f.scene.len() == 0 && f.access.len() == 0 && f.hit(10.0,10.0) == 0
+    assert !View.row("bad",[View.space("one").identified("id"),View.space("two").identified("id")]).valid()
+    assert !View.text("error","Text").on(DemoAction.Toggle).valid()
+    assert !View.slider("s","Gain",0.2,.{},1.0,0.0).valid()
+    assert !View.visual_button("parent","Action",View.button("child","Child")).valid()
+}
+
+priv fn cramped_bar() -> View {
+    View.row("bar",[View.button("ok","OK"),View.slider("s","Gain",0.5,.{ length: 10.0 })])
+}
+
+test "reusing an editor slot for a different trigger cancels its press" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,48.0))
+    assert f.mount(View.field("query",Field.new(21),"Search"))
+    f.commit()
+    f.focus = 21
+    f.pressed = 21
+    f.begin(test_packet())
+    assert f.mount(View.picker("query",Picker.new(21,22),"Category"))
+    f.commit()
+    assert f.pressed == 0 && f.focus == 21
+}
+
+test "first paint discards partial scene targets identities and bindings" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,48.0))
+    f.enable_inspection(true)
+    f.begin(Packet { width: 240.0, height: 48.0 })
+    assert !f.mount(cramped_bar())
+    assert !f.recheck_hover()
+    f.commit()
+    assert f.issue().is_some() && f.revision() == 0
+    assert f.scene.len() == 0 && f.access.len() == 0 && f.hit(10.0,10.0) == 0
+    assert f.snapshot().nodes.is_empty() && f.path(["bar","ok"]) == 0
+    f.begin(test_packet())
+    assert f.mount(View.button("ok","OK"))
+    f.commit()
+    assert f.revision() == 1 && f.path(["ok"]) != 0
+}
+
+test "hover retry failure drops provisional keys and restores the prior publication" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,48.0))
+    let app = AuthorStudy {}
+    let out = Commands.new()
+    f.enable_inspection(true)
+    let _ = dispatch(mut app,mut f,Event { kind: .Move, data: .{ x: 30.0,y: 15.0 } },mut out)
+    for pass in 0..2 {
+        let before = f.snapshot()
+        f.begin(test_packet())
+        assert f.mount(View.button("candidate","Candidate"))
+        assert f.recheck_hover()
+        assert !f.mount(cramped_bar())
+        f.commit()
+        assert f.snapshot().json() == before.json() && f.path(["candidate"]) == 0
+        assert f.hover == 0
+        if pass == 0 {
+            f.begin(test_packet())
+            assert f.mount(View.button("prior","Prior"))
+            f.commit()
+            f.focus = f.path(["prior"])
+        }
+    }
+    assert f.focus != 0 && f.focus == f.path(["prior"])
+}
+
+test "closed controls and separate mounts reserve unique app keys and names" {
+    assert !View.checkbox("repeat"," ",false,.{ hide_label: true }).valid()
+    assert !View.switch_control("mute","",true,.{ hide_label: true }).valid()
+    assert !View.picker("items",Picker.new(21,21),"Items").valid()
+    let first = Picker.new(21,22)
+    assert first.add(23,"Red")
+    let second = Picker.new(31,32)
+    first.show()
+    second.show()
+    let tree = View.stack("filters",[View.picker("a",first,"One"),View.picker("b",second,"Two")])
+    assert tree.issue() is .Some(i) && i.path == "filters/b" && i.property == "open"
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,160.0))
+    assert !f.mount(tree)
+    assert f.scene.len() == 0 && f.access.len() == 0
+    f.commit()
+    for k in [21u64,22u64,23u64] {
+        f.begin(test_packet())
+        assert f.mount(View.reveal("closed",false,View.picker("picker",first,"First")))
+        assert !f.mount(View.field("field",Field.new(k),"Second"))
+        assert f.issue() is .Some(problem) && problem.property == "key"
+        f.commit()
+        assert f.revision() == 0 && f.access.len() == 0
+    }
+    f.begin(test_packet())
+    assert f.mount(View.button("one","OK").identified("same"))
+    assert !f.mount(View.button("two","Cancel").identified("same"))
+    assert f.issue() is .Some(error) && error.property == "identity"
+    f.commit()
+    assert f.revision() == 0 && f.identified("same") == 0
+}
+
+test "muted parent cannot erase contrast on primary buttons" {
+    for t in [WidgetTheme.light(), WidgetTheme.dark()] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,48.0))
+        assert f.mount(View.row("actions",[View.button("save","Save")],.{ color: t.muted }),t)
+        f.commit()
+        let found = false
+        for cmd in f.scene.commands {
+            if cmd is .Text { color, .. } { assert color == t.on_accent; found = true }
+        }
+        assert found
+    }
+}
+
+test "disclosure reversal removes input on exit and settles at both sample rates" {
+    for tick in [16666667u64,8333333u64] {
+        let app = AuthorStudy {}
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,260.0))
+        f.enable_inspection(true)
+        draw_at(app,mut f,test_packet(),0)
+        assert !f.animating()
+        app.open = true
+        draw_at(app,mut f,test_packet(),tick)
+        let key = f.identified("save-42")
+        assert f.access.actionable(key) && f.animating()
+        f.focus = key
+        draw_at(app,mut f,test_packet(),4*tick)
+        let mid = f.snapshot()
+        draw_at(app,mut f,test_packet(),4*tick)
+        assert mid.changed(f.snapshot()).is_empty()
+        app.open = false
+        draw_at(app,mut f,test_packet(),5*tick)
+        assert !f.access.contains(key) && f.target_bounds(key).is_none() && f.animating()
+        assert f.focus == f.identified("trigger")
+        app.open = true
+        draw_at(app,mut f,test_packet(),6*tick)
+        assert f.access.actionable(key) && f.animating()
+        draw_at(app,mut f,test_packet(),6*tick+100000000)
+        f.set_reduced_motion(true)
+        draw_at(app,mut f,test_packet(),7*tick+100000000)
+        assert f.access.actionable(key) && !f.animating() && f.animation_deadline().is_none()
+        app.open = false
+        draw_at(app,mut f,test_packet(),8*tick+100000000)
+        assert f.identified("save-42") == 0 && f.animation_deadline().is_none()
+    }
+}
+
+test "custom loop retests a moving target without a second pointer event" {
+    let app = AuthorStudy {}
+    let out = Commands.new()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,260.0))
+    let _ = dispatch(mut app,mut f,Event { kind: .Move, data: .{ x: 30.0,y: 15.0 } },mut out)
+    for now in [0u64,1u64,150000001u64] {
+        f.begin_at(test_packet(),now)
+        let goal = Rect.new(if now == 0 { 100.0 } else { 0.0 },0.0,50.0,40.0)
+        let curve = Curve.Tween { seconds: 0.2, easing: .EaseInOut }
+        let box = f.animate_rect(9,1000,goal,curve)
+        assert f.target(9,box)
+        if f.recheck_hover() {
+            let redraw = f.animate_rect(9,1000,goal,curve)
+            assert same_box(box,redraw) && f.target(9,redraw)
+        }
+        f.commit()
+    }
+    assert f.hover == 9 && f.animating()
+}
+
+test "named transition rejects duplicate slots in a pass" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,260.0))
+    assert f.transition(8,.Selection,1.0) == 1.0
+    assert f.transition(8,.Selection,0.0) == 1.0
+    assert f.issue() is .Some(problem) && problem.property == "motion"
+}

@@ -1,0 +1,199 @@
+namespace salty
+
+/// Version 1 edits target explicit View.identified IDs within one app-owned tree.
+@derive(std.Json)
+pub enum ViewEdit {
+    Spacing { target: str, gap: u32, padding: u32 }
+    Label { target: str, text: str }
+    Move { target: str, into: str }
+    Button { target: str, choice: str }
+}
+
+@derive(std.Json)
+pub struct EditBatch {
+    pub schema: u32 = 1
+    pub base: u64
+    pub edits: Vec<ViewEdit>
+}
+
+priv struct ButtonChoice {
+    priv target: str
+    priv name: str
+    priv label: str
+    priv icon: Icon
+    priv message: str
+}
+
+/// Own a small app-approved subtree. State slots and bindings travel with each node.
+pub struct EditSurface {
+    priv tree: View
+    priv version: u64
+    priv buttons: Vec<ButtonChoice> = []
+}
+
+pub fn EditSurface.new(move tree: View, revision: u64 = 0) -> EditSurface {
+    EditSurface { tree: move tree, version: revision }
+}
+
+pub fn EditSurface.revision(s: EditSurface) -> u64 { s.version }
+
+pub fn EditSurface.mount(s: EditSurface, mut f: Frame, theme: WidgetTheme = .{}) -> bool {
+    f.mount(s.tree, theme)
+}
+
+priv fn edit_name(value: str) -> bool {
+    value.len() <= 96 && has_name(value) && !value.contains("\u{0}")
+}
+
+priv fn edit_label(value: str) -> bool {
+    value.len() <= 256 && has_name(value) && !value.contains("\u{0}")
+}
+
+priv fn button_binding<T: std.Json>(v: View, target: str) -> bool {
+    if v.explicit_id && v.logical == target {
+        if !(v.kind is .Button | .Icon) || v.message.is_empty() { return false }
+        let original: Option<T> = try std.json.decode<T>(v.message)
+        return original.is_some()
+    }
+    for child in v.children {
+        if button_binding<T>(child,target) { return true }
+    }
+    false
+}
+
+/// Register a local button variant as one unit. The data side can only select its name.
+pub fn EditSurface.allow_button<T: std.Json>(mut s: EditSurface, target: str, name: str, label: str,
+    icon: Icon, action: T) -> bool {
+    if s.buttons.len() >= 64 || !edit_name(target) || !edit_name(name) || !edit_label(label) || !icon.valid() {
+        return false
+    }
+    for option in s.buttons {
+        if option.target == target && option.name == name { return false }
+    }
+    let count = 0u64
+    if !editable_size(s.tree,mut count,0) || !s.tree.valid() || !button_binding<T>(s.tree,target) { return false }
+    s.buttons.push(ButtonChoice { target: target.clone(), name: name.clone(), label: label.clone(),
+        icon: duplicate_icon(icon), message: std.json.encode(action) })
+    true
+}
+
+priv fn editable_size(v: View, mut count: u64, depth: u64) -> bool {
+    if count >= 512 || depth > 24 { return false }
+    count += 1
+    for child in v.children {
+        if !editable_size(child,mut count,depth+1) { return false }
+    }
+    true
+}
+
+priv fn editable_group(v: View) -> bool {
+    if v.form_field || v.segmented { return false }
+    v.kind is .Column | .Row | .Stack | .Toolbar | .Grid { .. }
+}
+
+priv fn detach_view(mut v: View, target: str) -> Option<View> {
+    // The label, validation and accessible name travel with their editor.
+    if v.form_field { return .None }
+    for i in 0..v.children.len() {
+        if v.children[i].explicit_id && v.children[i].logical == target {
+            return v.children.try_remove(i)
+        }
+        let result = detach_view(mut v.children[i],target)
+        if result.is_some() { return move result }
+    }
+    .None
+}
+
+priv fn update_view(mut v: View, target: str, edit: ViewEdit, choices: [ButtonChoice], mut item: Option<View>) -> bool {
+    if !v.explicit_id || v.logical != target {
+        for child in mut v.children {
+            if update_view(mut child,target,edit,choices,mut item) { return true }
+        }
+        return false
+    }
+    match edit {
+        .Spacing { gap, padding, .. } => {
+            if !editable_group(v) || gap > 64 || padding > 64 { return false }
+            v.style.gap = gap.to_f32()
+            v.style.padding = padding.to_f32()
+        }
+        .Label { text, .. } => {
+            if !(v.kind is .Text | .Badge | .Button | .Icon) || !edit_label(text) { return false }
+            for option in choices {
+                if option.target == target { return false }
+            }
+            v.caption = text.clone()
+        }
+        .Button { choice, .. } => {
+            if !(v.kind is .Button | .Icon) || !edit_name(choice) { return false }
+            for option in choices {
+                if option.target == target && option.name == choice {
+                    v.message = option.message.clone()
+                    v.icon = duplicate_icon(option.icon)
+                    v.caption = option.label.clone()
+                    v.hint = ""
+                    return true
+                }
+            }
+            return false
+        }
+        .Move { .. } => {
+            if !editable_group(v) { return false }
+            let .Some(child) = std.mem.replace(mut item,.None) else { return false }
+            v.children.push(move child)
+        }
+    }
+    true
+}
+
+priv fn edit_one(mut tree: View, edit: ViewEdit, choices: [ButtonChoice], index: u64) -> Option<ViewIssue> {
+    let path = "edits[$index]"
+    let item: Option<View> = .None
+    let destination = match edit {
+        .Move { target, into } => {
+            if !edit_name(target) || !edit_name(into) { return bad_view(path,"identity","Use explicit IDs up to 96 bytes") }
+            // Detach first. A descendant (or the target itself) is now unreachable.
+            item = detach_view(mut tree,target)
+            if item.is_none() { return bad_view(path,"target","Identify an existing non-root child") }
+            into.clone()
+        }
+        .Spacing { target, .. } | .Label { target, .. } | .Button { target, .. } => {
+            if !edit_name(target) { return bad_view(path,"target","Use an explicit ID up to 96 bytes") }
+            target.clone()
+        }
+    }
+    if update_view(mut tree,destination,edit,choices,mut item) { return .None }
+    match edit {
+        .Move { .. } => bad_view(path,"into","Move to an existing group outside the moved subtree")
+        .Spacing { .. } => bad_view(path,"spacing","Identify a group and use 0 to 64 DIPs per value")
+        .Label { .. } => bad_view(path,"label","Identify text, badge or simple button and supply a name up to 256 bytes")
+        .Button { .. } => bad_view(path,"choice","Select a variant registered for this button")
+    }
+}
+
+/// Apply an ordered batch to a private candidate. A failed operation discards the whole candidate.
+pub fn EditSurface.apply(mut s: EditSurface, batch: EditBatch) -> Option<ViewIssue> {
+    if batch.schema != 1 { return bad_view("batch","schema","Use edit schema 1") }
+    if batch.base != s.version || s.version == std.u64.MAX {
+        return bad_view("batch","base","Refresh the document revision before editing")
+    }
+    if batch.edits.is_empty() || batch.edits.len() > 32 {
+        return bad_view("batch","edits","Supply between 1 and 32 operations")
+    }
+    let count = 0u64
+    if !editable_size(s.tree,mut count,0) { return bad_view("batch","tree","Use at most 512 nodes and depth 24") }
+    let issue = s.tree.issue()
+    if issue.is_some() { return move issue }
+    let candidate = s.tree.clone()
+    for i in 0..batch.edits.len() {
+        let error = edit_one(mut candidate,batch.edits[i],s.buttons,i)
+        if error.is_some() { return move error }
+        count = 0
+        if !editable_size(candidate,mut count,0) { return bad_view("batch","tree","Reduce nesting to depth 24") }
+    }
+    let failure = candidate.issue()
+    if failure.is_some() { return move failure }
+    s.tree = move candidate
+    s.version += 1
+    .None
+}

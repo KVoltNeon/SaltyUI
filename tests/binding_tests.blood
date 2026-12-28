@@ -1,0 +1,207 @@
+namespace salty
+
+@derive(std.Json)
+priv enum BindingIntent { Pin, Sort, Level, Filter, Reset }
+
+@derive(std.Json)
+priv enum OtherIntent { Archive(u64) }
+
+test "typed mount validates every route before publishing a replacement" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,200.0))
+    assert f.mount_actions<BindingIntent>(controls_for_input())
+    f.commit()
+    let revision = f.revision()
+    let key = f.path(["tools","reset"])
+    let activation = Event { kind: .Activate, data: .{ key } }
+    assert f.action<BindingIntent>(activation) is .Some(.Reset)
+    for button in [
+        View.button("reset","Reset").on(OtherIntent.Archive(4)),
+        View.button("reset","Reset"),
+        View.checkbox("reset","Pin",true),
+        View.slider("reset","Level",0.5)
+    ] {
+        f.begin(Packet { width: 240.0, height: 200.0 })
+        assert !f.mount_actions<BindingIntent>(View.row("tools",[button.clone()]))
+        assert f.issue() is .Some(error) && error.path == "tools/reset" && error.property == "action"
+        f.commit()
+        assert f.revision() == revision && f.path(["tools","reset"]) == key
+        assert f.action<BindingIntent>(activation) is .Some(.Reset)
+    }
+    f.begin(Packet { width: 240.0, height: 200.0 })
+    assert f.mount_actions<BindingIntent>(View.field("filter",Field.new(16),"Filter"))
+    f.commit()
+    assert f.revision() == revision+1 && f.action<BindingIntent>(activation).is_none()
+}
+
+priv fn controls_for_input(disabled: bool = false) -> View {
+    View.column("tools",[
+        View.checkbox("pin","Pin",true).on(BindingIntent.Pin),
+        View.switch_control("sort","Sort",false).on(BindingIntent.Sort),
+        View.slider("level","Level",0.5,.{},0.0,1.0,0.25).on(BindingIntent.Level),
+        View.field("filter",Field.new(16,"Private"),"Filter").on(BindingIntent.Filter),
+        View.button("reset","Reset").on(BindingIntent.Reset)
+    ],.{ disabled })
+}
+
+test "typed changes separate activation checked range and focused text" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,200.0))
+    assert f.mount(controls_for_input())
+    f.commit()
+    let pin = f.path(["tools","pin"])
+    let sort = f.path(["tools","sort"])
+    let level = f.path(["tools","level"])
+    let reset = f.path(["tools","reset"])
+    let .Some(a) = f.change<BindingIntent>(Event { kind: .Activate, data: .{ key: pin } }) else { assert false; return }
+    assert a.key == pin && a.action is .Pin && a.change is .Checked(false)
+    let .Some(b) = f.change<BindingIntent>(Event { kind: .Activate, data: .{ key: sort } }) else { assert false; return }
+    assert b.action is .Sort && b.change is .Checked(true)
+    let .Some(c) = f.change<BindingIntent>(Event { kind: .Activate, data: .{ key: reset } }) else { assert false; return }
+    assert c.action is .Reset && c.change is .Press
+    let right = Event { kind: .KeyDown, data: .{ key: 39 } }
+    assert f.change<BindingIntent>(right).is_none()
+    f.focus = level
+    let .Some(step) = f.change<BindingIntent>(right) else { assert false; return }
+    assert step.key == level && step.action is .Level && step.change is .Range(value) && value == 0.75
+    assert f.change<BindingIntent>(Event { kind: .Activate, data: .{ key: level } }).is_none()
+    let drag = Event { kind: .Move, data: .{ x: 340.0 } }
+    assert f.change<BindingIntent>(drag).is_none()
+    f.pressed = level
+    let .Some(end) = f.change<BindingIntent>(drag) else { assert false; return }
+    assert end.change is .Range(next) && next == 1.0
+    let input = Event { kind: .Text, data: .{}, text: "Go" }
+    assert f.change<BindingIntent>(input).is_none()
+    f.focus = 16
+    assert f.change<BindingIntent>(Event { kind: .Composition, data: .{}, text: "preedit" }).is_none()
+    let .Some(delta) = f.change<BindingIntent>(input) else { assert false; return }
+    assert delta.key == 16 && delta.action is .Filter && delta.change is .Text(text) && text == "Go"
+    let .Some(paste) = f.change<BindingIntent>(Event { kind: .Paste, data: .{}, text: "a\nb" }) else { assert false; return }
+    assert paste.change is .Text(line) && line == "a b"
+    f.begin(Packet { width: 240.0, height: 200.0 })
+    assert f.mount(controls_for_input(true))
+    f.commit()
+    assert f.change<BindingIntent>(Event { kind: .Activate, data: .{ key: pin } }).is_none()
+    assert f.change<BindingIntent>(input).is_none() && f.change<BindingIntent>(drag).is_none()
+}
+
+test "obscured pointer and modal background have different semantic actions" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,200.0))
+    f.enable_inspection(true)
+    assert f.mount(controls_for_input())
+    assert f.button(99,f.bounds,"Cover")
+    f.commit()
+    let pin = f.path(["tools","pin"])
+    let activate = Event { kind: .Activate, data: .{ key: pin } }
+    let before = f.snapshot()
+    assert before.nodes[0].blocked && !before.nodes[0].modal_blocked && before.nodes[0].action == "activate"
+    assert f.change<BindingIntent>(activate).is_some()
+    assert !before.json().contains("Private")
+    f.begin(Packet { width: 240.0, height: 200.0 })
+    assert f.mount(controls_for_input())
+    f.begin_modal()
+    assert f.button(99,f.bounds,"Accept")
+    f.commit()
+    let modal = f.snapshot()
+    assert modal.nodes[0].blocked && modal.nodes[0].modal_blocked && !modal.nodes[0].enabled
+    assert modal.nodes[0].action.is_empty() && f.change<BindingIntent>(activate).is_none()
+    assert f.action<BindingIntent>(activate).is_none() && f.hit(20.0,20.0) == 99
+}
+
+priv fn drawer_at(mut f: Frame, open: bool, now: u64) {
+    f.begin_at(Packet { width: 320.0, height: 240.0 },now)
+    let panel = View.reveal("drawer",open,View.button("inside","Inside",.{ length: 60.0, animate_layout: true }),
+        .{ clip: true },"opener")
+    assert f.mount(View.column("page",[
+        move panel, View.button("show","Open",.{ length: 36.0 }).identified("opener"),
+        View.button("other","Another",.{ length: 36.0 })
+    ]))
+    f.commit()
+}
+
+test "closing a clipped drawer follows current focus and paints the previous extent" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+    f.enable_inspection(true)
+    f.focused = true
+    drawer_at(mut f,true,0)
+    drawer_at(mut f,true,300000000)
+    let inside = f.path(["page","drawer","inside"])
+    assert f.request_focus(inside)
+    drawer_at(mut f,false,310000000)
+    assert f.focus == f.identified("opener") && !f.access.contains(inside)
+    drawer_at(mut f,false,360000000)
+    let exit = f.snapshot()
+    assert exit.nodes[0].exiting && exit.nodes[0].visible && exit.nodes[0].blocked
+    assert exit.nodes[0].bounds.h > 0.0 && exit.nodes[0].bounds.y < exit.nodes[0].target.y
+    assert exit.nodes[0].target.y == 0.0 && f.target_bounds(inside).is_none()
+    f.set_reduced_motion(true)
+    drawer_at(mut f,true,420000000)
+    let reopened = f.path(["page","drawer","inside"])
+    assert f.request_focus(reopened)
+    drawer_at(mut f,true,430000000)
+    let other = f.path(["page","other"])
+    assert f.request_focus(other)
+    drawer_at(mut f,false,440000000)
+    assert f.focus == other && !f.animating()
+}
+
+test "a reduced motion disclosure removes its fill stroke and clip on the closing frame" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,80.0))
+    f.enable_inspection(true)
+    for now in [0u64,300000000,310000000] {
+        let open = now < 310000000
+        if !open { f.set_reduced_motion(true) }
+        f.begin_at(Packet { width: 240.0, height: 80.0 },now)
+        let style = Style { fill: 0x42536aff, border: 0x314159ff, clip: true }
+        assert f.mount(View.reveal("drawer",open,View.button("inside","Inside"),style))
+        f.commit()
+        if open {
+            assert f.scene.len() > 0 && f.snapshot().locate("drawer").is_some()
+        } else {
+            assert f.scene.len() == 0 && f.snapshot().nodes.is_empty()
+            assert f.access.len() == 0 && f.hit(24.0,24.0) == 0
+            assert !f.animating() && f.animation_deadline().is_none()
+        }
+    }
+}
+
+test "inspection explains the measured label against the padded width" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,68.0,52.0))
+    f.enable_inspection(true)
+    assert f.mount(View.text("title","A very long title for a narrow column",.{ padding: 4.0 }))
+    f.commit()
+    let sample = f.snapshot()
+    let title = sample.nodes[0]
+    assert title.shortened && title.estimated && title.intrinsic > title.available && title.available == 60.0
+    let summary = title.explain()
+    assert summary.contains("title needs") && summary.contains("estimated") && summary.contains("shortened")
+    assert !summary.contains("A very long title")
+}
+
+test "nested layout projects moving ancestors once and keeps the final window destination" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,480.0,200.0))
+    f.enable_inspection(true)
+    for now in [0u64,1000000,70000000,400000000] {
+        f.begin_at(Packet { width: 480.0, height: 200.0 },now)
+        let offset = if now == 0 { 0.0f32 } else { 120.0f32 }
+        let padding = if now == 0 { 0.0f32 } else { 40.0f32 }
+        let button = View.button("nested","Nested",.{ animate_layout: true })
+        let entry = View.reveal("drawer",true,move button)
+        let panel = View.row("group",[View.space("spacer",.{ length: padding }),move entry],.{ animate_layout: true })
+        let page = View.row("page",[View.space("shift",.{ length: offset }),move panel])
+        assert f.mount_at(page,Rect.new(32.0,30.0,400.0,96.0))
+        f.commit()
+        let sample = f.snapshot()
+        let key = f.path(["page","group","drawer","nested"])
+        let .Some(hit) = f.target_bounds(key) else { assert false; return }
+        let seen = false
+        for node in sample.nodes {
+            if node.key != key { continue }
+            seen = true
+            assert node.target.x == 32.0 + offset + padding && node.target.y == 30.0
+            assert same_box(node.bounds.intersect(node.clip),hit)
+            if now == 1000000 { assert node.bounds.x == 32.0 }
+            if now == 70000000 { assert node.moving && node.bounds.x > 32.0 && node.bounds.x < node.target.x }
+            if now == 400000000 { assert !node.moving && node.bounds.x == node.target.x }
+        }
+        assert seen
+    }
+}

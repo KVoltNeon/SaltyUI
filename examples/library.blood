@@ -1,0 +1,352 @@
+namespace salty.library
+
+// A silent playback model for exercising transport controls with local artwork.
+@derive(std.Json)
+priv enum Intent { Pick(u64), Save(u64), Play, Step(bool), Seek, Queue, Filter, Palette, Retry }
+
+@derive(Copy, Eq)
+priv enum Catalog { Ready, Loading, Failed }
+
+priv struct Library {
+    priv current: u64 = 1
+    priv saved: [bool; 5] = [false,false,true,false,false]
+    priv playing: bool = false
+    priv elapsed: u64 = 66
+    priv open: bool = true
+    priv favorites: bool = false
+    priv light: bool = false
+    priv state: Catalog = .Ready
+}
+
+priv fn name(id: u64) -> str {
+    match id {
+        0 => "Cinder Cone"
+        1 => "Fjord Letters"
+        2 => "Into the Courtyard"
+        3 => "The Very Last Light at the Edge of the Atlantic"
+        _ => "Treetops"
+    }
+}
+
+priv fn maker(id: u64) -> str {
+    match id {
+        0 => "Lina Valen"
+        1 => "Northbound & Mira Voss"
+        2 => "Alba Sol"
+        3 => "Hiro Sato"
+        _ => "Sylven"
+    }
+}
+
+priv fn duration(id: u64) -> u64 {
+    match id { 0 => 184, 1 => 247, 2 => 162, 3 => 311, _ => 213 }
+}
+
+priv fn clock(seconds: u64) -> str {
+    let m = seconds / 60
+    let s = seconds % 60
+    if s < 10 { "$m:0$s" } else { "$m:$s" }
+}
+
+priv fn ink(app: Library) -> salty.WidgetTheme {
+    let t = if app.light { salty.WidgetTheme.light() } else { salty.WidgetTheme.dark() }
+    t.canvas = if app.light { 0xf7f4eeff } else { 0x131516ff }
+    t.surface = if app.light { 0xfdfbf7ff } else { 0x1d2022ff }
+    t.subtle = if app.light { 0xeee9deff } else { 0x2c3032ff }
+    t.selection = if app.light { 0xfce2ccff } else { 0x463127ff }
+    t.text = if app.light { 0x29251fff } else { 0xf8f5edff }
+    t.muted = if app.light { 0x666058ff } else { 0xb4b4b0ff }
+    t.border = if app.light { 0xaaa397ff } else { 0x777878ff }
+    t.divider = if app.light { 0xddd7cdff } else { 0x36393aff }
+    t.accent = if app.light { 0xa73712ff } else { 0xff9465ff }
+    t.hovered = if app.light { 0x922c0cff } else { 0xffb28aff }
+    t.pressed = if app.light { 0x762407ff } else { 0xeb8051ff }
+    t.on_accent = if app.light { 0xffffffff } else { 0x29180eff }
+    t.focus = if app.light { 0x123f8bff } else { 0xffddabff }
+    t.radius = 19.0
+    t.height = 38.0
+    t.motion.pulse = 0.22
+    t
+}
+
+priv fn save(app: Library, id: u64, part: str) -> salty.View {
+    let on = app.saved[id]
+    let title = name(id)
+    let label = if on { "Unsave $title" } else { "Save $title" }
+    salty.View.icon_toggle("heart",label,on,salty.Icon.heart(),salty.Icon.heart_filled(),
+        .{ intent: .Quiet, length: 38.0, padding: if part == "row" { 3.0 } else { 0.0 } }).on(Intent.Save(id)).identified("$part-save-$id")
+}
+
+priv fn top(app: Library, narrow: bool) -> salty.View {
+    let bars = salty.Icon.outline("M2 10 V14 M7 4 V20 M12 7 V17 M17 2 V22 M22 9 V15",2.6)
+    bars.style.size = 28.0
+    bars.style.color = .Accent
+    let sun = salty.Icon.outline("M12 7 A5 5 0 1 0 12 17 A5 5 0 1 0 12 7 M12 1 V4 M12 20 V23 M1 12 H4 M20 12 H23 M4 4 L6 6 M18 18 L20 20 M4 20 L6 18 M18 6 L20 4")
+    let moon = salty.Icon.outline("M20 15 A9 9 0 1 1 9 3 A9 9 0 0 0 20 15 Z")
+    let parts: Vec<salty.View> = [
+        salty.View.glyph("mark",bars,.{ length: 32.0 }),
+        salty.View.heading("brand","Vesper",.{ size: 23.0, weight: 700 })
+    ]
+    if narrow { parts.push(save(app,app.current,"player")) }
+    let control = salty.View.icon_action("palette",if app.light { "Dark theme" } else { "Light theme" },
+        if app.light { move moon } else { move sun },.{ intent: .Quiet, length: 38.0 }).on(Intent.Palette)
+    parts.push(move control)
+    salty.View.row("masthead",move parts,.{ length: 38.0, gap: 8.0 })
+}
+
+priv fn controls(app: Library, narrow: bool) -> salty.View {
+    let d: f32 = if narrow { 46.0 } else { 54.0 }
+    let live = if app.playing { salty.Icon.pause() } else { salty.Icon.play() }
+    live.style.size = if narrow { 23.0 } else { 26.0 }
+    let play = salty.View.icon_action("play",if app.playing { "Pause" } else { "Play" },live,
+        .{ radius: d*0.5, length: d },if app.playing { "Pause (K)" } else { "Play (K)" }).on(Intent.Play).identified("play")
+    let prev = salty.View.icon_action("previous","Previous track",salty.Icon.previous(),
+        .{ intent: .Quiet, length: 42.0, disabled: app.current == 0 }).on(Intent.Step(false))
+    let next = salty.View.icon_action("next","Next track",salty.Icon.next(),
+        .{ intent: .Quiet, length: 42.0, disabled: app.current == 4 }).on(Intent.Step(true))
+    let list = salty.View.icon_action("queue",if app.open { "Close queue" } else { "Show queue" },salty.Icon.queue(),
+        .{ intent: .Quiet, length: 42.0, selected: app.open }).on(Intent.Queue).identified("queue")
+    let buttons = salty.View.row("controls",[
+        salty.View.space("before"),move prev,move play,move next,salty.View.space("after")
+    ], .{ gap: if narrow { 4.0 } else { 12.0 } })
+    salty.View.row("transport", [
+        salty.View.space("balance", .{ length: 42.0 }), move buttons, move list
+    ], .{ length: d })
+}
+
+priv fn player(app: Library, t: salty.WidgetTheme, narrow: bool) -> salty.View {
+    let id = app.current
+    let total = duration(id)
+    let stamp = salty.View.column("stamp",[
+        salty.View.space("air"),
+        salty.View.row("label",[
+            salty.View.text("print","V E S P E R      /      0$id",.{ size: 11.0, color: 0xffffffff, weight: 700, length: 142.0,
+                text: .{ align: .Center }, fill: 0x141514dd, radius: 4.0 }),
+            salty.View.space("reserve")
+        ],.{ length: 28.0 })
+    ], .{ padding: if narrow { 14.0 } else { 20.0 } })
+    let cover = salty.View.poster("sleeve","assets/atlas/$id.jpg",move stamp,.{ radius: 14.0 })
+    let parts: Vec<salty.View> = [
+        salty.View.column("titles",[
+            salty.View.heading("track",name(id),.{ size: if narrow { 22.0 } else { 30.0 },weight: 700 }),
+            salty.View.text("artist",maker(id),.{ color: t.muted,size: if narrow { 14.0 } else { 16.0 } })
+        ])
+    ]
+    if !narrow { parts.push(salty.View.column("save-cell",[
+        salty.View.space("above"),save(app,id,"player"),salty.View.space("below")
+    ],.{ length: 38.0 })) }
+    let titles = salty.View.row("details",move parts,.{ length: if narrow { 56.0 } else { 74.0 }, gap: 10.0 })
+    let timeline = salty.View.row("timeline",[
+        salty.View.caption("elapsed",clock(app.elapsed),.{ length: 36.0 }),
+        salty.View.slider("position","Position",app.elapsed.to_f32(),.{},0.0,total.to_f32(),1.0).on(Intent.Seek),
+        salty.View.caption("duration",clock(total),.{ length: 36.0,text: .{ align: .End } })
+    ],.{ length: 28.0, gap: 4.0 })
+    salty.View.column("player",[move cover,move titles,move timeline,controls(app,narrow)],
+        .{ gap: if narrow { 6.0 } else { 14.0 } })
+}
+
+priv fn track(app: Library, t: salty.WidgetTheme, id: u64, compact: bool, size: f32) -> salty.View {
+    let chosen = id == app.current
+    let title = name(id)
+    let by = maker(id)
+    let time = clock(duration(id))
+    let duration = if chosen {
+        let current = salty.Icon.outline("M4 10 V14 M9 5 V19 M14 8 V16 M19 3 V21",2.0)
+        current.style.size = 21.0
+        salty.View.glyph("now",current,.{ length: 42.0 })
+    } else { salty.View.badge("duration",time,.{ length: 42.0,radius: 5.0 }) }
+    let parts = salty.View.row("parts", [
+        salty.View.artwork("art","assets/atlas/$id.jpg",.{ length: size, radius: 6.0 }),
+        salty.View.column("metadata",[
+            salty.View.text("title",title,.{ weight: 600, color: if chosen { t.accent } else { t.text }, size: if compact { 14.0 } else { 16.0 } }),
+            salty.View.text("artist",by,.{ size: 13.0, color: t.muted })
+        ]),
+        move duration
+    ], .{ gap: if compact { 8.0 } else { 14.0 },padding: if compact { 6.0 } else { 12.0 } })
+    let pick = salty.View.visual_button("listen","Play $title by $by, $time",move parts,
+        .{ intent: .Quiet, radius: 10.0, selected: chosen },title).on(Intent.Pick(id)).identified("track-$id")
+    let heart = salty.View.column("save-cell",[
+        salty.View.space("above"),save(app,id,"row"),salty.View.space("below")
+    ],.{ length: 38.0 })
+    salty.View.row("track-$id", [move pick,move heart], .{ length: size + (if compact { 12.0 } else { 24.0 }), gap: 6.0 })
+}
+
+priv fn queue(app: Library, t: salty.WidgetTheme, narrow: bool, compact: bool, side: f32) -> salty.View {
+    let filter = salty.View.icon_label("filter",if app.favorites { "All tracks" } else { "Saved" },salty.Icon.heart(),
+        .{ intent: .Quiet, length: 122.0, selected: app.favorites }).on(Intent.Filter).identified("filter")
+    let title = if app.favorites { "Saved tracks" } else { "Play queue" }
+    let rows: Vec<salty.View> = [salty.View.row("heading", [
+        salty.View.heading("title",title,.{ size: if narrow { 20.0 } else { 25.0 } }),move filter
+    ],.{ length: 38.0 })]
+    if app.state == .Ready {
+        for id in 0..5u64 {
+            if !app.favorites || app.saved[id] { rows.push(track(app,t,id,compact,side)) }
+        }
+    }
+    if rows.len() == 1 {
+        let heading = if app.state == .Loading { "Loading library" } else if app.state == .Failed { "Library unavailable" }
+            else { "No saved tracks" }
+        let copy = if app.state == .Loading { "Reading the local collection." }
+            else if app.state == .Failed { "The local index could not be read." } else { "Choose a heart to keep a track here." }
+        let action = if app.state == .Ready { salty.View.button("all","Browse tracks").on(Intent.Filter) }
+            else { salty.View.button("retry","Try again",.{ disabled: app.state == .Loading }).on(Intent.Retry).identified("retry") }
+        rows.push(salty.View.stack("status", [
+            salty.View.heading("summary",heading),salty.View.body("detail",copy,.{ color: t.muted }),move action
+        ],.{ gap: 12.0,padding: 20.0,fill: t.subtle,radius: 12.0 }))
+    }
+    salty.View.stack("list",move rows,.{ gap: if narrow { 4.0 } else { 10.0 },
+        fill: if narrow { 0 } else { t.surface }, radius: 18.0, padding: if narrow { 0.0 } else if compact { 12.0 } else { 18.0 } })
+}
+
+impl salty.Application for Library {
+    fn view(app: Library, mut f: salty.Frame) {
+        let t = ink(app)
+        let w = f.bounds.w
+        let narrow = w < 760.0
+        let margin: f32 = if narrow { 16.0 } else { std.num.min(78.0,w*0.055) }
+        let gap: f32 = if narrow { 14.0 } else if w < 900.0 { 24.0 } else { std.num.min(70.0,w*0.055) }
+        let compact = w < 900.0 || f.bounds.h < 720.0
+        let side = if compact { 42.0f32 } else { std.num.clamp((f.bounds.h-margin-204.0)/5.0-34.0,48.0,68.0) }
+        let padding: f32 = if narrow { 0.0 } else if compact { 4.0 } else { 14.0 }
+        let list = salty.View.reveal("drawer",app.open,queue(app,t,narrow,compact,side),.{},"queue")
+        let current = player(app,t,narrow)
+        let body = if narrow {
+            salty.View.column("single",[move current,move list],.{ gap })
+        } else {
+            current.style.min_size = std.num.min(490.0,w*0.355)
+            current.style.max_size = std.num.min(490.0,w*0.6)
+            list.style.length = w - 2.0*(margin+padding) - gap - current.style.min_size
+            let stage = salty.View.row("stage",[
+                salty.View.space("left"),move current,salty.View.space("right")
+            ])
+            salty.View.row("spread",[move stage,move list],.{ gap })
+        }
+        let root = salty.View.column("library",[
+            top(app,narrow),move body
+        ],.{ padding,gap: if narrow { 12.0 } else { 30.0 } })
+        f.set_background(t.canvas)
+        let viewport = salty.Rect.new(margin,margin*0.5,std.num.max(1.0,w-2.0*margin),std.num.max(1.0,f.bounds.h-margin))
+        let _ = f.mount_at(root,viewport,t)
+    }
+
+    fn event(mut app: Library, e: salty.Event, f: salty.Frame, mut out: salty.Commands) -> salty.Update {
+        if e.kind == .Timeout && e.data.key == 2 {
+            app.state = .Ready
+            return .Redraw
+        }
+        if e.kind == .Timeout && e.data.key == 1 && app.playing {
+            app.elapsed += 1
+            if app.elapsed >= duration(app.current) {
+                if app.current == 4 { app.playing = false }
+                else { app.current += 1; app.elapsed = 0 }
+            }
+            if app.playing { out.send(.After { token: 1, ms: 1000 }) }
+            return .Redraw
+        }
+        let was_playing = app.playing
+        if e.kind == .KeyDown {
+            if e.data.key == 75 { app.playing = !app.playing }
+            else if e.data.key == 27 && app.open { app.open = false }
+            else if e.data.key == 113 { app.state = .Loading }
+            else if e.data.key == 114 { app.state = .Failed }
+            else if e.data.key == 115 { app.state = .Ready }
+            else { return .Quiet }
+        } else {
+            let .Some(item) = f.change<Intent>(e) else { return .Quiet }
+            match item.action {
+                .Pick(id) => { app.current = id; app.elapsed = 0; app.playing = true }
+                .Step(forward) => {
+                    if forward && app.current < 4 { app.current += 1 }
+                    else if !forward && app.current > 0 { app.current -= 1 }
+                    app.elapsed = 0
+                }
+                .Save(id) => app.saved[id] = !app.saved[id]
+                .Play => app.playing = !app.playing
+                .Seek => if item.change is .Range(value) { app.elapsed = value.to_u64() }
+                .Queue => app.open = !app.open
+                .Palette => app.light = !app.light
+                .Filter => app.favorites = !app.favorites
+                .Retry => { app.state = .Loading; out.send(.After { token: 2, ms: 380 }) }
+            }
+        }
+        if app.playing && !was_playing {
+            if app.elapsed >= duration(app.current) { app.elapsed = 0 }
+            out.send(.After { token: 1, ms: 1000 })
+        }
+        .Redraw
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, salty.Desktop, salty.Graphics, salty.Services } {
+        let app = Library {}
+        salty.run(mut app,[salty.WindowSpec { title: "Vesper | Music Library", width: 1120, height: 800, background: 0x131516ff }])
+    }
+}
+
+test "Vesper hosts local transport and repeated actions at three widths" {
+    for width in [360.0f32,768.0,1280.0] {
+        let app = Library {}
+        let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,width,800.0))
+        let p = salty.Packet { width, height: 800.0 }
+        salty.draw_at(app,mut f,p,0)
+        assert f.issue().is_none() && f.scene.is_balanced()
+        assert f.identified("play") != 0 && f.identified("queue") != 0
+        assert f.identified("row-save-0") != 0 && f.identified("player-save-1") != 0
+    }
+}
+
+
+test "Vesper playback keeps its tick on Save as the player expands into the outgoing queue" {
+    let app = Library {}
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,360.0,800.0))
+    let p = salty.Packet { width: 360.0, height: 800.0 }
+    let out = salty.Commands.new()
+    salty.draw_at(app,mut f,p,0)
+    salty.draw_at(app,mut f,p,500000000)
+    let play = f.identified("play")
+    let queue = f.identified("queue")
+    let save = f.identified("row-save-1")
+    let .Some(start) = f.target_bounds(play) else { assert false; return }
+    let _ = salty.dispatch(mut app,mut f,salty.Event { kind: .Activate, data: .{ key: play } },mut out)
+    assert app.playing && out.items.len() == 1
+    let _ = salty.dispatch(mut app,mut f,salty.Event { kind: .Activate, data: .{ key: save } },mut out)
+    assert app.saved[1] && out.items.len() == 1
+    let _ = salty.dispatch(mut app,mut f,salty.Event { kind: .Activate, data: .{ key: queue } },mut out)
+    assert !app.open && out.items.len() == 1
+    let previous = start.y
+    for now in [500000001u64,580000001,710000001] {
+        salty.draw_at(app,mut f,p,now)
+        assert !f.access.contains(save) && f.issue().is_none()
+        let .Some(target) = f.target_bounds(play) else { assert false; return }
+        if now == 500000001 { assert target.y == start.y }
+        else { assert target.y > previous }
+        previous = target.y
+    }
+    let prior = app.elapsed
+    let _ = salty.dispatch(mut app,mut f,salty.Event { kind: .Timeout, data: .{ key: 1 } },mut out)
+    assert app.elapsed == prior+1 && out.items.len() == 2
+}
+
+test "Vesper empty loading and error states recover using real actions" {
+    let app = Library { favorites: true }
+    app.saved[2] = false
+    let p = salty.Packet { width: 768.0, height: 800.0 }
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,p.width,p.height))
+    let out = salty.Commands.new()
+    f.set_reduced_motion(true)
+    salty.draw_at(app,mut f,p,0)
+    assert f.identified("track-2") == 0 && f.identified("filter") != 0
+    let _ = salty.dispatch(mut app,mut f,salty.Event { kind: .KeyDown, data: .{ key: 114 } },mut out)
+    salty.draw_at(app,mut f,p,10)
+    let retry = f.identified("retry")
+    assert retry != 0 && f.access.actionable(retry)
+    let _ = salty.dispatch(mut app,mut f,salty.Event { kind: .Activate, data: .{ key: retry } },mut out)
+    salty.draw_at(app,mut f,p,20)
+    assert app.state == .Loading && !f.access.actionable(retry)
+    let _ = salty.dispatch(mut app,mut f,salty.Event { kind: .Timeout, data: .{ key: 2 } },mut out)
+    assert app.state == .Ready
+    let _ = salty.dispatch(mut app,mut f,salty.Event { kind: .Activate, data: .{ key: f.identified("filter") } },mut out)
+    salty.draw_at(app,mut f,p,30)
+    assert !app.favorites && f.identified("track-2") != 0 && !f.animating()
+}

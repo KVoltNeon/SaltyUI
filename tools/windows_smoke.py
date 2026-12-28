@@ -235,14 +235,27 @@ def gallery(proc, hwnd):
         return visible_pixel(hwnd, round(x*s), round(y*s))
     def press(x, y):
         click(hwnd, round(x*s), round(y*s))
-    # Sample the canvas above the selected tab's background.
+    def near(color, expected):
+        return all(abs((color >> shift & 255) - (expected >> shift & 255)) <= 2
+                   for shift in (0, 8, 16))
+    def ready():
+        # The canvas and track can appear before the orb finishes painting.
+        # Allow rounding across renderers only when taking the reference.
+        if at(42, 151) == 0xfbf6f3 and at(600, 353) == 0xf8f0ea:
+            center = at(536, 351)
+            if near(center, 0xea9758) and near(at(531, 345), 0xfef5b1):
+                return center
     try:
-        wait_for(proc, lambda: at(42, 151) == 0xfbf6f3 and at(600, 353) == 0xf8f0ea)
+        left = wait_for(proc, ready)
     except TimeoutError as err:
-        raise RuntimeError(f"Gallery at {rect(hwnd)} saw {at(42,151):#x} and {at(600,353):#x}") from err
-    left = at(536, 351)
+        raise RuntimeError(f"Gallery at {rect(hwnd)} saw canvas {at(42,151):#x}, track {at(600,353):#x}, "
+                           f"orb {at(536,351):#x}, highlight {at(531,345):#x}") from err
     press(590, 552)
-    wait_for(proc, lambda: at(854, 351) == left)
+    try:
+        wait_for(proc, lambda: at(854, 351) == left)
+    except TimeoutError as err:
+        raise RuntimeError(f"Gallery at {rect(hwnd)} expected right orb {left:#x}, "
+                           f"saw left {at(536,351):#x}, right {at(854,351):#x}") from err
     press(60, 300)
     wait_for(proc, lambda: at(42, 151) == 0x241810)
     press(846, 550)

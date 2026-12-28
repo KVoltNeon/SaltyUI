@@ -1,0 +1,127 @@
+namespace salty
+
+/// Equal cells with one sliding selection. Supply exactly one selected button.
+/// The app accepts activation by updating the children's selected flags.
+pub fn View.segmented(name: str, move items: Vec<View>, style: Style = .{}) -> View {
+    View { name: name.clone(), kind: .Row, segmented: true, children: move items, style }
+}
+
+// The selection marker and the content share a three-DIP inset on each side.
+priv const SEGMENT_PAD: f32 = 3.0
+
+priv fn segment_size(mut f: Frame, v: View, widget: WidgetStyle, measure_width: bool) -> (f32,f32) {
+    let t = widget.theme
+    let h = std.num.max(t.height,t.size * 1.5)
+    let widest = h
+    for item in v.children {
+        let theme = item.style.resolve(widget).theme
+        let size = if item.icon.present() { item.icon.diameter(theme) } else { 0.0 }
+        h = std.num.max(h,std.num.max(theme.size * 1.5,size))
+        let width = size
+        if measure_width && item.kind is .Button {
+            width += f.label_width(item.caption,theme.size,600).ceil() + theme.padding
+            width += if item.icon.present() { theme.gap } else { theme.padding }
+        }
+        widest = std.num.max(widest,width)
+    }
+    ((widest + 2.0 * SEGMENT_PAD) * v.children.len().to_f32(), h + 2.0 * SEGMENT_PAD)
+}
+
+priv fn segment_issue(v: View) -> Option<ViewIssue> {
+    let count = 0u64
+    for item in v.children {
+        if !(item.kind is .Button | .Icon) {
+            return bad_view(v.name,"children","Use named text or icon buttons as segments")
+        }
+        if item.style.selected { count += 1 }
+    }
+    if count != 1 { return bad_view(v.name,"selected","Select exactly one segment") }
+    .None
+}
+
+// Keyboard, pointer or explicit focus can be on an unselected cell.
+priv fn segment_anchor(f: Frame) -> u64 {
+    if !f.tab_exclusions.contains(f.focus) { return f.focus }
+    for group in f.segments {
+        if !group.contains(f.focus) { continue }
+        for key in group { if !f.tab_exclusions.contains(key) { return key } }
+    }
+    f.focus
+}
+
+// Dispatch the same activation for keyboard navigation as for a click.
+// The focused cell can lead selection while the app considers an action.
+priv fn segment_step(f: Frame, code: u64) -> Option<u64> {
+    if f.focus == 0 || f.pressed != 0 || code < 35 || code > 40 { return .None }
+    for group in f.segments {
+        if !group.contains(f.focus) { continue }
+        let next = if code == 36 { group[0] } else if code == 35 { group[group.len()-1] }
+            else { focus_next(group, f.focus, code == 37 || code == 38) }
+        if next != f.focus { return .Some(next) }
+    }
+    .None
+}
+
+priv fn segment_content(mut f: Frame, item: View, key: u64, cell: Rect, style: WidgetStyle) -> Option<TextFit> {
+    let t = style.theme
+    let hover = !style.disabled && f.hover == key
+    let down = hover && f.pressed == key
+    let ink = if style.disabled { t.disabled } else if down { t.pressed } else if hover { t.hovered }
+        else if style.selected { t.accent } else { t.muted }
+    let color = palette_tint(mut f,key,301,ink,tint_curve(f,key,t),t.surface)
+    let content = inset(cell,std.num.min(SEGMENT_PAD,std.num.min(cell.w,cell.h)*0.2))
+    if down && !f.reduced_motion { content.y += 1.0 }
+    if item.icon.present() {
+        let _ = icon_content(mut f,key,cell,content,item.caption,item.icon,style,item.kind is .Button,item.hint,color)
+        return .None
+    }
+    let fit = f.label(content,item.caption,.{ size: t.size, weight: 600, color, align: .Center })
+    end_button(mut f,key,cell,style,if fit.shortened { item.caption } else { "" })
+    .Some(fit)
+}
+
+priv fn draw_segments(mut f: Frame, v: View, key: u64, target: Rect, area: Rect, widget: WidgetStyle) -> bool {
+    let t = widget.theme
+    let width = area.w / v.children.len().to_f32()
+    let pad = std.num.min(SEGMENT_PAD,std.num.min(width,area.h)*0.2)
+    let radius = std.num.max(0.0,t.radius-pad)
+    let selected = 0u64
+    for i in 0..v.children.len() { if v.children[i].style.selected { selected = i; break } }
+    // Project fractional slots into this paint's bounds, including on resize.
+    let index = f.animate(key,316,selected.to_f32(),.Tween { seconds: t.motion.tabs, easing: .EaseInOut })
+    let position = std.num.min(index,(v.children.len()-1).to_f32())
+    let marker = inset(Rect.new(area.x+position*width,area.y,width,area.h),pad)
+    f.scene.fill(area,if v.style.fill != 0 { v.style.fill } else { t.subtle },t.radius)
+    f.scene.fill(Rect.new(marker.x,marker.y+pad*0.5,marker.w,marker.h),t.shadow,radius)
+    f.scene.fill(marker,t.surface,radius)
+
+    let step = target.w / v.children.len().to_f32()
+    let enabled: Vec<u64> = []
+    let stop = 0u64
+    for i in 0..v.children.len() {
+        let item = v.children[i]
+        let .Some(id) = claim_view(mut f,key,item) else { return false }
+        let x = i.to_f32()*width
+        let cell = Rect.new(area.x+x,area.y,width,area.h)
+        let destination = Rect.new(target.x+i.to_f32()*step,target.y,step,target.h)
+        let style = item.style.resolve(widget)
+        style.theme.radius = radius
+        let fit: Option<TextFit> = .None
+        if !f.bounds.intersect(cell).is_empty() {
+            if !register_widget(mut f,id,cell,.Button,item.caption,"",style,false) { return false }
+            fit = segment_content(mut f,item,id,cell,style)
+            if !f.paint_only && !style.disabled {
+                enabled.push(id)
+                if style.selected { stop = id }
+                bind_action(mut f,item,id)
+            }
+        }
+        if f.recording { record_view(mut f,item,id,key,destination,cell,f.bounds,fit,f.paint_only) }
+    }
+    if !enabled.is_empty() {
+        if stop == 0 { stop = enabled[0] }
+        for id in enabled { if id != stop { f.skip_tab(id) } }
+        f.segments.push(move enabled)
+    }
+    true
+}

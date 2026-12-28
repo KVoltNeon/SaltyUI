@@ -1,0 +1,250 @@
+namespace salty
+
+@derive(std.Json, Copy, Eq)
+priv enum RangeChoice { Day, Week, Month, More }
+
+priv fn calendar_range(active: RangeChoice) -> View {
+    View.segmented("range",[
+        View.button("day","Day",.{ selected: active == .Day }).on(RangeChoice.Day),
+        View.icon_action("week","Week",Icon.queue(),.{ selected: active == .Week, disabled: true }).on(RangeChoice.Week),
+        View.icon_label("month","Month",Icon.heart(),.{ selected: active == .Month }).on(RangeChoice.Month)
+    ])
+}
+
+priv struct CalendarProbe {
+    priv choice: RangeChoice = .Day
+    priv activations: u64 = 0
+    priv consume_right: bool = false
+}
+
+impl Application for CalendarProbe {
+    fn view(app: CalendarProbe, mut f: Frame) {
+        assert f.mount_actions<RangeChoice>(View.column("tools",[
+            calendar_range(app.choice),
+            View.button("more","More").on(RangeChoice.More)
+        ]))
+    }
+
+    fn event(mut app: CalendarProbe, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if app.consume_right && e.kind == .KeyDown && e.data.key == 39 { return .Redraw }
+        let .Some(choice) = f.action<RangeChoice>(e) else { return .Quiet }
+        assert f.focus == e.data.key
+        app.choice = choice
+        app.activations += 1
+        .Redraw
+    }
+}
+
+priv fn choice_key(mut app: CalendarProbe, mut f: Frame, key: u64, modifiers: u32 = 0) {
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,Event { kind: .KeyDown, data: .{ key, modifiers } },mut out)
+}
+
+test "toolbar segments measure the widest mixed caption, wrap as one item and respect fixed lengths" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,600.0,100.0))
+    let group = calendar_range(.Day)
+    group.style.padding = 2.0
+    let tools = View.toolbar("tools",[move group,View.button("more","More")])
+    let theme = WidgetTheme.light()
+    f.set_label_width("Month",theme.size,600,40.0)
+    let cell = 40.0 + Icon.heart().diameter(theme) + theme.gap + theme.padding + 6.0
+    let h = theme.height + 6.0 + 4.0
+    assert f.toolbar_height(tools,600.0) == h
+    assert f.mount(tools)
+    f.commit()
+    let month = f.path(["tools","range","month"])
+    let more = f.path(["tools","more"])
+    assert f.target_bounds(month) is .Some(m) && m.w == cell && m.h == h-4.0
+    assert f.target_bounds(more) is .Some(b) && b.x == 3.0*cell+4.0+theme.gap
+    f.begin(Packet { width: 124.0, height: 100.0 })
+    assert f.toolbar_height(tools,124.0) == h+theme.gap+theme.height
+    assert f.mount(tools)
+    f.commit()
+    assert f.target_bounds(month) is .Some(n) && n.w == 40.0
+    assert f.target_bounds(more) is .Some(next) && next.y == h+theme.gap
+    f.begin(Packet { width: 600.0, height: 100.0 })
+    let fixed = calendar_range(.Month)
+    fixed.style.length = 180.0
+    assert f.mount(View.toolbar("tools",[move fixed]))
+    f.commit()
+    assert f.target_bounds(month) is .Some(narrow) && narrow.w == 60.0
+}
+
+test "a segmented group has a single tab stop and wraps past disabled choices" {
+    let app = CalendarProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,80.0))
+    f.focused = true
+    app.view(mut f)
+    f.commit()
+    let day = f.path(["tools","range","day"])
+    let week = f.path(["tools","range","week"])
+    let month = f.path(["tools","range","month"])
+    let more = f.path(["tools","more"])
+    assert f.tab_order() == [day,more] && f.access.len() == 4
+    assert f.access.entry(week) is .Some(w) && w.state == 2 && !f.access.actionable(week)
+    choice_key(mut app,mut f,9)
+    assert f.focus == day
+    for mods in [1u32,2,4] { choice_key(mut app,mut f,39,mods) }
+    assert f.focus == day && app.activations == 0
+    choice_key(mut app,mut f,39)
+    assert f.focus == month && app.choice == .Month && app.activations == 1
+    assert f.access.entry(day) is .Some(old) && old.state == 8
+    choice_key(mut app,mut f,9)
+    assert f.focus == more
+    choice_key(mut app,mut f,9,1)
+    assert f.focus == day
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,Event { kind: .Focus, data: .{ key: month } },mut out)
+    draw(app,mut f,Packet { width: 360.0, height: 80.0 })
+    assert f.access.entry(month) is .Some(now) && now.state == 9
+    assert f.tab_order() == [month,more]
+    for code in [39u64,37,36,35,40,38] { choice_key(mut app,mut f,code) }
+    assert f.focus == month && app.choice == .Month && app.activations == 7
+    choice_key(mut app,mut f,9)
+    assert f.focus == more
+    choice_key(mut app,mut f,9,1)
+    assert f.focus == month
+}
+
+test "a handled arrow leaves focus and activation to the app" {
+    let app = CalendarProbe { consume_right: true }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,80.0))
+    app.view(mut f)
+    f.commit()
+    let day = f.path(["tools","range","day"])
+    let month = f.path(["tools","range","month"])
+    choice_key(mut app,mut f,9)
+    choice_key(mut app,mut f,39)
+    assert f.focus == day && app.choice == .Day && app.activations == 0
+    app.consume_right = false
+    choice_key(mut app,mut f,39)
+    assert f.focus == month && app.choice == .Month && app.activations == 1
+}
+
+test "Tab returns to the new selection while explicit focus can reach an unselected cell" {
+    let app = CalendarProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,80.0))
+    let size = Packet { width: 360.0, height: 80.0 }
+    draw(app,mut f,size)
+    let day = f.path(["tools","range","day"])
+    let month = f.path(["tools","range","month"])
+    let more = f.path(["tools","more"])
+    choice_key(mut app,mut f,9)
+    assert f.focus == day
+    app.choice = .Month
+    draw(app,mut f,size)
+    assert f.tab_order() == [month,more]
+    choice_key(mut app,mut f,9)
+    assert f.focus == more
+    choice_key(mut app,mut f,9,1)
+    assert f.focus == month
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,Event { kind: .Focus, data: .{ key: day } },mut out)
+    draw(app,mut f,size)
+    assert f.focus == day && f.access.entry(day) is .Some(node) && node.state == 1
+    choice_key(mut app,mut f,9)
+    assert f.focus == more
+    choice_key(mut app,mut f,9,1)
+    assert f.focus == month && app.activations == 0
+}
+
+test "a compact segmented control keeps names, routes and equal full-cell hit geometry" {
+    let app = CalendarProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,150.0,36.0))
+    f.enable_inspection(true)
+    assert f.mount_actions<RangeChoice>(calendar_range(.Month),WidgetTheme.dark())
+    f.commit()
+    let month = f.path(["range","month"])
+    let week = f.path(["range","week"])
+    assert f.access.len() == 3 && f.access.entry(month) is .Some(node) && node.state == 8
+    assert f.target_bounds(month) is .Some(hit) && hit.x == 100.0 && hit.w == 50.0 && hit.h == 36.0
+    assert f.hit(75.0,17.0) == 0 && f.hit(101.0,17.0) == month
+    let snap = f.snapshot()
+    assert snap.locate("month","range") == .Some(month) && snap.nodes.len() == 4
+    assert snap.nodes[2].label == "Month" && snap.nodes[3].role == "segmented"
+    let out = Commands.new()
+    assert dispatch(mut app,mut f,Event { kind: .Activate, data: .{ key: week } },mut out) == .Quiet
+    let press = Packet { key: 1, x: 125.0, y: 17.0 }
+    let _ = dispatch(mut app,mut f,Event { kind: .Down, data: press },mut out)
+    choice_key(mut app,mut f,37)
+    assert f.focus == month && app.activations == 0
+    let _ = dispatch(mut app,mut f,Event { kind: .Up, data: press },mut out)
+    assert app.choice == .Month && app.activations == 1
+    assert f.scene.is_balanced()
+}
+
+test "compact segments shorten text and center icons without losing the selected disabled name" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,132.0,36.0))
+    f.enable_inspection(true)
+    assert f.mount(View.segmented("range",[
+        View.button("all","All available dates",.{ selected: true, disabled: true }),
+        View.icon_label("next","Following week",Icon.next())
+    ]))
+    f.commit()
+    let all = f.path(["range","all"])
+    let next = f.path(["range","next"])
+    assert f.access.entry(all) is .Some(entry) && entry.state == 10
+    assert f.tab_order() == [next]
+    let snap = f.snapshot()
+    assert snap.nodes[0].shortened && snap.nodes[0].label == "All available dates"
+    assert snap.nodes[1].label == "Following week"
+    let glyphs = 0u64
+    let captions = 0u64
+    for cmd in f.scene.commands {
+        if cmd is .Text { rect, .. } {
+            captions += 1
+            assert rect.right() <= 66.0
+        }
+        if cmd is .Premium { rect, .. } {
+            glyphs += 1
+            assert rect.center().x == 99.0
+        }
+        assert !(cmd is .Line { .. })
+    }
+    assert glyphs == 1 && captions == 1
+}
+
+test "invalid selections reject the entire paint and restore navigation" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,300.0,36.0))
+    let app = CalendarProbe {}
+    assert f.mount(calendar_range(.Day))
+    f.commit()
+    f.focus = f.path(["range","day"])
+    assert !View.segmented("bad",[View.checkbox("a","A",true)]).valid()
+    for selected in [false,true] {
+        f.begin(Packet { width: 220.0, height: 36.0 })
+        assert !f.mount(View.segmented("bad",[
+            View.button("a","A",.{ selected }),View.button("b","B",.{ selected })
+        ]))
+        assert f.issue() is .Some(issue) && issue.path == "bad" && issue.property == "selected"
+        f.commit()
+    }
+    choice_key(mut app,mut f,39)
+    assert app.choice == .Month
+    f.begin(Packet { width: 220.0, height: 36.0 })
+    assert f.mount(calendar_range(.Month))
+    f.begin_modal()
+    f.commit()
+    choice_key(mut app,mut f,37)
+    assert app.activations == 1 && f.focus == 0
+}
+
+priv fn selection_at(mut f: Frame, time_ns: u64, width: f32, active: RangeChoice) -> f32 {
+    f.begin_at(Packet { width, height: 36.0 },time_ns)
+    assert f.mount(calendar_range(active))
+    f.commit()
+    let .Box { rect, .. } = f.scene.commands[2] else { assert false; return -1.0 }
+    rect.center().x
+}
+
+test "one sliding highlight follows resizing and interruption while hit boxes stay fixed" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,300.0,36.0))
+    assert selection_at(mut f,1,300.0,.Day) == 50.0 && !f.animating()
+    assert selection_at(mut f,2,300.0,.Month) == 50.0 && f.animating()
+    let mid = selection_at(mut f,90000002,300.0,.Month)
+    assert mid > 50.0 && mid < 250.0 && f.hit(mid,18.0) != f.path(["range","month"])
+    assert selection_at(mut f,90000002,150.0,.Day) == mid*0.5
+    assert selection_at(mut f,300000000,150.0,.Day) == 25.0 && f.animation_deadline().is_none()
+    f.set_reduced_motion(true)
+    assert selection_at(mut f,320000000,150.0,.Month) == 125.0 && !f.animating()
+}

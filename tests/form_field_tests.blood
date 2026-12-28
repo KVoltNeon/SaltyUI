@@ -1,0 +1,225 @@
+namespace salty
+
+priv fn form_name(f: Frame) -> str {
+    assert f.access.len() == 1
+    semantic_name_at(f,0)
+}
+
+priv fn semantic_name_at(f: Frame, index: u64) -> str {
+    assert index < f.access.len()
+    let skip = index * 2
+    let bytes: Vec<u8> = []
+    for i in 0..f.access.strings.len() {
+        let b = f.access.strings.byte(i)
+        if skip > 0 {
+            if b == 0 { skip -= 1 }
+            continue
+        }
+        if b == 0 { break }
+        bytes.push(b)
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+// Rune field_tests.rs at 51fd90c: error replaces help and wraps at the offered width.
+test "form field replaces help with a wrapping error in the current palette" {
+    let field = Field.new(12)
+    for theme in [WidgetTheme.light(), WidgetTheme.dark(), WidgetTheme.dark().compact()] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,400.0))
+        f.enable_inspection(true)
+        f.set_reduced_motion(true)
+        for invalid in [false,true,false] {
+            f.begin_at(.{ width: 240.0, height: 400.0 },0)
+            let message = if invalid { "Use an address with a domain and a mailbox for this account." } else { "  \t " }
+            let group = View.form_field("account","Email",View.field("editor",field,"you@example.com"),
+                .{ help: "Work email", error: message.clone(), required: true })
+            let h = f.content_height(group,240.0,theme)
+            assert f.mount_at(group,Rect.new(0.0,0.0,240.0,h),theme)
+            f.commit()
+            let .Some(box) = f.target_bounds(12) else { assert false; return }
+            assert box.w == 240.0 && box.h == theme.height && box.y > 0.0
+            let lines = 0u64
+            for cmd in f.scene.commands {
+                if cmd is .Text { rect, color, weight, size, .. } && size == theme.caption {
+                    assert color == (if invalid { theme.danger } else { theme.muted })
+                    assert weight == (if invalid { 500 } else { 400 })
+                    assert rect.y > box.bottom() && rect.bottom() <= h && rect.right() <= 240.0
+                    lines += 1
+                }
+            }
+            assert lines >= 1 && (lines > 1) == invalid
+            assert f.locate("error","account").is_some() == invalid
+            assert f.locate("help","account").is_some() != invalid
+            let name = form_name(f)
+            assert name.contains("Email (required)") && !name.contains("you@example.com")
+            assert name.contains("Work email") != invalid && name.contains("(invalid)") == invalid
+            if invalid { assert name.contains(message) }
+            assert !field.invalid && f.scene.is_balanced() && !f.animating()
+        }
+    }
+}
+
+@derive(Copy, std.Json)
+priv enum FormRoute { Edit }
+
+test "form field retains app focus, private edits and bindings across validation and reflow" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,360.0))
+    f.enable_inspection(true)
+    f.focused = true
+    let field = Field.new(42,"private")
+    let out = Commands.new()
+    for width in [360.0f32,144.0f32,360.0f32] {
+        f.begin_at(.{ width, height: 360.0 },100000000)
+        let editor = View.field("input",field,"").on(FormRoute.Edit).identified("account-editor")
+        let group = View.form_field("account","Account name",move editor,.{
+            error: if width < 200.0 { "Choose a shorter name" } else { "" }
+        })
+        assert f.mount_actions<FormRoute>(group)
+        f.commit()
+        assert f.path(["account","input"]) == 42 && f.identified("account-editor") == 42
+        assert f.tab_order().len() == 1 && f.tab_order()[0] == 42
+        if f.focus == 0 { assert f.request_focus(42) }
+        assert f.focus == 42
+        let event = Event { kind: .Text, data: .{}, text: "x" }
+        assert f.change<FormRoute>(event) is .Some(change) && change.key == 42 && change.action is .Edit
+        assert field.handle(event,f,mut out)
+        assert !f.snapshot().json().contains("private")
+    }
+    assert field.document.text() == "privatexxx"
+}
+
+test "a labeled picker keeps its selected option, popup scope and search field" {
+    let p = Picker.new(21,22,101)
+    assert p.add(101,"Berlin")
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,400.0))
+    f.set_reduced_motion(true)
+    for open in [false,true,false] {
+        if open { p.show() } else { p.close() }
+        f.begin_at(.{ width: 320.0, height: 400.0 },1)
+        let error = if !open && f.focus == 21 { "Unavailable" } else { "" }
+        assert f.mount(View.form_field("city","City",View.picker("choice",p,"","Find city"),
+            .{ help: "Destination", error: error.clone() }))
+        f.commit()
+        assert f.path(["city","choice"]) == 21 && f.access.contains(21)
+        if open {
+            assert f.popup_trigger() == 21 && f.access.contains(22) && f.access.contains(101)
+        } else if error.is_empty() {
+            assert form_name(f) == "City. Destination: Berlin" && f.tab_order().len() == 1
+        } else {
+            assert form_name(f) == "City. Unavailable: Berlin (invalid)"
+        }
+    }
+    assert p.selected == 101 && f.focus == 21
+}
+
+test "picker prompts and form validation stay separate from button intent" {
+    let p = Picker.new(21,22,101)
+    assert p.add(101,"Berlin")
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,400.0))
+    for label in ["","  "] {
+        assert !f.dropdown(p,f.bounds,label)
+        assert f.access.len() == 0 && f.scene.len() == 0
+    }
+    let bad = View.form_field("city","City",View.picker("choice",p,"","Find\u{0}city"))
+    assert bad.issue() is .Some(issue) && issue.path == "city/choice" && issue.property == "search"
+    assert f.mount(View.form_field("city","City",View.picker("choice",p,"","Find city",.{ intent: .Destructive })))
+    f.commit()
+    assert form_name(f) == "City: Berlin"
+}
+
+test "a closing form picker paints its selection without retaining its popup or targets" {
+    let p = Picker.new(21,22,101)
+    assert p.add(101,"Berlin")
+    p.show()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,400.0))
+    f.set_reduced_motion(false)
+    for now in [0u64,300000000,310000000,360000000] {
+        f.begin_at(.{ width: 320.0, height: 400.0 },now)
+        let open = now <= 300000000
+        let city = View.form_field("city","City",View.picker("choice",p,""))
+        assert f.mount(View.reveal("panel",open,move city))
+        f.commit()
+        if open {
+            assert f.popup_trigger() == 21 && f.access.actionable(101)
+        } else {
+            assert f.animating() && f.scene.is_balanced()
+            assert f.popup_trigger() == 0 && f.access.len() == 0 && f.tab_order().is_empty()
+            assert f.focus == 0 && f.target_bounds(21).is_none()
+            assert std.text.from_utf8_lossy(f.scene.bytes).contains("Berlin")
+        }
+    }
+}
+
+test "blank picker prompts give the popup and search editor the full form name" {
+    let p = Picker.new(21,22,101)
+    assert p.add(101,"Berlin")
+    p.show()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,400.0))
+    f.set_reduced_motion(true)
+    for direct in [false,true] {
+        f.begin_at(.{ width: 320.0, height: 400.0 },1)
+        if direct {
+            assert f.dropdown(p,Rect.new(0.0,0.0,320.0,40.0),"City",.{}," \t ")
+        } else {
+            assert f.mount(View.form_field("city","City",View.picker("choice",p,"  "," \t "),
+                .{ required: true, help: "Destination" }))
+        }
+        f.commit()
+        let name = if direct { "City" } else { "City (required). Destination" }
+        assert f.access.contains(22) && semantic_name_at(f,0) == name && semantic_name_at(f,1) == name
+    }
+}
+
+test "a disabled or absent form picker yields input to the live page" {
+    let p = Picker.new(21,22,101)
+    assert p.add(101,"Berlin") && p.add(102,"London")
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,400.0))
+    let out = Commands.new()
+    f.focused = true
+    f.set_reduced_motion(true)
+    p.show()
+    assert f.mount(View.form_field("city","City",View.picker("choice",p,"")))
+    f.commit()
+    assert f.popup_trigger() == 21
+    let activate = Event { kind: .Activate, data: .{ key: 102 } }
+    let down = Event { kind: .KeyDown, data: .{ key: 40 } }
+    assert p.handle(activate,f,mut out) is .Chosen { id } && id == 102
+    // The old popup still shields the page until the replacement paint.
+    assert p.handle(down,f,mut out) == .Consumed
+    for hidden in [false,true] {
+        p.show()
+        f.begin_at(.{ width: 320.0, height: 400.0 },1)
+        if !hidden {
+            assert f.mount(View.form_field("city","City",View.picker("choice",p,""),.{},.{ disabled: true }))
+        }
+        assert f.button(99,Rect.new(0.0,160.0,180.0,40.0),"Continue")
+        f.commit()
+        assert f.popup_trigger() == 0 && !f.access.actionable(21) && f.access.actionable(99)
+        assert p.handle(down,f,mut out) == .Ignored
+        assert p.handle(Event { kind: .Wheel, data: .{ delta: 120.0 } },f,mut out) == .Ignored
+        assert p.handle(Event { kind: .Text, data: .{}, text: "private" },f,mut out) == .Ignored
+        assert p.handle(Event { kind: .Activate, data: .{ key: 99 } },f,mut out) == .Ignored
+        assert p.handle(activate,f,mut out) == .Ignored
+        assert p.query().is_empty() && p.selected == 102 && out.items.is_empty()
+    }
+}
+
+test "malformed form groups reject the declaration before registering an editor" {
+    let field = Field.new(12)
+    assert !View.field("editor",field,"").valid()
+    assert !View.picker("menu",Picker.new(15,0),"").valid()
+    assert View.form_field("host","Host",View.field("editor",field,"")).valid()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,400.0))
+    for v in [
+        View.form_field("host"," ",View.field("editor",field,"type"),.{ required: true }),
+        View.form_field("host","Host",View.button("go","Go")),
+        View.form_field("host","Host",View.field("error",field,"type")),
+        View.form_field("host","Host",View.field("editor",field,"type"),.{ help: "bad\u{0}help" })
+    ] {
+        assert !f.mount(v)
+        let .Some(issue) = f.issue() else { assert false; return }
+        assert issue.path == "host" || issue.path == "host/editor"
+        assert f.access.len() == 0 && f.scene.len() == 0
+        f.begin_at(.{ width: 320.0, height: 400.0 },1)
+    }
+}

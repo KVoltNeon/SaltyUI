@@ -8,7 +8,9 @@ and propagates non-zero exit codes cleanly on failure.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
+from itertools import groupby
 import json
 import os
 from pathlib import Path
@@ -16,12 +18,20 @@ import re
 import shutil
 import subprocess
 import sys
-from typing import Iterable, Sequence
+from time import perf_counter
+from typing import Callable, Iterable, Mapping, Sequence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
+# These commands stage private BLOOD workspaces, with separate outputs per
+# platform. Keep every other compiler invocation on one workspace at a time.
+ISOLATED_CHECKS = {
+    "consumer-verify", "toolchain-verify", "release-verify", "release-verify-pinned",
+    "web-build", "web-test", "mobile-build", "mobile-bridge",
+}
+
 CORE_SMOKE_DEMOS = ("hello", "editor", "data", "workspace", "gallery")
-GUI_COPY_DEMOS = (*CORE_SMOKE_DEMOS, "atlas", "motion", "prism")
+GUI_COPY_DEMOS = (*CORE_SMOKE_DEMOS, "atlas", "motion", "prism", "console", "library", "preferences")
 ALL_BUILD_PS1_DEMOS = (*GUI_COPY_DEMOS, "probe", "fairness")
 GUI_COPY_CHECKS = ("atlas-interaction", "atlas-lifetime", "prism-interaction")
 INLINE_TEST_EXAMPLES = {
@@ -29,6 +39,9 @@ INLINE_TEST_EXAMPLES = {
     "examples/data.blood",
     "examples/gallery.blood",
     "examples/prism.blood",
+    "examples/console.blood",
+    "examples/library.blood",
+    "examples/preferences.blood",
 }
 LAYOUT_NATIVE_RELEASE_TESTS = {
     "tests/layout/row_heights_tests.blood",
@@ -70,8 +83,40 @@ PURE_DOC_FILES = {
 
 # Subsystem-local BLOOD modules -> (tests, demos, gui checks).
 FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
-    "src/animation.blood": (("tests/render/animation_tests.blood", "tests/render/stepped_tests.blood", "tests/render/motion_tests.blood", "examples/atlas.blood", "examples/gallery.blood"), ("gallery", "atlas", "workspace"), ("atlas-interaction", "windows-smoke")),
-    **{f"src/{module}.blood": (("tests/picker_tests.blood", "tests/dispatch_tests.blood", "examples/atlas.blood", "examples/gallery.blood"),
+    **{f"src/{module}.blood": (("tests/authoring_tests.blood", "tests/binding_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood",
+                               "tests/render/animation_tests.blood"), ("console", "library"), ("windows-smoke",))
+       for module in ("actions", "inspection", "interaction")},
+    "src/view_check.blood": (("tests/authoring_tests.blood", "tests/binding_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood",
+                              "tests/render/animation_tests.blood", "tests/segmented_tests.blood", "tests/form_field_tests.blood",
+                              "tests/reflow_tests.blood", "examples/preferences.blood"),
+                             ("console", "library", "preferences"), ("windows-smoke",)),
+    "src/transitions.blood": (("tests/authoring_tests.blood", "tests/binding_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood",
+                               "tests/render/animation_tests.blood", "tests/reflow_tests.blood", "examples/preferences.blood"),
+                              ("console", "library", "preferences"), ("windows-smoke",)),
+    "src/transaction.blood": (("tests/authoring_tests.blood", "tests/binding_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood",
+                               "tests/render/animation_tests.blood", "tests/segmented_tests.blood", "tests/form_field_tests.blood"),
+                              ("console", "library"), ("windows-smoke",)),
+    "src/segmented.blood": (("tests/segmented_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood", "examples/preferences.blood"),
+                            ("preferences",), ()),
+    "src/form_field.blood": (("tests/form_field_tests.blood", "tests/flow_tests.blood", "tests/picker_tests.blood",
+                              "tests/view_tests.blood", "examples/preferences.blood"),
+                             ("preferences",), ()),
+    "src/flow.blood": (("tests/flow_tests.blood", "tests/design_tests.blood", "tests/form_field_tests.blood",
+                        "tests/segmented_tests.blood", "tests/reflow_tests.blood", "examples/console.blood",
+                        "examples/preferences.blood"),
+                       ("console", "library", "preferences"), ("picker-probe",)),
+    "src/typography.blood": (("tests/flow_tests.blood", "tests/design_tests.blood", "examples/console.blood"),
+                             ("console", "library"), ("picker-probe",)),
+    **{f"src/{module}.blood": (("tests/services/button_content_tests.blood", "tests/design_tests.blood",
+                               "examples/atlas.blood", "examples/library.blood"),
+                              ("atlas", "console", "library"), ("atlas-interaction",))
+       for module in ("icons", "button_content")},
+    "src/edits.blood": (("tests/edits_tests.blood", "tests/authoring_tests.blood"), (), ()),
+    "src/animation.blood": (("tests/render/animation_tests.blood", "tests/render/stepped_tests.blood", "tests/render/motion_tests.blood",
+                             "tests/segmented_tests.blood", "tests/reflow_tests.blood", "examples/atlas.blood", "examples/gallery.blood"),
+                            ("gallery", "atlas", "workspace"), ("atlas-interaction", "windows-smoke")),
+    **{f"src/{module}.blood": (("tests/picker_tests.blood", "tests/dispatch_tests.blood", "tests/form_field_tests.blood",
+                               "examples/atlas.blood", "examples/gallery.blood"),
                               ("gallery", "atlas"), ("atlas-interaction", "picker-probe", "ime-probe"))
        for module in ("popup", "picker", "field")},
     **{f"src/{module}.blood": (("tests/design_tests.blood", "tests/view_tests.blood", "tests/feedback_tests.blood", "tests/tab_motion_tests.blood", "examples/gallery.blood"),
@@ -81,16 +126,25 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
     "src/layout.blood": (("tests/layout/layout_tests.blood", "tests/layout/composition_tests.blood", "tests/layout/row_heights_tests.blood", "tests/view_tests.blood"), ("data",), ("windows-smoke",)),
     "src/composition.blood": (("tests/layout/composition_tests.blood", "examples/prism.blood"), ("prism",), ("prism-interaction",)),
     "src/caret.blood": (("tests/render/caret_tests.blood", "tests/editor_caret_tests.blood"), ("editor",), ("windows-smoke", "ime-probe")),
-    "src/input.blood": (("tests/layout/input_tests.blood", "tests/keymap_tests.blood", "tests/dispatch_tests.blood"), ("workspace",), ("windows-smoke",)),
+    "src/input.blood": (("tests/layout/input_tests.blood", "tests/keymap_tests.blood", "tests/dispatch_tests.blood", "tests/segmented_tests.blood"), ("workspace",), ("windows-smoke",)),
     "src/keymap.blood": (("tests/keymap_tests.blood",), (), ()),
-    "src/motion.blood": (("tests/render/motion_tests.blood", "tests/render/timeline_tests.blood", "tests/motion_showcase_tests.blood", "tests/rune_parity_tests.blood"), ("motion", "gallery", "prism"), ("windows-smoke", "prism-interaction")),
+    "src/motion.blood": (("tests/render/motion_tests.blood", "tests/render/timeline_tests.blood", "tests/motion_showcase_tests.blood",
+                          "tests/rune_parity_tests.blood", "tests/segmented_tests.blood", "tests/reflow_tests.blood"),
+                         ("motion", "gallery", "prism"), ("windows-smoke", "prism-interaction")),
     "src/timeline.blood": (("tests/render/timeline_tests.blood", "tests/render/stepped_tests.blood", "examples/prism.blood"), ("prism",), ("prism-interaction",)),
     "src/path.blood": (("tests/render/path_tests.blood", "tests/premium_tests.blood", "examples/prism.blood"), ("prism", "probe"), ("premium-pixels", "prism-interaction")),
     "src/premium.blood": (("tests/premium_tests.blood", "tests/render/path_tests.blood"), ("atlas", "prism", "probe"), ("premium-pixels", "atlas-interaction", "prism-interaction")),
     "src/document.blood": (("tests/document_tests.blood", "tests/navigation_tests.blood", "tests/clipboard_tests.blood"), ("editor",), ("windows-smoke",)),
     "src/state.blood": (("tests/state_tests.blood", "tests/view_tests.blood"), ("workspace",), ("windows-smoke",)),
-    "src/view.blood": (("tests/view_tests.blood", "tests/dispatch_tests.blood"), ("gallery", "workspace"), ("windows-smoke",)),
-    "src/widgets.blood": (("tests/services/widgets_tests.blood", "tests/control_polish_tests.blood", "tests/feedback_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood"), ("hello", "gallery", "workspace"), ("accessibility-probe", "windows-smoke")),
+    "src/view.blood": (("tests/view_tests.blood", "tests/dispatch_tests.blood", "tests/authoring_tests.blood", "tests/binding_tests.blood",
+                        "tests/flow_tests.blood", "tests/services/button_content_tests.blood", "tests/segmented_tests.blood",
+                        "tests/form_field_tests.blood", "tests/reflow_tests.blood", "examples/preferences.blood"),
+                       ("gallery", "workspace", "console", "library", "preferences"), ("windows-smoke",)),
+    "src/widgets.blood": (("tests/services/button_content_tests.blood", "tests/authoring_tests.blood", "tests/binding_tests.blood",
+                           "tests/services/widgets_tests.blood", "tests/control_polish_tests.blood", "tests/feedback_tests.blood",
+                           "tests/view_tests.blood", "tests/dispatch_tests.blood", "tests/segmented_tests.blood",
+                           "tests/form_field_tests.blood"),
+                          ("hello", "gallery", "workspace"), ("accessibility-probe", "windows-smoke")),
     "src/services.blood": (("tests/services/services_tests.blood", "tests/services/widgets_tests.blood", "tests/clipboard_tests.blood"), ("hello", "editor", "probe"), ("accessibility-probe", "windows-smoke")),
     "src/replay.blood": (("tests/replay_tests.blood", "tests/dispatch_tests.blood"), (), ()),
     "src/work.blood": (("tests/work_tests.blood",), (), ()),
@@ -137,21 +191,23 @@ def normalize_path(raw: str, root: Path) -> str:
     return text.rstrip("/")
 
 
-def resolve_blood(root: Path, explicit: str | None = None, is_windows: bool | None = None) -> str:
+def resolve_blood(root: Path, explicit: str | None = None, is_windows: bool | None = None,
+                  *, which: Callable[[str], str | None] = shutil.which,
+                  env: Mapping[str, str] | None = None) -> str:
     if explicit:
         return explicit
-    if env_blood := os.environ.get("SALTY_BLOOD"):
+    if env_blood := (os.environ if env is None else env).get("SALTY_BLOOD"):
         return env_blood
     win = (os.name == "nt") if is_windows is None else is_windows
     exe = "blood.exe" if win else "blood"
     sibling = root.parent / "SaltyUI-references" / "blood-0.0.25" / "bin" / exe
     if sibling.is_file():
         return str(sibling)
-    return shutil.which(exe) or shutil.which("blood") or (str(sibling) if win else "blood")
+    return which(exe) or which("blood") or (str(sibling) if win else "blood")
 
 
-def child_env(is_windows: bool | None = None) -> dict[str, str]:
-    env = os.environ.copy()
+def child_env(is_windows: bool | None = None, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
     # A database inherited from another workspace can select unrelated tests.
     env.pop("BLOOD_DB", None)
     win = (os.name == "nt") if is_windows is None else is_windows
@@ -251,7 +307,7 @@ def _gui_check_spec(name: str, blood: str, py: str, triggers: list[str], *, full
     if name in GUI_COPY_CHECKS:
         requires = copied_by
     elif name in ("build-gui-copies", "windows-gui-smoke", "windows-smoke", "software-smoke", "accessibility-probe", "picker-probe"):
-        requires = "build-verify-smoke" if full else "build-demos"
+        requires = "build-smoke" if full else "build-demos"
     overrides = {"SALTY_D2D": "software"} if name == "software-smoke" else None
     return Check(name, argv, reason, triggers, gui=True, requires=requires, env=overrides)
 
@@ -267,6 +323,23 @@ def _bridge_checks(target: str, blood: str, py: str, triggers: list[str]) -> lis
     ]
 
 
+REVEAL_TIMES_MS = (0, 16, 56, 96, 136, 176, 216, 316)
+REVEAL_REPORT = "build/offscreen/reveal-280x80.json"
+
+
+def offscreen_scene_check(blood: str, py: str, triggers: list[str]) -> Check:
+    return Check(
+        "offscreen-scene",
+        [py, "-B", "tools/premium/offscreen.py", "--blood", blood,
+         "--app", "tools/premium/reveal.blood.in", "--scene", "reveal",
+         "--width", "280", "--height", "80", "--times-ms",
+         *map(str, REVEAL_TIMES_MS),
+         "--click", "16", "35", "32", "--watch", "42"],
+        "paint and inspect the downstream control on a Windows memory bitmap",
+        triggers,
+    )
+
+
 def build_all_plan(blood: str, py: str, include_gui: bool, is_windows: bool, changed_paths: list[str]) -> Plan:
     triggers = changed_paths or ["--all"]
     checks = [
@@ -277,21 +350,22 @@ def build_all_plan(blood: str, py: str, include_gui: bool, is_windows: bool, cha
     ]
     skipped: list[SkippedCheck] = []
     notes: list[str] = []
-    gui_names = ("build-verify-smoke", "windows-gui-smoke", "software-smoke", "ime-probe", "picker-probe",
+    gui_names = ("build-smoke", "windows-gui-smoke", "software-smoke", "ime-probe", "picker-probe",
                  "premium-pixels", "native-recovery", *GUI_COPY_CHECKS)
     if is_windows:
+        checks.append(Check("toolchain-verify", _ps_cmd("tools/toolchain/verify.ps1", "-Blood", blood),
+                            "BLOOD native ABI and Unicode round trip", triggers))
         checks.append(Check("consumer-verify", _ps_cmd("tests/consumer/verify.ps1", "-Blood", blood),
                             "independent package and documented API sample", triggers))
+        checks.append(offscreen_scene_check(blood, py, triggers))
     else:
         skipped.append(SkippedCheck("consumer-verify", "Windows PowerShell consumer probe", triggers))
-    if is_windows and include_gui:
-        checks.append(Check("build-verify-smoke", _ps_cmd("build.ps1", "-Verify", "-Smoke", "-Blood", blood), "full integration (--all): ABI probe, all demo builds, probe/fairness, MSAA, and Windows smoke", triggers, gui=True))
-        checks.extend(_gui_check_spec(n, blood, py, triggers, full=True, copied_by="windows-gui-smoke") for n in gui_names[1:])
-    elif is_windows:
-        checks.append(Check("build-verify", _ps_cmd("build.ps1", "-Verify", "-Blood", blood), "full integration (--all --no-gui): ABI probe and all demo builds without desktop GUI", triggers))
+        skipped.append(SkippedCheck("offscreen-scene", "Direct2D WIC scenes require Windows and FFmpeg", triggers))
+    if is_windows and not include_gui:
+        checks.append(Check("build-demos", _ps_cmd("build.ps1", "-Blood", blood), "build all demos and native probes", triggers))
         reason = "--no-gui passed; desktop GUI checks remain mandatory on an unobstructed 96 DPI desktop before integration"
         skipped.extend(SkippedCheck(n, reason, triggers) for n in gui_names)
-    else:
+    elif not is_windows:
         notes.append("Non-Windows host: skipped Windows-only build.ps1, GUI smoke, and Atlas Windows suites.")
         skipped.extend(SkippedCheck(n, "Windows-only desktop check; not available on this host OS", triggers) for n in gui_names)
     checks.extend(_bridge_checks("web-test", blood, py, triggers))
@@ -304,6 +378,10 @@ def build_all_plan(blood: str, py: str, include_gui: bool, is_windows: bool, cha
         Check("release-verify-pinned", [py, "-B", "tools/release/verify.py", "--pinned", "--blood", blood], "full integration (--all): pinned v0.1.0 consumer restore and release build", triggers),
         Check("inventory-check", [py, "-B", "tools/inventory/report.py", "--check"], "full integration (--all): verify source pins and inventory/README.md", triggers),
     ])
+    if is_windows and include_gui:
+        checks.append(Check("build-smoke", _ps_cmd("build.ps1", "-Smoke", "-Blood", blood),
+                            "build all demos, run probe/fairness, MSAA and Windows smoke", triggers, gui=True))
+        checks.extend(_gui_check_spec(n, blood, py, triggers, full=True, copied_by="windows-gui-smoke") for n in gui_names[1:])
     return Plan("all", changed_paths, checks, skipped, notes)
 
 
@@ -433,8 +511,13 @@ def build_plan(
                 _add(focused_tests, path, [path])
             else:
                 mark_broad(path, "deleted or non-existent BLOOD test file triggered full suite")
-        elif path == "tools/check_changed.py" or path.startswith("tests/tools/"):
+        elif path in ("tools/check_changed.py", "tools/premium/quick.py") or path.startswith("tests/tools/"):
             _add(special, "tools-unittest", [path])
+        elif path in ("tools/bench/inspection.py", "tools/bench/inspection.blood.in"):
+            _add(special, "inspection-cost", [path])
+        elif path in ("tests/consumer/starter.blood.in", "tests/consumer/recipes.blood.in"):
+            _add(special, "tools-unittest", [path])
+            _add(special, "release-verify", [path])
         elif path == "docs/api.md" or path.startswith("tests/consumer/"):
             _add(special, "consumer-verify", [path])
         elif path.startswith("tests/premium/"):
@@ -452,6 +535,8 @@ def build_plan(
         elif path.startswith("tests/toolchain/"):
             _add(special, "toolchain-verify", [path])
         elif path.startswith("tools/release/"):
+            if path == "tools/release/catalog.py":
+                _add(special, "tools-unittest", [path])
             _add(special, "release-verify", [path])
             _add(special, "release-verify-pinned", [path])
         elif path in RELEASE_PACKAGED_LICENSES:
@@ -466,6 +551,13 @@ def build_plan(
         elif path == "tools/prism.py":
             _add(demos, "prism", [path])
             _add(gui, "prism-interaction", [path])
+        elif path in ("tools/premium/offscreen.py", "tools/premium/scene.blood.in",
+                      "tools/premium/reveal.blood.in", "tools/premium/bitmap.cpp.in"):
+            _add(special, "tools-unittest", [path])
+            if win:
+                _add(special, "offscreen-scene", [path])
+            else:
+                notes.append("Direct2D WIC scenes require Windows and FFmpeg.")
         elif path == "tools/premium/lifetime.py":
             _add(demos, "atlas", [path])
             _add(gui, "atlas-lifetime", [path])
@@ -502,13 +594,18 @@ def build_plan(
     skipped: list[SkippedCheck] = []
 
     if "tools-unittest" in special:
-        checks.append(Check("tools-unittest", [py, "-B", "-m", "unittest", "discover", "-s", "tests/tools", "-p", "test_*.py", "-v"], "focused-check CLI or tool tests changed", sorted(special["tools-unittest"])))
+        checks.append(Check("tools-unittest", [py, "-B", "-m", "unittest", "discover", "-s", "tests/tools", "-p", "test_*.py", "-v"], "focused-check CLI, catalog, starter/recipe templates, or tool tests changed", sorted(special["tools-unittest"])))
     if "inventory-check" in special:
         checks.append(Check("inventory-check", [py, "-B", "tools/inventory/report.py", "--check"], "inventory tables, evidence TSVs, or upstream.lock.json changed", sorted(special["inventory-check"])))
     else:
         skipped.append(SkippedCheck("inventory-check", "no inventory tables, evidence TSVs, or upstream.lock.json changed", []))
     if "atlas-report-check" in special:
         checks.append(Check("atlas-report-check", [py, "-B", "tools/premium/report.py", "--check"], "Atlas benchmark evidence, assets, or docs/atlas.md changed", sorted(special["atlas-report-check"])))
+    if "offscreen-scene" in special:
+        checks.append(offscreen_scene_check(compiler, py, sorted(special["offscreen-scene"])))
+    if "inspection-cost" in special:
+        checks.append(Check("inspection-cost", [py, "-B", "tools/bench/inspection.py", "--blood", compiler],
+                            "measure the staged inspection fixture", sorted(special["inspection-cost"])))
 
     if blood_triggers:
         bt = sorted(blood_triggers)
@@ -545,7 +642,7 @@ def build_plan(
             skipped.append(SkippedCheck(key, "no docs/api.md, tests/consumer/, shared core, or manifest changes", []))
 
     if "release-verify" in special:
-        checks.append(Check("release-verify", [py, "-B", "tools/release/verify.py", "--blood", compiler], "release tooling, packaged licenses/notices, native bindings, or manifest changed", sorted(special["release-verify"])))
+        checks.append(Check("release-verify", [py, "-B", "tools/release/verify.py", "--blood", compiler], "release tooling, starter or recipe templates, packaged licenses/notices, native bindings, or manifest changed", sorted(special["release-verify"])))
     else:
         release_skip_reason = (
             "focused mode skips release packaging for native/premium_win.inc; run --all or tools/release/verify.py before integration"
@@ -558,6 +655,8 @@ def build_plan(
 
     matched_gui = [g for g in GUI_ORDER if g in gui]
     if matched_gui and include_gui and win:
+        if "picker-probe" in matched_gui:
+            _add(demos, "gallery", gui["picker-probe"])
         if "windows-smoke" in matched_gui:
             smoke_src = sorted(gui["windows-smoke"])
             for d in CORE_SMOKE_DEMOS:
@@ -641,33 +740,41 @@ def format_plan(plan: Plan) -> str:
     return "\n".join(lines)
 
 
-def _blood_tests_passed(output: str) -> bool:
+def parse_blood_test_summary(output: str) -> tuple[bool, dict | None, str | None]:
     """BLOOD 0.0.25 can exit zero with every test skipped. Count cached verdicts explicitly."""
     summary = output.rstrip().rpartition("\n")[2].strip()
     if not re.fullmatch(r"ok(?: \w+=\d+)+", summary):
-        return False
+        return False, None, f"unrecognized BLOOD test summary line: {summary}"
     counts = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", summary)}
-    return (counts.get("failed") == counts.get("refused") == 0
+    valid = (counts.get("failed") == counts.get("refused") == 0
             and counts.get("picked") == counts.get("passed")
             and counts.get("passed", 0) > 0
             and counts["passed"] == counts.get("executed", 0) + counts.get("cached", 0))
+    return valid, {"summary": summary, **counts}, None if valid else f"incomplete BLOOD test summary: {summary}"
 
 
-def _run_check(check: Check, root: Path, env: dict[str, str]) -> int:
+def _run_check(check: Check, root: Path, env: dict[str, str], capture: bool) -> tuple[int, str, float]:
+    start = perf_counter()
     if check.env:
         env = {**env, **check.env}
-    if check.name != "blood-test":
-        return subprocess.run(check.argv, cwd=root, env=env).returncode
-    proc = subprocess.run(check.argv, cwd=root, env=env, stdout=subprocess.PIPE)
-    output = proc.stdout.decode("utf-8", errors="replace")
-    print(output, end="", flush=True)
-    if proc.returncode == 0 and not _blood_tests_passed(output):
-        print("INCOMPLETE [blood-test] expected a successful nonempty BLOOD test summary.", file=sys.stderr)
-        return 2
-    return proc.returncode
+    # Keep diagnostics together for parallel runs. BLOOD's summary must always
+    # come from stdout, even if the compiler also emits warnings on stderr.
+    try:
+        proc = subprocess.run(check.argv, cwd=root, env=env,
+                              stdout=subprocess.PIPE if capture or check.name == "blood-test" else None,
+                              stderr=subprocess.PIPE if capture else None)
+    except FileNotFoundError as exc:
+        return 127, f"command not found ({exc})\n", perf_counter() - start
+    output = (proc.stdout or b"").decode("utf-8", errors="replace").replace("\r\n", "\n")
+    code = proc.returncode
+    if check.name == "blood-test" and code == 0 and not parse_blood_test_summary(output)[0]:
+        output += "\nINCOMPLETE [blood-test] expected a successful nonempty BLOOD test summary.\n"
+        code = 2
+    output += (proc.stderr or b"").decode("utf-8", errors="replace").replace("\r\n", "\n")
+    return code, output, perf_counter() - start
 
 
-def execute_plan(plan: Plan, root: Path, env: dict[str, str], keep_going: bool = False) -> int:
+def execute_plan(plan: Plan, root: Path, env: dict[str, str], keep_going: bool = False, jobs: int = 1) -> int:
     if not plan.checks:
         if plan.mode not in ("empty", "docs-only"):
             print("INCOMPLETE: all matching checks were skipped. See prerequisites in the plan.", file=sys.stderr)
@@ -676,28 +783,59 @@ def execute_plan(plan: Plan, root: Path, env: dict[str, str], keep_going: bool =
         return 0
     first_failure = 0
     passed: set[str] = set()
-    for check in plan.checks:
-        if check.requires and check.requires not in passed:
-            print(f"INCOMPLETE [{check.name}] prerequisite {check.requires} did not pass.", file=sys.stderr)
-            first_failure = first_failure or 2
-            if not keep_going:
-                return first_failure
-            continue
-        print(f"\n==> [{check.name}] {' '.join(check.argv)}", flush=True)
-        try:
-            code = _run_check(check, root, env)
-        except FileNotFoundError as exc:
-            print(f"FAIL [{check.name}]: command not found ({exc})", file=sys.stderr, flush=True)
-            code = 127
-        if code != 0:
-            print(f"FAIL [{check.name}] exited with code {code}", file=sys.stderr, flush=True)
-            if first_failure == 0:
-                first_failure = code
-            if not keep_going:
-                return code
-        else:
-            passed.add(check.name)
-            print(f"PASS [{check.name}]", flush=True)
+    start = perf_counter()
+    durations = {}
+    # A GUI segment is a barrier even in focused plans with later bridge work.
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        for gui, segment in groupby(plan.checks, key=lambda c: c.gui):
+            limit = 1 if gui else jobs
+            pending = list(segment)
+            running = {}
+            while pending or running:
+                if first_failure and not keep_going:
+                    pending.clear()  # Drain started checks before returning.
+                active = {c.name for c in running.values()}
+                workspace_busy = bool(active - ISOLATED_CHECKS)
+                for check in pending.copy():
+                    if len(running) == limit:
+                        break
+                    if check.requires and check.requires not in passed:
+                        if check.requires in active or any(c.name == check.requires for c in pending):
+                            continue
+                        print(f"INCOMPLETE [{check.name}] prerequisite {check.requires} did not pass.", file=sys.stderr)
+                        first_failure = first_failure or 2
+                        pending.remove(check)
+                        if not keep_going:
+                            break
+                        continue
+                    if check.name not in ISOLATED_CHECKS:
+                        if workspace_busy:
+                            continue
+                        workspace_busy = True
+                    pending.remove(check)
+                    print(f"\n==> [{check.name}] {' '.join(check.argv)}", flush=True)
+                    running[pool.submit(_run_check, check, root, env, limit > 1)] = check
+                    active.add(check.name)
+                if not running:
+                    if pending and not first_failure:
+                        raise ValueError("Circular validation prerequisites")
+                    break
+                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                for future in done:
+                    check = running.pop(future)
+                    code, output, elapsed = future.result()
+                    durations[check.name] = elapsed
+                    if output:
+                        print(f"[{check.name}]\n{output.rstrip()}", file=sys.stderr if code else sys.stdout, flush=True)
+                    if code:
+                        first_failure = first_failure or code
+                        print(f"FAIL [{check.name}] exited with code {code} ({elapsed:.1f}s)", file=sys.stderr, flush=True)
+                    else:
+                        passed.add(check.name)
+                        print(f"PASS [{check.name}] ({elapsed:.1f}s)", flush=True)
+    slowest = sorted(durations, key=durations.get, reverse=True)[:3]
+    print(f"{len(passed)}/{len(plan.checks)} checks passed in {perf_counter() - start:.1f}s. "
+          + "Slowest: " + ", ".join(f"{name} {durations[name]:.1f}s" for name in slowest), flush=True)
     return first_failure
 
 
@@ -708,14 +846,22 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     mode.add_argument("--run", action="store_true", help="print the plan and run every planned check, propagating non-zero exit codes")
     parser.add_argument("--paths", nargs="+", help="explicit repo-relative paths instead of inspecting git status")
     parser.add_argument("--base", help="inspect git diff against REF plus untracked files instead of working tree only")
-    parser.add_argument("--gui", action="store_true", help="include matched Windows desktop GUI checks (unobstructed 96 DPI desktop)")
-    parser.add_argument("--no-gui", action="store_true", help="exclude desktop GUI checks when combined with --all")
+    desktop = parser.add_mutually_exclusive_group()
+    desktop.add_argument("--gui", action="store_true", help="include matched Windows desktop GUI checks (unobstructed 96 DPI desktop)")
+    desktop.add_argument("--no-gui", action="store_true", help="exclude desktop GUI checks when combined with --all")
+    desktop.add_argument("--gui-only", action="store_true", help="run just the Windows --all desktop checks with fresh demo builds")
+    parser.add_argument("--jobs", type=int, default=3, help="maximum concurrent headless commands (default 3, use 1 for serial logs)")
     parser.add_argument("--all", action="store_true", help="plan or run platform integration checks including bridge builds (Node.js), release and inventory. Windows adds consumer, renderer, input and interactive checks.")
     parser.add_argument("--keep-going", action="store_true", help="continue running remaining checks after a failure (still exits non-zero)")
     parser.add_argument("--blood", help="explicit path to the BLOOD 0.0.25 executable")
     parser.add_argument("--root", type=Path, default=REPO_ROOT, help="repository root directory")
     parser.add_argument("--json", action="store_true", help="output the plan as JSON")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    if args.gui_only and (not args.all or os.name != "nt"):
+        parser.error("--gui-only requires --all on Windows")
+    return args
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -737,8 +883,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     include_gui = (not args.no_gui) if args.all else (args.gui and not args.no_gui)
     plan = build_plan(changed, root=root, blood=args.blood, include_gui=include_gui, run_all=args.all)
+    if args.gui_only:
+        skipped = [SkippedCheck(c.name, "headless step excluded by --gui-only", c.triggers)
+                   for c in plan.checks if not c.gui]
+        plan = Plan("gui-only", changed, [c for c in plan.checks if c.gui], skipped,
+                    ["Run --all --no-gui on the same sources for the headless checks."])
     print(json.dumps(asdict(plan), indent=2) if args.json else format_plan(plan))
-    return execute_plan(plan, root=root, env=child_env(), keep_going=args.keep_going) if args.run else 0
+    return execute_plan(plan, root=root, env=child_env(), keep_going=args.keep_going, jobs=args.jobs) if args.run else 0
 
 
 if __name__ == "__main__":

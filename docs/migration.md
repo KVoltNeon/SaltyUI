@@ -2,6 +2,34 @@
 
 Start with one model and one deterministic event trace. Port the model and interaction tests first. Confirm identity across reorder and removal, then compare rendering, accessibility and platform behavior. Use the [source matrix](../inventory/README.md) to track omitted contracts. The pinned frameworks are comparison inputs only.
 
+For the **local upcoming 0.4.0 package (not yet released)** in this checkout, start with the [app authoring guide](authoring.md). For published v0.3.0 releases and upgrades, see [SaltyUI v0.3.0](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.3.0) and [starter and upgrades](updates.md).
+
+## Upgrading from v0.3.0 to upcoming 0.4.0 (local, unreleased)
+
+Work in this order when moving an app from published v0.3.0 to this local checkout:
+
+1. **Managed motion and reveals first** ([motion.md](motion.md), [authoring.md](authoring.md#motion-reduced-motion-and-reveal-management))
+   - Move routine control and layout motion off standalone `Motion.to`/`Motion.tick` plus `Commands.After` timers and onto per-window managed `Frame` motion. Stock controls (`button`, `checkbox`, `switch_control`, `slider`, `tabs`, `picker`, `icon_toggle`) schedule transitions from `WidgetTheme.motion` and stop waking at rest.
+   - For named scalar states, use `Frame.transition(key, Transition, target, theme)` (`.Selection`, `.Feedback`, `.Disclosure`, `.Pulse`), which rejects duplicate slots in a pass. Use `Frame.animate`, `Frame.animate_since`, `Frame.animate_rect`, `Frame.animate_color`, `Frame.scroll_offset`, `Frame.presence`, and `Frame.play` (with property IDs `>= 1000`) for custom tracks, or `Style { animate_layout: true }` on keyed views.
+   - Replace hand-wired enter/exit wrappers with `View.reveal(name, open, move child, style, restore)` or `Frame.reveal(key, open, bounds, theme)` (`RevealPose`). Keep the wrapper declared while closing: input and semantics turn off immediately, focus restores to the named `.identified(...)` trigger, reopening reverses from the current pose, and wakes stop once exit finishes.
+   - In custom `begin_at`/`view`/`commit` loops, call `Frame.recheck_hover()` before `commit()` so hover follows targets moving under a stationary pointer. Keep standalone `Motion` only when an independent simulation owns its own playback rules.
+2. **Typed local actions** ([authoring.md](authoring.md#typed-actions))
+   - Replace `e.data.key == f.path([...])` branches with an app enum deriving `std.Json`, `.on(Intent.Variant)` on interactive `View` nodes, and `f.action<Intent>(e)` or `f.change<Intent>(e)` (`ActionEvent<T>`, `Change`) in `Application.event`. Keep `Picker.handle` and `Field.handle` before action resolution. Existing `Frame.path` handling remains supported.
+3. **Composable controls, validated icons, flow layout and contrast** ([controls.md](controls.md), [flow.md](flow.md))
+   - Replace raw stroked path strings (`View.icon_button`, `Frame.icon_button`) with `Icon.new`/`Icon.outline`/`Icon.filled` or built-in `Icon.*` values paired with `View.icon_action`, `View.icon_label`, and `View.icon_toggle` (or the `Frame.*` equivalents).
+   - Replace hand-assembled clickable rows with `View.visual_button` or `Frame.visual_button` around decorative `View.artwork`, `View.poster`, `View.glyph`, `View.badge`, and text children. Place sibling actions beside the button in a `View.row`, never nested inside it.
+   - Replace manual toolbar height and form spacing code with `View.stack`, `View.section`, `View.grid`, `View.actions` (one `.Primary` button), `View.field`, `View.picker`, `Frame.content_height`, and `Frame.label` / `Frame.fit_text`.
+   - `Style.color` no longer overwrites `theme.on_accent`; pass `Style.on_accent` only when explicitly overriding primary button foreground ink.
+4. **Stable keys and safer replacements** ([authoring.md](authoring.md#keys-and-moving-controls))
+   - Add `.identified("item-part")` (resolved via `f.identified("item-part")`) on controls that move between parents across breakpoints (see [Vesper](../examples/library.blood)).
+   - Audit any code that swaps one control kind or `.on(...)` action for another at the same path/ID: incompatible replacements now allocate a fresh runtime key, clear focus, cancel `f.pressed` capture, and reject stale `.Activate` events.
+5. **Last good screen and pre-commit validation** ([authoring.md](authoring.md#last-good-screen-and-pre-commit-validation))
+   - Invalid trees (`View.issue()`, duplicate sibling names or `.identified` IDs, blank control labels, invalid `Icon` paths, nested actions inside `visual_button`, wrong `View.actions` primary count, colliding editor keys) now fail before painting and restore the previously committed keyed frame instead of publishing partial siblings. Check `f.issue()` in tests.
+6. **Inspection, offscreen preview and optional runtime edits** ([authoring.md](authoring.md#inspection-and-deterministic-replay), [edits.md](edits.md))
+   - Replace brittle scene-command assertions with `f.enable_inspection(true)`, `f.snapshot()` (`UiSnapshot`, `ControlInfo`, `locate`, `subtree`, `changed`, `json`), and `interact(...)` (`Interaction`, `Outcome`).
+   - Preview scenes and verify motion on Windows with [offscreen.py](../tools/premium/offscreen.py) (`--app`, `--times-ms`, `--click`, `--watch`; see [validation.md](validation.md#replay-a-packaged-application-on-windows)).
+   - For bounded data-only layout edits against an app-approved subtree, see [EditSurface](edits.md).
+
 ## From Rune
 
 The upstream [switch](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/examples/hello/src/main.rs#L1) combines a builder, an interaction and a moving child. Compare [Lights](../examples/hello.blood) for explicit drawing or [Gallery](../examples/gallery.blood) for a keyed hierarchy, theme, spring and reduced motion.
@@ -9,12 +37,12 @@ The upstream [switch](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc031
 | Rune concept | BLOOD entry | Migration detail |
 | --- | --- | --- |
 | AppSpec, State, view, Cx | Application, run, WindowSpec, Frame | Keep state owned by the caller. Emit descriptions in view and updates in event. |
-| El, row, col, text and keys | View.row, View.column, View.text, Frame.mount | Supply distinct sibling names. Resolve a full path in the event handler. Native clipping and hit clipping must agree. |
-| on_press and live values | Activate, Store, Watch | Match the target ID. Schedule redraw explicitly. Port observed dependencies by hand. |
-| Role, label, checked | Frame.checkbox, Frame.switch_control or AccessibilityTree.add | Register a single semantic node per control. Cross-platform roles and actions need independent testing. |
-| Spring or tween | Motion.to, Motion.tick, After | Pass a monotonic timestamp and handle interruption. Geometry matching, animation groups and exit presence remain open. |
+| El, row, col, text and keys | View.row, View.column, View.stack, View.grid, View.text, View.identified, Frame.mount | Supply distinct sibling names; add `.identified` (local 0.4.0) for controls that move across parents. Native clipping and hit clipping must agree. |
+| on_press and live values | View.on, Frame.action, Frame.change, Activate, Store, Watch | Bind owned `std.Json` actions locally with `.on` (local 0.4.0) or match the target ID on `.Activate`. Schedule redraw explicitly and port observed dependencies by hand. |
+| Role, label, checked | View.visual_button, View.icon_action, Frame.checkbox, Frame.switch_control, AccessibilityTree.add | Register a single semantic node per control (local 0.4.0 adds composable `visual_button` and `Icon` controls). Cross-platform roles and actions need independent testing. |
+| Spring or tween | Frame.transition, Frame.animate*, View.reveal, Frame.reveal (fallback: Motion.to, Motion.tick) | Start with managed per-window `Frame` transitions and `View.reveal` ([motion.md](motion.md)), which handle interruption, reduced motion and zero wakes at rest without app timers. Use standalone `Motion` only for custom playback loops. Geometry matching and detached subtree retention remain open. |
 | ImageCache, pixels_fit, linear_gradient and canvas | Frame.image, gradient and vector | Pass stable local paths. The current cache decodes at presentation. There is no asynchronous loader, arbitrary SVG document support or shader equivalence. See the [matched fixture](../tools/premium/rune/README.md). |
-| Runtime scene tests | Tape.run and draw | Record paints and replies. Compare your model, target and trace assertions before introducing a platform window. |
+| Runtime scene tests | Frame.snapshot, interact, Tape.run, draw_at, offscreen.py | Use `Frame.enable_inspection(true)` with `Frame.snapshot()` and `interact(...)` (local 0.4.0) alongside `Tape.run` and [offscreen.py](../tools/premium/offscreen.py) stills/strips before introducing a live platform window. |
 
 ## From GPUI
 

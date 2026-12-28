@@ -7,6 +7,11 @@ import re
 import tarfile
 import zipfile
 
+try:
+    import catalog
+except ImportError:
+    from . import catalog
+
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATES = ROOT / "tests/consumer"
 
@@ -67,10 +72,21 @@ def archive(files, compressed=False):
 
 def starter(version, data):
     digest = sha256(data).hexdigest()
+    workspace = source_bytes(TEMPLATES / "workspace.blood.in")
+    main = source_bytes(TEMPLATES / "starter.blood.in")
+    recipes = source_bytes(TEMPLATES / "recipes.blood.in")
+    components = catalog.build_bytes(
+        version,
+        data,
+        {"desk/main.blood": main, "desk/recipes.blood": recipes},
+        workspace=workspace,
+    )
     return archive({
-        "workspace.blood": source_bytes(TEMPLATES / "workspace.blood.in"),
-        "desk/main.blood": source_bytes(TEMPLATES / "starter.blood.in"),
+        "workspace.blood": workspace,
+        "desk/main.blood": main,
+        "desk/recipes.blood": recipes,
         "desk/package.blood": source_bytes(TEMPLATES / "package.blood.in"),
+        "components.json": components,
         "salty.blood": source_bytes(ROOT / "tools/release/salty.blood.in"),
         "salty.lock": f"{version} {digest}\n".encode(),
         ".salty-cache/" + digest + ".tar": data,
@@ -82,7 +98,7 @@ def starter(version, data):
 
 def windows(blood, source):
     files = {name: source[name] for name in NOTICES}
-    for demo in ("atlas", "motion", "prism", "data", "editor", "workspace", "hello", "gallery"):
+    for demo in ("atlas", "motion", "prism", "data", "editor", "workspace", "hello", "gallery", "console", "library", "preferences"):
         files[demo + ".exe"] = (ROOT / "build/gui" / (demo + ".exe")).read_bytes()
     for i in range(7):
         name = f"assets/atlas/{i}.jpg"

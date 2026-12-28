@@ -1,0 +1,55 @@
+namespace salty
+
+/// Recheck once after a custom layout pass. On true, paint the same content
+/// again immediately, then commit. No need to send a synthetic pointer event.
+pub fn Frame.recheck_hover(mut f: Frame) -> bool {
+    if f.failure.is_some() { return false }
+    let .Some(point) = f.pointer else { return false }
+    let hit = f.hit(point.x,point.y)
+    if hit == f.hover { return false }
+    f.hover = hit
+    retry_ids(mut f)
+    let packet = Packet { width: f.bounds.w, height: f.bounds.h, scale: f.scale }
+    f.begin_at(packet,f.time_ns)
+    true
+}
+
+@derive(Copy, Eq)
+pub enum Interaction { Activate, Click, Focus }
+
+@derive(Copy, Eq)
+pub enum Outcome {
+    Missing, Ambiguous, Stale, Disabled, Occluded, Unsupported, Delivered(Update)
+}
+
+/// Address a control by current logical name and optional parent, using ordinary
+/// dispatch. Revision prevents old snapshots acting on a replacement control.
+pub fn interact<A: Application>(mut app: A, mut f: Frame, mut out: Commands,
+    snapshot: UiSnapshot, name: str, operation: Interaction = .Activate, within: str = "") -> Outcome {
+    if snapshot.window != f.index || snapshot.revision != f.revision || !f.recording { return .Stale }
+    let now = f.snapshot()
+    let .Some(key) = now.locate(name,within) else {
+        let count = 0u64
+        for node in now.nodes { if node.name == name { count += 1 } }
+        return if count > 1 { .Ambiguous } else { .Missing }
+    }
+    if snapshot.locate(name,within) != .Some(key) { return .Stale }
+    let .Some(entry) = f.access.entry(key) else { return .Occluded }
+    if (entry.state & 2) != 0 { return .Disabled }
+    let time_ns = f.time_ns
+    if operation == .Activate {
+        if !f.access.actionable(key) { return .Unsupported }
+        return .Delivered(dispatch(mut app,mut f,Event { kind: .Activate, data: .{ key }, time_ns },mut out))
+    }
+    let .Some(bounds) = f.target_bounds(key) else { return .Occluded }
+    if operation == .Focus {
+        return .Delivered(dispatch(mut app,mut f,Event { kind: .Focus, data: .{ key }, time_ns },mut out))
+    }
+    let p = bounds.center()
+    if f.pressed != 0 || bounds.is_empty() || f.hit(p.x,p.y) != key { return .Occluded }
+    let data = Packet { key: 1, x: p.x, y: p.y }
+    let down = dispatch(mut app,mut f,Event { kind: .Down, data, time_ns },mut out)
+    if down == .Close { return .Delivered(down) }
+    let up = dispatch(mut app,mut f,Event { kind: .Up, data, time_ns },mut out)
+    .Delivered(if up == .Quiet { down } else { up })
+}

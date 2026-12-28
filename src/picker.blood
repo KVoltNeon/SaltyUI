@@ -23,6 +23,7 @@ pub struct Picker {
     priv cursor: u64 = 0
     priv offset: f64 = 0.0
     priv reveal: bool = true
+    priv invalid: bool = false
 }
 
 @derive(Copy, Eq)
@@ -218,6 +219,11 @@ priv fn Picker.visible_action(p: Picker, f: Frame, key: u64, height: f32) -> boo
 /// Route this result before page-level actions. Only Chosen commits a value.
 pub fn Picker.handle(mut p: Picker, e: Event, f: Frame, mut out: Commands) -> PickerReply {
     let key = e.data.key
+    // A retained model can outlive its trigger. Only a mounted popup or
+    // an enabled trigger awaiting its first overlay owns these events.
+    if f.popup.is_none() {
+        if !f.access.actionable(p.trigger) { return .Ignored }
+    } else if f.popup_trigger() != p.trigger { return .Ignored }
     if !p.open {
         if f.popup_trigger() == p.trigger && (e.kind == .Activate || e.kind == .KeyDown || e.kind == .Wheel) {
             return .Consumed
@@ -228,12 +234,10 @@ pub fn Picker.handle(mut p: Picker, e: Event, f: Frame, mut out: Commands) -> Pi
         }
         return .Ignored
     }
-    if f.popup_trigger() != 0 && f.popup_trigger() != p.trigger { return .Ignored }
     // A burst of typing may follow trigger activation before the first paint.
     // Only accept committed text while this window still owns the live trigger.
     // Clipboard replies and row actions require their actual mounted targets.
-    if e.kind == .Text && p.field.key != 0 && f.popup.is_none() && f.focused &&
-        f.focus == p.trigger && f.access.actionable(p.trigger) {
+    if e.kind == .Text && p.field.key != 0 && f.popup.is_none() && f.focused && f.focus == p.trigger {
         let value = single_line(e.text)
         if !value.is_empty() {
             p.field.document.replace(value)
@@ -426,32 +430,51 @@ pub fn Picker.handle_list(mut p: Picker, e: Event, f: Frame) -> PickerReply {
 /// the selected label by identity even if the current filter hides its row.
 pub fn Frame.dropdown(mut f: Frame, p: Picker, anchor: Rect, label: str,
     theme: WidgetTheme = .{}, search_label: str = "", width: f32 = 0.0) -> bool {
+    if !has_name(label) || search_label.contains("\u{0}") { return false }
+    if !picker_trigger(mut f, p, anchor, label, .{ theme }) { return false }
+    f.picker(p,anchor,if width > 0.0 { width } else { anchor.w },
+        if has_name(search_label) { search_label } else { label },theme)
+    true
+}
+
+priv fn picker_trigger(mut f: Frame, p: Picker, anchor: Rect, label: str, widget: WidgetStyle, name: str = "") -> bool {
     let key = p.trigger
-    let style = WidgetStyle { theme, intent: .Secondary }
+    let theme = widget.theme
     let caption = label.clone()
-    if p.positions.lookup(p.selected) is .Some(i) { caption = "$label: ${p.choices[i].label}" }
-    if label.is_empty() || !register_widget(mut f,key,anchor,.Button,caption,"",style,false) { return false }
+    let accessible = if name.is_empty() { label.clone() } else { name.clone() }
+    if p.positions.lookup(p.selected) is .Some(i) {
+        accessible = "$accessible: ${p.choices[i].label}"
+        caption = if name.is_empty() { accessible.clone() } else { p.choices[i].label.clone() }
+    }
+    if p.invalid {
+        accessible.push(" (invalid)")
+        theme.border = theme.danger
+    }
+    let style = WidgetStyle { theme, intent: .Secondary, disabled: widget.disabled }
+    if !register_widget(mut f,key,anchor,.Button,accessible,"",style,false) { return false }
     let (ink,rect) = button_face(mut f,key,anchor,style)
     let pad = std.num.min(theme.padding,rect.w*0.15)
     let x = rect.right()-pad-7.0
     let y = rect.center().y
-    let direction = f.animate(key,519,if p.open { -1.0 } else { 1.0 },
+    let direction = f.animate(key,519,if p.open && !widget.disabled { -1.0 } else { 1.0 },
         .Tween { seconds: theme.motion.check, easing: .EaseInOut })
     if rect.w > 24.0 && rect.h >= 12.0 {
         f.scene.line(x-5.5,y-2.5*direction,x,y+2.5*direction,ink,1.75)
         f.scene.line(x,y+2.5*direction,x+5.5,y-2.5*direction,ink,1.75)
     }
     let text = Rect.new(rect.x+pad,rect.y,rect.w-pad*2.0-22.0,rect.h)
-    if !text.is_empty() { f.scene.text(text,caption,theme.size,ink,500) }
+    if !text.is_empty() { let _ = f.label(text,caption,.{ size: theme.size, color: ink, weight: 500 },theme) }
     if !p.open { f.focus_ring(key,anchor,style) }
-    f.picker(p,anchor,if width > 0.0 { width } else { anchor.w },
-        if search_label.is_empty() { label } else { search_label },theme)
     true
 }
 
 /// Paint after the trigger. Closing layers have no input or accessibility.
 pub fn Frame.picker(mut f: Frame, p: Picker, anchor: Rect, width: f32, label: str, theme: WidgetTheme = .{}) {
     let progress = f.presence(p.trigger,500,p.open)
+    picker_layer(mut f,p,anchor,width,label,theme,progress)
+}
+
+priv fn picker_layer(mut f: Frame, p: Picker, anchor: Rect, width: f32, label: str, theme: WidgetTheme, progress: f32) {
     if !p.open {
         disclosure(mut f.access,p.trigger,false)
         if progress <= 0.0 { return }

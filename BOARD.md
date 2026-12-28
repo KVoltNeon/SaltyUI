@@ -4,6 +4,25 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 [Source evidence](inventory/README.md) · [API](docs/api.md) · [Native captures](docs/screens/README.md) · [Platform checks](docs/validation.md) · [Measurements](docs/benchmarks.md) · [Pinned inputs](upstream.lock.json)
 
+## Local 0.4.0 · Build and revise a responsive UI
+
+**Release on hold.** All 24/24 integration checks and 11/11 demos passed. First fix the six reproduced defects and add regression tests for click-through while a picker closes, the missing focus ring with reduced motion, low contrast during the Save transition, data loss on Gallery Reset, clipped Tab targets in Gallery and keyboard seeking in Vesper. [Visual review and reproduction steps](docs/visual-review-0.4.md)
+
+[Authoring guide](docs/authoring.md) · [Implementation checklist and tests](docs/ai-ui.md#implementation-checklist) · [Seven historical probes](docs/ai-ui-probes.md) · [Local validation](docs/validation.md#local-040-checks) · [Quick performance checks](docs/quick-perf.md)
+
+The checkout targets 0.4.0. The latest published version is [v0.3.0](#v030-published). Start with the [transport recipe](tests/consumer/recipes.blood.in). It binds Save to item 42, changes the playback glyph and closes a queue under a controlled clock. Follow the same heart into an [Atlas card](examples/atlas.blood#L264) or move Save between layouts in [Vesper](examples/library.blood).
+
+- [x] **P0** Direct and keyed buttons share visual content, interaction and one accessible target. Typed bindings and stable IDs keep repeated Save actions local. [Controls](docs/controls.md) · [Binding tests](tests/binding_tests.blood)
+- [x] **P0** Filled and outlined icons use validated geometry, theme colors and independent hit bounds. Atlas keeps a 38 DIP heart target during selection. [Icon implementation](src/icons.blood) · [Geometry tests](tests/services/button_content_tests.blood)
+- [x] **P0** Invalid mounts identify the path and property and restore committed controls. Regression tests cover the original focus, press, paint, icon, color and hover failures. [Validation](src/view_check.blood) · [Regression tests](tests/authoring_tests.blood)
+- [x] **P1** Measured forms, fitted labels and one hover retry support responsive layouts and custom drawing loops. [Layout and capture recipes](docs/flow.md) · [Form tests](tests/flow_tests.blood)
+- [x] **P1** Reversible reveals and pulses share the frame clock. Inspect the committed tree, dispatch interactions and sample a Windows bitmap strip. [Motion tests](tests/render/animation_tests.blood) · [Inspection](src/inspection.blood) · [Capture driver](tools/premium/offscreen.py)
+- [x] **P2** The [library](examples/library.blood) and [archive utility](examples/console.blood) include application tests. Compare a bounded batch of app-approved edits to an equivalent typed tree. [Edit comparison](tests/edits_tests.blood)
+- [x] **P1** [Reading preferences](examples/preferences.blood) combines [segmented choices](docs/segmented.md), [labeled fields and pickers](docs/form-field.md) and a [measured reveal](docs/reflow.md). Check keyboard selection, validation and focus recovery. [Choice tests](tests/segmented_tests.blood) · [Form tests](tests/form_field_tests.blood) · [Reflow tests](tests/reflow_tests.blood)
+- [x] **P2** The local starter includes a versioned catalog covering 31 View constructors. The photo counter and three recipe tests passed offline. [Generator](tools/release/catalog.py) · [Catalog tests](tests/tools/test_catalog.py) · [Windows results](docs/validation.md#local-040-checks)
+- [x] **Visual review** Compared Vesper's filled Play and Pause beside outlined neighbors at 96 DPI in the dark theme. The review covers silhouette, weight, centering, spacing and pinned Rune source metrics. The original app artwork remains unavailable. [Matched captures and measurements](docs/icon-review.md)
+- [ ] **First-pass evaluation** Freeze the published v0.3.0 package and local candidate separately. Run the same briefs in fresh workspaces. Archive initial drafts, unaided submissions, repairs and blind visual preferences separately. [Evaluation protocol](docs/ai-ui.md#first-pass-evaluation)
+
 ## v0.3.0 published
 
 [SaltyUI v0.3.0](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.3.0) · [Public download verification and CI](docs/validation.md#published-v030)

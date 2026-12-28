@@ -1,0 +1,264 @@
+namespace salty
+
+@derive(Copy, std.Json)
+priv enum QueueAction { Save { item: u64 }, Remove { item: u64 } }
+
+priv fn queue_fixture() -> View {
+    View.column("queue",[
+        View.row("header",[View.text("title","Up next").identified("title")]).identified("header"),
+        View.row("items",[
+            View.text("song","Fjord"),
+            View.icon_action("save","Save",Icon.heart()).identified("queue/save").on(QueueAction.Save { item: 7 })
+        ]).identified("items")
+    ]).identified("queue")
+}
+
+priv fn queue_edits() -> EditBatch {
+    EditBatch { base: 12, edits: [
+        .Spacing { target: "queue", gap: 8, padding: 4 },
+        .Move { target: "queue/save", into: "header" },
+        .Label { target: "title", text: "Queue" }
+    ] }
+}
+
+test "edits move a form field as a unit and reject spacing on a segmented row" {
+    let group = View.form_field("email","Email",
+        View.field("input",Field.new(41),"").identified("address"),.{ error: "Enter a domain" })
+    let surface = EditSurface.new(View.stack("profile",[
+        group.identified("email"),
+        View.form_field("phone","Phone",View.field("input",Field.new(43),"")).identified("phone"),
+        View.stack("other",[
+            View.field("input",Field.new(42),"City").identified("city"),
+            View.text("note","Unexpected guidance").identified("note")
+        ]).identified("other"),
+        View.segmented("mode",[View.button("work","Work",.{ selected: true }),
+            View.button("home","Home")]).identified("mode")
+    ]).identified("profile"))
+    let edits: Vec<ViewEdit> = [
+        .Move { target: "address", into: "profile" },
+        .Move { target: "city", into: "email" },
+        .Move { target: "note", into: "phone" },
+        .Spacing { target: "mode", gap: 12, padding: 6 }
+    ]
+    for edit in edits {
+        assert surface.apply(EditBatch { base: 0, edits: [edit.clone()] }).is_some()
+        assert surface.revision() == 0
+    }
+    assert surface.apply(EditBatch { base: 0, edits: [
+        .Move { target: "address", into: "profile" },
+        .Move { target: "city", into: "email" }
+    ] }).is_some()
+    assert surface.apply(EditBatch { base: 0, edits: [.Move { target: "email", into: "other" }] }).is_none()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,400.0))
+    assert surface.mount(mut f)
+    f.commit()
+    assert f.path(["profile","other","email","input"]) == 41 && f.identified("city") == 42
+    assert f.access.contains(41) && f.access.contains(42)
+}
+
+test "a short revision 12 batch paints and routes like the typed declaration" {
+    let surface = EditSurface.new(queue_fixture(),12)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,88.0))
+    assert surface.mount(mut f)
+    f.commit()
+    let key = f.identified("queue/save")
+    assert key != 0
+    f.focus = key
+    assert surface.apply(queue_edits()).is_none()
+    assert surface.revision() == 13
+    f.begin(Packet { width: 240.0, height: 88.0 })
+    assert surface.mount(mut f)
+    f.commit()
+    assert f.identified("queue/save") == key && f.focus == key
+    assert f.path(["queue","header","save"]) == key
+    assert f.path(["queue","items","save"]) == 0
+
+    let typed = View.column("queue",[
+        View.row("header",[
+            View.text("title","Queue").identified("title"),
+            View.icon_action("save","Save",Icon.heart()).identified("queue/save").on(QueueAction.Save { item: 7 })
+        ]).identified("header"),
+        View.row("items",[View.text("song","Fjord")]).identified("items")
+    ],.{ gap: 8.0, padding: 4.0 }).identified("queue")
+    let expected = Frame.new(0,0,Rect.new(0.0,0.0,240.0,88.0))
+    assert expected.mount(typed)
+    expected.commit()
+    assert f.scene.len() == expected.scene.len()
+    assert f.scene.bytes.len() == expected.scene.bytes.len()
+    for i in 0..expected.scene.bytes.len() { assert f.scene.bytes[i] == expected.scene.bytes[i] }
+    for i in 0..expected.scene.len() {
+        let cmd = f.scene.commands[i]
+        match expected.scene.commands[i] {
+            .Box { rect, color, radius, stroke } =>
+                assert cmd is .Box { rect: b, color: c, radius: r, stroke: w } &&
+                    same_box(rect,b) && c == color && r == radius && w == stroke
+            .Text { rect, first, last, size, color, weight } =>
+                assert cmd is .Text { rect: b, first: start, last: end, size: s, color: c, weight: w } &&
+                    same_box(rect,b) && start == first && end == last && s == size && c == color && w == weight
+            .Premium { rect, kind, first, last, a, b, radius, width } =>
+                assert cmd is .Premium { rect: box, kind: k, first: start, last: end, a: x, b: y, radius: r, width: w } &&
+                    same_box(rect,box) && k == kind && start == first && end == last &&
+                    a == x && b == y && r == radius && w == width
+            .Clip { rect } => assert cmd is .Clip { rect: b } && same_box(rect,b)
+            .Unclip => assert cmd is .Unclip
+            .Line { x, y, x2, y2, color, stroke } =>
+                assert cmd is .Line { x: l, y: t, x2: r, y2: b, color: c, stroke: w } &&
+                    x == l && y == t && x2 == r && y2 == b && color == c && stroke == w
+            .Mark { .. } => assert false
+        }
+    }
+    assert expected.hit(180.0,24.0) == expected.identified("queue/save")
+    assert f.hit(180.0,24.0) == key
+    for frame in [f,expected] {
+        let button = frame.identified("queue/save")
+        let .Some(QueueAction.Save { item }) = frame.action<QueueAction>(Event { kind: .Activate, data: .{ key: button } }) else {
+            assert false
+            return
+        }
+        assert item == 7
+    }
+}
+
+test "stale malformed and cyclic edits leave the published tree and revision intact" {
+    let surface = EditSurface.new(queue_fixture(),12)
+    assert surface.apply(EditBatch { schema: 2, base: 12, edits: [.Label { target: "title", text: "Bad" }] }).is_some()
+    assert surface.apply(EditBatch { base: 11, edits: [.Label { target: "title", text: "Bad" }] }).is_some()
+    assert surface.apply(EditBatch { base: 12, edits: [] }).is_some()
+    let bad: Vec<ViewEdit> = [
+        .Spacing { target: "title", gap: 8, padding: 0 },
+        .Spacing { target: "queue", gap: 65, padding: 0 },
+        .Label { target: "queue", text: "Bad" },
+        .Label { target: "queue/save", text: " " },
+        .Label { target: "title", text: "stop\u{0}here" },
+        .Move { target: "items", into: "items" },
+        .Move { target: "items", into: "queue/save" },
+        .Move { target: "queue/save", into: "title" },
+        .Move { target: "queue", into: "items" },
+        .Move { target: "queue/save", into: "missing" },
+        .Move { target: "song", into: "header" },
+        .Button { target: "queue/save", choice: "../assets/file" },
+        .Button { target: "queue/save", choice: "quit" }
+    ]
+    for edit in bad {
+        let result = surface.apply(EditBatch { base: 12, edits: [
+            .Label { target: "title", text: "Bad" },
+            .Move { target: "queue/save", into: "header" },
+            edit.clone()
+        ] })
+        assert result is .Some(issue) && issue.path == "edits[2]"
+        assert surface.revision() == 12
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,88.0))
+        f.enable_inspection(true)
+        assert surface.mount(mut f)
+        f.commit()
+        assert f.path(["queue","items","save"]) != 0
+        assert f.snapshot().nodes[0].label == "Up next"
+    }
+    assert surface.apply(queue_edits()).is_none()
+    assert surface.apply(queue_edits()).is_some()
+    assert surface.revision() == 13
+}
+
+test "app registered icon and message are scoped to their button and invalidate stale activation" {
+    let surface = EditSurface.new(queue_fixture())
+    let remove = QueueAction.Remove { item: 7 }
+    assert !surface.allow_button("queue/save","remove","Remove",Icon {},remove)
+    assert !surface.allow_button("title","remove","Remove",Icon.play(),remove)
+    assert !surface.allow_button("queue/save","remove","Remove",Icon.play(),44u32)
+    assert surface.allow_button("queue/save","remove","Remove",Icon.heart_filled(),remove)
+    assert !surface.allow_button("queue/save","remove","Changed",Icon.play(),remove)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,88.0))
+    assert surface.mount(mut f)
+    f.commit()
+    let old = f.identified("queue/save")
+    assert old != 0
+    f.pressed = old
+    assert surface.apply(EditBatch { base: 0, edits: [.Button { target: "queue/save", choice: "remove" }] }).is_none()
+    f.begin(Packet { width: 240.0, height: 88.0 })
+    assert surface.mount(mut f)
+    f.commit()
+    let key = f.identified("queue/save")
+    assert f.pressed == 0
+    assert key != old && f.action<QueueAction>(Event { kind: .Activate, data: .{ key: old } }).is_none()
+    assert f.action<QueueAction>(Event { kind: .Activate, data: .{ key } }) is .Some(.Remove { item }) && item == 7
+}
+
+test "moving the only reveal child leaves the original panel intact" {
+    let surface = EditSurface.new(View.column("page",[
+        View.row("header",[]).identified("header"),
+        View.reveal("panel",true,View.button("save","Save").identified("save"))
+    ]),12)
+    let failure = surface.apply(EditBatch { base: 12, edits: [.Move { target: "save", into: "header" }] })
+    assert failure is .Some(issue) && issue.property == "children" && issue.path == "page/panel"
+    assert surface.revision() == 12
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,88.0))
+    assert surface.mount(mut f)
+    f.commit()
+    assert f.path(["page","panel","save"]) != 0
+}
+
+test "registered buttons keep the app supplied label with each action" {
+    let surface = EditSurface.new(queue_fixture())
+    assert surface.allow_button("queue/save","remove","Remove",Icon.play(),QueueAction.Remove { item: 7 })
+    assert surface.apply(EditBatch { base: 0, edits: [
+        .Button { target: "queue/save", choice: "remove" },
+        .Label { target: "queue/save", text: "Save" }
+    ] }).is_some()
+    assert surface.revision() == 0
+}
+
+test "reject oversized batches trees and labels and duplicate references" {
+    let surface = EditSurface.new(queue_fixture())
+    let too_many: Vec<ViewEdit> = []
+    for _i in 0..33 { too_many.push(.Label { target: "title", text: "A" }) }
+    assert surface.apply(EditBatch { base: 0, edits: move too_many }).is_some()
+    let text = ""
+    for _i in 0..257 { text.push("x") }
+    assert surface.apply(EditBatch { base: 0, edits: [.Label { target: "title", text: move text }] }).is_some()
+    let crowded: Vec<View> = []
+    for i in 0..512 { crowded.push(View.space("$i")) }
+    let big = EditSurface.new(View.row("row",move crowded).identified("row"))
+    assert big.apply(EditBatch { base: 0, edits: [.Spacing { target: "row", gap: 1, padding: 0 }] }).is_some()
+    let ambiguous = EditSurface.new(View.row("row",[
+        View.text("a","A").identified("title"), View.text("b","B").identified("title")
+    ]))
+    assert ambiguous.apply(EditBatch { base: 0, edits: [.Label { target: "title", text: "C" }] }).is_some()
+    let conflict = EditSurface.new(View.row("row",[
+        View.text("title","A").identified("title"), View.row("header",[View.text("title","B")]).identified("header")
+    ]))
+    assert conflict.apply(EditBatch { base: 0, edits: [.Move { target: "title", into: "header" }] }).is_some()
+    assert conflict.revision() == 0
+    let nested = View.text("title","Label").identified("title")
+    for _i in 0..24 { nested = View.row("wrap",[move nested]) }
+    let deep = EditSurface.new(View.row("root",[move nested]))
+    assert deep.apply(EditBatch { base: 0, edits: [.Label { target: "title", text: "Changed" }] }).is_some()
+    let exhausted = EditSurface.new(queue_fixture(),std.u64.MAX)
+    assert exhausted.apply(EditBatch { base: std.u64.MAX, edits: [.Label { target: "title", text: "Changed" }] }).is_some()
+}
+
+test "unknown operations and bad payload types cannot enter the typed subset" {
+    let batch = queue_edits()
+    let encoded = std.json.encode(batch)
+    let valid: Option<EditBatch> = try std.json.decode<EditBatch>(encoded)
+    assert valid.is_some()
+    let cmd: Option<EditBatch> = try std.json.decode<EditBatch>(encoded.replace("Move","Commands"))
+    assert cmd.is_none()
+    let malformed: Option<EditBatch> = try std.json.decode<EditBatch>(encoded.replace("8","\"wide\""))
+    assert malformed.is_none()
+}
+
+test "moving a field keeps the app's editor slot and contents" {
+    let search = Field.new(31,"Fjord")
+    let surface = EditSurface.new(View.column("queue",[
+        View.row("header",[]).identified("header"),
+        View.field("filter",search,"Filter").identified("filter")
+    ]))
+    assert surface.apply(EditBatch { base: 0, edits: [.Label { target: "filter", text: "Change" }] }).is_some()
+    assert surface.apply(EditBatch { base: 0, edits: [.Move { target: "filter", into: "header" }] }).is_none()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,88.0))
+    assert surface.mount(mut f)
+    f.commit()
+    assert f.path(["queue","header","filter"]) == 31 && f.identified("filter") == 31
+    let .Some(editor) = surface.tree.children[0].children[0].field_data else { assert false; return }
+    assert editor.document.text() == "Fjord"
+}
