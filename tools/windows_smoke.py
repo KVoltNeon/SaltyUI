@@ -4,7 +4,7 @@ from ctypes import wintypes as w
 from pathlib import Path
 import subprocess
 import time
-import sys
+import os
 
 user = c.WinDLL("user32", use_last_error=True)
 gdi = c.WinDLL("gdi32")
@@ -88,6 +88,74 @@ def hello(proc, hwnd):
     wait_for(proc, lambda: sample() == 0xffffff)
     print(f"Switch pointer, keyboard, resize at {scale:.2f}x passed")
 
+def send_key(hwnd, key):
+    post(hwnd, 0x100, key)
+    post(hwnd, 0x101, key)
+
+def editor(proc, hwnd):
+    s = user.GetDpiForWindow(hwnd) / 96
+    # The active line fill moves after Enter. Supplementary characters
+    # arrive as a UTF-16 pair on Windows.
+    def active(row):
+        return pixel(hwnd, int(60*s), int((92+28*row)*s)) == 0xfff5f0
+    wait_for(proc, lambda: active(0))
+    for unit in (0x754c, 0xd83e, 0xdd8a, 0x61, 0x301):
+        post(hwnd, 0x102, unit)
+    send_key(hwnd, 13)
+    wait_for(proc, lambda: active(1))
+    send_key(hwnd, 8)
+    wait_for(proc, lambda: active(0))
+    click(hwnd, int(102*s), int(149*s))
+    wait_for(proc, lambda: active(2))
+    # First close warns about modified content. The test buffer is unsaved.
+    post(hwnd, 0x10)
+    time.sleep(.2)
+    assert proc.poll() is None
+    print("Unicode, editor caret movement, text hit and close warning passed")
+
+def data(proc, hwnd):
+    s = user.GetDpiForWindow(hwnd) / 96
+    def selected(y):
+        return pixel(hwnd, int(20*s), int(y*s)) == 0xffe4d4
+    wait_for(proc, lambda: selected(122))
+    post(hwnd, 0x20a, (0x10000 - 120) << 16)
+    wait_for(proc, lambda: not selected(122))
+    send_key(hwnd, 35)
+    wait_for(proc, lambda: selected(582))
+    send_key(hwnd, 36)
+    wait_for(proc, lambda: selected(122))
+    click(hwnd, int(50*s), int(158*s))
+    wait_for(proc, lambda: selected(158))
+    rounds = int(os.environ.get("SALTY_STRESS", "0"))
+    if rounds:
+        for _ in range(rounds):
+            send_key(hwnd, 35)
+            wait_for(proc, lambda: selected(582))
+            send_key(hwnd, 36)
+            wait_for(proc, lambda: selected(122))
+        print(f"Repeated {rounds} trips across 1,000,000 rows")
+    print("Virtualized scrolling, End, Home and selection passed")
+
+def workspace(proc, hwnd):
+    other = wait_for(proc, lambda: windows(proc.pid).get("SaltyUI Inspector"))
+    s = user.GetDpiForWindow(hwnd) / 96
+    # Wait for the initial paint before resizing both windows. Startup may
+    # still be inside ShowWindow on the second HWND.
+    wait_for(proc, lambda: pixel(other, int(35*s), int(260*s)) in (0xbc5922, 0xa74b17))
+    post(hwnd, 0x2a3)
+    assert user.MoveWindow(hwnd, 30, 30, int(600*s), int(460*s), True)
+    assert user.MoveWindow(other, int(650*s), 30, int(370*s), int(365*s), True)
+    def selected():
+        return pixel(hwnd, int(35*s), int(96*s)) == 0xbc5826
+    wait_for(proc, selected)
+    click(other, int(60*s), int(265*s))
+    wait_for(proc, lambda: pixel(hwnd, int(35*s), int(96*s)) == 0x896953)
+    post(hwnd, 0x10)
+    wait_for(proc, lambda: len(windows(proc.pid)) == 1)
+    assert other in windows(proc.pid).values()
+    click(other, int(60*s), int(265*s))
+    print("Cross-window update and independent close passed")
+
 def exercise(name, title, check):
     proc = subprocess.Popen([str(ROOT / "build" / (name + ".exe"))])
     try:
@@ -103,3 +171,6 @@ def exercise(name, title, check):
 
 if __name__ == "__main__":
     exercise("hello", "SaltyUI Lights", hello)
+    exercise("editor", "SaltyUI Editor", editor)
+    exercise("data", "SaltyUI Data", data)
+    exercise("workspace", "SaltyUI Workspace", workspace)

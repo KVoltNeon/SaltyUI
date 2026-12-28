@@ -1,0 +1,161 @@
+namespace salty
+
+@derive(Copy)
+pub enum Easing { Linear, EaseIn, EaseOut, EaseInOut }
+
+/// A tween has an exact duration. Spring seconds give the undamped period.
+@derive(Copy)
+pub enum Curve {
+    Tween { seconds: f32, easing: Easing }
+    Spring { seconds: f32, bounce: f32 }
+}
+
+@derive(Copy)
+priv struct MotionSample { priv x: f64, priv v: f64 }
+
+/// One scalar track. Timestamps are monotonic nanoseconds supplied by the caller.
+@derive(Copy)
+pub struct Motion {
+    priv sample: MotionSample
+    priv start: u64
+    priv latest: u64
+    priv origin: f32
+    priv initial_speed: f32
+    priv target: f32
+    priv track: Option<Curve>
+}
+
+pub fn Motion.new(value: f32) -> Motion {
+    let x = if value.is_finite() { value.to_f64() } else { 0.0 }
+    let sample = MotionSample { x, v: 0.0 }
+    Motion { sample, origin: x.to_f32(), initial_speed: 0.0, target: x.to_f32(), start: 0, latest: 0, track: .None }
+}
+
+pub fn Motion.active(m: Motion) -> bool { !m.track.is_none() }
+pub fn Motion.value(m: Motion) -> f32 { m.sample.x.to_f32() }
+pub fn Motion.velocity(m: Motion) -> f32 { m.sample.v.to_f32() }
+
+/// Snap to the target and clear velocity. Safe to call on a settled track.
+pub fn Motion.finish(mut m: Motion) {
+    m.sample = MotionSample { x: m.target.to_f64(), v: 0.0 }
+    m.track = .None
+}
+
+/// Freeze at the supplied instant, discarding momentum and the old target.
+pub fn Motion.cancel(mut m: Motion, now_ns: u64) {
+    let _ = m.tick(now_ns)
+    m.target = m.value()
+    m.finish()
+}
+
+priv fn eased(t: f64, easing: Easing) -> (f64, f64) {
+    let u = 1.0 - t
+    match easing {
+        .Linear => (t, 1.0)
+        .EaseIn => (t*t, 2.0*t)
+        .EaseOut => (1.0 - u*u, 2.0*u)
+        .EaseInOut => if t < 0.5 { (2.0*t*t, 4.0*t) } else { (1.0 - 2.0*u*u, 4.0*u) }
+    }
+}
+
+priv fn tween_sample(start: f64, target: f64, t: f64, duration: f64, easing: Easing) -> MotionSample {
+    let (fraction, slope) = eased(t / duration, easing)
+    let distance = target - start
+    MotionSample { x: start + distance*fraction, v: distance*slope/duration }
+}
+
+/// Analytic solution for displacement x and velocity v. Avoid subtracting
+/// similar roots when damping is large by using their product (omega squared).
+priv fn spring_sample(x: f64, v: f64, omega: f64, damping: f64, t: f64) -> MotionSample {
+    let decay = damping * omega
+    if damping > 1.0 {
+        let fast = -omega * (damping + (damping*damping - 1.0).sqrt())
+        let slow = omega*omega / fast
+        let a = (v - fast*x) / (slow - fast)
+        let left = a * (slow*t).exp()
+        let right = (x - a) * (fast*t).exp()
+        return MotionSample { x: left + right, v: left*slow + right*fast }
+    }
+    let envelope = (-decay*t).exp()
+    let coefficient = v + decay*x
+    if damping == 1.0 {
+        return MotionSample {
+            x: envelope * (x + coefficient*t)
+            v: envelope * (v - decay*coefficient*t)
+        }
+    }
+    let rate = omega * (1.0 - damping*damping).sqrt()
+    let (sine, cosine) = (rate*t).sin_cos()
+    MotionSample {
+        x: envelope * (x*cosine + coefficient*sine / rate)
+        v: envelope * (v*cosine - (omega*omega*x + decay*v)*sine / rate)
+    }
+}
+
+/// Samples from the original conditions. Intermediate frame counts do not affect integration.
+/// False means draw this last position and stop requesting frames.
+pub fn Motion.tick(mut m: Motion, now_ns: u64) -> bool {
+    m.latest = std.num.max(m.latest, now_ns)
+    let .Some(curve) = m.track else { return false }
+    let t = (m.latest - m.start).to_f64() / 1000000000.0
+    let target = m.target.to_f64()
+    match curve {
+        .Tween { seconds, easing } => {
+            if t.to_f32() >= seconds {
+                m.finish()
+                return false
+            }
+            m.sample = tween_sample(m.origin.to_f64(), target, t, seconds.to_f64(), easing)
+        }
+        .Spring { seconds, bounce } => {
+            if t == 0.0 { return true }
+            let b = bounce.to_f64()
+            let damping = if b < 0.0 { 1.0 / (1.0 + b) } else { 1.0 - b }
+            let omega = std.f64.TAU / seconds.to_f64()
+            let next = spring_sample(m.origin.to_f64() - target, m.initial_speed.to_f64(), omega, damping, t)
+            let speed = next.v / omega
+            if next.x*next.x + speed*speed <= 0.00000001 {
+                m.finish()
+                return false
+            }
+            m.sample = MotionSample { x: target + next.x, v: next.v }
+        }
+    }
+    if !(m.sample.x.abs() <= std.f32.MAX.to_f64() && m.sample.v.abs() <= std.f32.MAX.to_f64()) {
+        m.finish()
+        return false
+    }
+    true
+}
+
+/// Retarget from the current presentation. A spring keeps velocity. A tween
+/// takes its initial slope from the easing function. Reduced motion snaps.
+pub fn Motion.to(mut m: Motion, target: f32, curve: Curve, now_ns: u64, reduced: bool) {
+    let _ = m.tick(now_ns)
+    if !target.is_finite() { return }
+    m.target = target
+    m.start = m.latest
+    m.origin = m.value()
+    m.initial_speed = m.velocity()
+    if reduced || (m.origin == target && m.initial_speed == 0.0) {
+        m.finish()
+        return
+    }
+    match curve {
+        .Tween { seconds, .. } => {
+            if !(seconds > 0.0 && seconds.is_finite()) || m.origin == target {
+                m.finish()
+                return
+            }
+            m.track = .Some(curve)
+            let _ = m.tick(m.latest)
+        }
+        .Spring { seconds, bounce } => {
+            if !(seconds >= 0.000001 && seconds < 10000.0 && bounce > -1.0 && bounce < 1.0) {
+                m.finish()
+                return
+            }
+            m.track = .Some(curve)
+        }
+    }
+}

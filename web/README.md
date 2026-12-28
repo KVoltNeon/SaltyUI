@@ -1,0 +1,48 @@
+# Lights on the web
+
+From the repository root, put BLOOD 0.0.25 and LLVM's `wasm-ld` on PATH.
+Use Node.js 22 or newer. No packages need installing.
+
+```sh
+node web/build.mjs
+node web/test.mjs
+node web/browser_test.mjs
+python -m http.server 8080 --bind 127.0.0.1 --directory web
+```
+
+Open [Lights](http://127.0.0.1:8080/) and click the switch or press Tab and Space.
+The optional browser test uses headless Edge on Windows or `chromium` elsewhere.
+Set `CHROMIUM` to override the browser executable, `BLOOD` for the compiler or
+`BLOOD_WASM_LD` for the linker. The browser test serves four local files on an
+ephemeral loopback port and uses a new temporary profile.
+
+## How the target works
+
+The build copies the framework and [native example](../examples/hello.blood) into
+a temporary package. It appends [a BLOOD export](bridge.blood.in) to the example file
+so the private `Lights` type remains private. The freestanding target uses
+`--target wasm32-unknown-unknown --emit cdylib` and produces `out/lights.wasm`.
+The [BLOOD FFI guide](https://github.com/anomalyco/blood/blob/427981f4d5a53da52eaa1f70b75170bd23c2de46/docs/guide/ffi.md#L53)
+documents this ABI.
+
+The browser supplies pointer, keyboard, focus and activation packets. The returned
+state word is opaque to JavaScript. BLOOD owns the switch state, frame, hit testing,
+dispatch, accessibility snapshot and display list. [Canvas](canvas.mjs) implements
+nine imports for drawing and snapshot publication. Slices are decoded synchronously
+and discarded before returning to BLOOD. The DOM exposes the switch label and checked
+state and supports keyboard focus. Size changes update the backing pixels and scale.
+
+## Verification scope
+
+On Windows x86-64 with BLOOD 0.0.25, LLVM 23, Node 26.12.1 and Edge 159,
+the build, Node trace and headless browser test passed. The trace includes pointer
+cancellation, focus, keyboard activation, resize, 1.5x scale, semantic data and
+10,000 activation frames. WASM linear memory was 1,114,112 bytes before and after
+that loop. This measurement does not count individual allocations, browser memory
+or GPU resources. The browser check samples Canvas pixels and the switch's checked
+attribute across keyboard and DOM activation. A screen reader was not exercised.
+
+This adapter handles one scene and one semantic control. It does not implement
+general application storage, multiple windows, IME, clipboard, WebGPU, WebGL,
+threading or async commands. The Canvas prefix measurement for marks does not
+address bidirectional runs. The controls in the example do not depend on it.

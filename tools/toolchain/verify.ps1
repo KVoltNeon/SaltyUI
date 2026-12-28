@@ -13,8 +13,10 @@ Write-Host $version
 $source = Join-Path $PSScriptRoot '..\..\tests\toolchain'
 $tmp = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName.TrimEnd('\')
 $probe = (New-Item -ItemType Directory -Path (Join-Path $tmp ('salty-abi-' + [guid]::NewGuid()))).FullName
+$previousDb = $env:BLOOD_DB
 Push-Location -LiteralPath $probe
 try {
+    $env:BLOOD_DB = $null
     Copy-Item -LiteralPath (Join-Path $source 'main.blood.in') -Destination 'main.blood'
     Copy-Item -LiteralPath (Join-Path $source 'package.blood.in') -Destination 'package.blood'
     Copy-Item -LiteralPath (Join-Path $source 'probe.cpp') -Destination 'probe.cpp'
@@ -28,6 +30,7 @@ try {
     if ($LASTEXITCODE) { throw "Native Unicode round trip failed with exit code $LASTEXITCODE" }
     Write-Host 'Native Unicode round trip passed.'
 } finally {
+    $env:BLOOD_DB = $previousDb
     Pop-Location
     if ((Split-Path -Parent $probe) -eq $tmp -and (Split-Path -Leaf $probe) -like 'salty-abi-*') {
         Remove-Item -LiteralPath $probe -Recurse -Force
