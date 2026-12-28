@@ -2,6 +2,12 @@
 
 These are client-area captures from the BLOOD executables on Windows 11 x64, using Direct2D and DirectWrite at 96 DPI. Each view uses the same [desktop API](../api.md). The examples ship with generated or embedded data.
 
+## Motion
+
+[Motion](../motion.md) uses the same spring API as the controls. [Watch the nine-second cycle](motion.gif) or [reproduce both recordings](../../tools/showcase/README.md).
+
+![Ribbon pose, with pause, replay, scrubbing and reduced motion](motion.png)
+
 ## Atlas
 
 [Atlas](../atlas.md) renders a responsive photo grid. The hero, gallery, vector shapes, typography, window controls and preview are live drawing commands. The source photos are synthetic assets.

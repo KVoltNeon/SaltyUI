@@ -23,6 +23,16 @@ Call to() when the destination changes. Sample with tick(now_ns) on a timer or f
 - Both curves evaluate elapsed time from the last retarget. A spring settles when the sum of squared displacement and squared velocity divided by squared angular frequency is at most 0.00000001. The threshold is in the track's own units.
 - cancel(now_ns) freezes at the current value. finish() jumps to the target. Pass true as the last argument to to() for reduced motion. Invalid curve parameters snap to the target. Non-finite targets are ignored.
 
+## Run the motion study
+
+Build `salty.motion.main` or open Motion in the [Windows examples](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.1.0). The [demo](../examples/motion.blood) samples 31 spring tracks with a 0.47 second period and 0.34 bounce. They start 21 ms apart. Elapsed time determines each shape, so dragging to the same moment reproduces its pose.
+
+- Play or pause with the first control. Replay returns to the beginning.
+- Drag the timeline to scrub. Left and Right select adjacent poses. Home and End select Ribbon and Fan.
+- **Reduce motion** stops the timer and steps directly between poses.
+
+[Five tests](../tests/motion_showcase_tests.blood) cover stagger, overshoot, the loop boundary, delayed timers, pause, seek, reduced motion and focus targets. [Native recording](screens/motion.gif) · [Still frame](screens/motion.png)
+
 ## Easing
 
 Use `Easing.EaseIn.eval(t)` for progress or `Easing.EaseIn.eval_with_slope(t)` for a pair of progress and slope. At normalized time `t` the tween's velocity equals the slope times the distance divided by the duration, until the track settles.

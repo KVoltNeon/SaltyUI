@@ -1,0 +1,99 @@
+namespace salty.motion
+
+priv fn action(kind: salty.Kind, key: u64, time_ns: u64) -> salty.Event {
+    salty.Event { kind, time_ns, data: salty.Packet { key } }
+}
+
+test "motion launches left to right, overshoots and settles by the next pose" {
+    assert progress(1250000000, 0) == 0.0
+    assert progress(1300000000, 0) > 0.0
+    assert progress(1300000000, 3) == 0.0
+    assert progress(1563000000, 0) > 1.02
+    assert progress(1879999999, 30) == 0.0
+    for i in 0..31u64 {
+        assert progress(PHASE - 1, i) == 1.0
+    }
+}
+
+test "motion has no angular flips at morph boundaries or the loop seam" {
+    for i in 0..31u64 {
+        let previous = sample(0, i)
+        for k in 1..1801u64 {
+            let next = sample((k*5000000) % LOOP, i)
+            assert (next.x - previous.x).abs() < 20.0
+            assert (next.y - previous.y).abs() < 12.0
+            assert (next.angle - previous.angle).cos().abs() > 0.98
+            assert next.length > 20.0 && next.length < 100.0
+            previous = next
+        }
+    }
+}
+
+test "a delayed frame and sequential ticks arrive at the same playback position" {
+    let a = Study {}
+    let b = Study {}
+    let f = salty.Frame.new(0, 0, rect(0.0, 0.0, 840.0, 480.0))
+    let out = salty.Commands.new()
+    let start = 4000000000u64
+    assert a.event(action(.Ready, 0, start), f, mut out) == .Redraw
+    assert out.items.len() == 1 && out.items[0] is .After { token, ms } && token == TICK && ms == 8
+    let _ = b.event(action(.Ready, 0, start), f, mut out)
+    let _ = a.event(action(.Timeout, TICK, start + LOOP + 1300000000), f, mut out)
+    for i in 1..104u64 {
+        let _ = b.event(action(.Timeout, TICK, start + i*100000000), f, mut out)
+    }
+    assert a.time == b.time && a.time == 1300000000
+    let _ = a.event(action(.Timeout, TICK, start), f, mut out)
+    assert a.time == b.time
+}
+
+test "pause ignores pending wakeups, replay restarts and reduced motion steps without timers" {
+    let app = Study {}
+    let f = salty.Frame.new(0, 0, rect(0.0, 0.0, 840.0, 480.0))
+    let out = salty.Commands.new()
+    let _ = app.event(action(.Ready, 0, 0), f, mut out)
+    let _ = app.event(action(.Timeout, TICK, 2800000000), f, mut out)
+    let _ = app.event(action(.Activate, PLAY, 2800000000), f, mut out)
+    out.items.clear()
+    assert app.event(action(.Timeout, TICK, 4000000000), f, mut out) == .Quiet
+    assert out.items.is_empty() && app.time == 2800000000 && !app.playing
+    let _ = app.event(action(.Activate, PLAY, 8000000000), f, mut out)
+    let _ = app.event(action(.Timeout, TICK, 8050000000), f, mut out)
+    assert app.time == 2850000000
+    out.items.clear()
+    let _ = app.event(action(.Activate, REDUCE, 8100000000), f, mut out)
+    assert app.reduced && app.time == PHASE
+    let _ = app.event(action(.Activate, PLAY, 8200000000), f, mut out)
+    assert app.time == PHASE * 2 && out.items.is_empty()
+    let _ = app.event(action(.Activate, RESET, 8300000000), f, mut out)
+    assert app.time == 0 && app.reduced && out.items.is_empty()
+    let _ = app.event(action(.Activate, REDUCE, 8400000000), f, mut out)
+    assert app.playing && !app.reduced && out.items.len() == 1
+}
+
+test "motion targets and accessible controls survive pointer scrub and keyboard navigation" {
+    let app = Study {}
+    let f = salty.Frame.new(0, 0, rect(0.0, 0.0, 840.0, 480.0))
+    let out = salty.Commands.new()
+    let packet = salty.Packet { width: 840.0, height: 480.0 }
+    salty.draw(app, mut f, packet)
+    assert f.scene.is_balanced() && f.scene.len() > 210 && f.access.len() == 7
+    assert f.hit(43.0,442.0) == PLAY && f.hit(89.0,442.0) == RESET
+    assert f.hit(720.0,442.0) == REDUCE && f.hit(686.0,34.0) == 11
+    let center = timeline(packet.width, packet.height).center()
+    let down = salty.Packet { key: 1, x: center.x, y: center.y }
+    let _ = salty.dispatch(mut app, mut f, salty.Event { kind: .Down, data: down }, mut out)
+    assert app.dragging && out.items.is_empty() && app.time == LOOP / 2
+    let outside = salty.Packet { key: 1, x: 880.0, y: center.y }
+    let _ = salty.dispatch(mut app, mut f, salty.Event { kind: .Move, data: outside }, mut out)
+    assert app.time == LOOP - 1
+    let _ = salty.dispatch(mut app, mut f, action(.Cancel, 0, 1000), mut out)
+    assert app.playing && !app.dragging && out.items.len() == 1
+    let _ = salty.dispatch(mut app, mut f, action(.KeyDown, 39, 2000), mut out)
+    assert app.time == 0
+    let _ = salty.dispatch(mut app, mut f, action(.Activate, 11, 3000), mut out)
+    assert app.time == PHASE
+    salty.draw(app, mut f, salty.Packet { width: 350.0, height: 275.0 })
+    assert f.scene.is_balanced() && !f.access.contains(SEEK)
+    assert f.access.contains(PLAY) && f.access.contains(REDUCE)
+}

@@ -20,7 +20,7 @@ The installer uses Windows curl.exe and tar.exe to install the x86-64 archive al
 
 ## Desktop deployment
 
-The BLOOD toolchain produces Windows console subsystem executables by default. Use `./tools/windows_gui.ps1` after `./build.ps1` to prepare GUI copies of the five interactive applications in build/gui. It requires LLVM objcopy and readobj. The console versions remain available for diagnostics. Change the subsystem before any code signing.
+The BLOOD toolchain produces Windows console subsystem executables by default. Use `./tools/windows_gui.ps1` after `./build.ps1` to prepare GUI copies of the seven interactive applications in build/gui. It requires LLVM objcopy and readobj. The console versions remain available for diagnostics. Change the subsystem before any code signing.
 
 Static inspection of local Windows x64 executables with `llvm-readobj --coff-imports` found system DLLs, the Universal CRT and VCRUNTIME140.dll. The [Microsoft Visual C++ x64 runtime](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist) must be available on the destination. No separate compiler or Rust runtime is required to execute the examples. The local editor used AVX instructions. For older CPUs, set `$env:BLOOD_CPU = 'x86-64'` before building as described in the pinned Windows guide. A clean-machine install and older CPU execution are still untested.
 
