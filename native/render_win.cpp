@@ -28,6 +28,7 @@ struct Surface {
     TextFormat formats[8];
     unsigned next;
     unsigned depth;
+    bool firstSoftwareFrame;
     bool drawing;
     bool error;
 };
@@ -96,7 +97,16 @@ Surface *create(HWND win, D2D1_SIZE_U size) {
         destroy(s);
         return nullptr;
     }
+    s->firstSoftwareFrame = type == D2D1_RENDER_TARGET_TYPE_SOFTWARE;
     return s;
+}
+
+// Rapidly reopened software targets sometimes remain blank despite a successful
+// EndDraw. Request one later presentation, then go idle.
+constexpr UINT_PTR firstFrameTimer = 0x534649;
+void CALLBACK repaintAfterShow(HWND win, UINT, UINT_PTR timer, DWORD) {
+    KillTimer(win, timer);
+    if (surface((uint64_t)win) && !IsIconic(win)) InvalidateRect(win, nullptr, FALSE);
 }
 
 IDWriteTextFormat *make_font(IDWriteFactory *write, float size, uint32_t weight) {
@@ -135,6 +145,7 @@ struct Measure {
 }
 
 extern "C" void sui_render_release(uint64_t hwnd) {
+    KillTimer((HWND)(uintptr_t)hwnd, firstFrameTimer);
     destroy((Surface *)RemovePropW((HWND)(uintptr_t)hwnd, key));
 }
 
@@ -168,6 +179,10 @@ extern "C" uint32_t sui_render_end(uint64_t hwnd) {
     while (s->depth) { s->target->PopAxisAlignedClip(); --s->depth; }
     s->drawing = false;
     if (FAILED(s->target->EndDraw())) { sui_render_release(hwnd); return 0; }
+    if (s->firstSoftwareFrame) {
+        s->firstSoftwareFrame = false;
+        SetTimer((HWND)(uintptr_t)hwnd, firstFrameTimer, 50, repaintAfterShow);
+    }
     return !s->error;
 }
 
