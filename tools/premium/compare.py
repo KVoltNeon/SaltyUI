@@ -164,8 +164,10 @@ def trial(name, exe, args, take_picture):
             down = i%2 == 0
             expected = PAPER if down else arch
             time.sleep(.061 + (i%7)*.001)
-            if distance(read(580, 656), expected) < 80:
-                raise RuntimeError("Unexpected scroll position before input")
+            previous = arch if down else PAPER
+            observed = read(580, 656)
+            if distance(observed, previous) > 8:
+                raise RuntimeError(f"{name} scroll {i}, expected prior {previous}, observed {observed}")
             t = time.perf_counter()
             wheel(hwnd, pt, -120 if down else 120)
             scrolls.append(wait(proc, t, lambda: distance(read(580, 656), expected) <= 8))
@@ -228,8 +230,19 @@ def main():
     for i in range(args.rounds):
         j = i % len(args.apps)
         for name in args.apps[j:]+args.apps[:j]:
-            result = trial(name, programs[name], args, args.capture and i == 0)
+            for attempt in range(3):
+                try:
+                    result = trial(name, programs[name], args, args.capture and i == 0)
+                    break
+                except (TimeoutError, RuntimeError) as error:
+                    print(f"Aborted trial {i+1} {name}: {error}", flush=True)
+                    data.setdefault("aborts",[]).append(dict(round=i+1,app=name,error=str(error)))
+                    if attempt == 2:
+                        args.output.write_text(json.dumps(data,indent=2)+"\n",encoding="utf8")
+                        raise
+                    time.sleep(.5)
             trials.append(result)
+            args.output.write_text(json.dumps(data,indent=2)+"\n",encoding="utf8")
             print(i+1, name, " ".join(f"{k}={s['median']}" for k,s in summary([result],name).items()), flush=True)
             time.sleep(.3)
     data["summary"] = {name:summary(trials,name) for name in programs}

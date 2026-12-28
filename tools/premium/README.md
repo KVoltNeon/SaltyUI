@@ -1,0 +1,46 @@
+# Reproducing the Atlas comparison
+
+The three native Windows clients draw the same seven JPEGs, hero, collection, pinned navigation and save control. Each comparison view has 60 cards backed by six unique images. They paint only visible rows. The [BLOOD demo](../../examples/atlas.blood) normally shows six photographs and supports additional controls. With `ATLAS_REDUCED=1` it repeats the cards ten times, uses native title bars, removes motion and excludes the appearance switch. The other builds implement save and scroll, with the rest of the controls drawn for visual comparison.
+
+The [Rune](rune/README.md) and [GPUI](gpui/README.md) fixtures are independent release builds in clean, pinned checkouts. Only those two comparisons require Rust. Use Python 3.11 or later, LLVM, the [compiler prerequisites](../../docs/toolchain.md) and PowerShell from this checkout. The [setup script](../bench/build_references.ps1) can create both checkouts outside this repository and build the older Lights workload if needed.
+
+~~~powershell
+./build.ps1
+./tools/windows_gui.ps1
+./tools/premium/rune/build.ps1
+python -B tools/premium/gpui/build.py
+python -B tools/premium/interaction.py
+python -B tools/premium/screens.py
+python -B tools/premium/lifetime.py
+python -B tools/premium/compare.py --capture
+python -B tools/premium/frames/scroll.py
+python -B tools/premium/profile.py
+~~~
+
+The app checks use an unlocked primary display of at least 1280 by 900 at 96 DPI. The harnesses move only their own test windows and post messages to those handles. Keep the pointer and other windows away from them. Run the commands sequentially. Captures and JSON default to the ignored build directory. The profile uses the sibling compiler by default. Set `--blood` to a different path or add LLVM to PATH when necessary. Use a clean worktree and leave graphics overrides unset.
+
+## Startup, resources and discrete input
+
+[compare.py](compare.py) rotates five configurations across five fresh launches each. The SaltyUI names in JSON refer to a single executable.
+
+| Key | Target selection |
+| --- | --- |
+| adaptive | Atlas as shipped. First software frame, followed by a hardware target. The probe requires an observed upgrade before measuring idle and input. |
+| salty | Explicit default Direct2D target, with adaptive disabled. |
+| software | Explicit Direct2D software target for the entire run. |
+| rune | Pinned Rune, automatic renderer policy. |
+| gpui | Pinned GPUI, native platform default. |
+
+Each run checks an initial client size of 1200 by 800. Launch starts before process creation and ends after one desktop BitBlt reports the expected header and contrasting pixels in all seven photo regions. This includes window detection, positioning, polling and the cost of copying a client-sized surface. It can include system transition animations. Atlas requests an immediate window for both interactive and comparison modes. Rune and GPUI keep their own policies. The OS and file caches are warm, including reads for SHA-256. An accepted frame can still contain differences in cropping, rasterization or later content.
+
+Once the window settles, the probe reads private memory and working set, samples CPU for two seconds and posts 12 button clicks and 12 alternating wheel changes. Every action has a 61 to 67 ms pause before timing. Input timing includes message dispatch and desktop GetPixel polling. The click sample at (1059,36) accepts a dark or lime button. The scroll sample at (580,656) alternates between arch and paper. The wheel trace includes a one-pixel horizontal pointer movement and return before every notch for all three applications. This was necessary for repeated messages in Rune. Hover styles may change. A final readiness check precedes close.
+
+The JSON contains every discrete observation, per-launch counters, binary and asset digests and host details. CPU measures kernel and user time as a percentage of one logical processor. Zero can mean below accounting resolution. Window and application startup values are separate. The optional capture adds work after idle and before the input trace of the first round only.
+
+## Continuous scroll and rendering
+
+The [scroll probe](frames/README.md) requires three image landmarks to move 96 pixels during warmup, then uses a single high-contrast landmark for each successive transition. It measures closed-loop throughput and stalls. It does not record presentation timestamps.
+
+[profile.py](profile.py) stages temporary BLOOD builds using the same source revision and assets. Only the short-label layout cache changes between variants. The probe inserts a performance counter around each Direct2D recording interval and writes 180 intervals at the last frame. This small one-time trace write can affect the last whole-frame sample. The [BLOOD workload](../../benchmarks/atlas_profile.blood) uses the regular Direct2D target, warms 20 frames and alternates a 96 DIP offset. BLOOD allocation counters cover assembly, presentation and semantic publication on that thread. They exclude native allocations, polling, process initialization and other threads.
+
+No claim about physical input delay, scanout, all-application allocation counts, disk-cold startup, or performance on a second machine follows from these samples.
