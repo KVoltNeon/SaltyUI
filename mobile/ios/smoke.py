@@ -18,7 +18,8 @@ def sim(*args, timeout=30):
 
 
 def device_pair():
-    devices = json.loads(sim("list", "devices", "available", "-j"))["devices"]
+    # The first query starts CoreSimulator on a cold hosted runner.
+    devices = json.loads(sim("list", "devices", "available", "-j", timeout=120))["devices"]
     options = []
     for runtime, entries in devices.items():
         if ".iOS-" not in runtime:
@@ -44,10 +45,10 @@ def main():
         raise RuntimeError(f"Unexpected device identifier {udid}")
     try:
         sim("boot", udid)
-        sim("bootstatus", udid, timeout=120)
+        sim("bootstatus", udid, timeout=180)
         sim("install", udid, str(Path(sys.argv[1]).resolve()), timeout=120)
         bundle = "org.saltyui.lights"
-        print(sim("launch", udid, bundle, "--salty-smoke", timeout=60), flush=True)
+        print(sim("launch", udid, bundle, "--salty-smoke", timeout=120), flush=True)
         data = Path(sim("get_app_container", udid, bundle, "data"))
         result = data / "Documents" / "lights-check.txt"
         deadline = time.monotonic() + 35

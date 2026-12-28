@@ -12,6 +12,8 @@ Open counter.exe. On Linux and macOS change the output name to counter. Edit des
 
 For a local checkout, use `blood run salty.blood -- local ../SaltyUI` before rebuilding. Run it again after editing the checkout. `blood run salty.blood -- sync` restores the locked version. Edit framework code in the checkout. The helper protects the generated salty folder against accidental replacement if you edit it directly.
 
-Commit salty.lock and salty.blood with your app. The starter includes a copy of the checked package in .salty-cache for offline builds. In a fresh clone, use `blood run salty.blood -- sync` to download the exact release via curl. Use `blood run salty.blood -- update v0.1.0` with the desired version, then retest the application. See [updates and rollback](https://github.com/KVoltNeon/SaltyUI/blob/main/docs/updates.md). Native FFI runs trusted code. Review the source and lock before use.
+Commit `salty.lock` and `salty.blood` with your app. The starter includes the pinned package in `.salty-cache` for offline builds. In a fresh clone, use `blood run salty.blood -- sync` to download the exact release via curl.
+
+To change versions, choose a [published tag](https://github.com/KVoltNeon/SaltyUI/releases) and replace `TAG` in `blood run salty.blood -- update TAG`. Review the lock change and retest your app. See [updates and rollback](https://github.com/KVoltNeon/SaltyUI/blob/main/docs/updates.md). Native FFI runs trusted code. Review the source and lock before use.
 
 The starter is licensed under MIT. Keep relevant licenses and runtime notices when distributing your app. See [attribution](https://github.com/KVoltNeon/SaltyUI/blob/main/NOTICE.md).

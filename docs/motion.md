@@ -75,7 +75,7 @@ test "draw a stroke and switch its color on the last frame" {
 
 ## Run the motion study
 
-Build `salty.motion.main` or open Motion in the [Windows examples](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.1.0). The [demo](../examples/motion.blood) samples 31 spring tracks with a 0.47 second period and 0.34 bounce. They start 21 ms apart. Elapsed time determines each shape, so dragging to the same moment reproduces its pose.
+Build `salty.motion.main` or open Motion in the [Windows examples](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.2.0). The [demo](../examples/motion.blood) samples 31 spring tracks with a 0.47 second period and 0.34 bounce. They start 21 ms apart. Elapsed time determines each shape, so dragging to the same moment reproduces its pose.
 
 - Play or pause with the first control. Replay returns to the beginning.
 - Drag the timeline to scrub. Left and Right select adjacent poses. Home and End select Ribbon and Fan.

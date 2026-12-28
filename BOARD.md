@@ -6,6 +6,8 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 ## 0.2.0
 
+[Release](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.2.0) · [Starter and upgrades](docs/updates.md) · [Release procedure](tools/release/README.md)
+
 [Prism](docs/prism.md) combines animated vector paths, multi-stop light, color tracks and a responsive control panel. Reusable APIs include [transforms and gradient paths](docs/premium-api.md), [timelines](docs/motion.md) and [grids, wrapping and popovers](docs/layout.md). See [Windows measurements](docs/atlas-0.2.md) for the matched photo browser comparison and its limits.
 
 The three-pass work starts at `1caddd1`. Routing and focused checks landed at `b8f5e9f`, rendering and input at `c164fc6`, and the original 21 Pass 3 edits at `56adb66`. The 0.2 implementation at `acb9d80` includes follow-up fixes for renderer teardown and handoff, watched-directory replacement, deadline starvation, shaped IME caret placement, accessibility actions, shortcut handling and misleading validation results. The [consumer lock](tools/release/salty.lock) remains on v0.1.0.
@@ -16,7 +18,7 @@ On Windows x64 at 96 DPI, BLOOD 0.0.25 executed all 148 framework tests. The 24 
 
 [Release](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.1.0) · [Using another checkout or release](docs/updates.md) · [Release procedure](tools/release/README.md) · [Animation recordings](tools/showcase/README.md)
 
-The [consumer release lock](tools/release/salty.lock) pins the published v0.1.0 TAR independently of current development. On Windows x64 with BLOOD 0.0.25, `python -B tools/release/verify.py --pinned` restored the exact published files after staging a local checkout, passed the Counter test and built the release executable. [Release steps](docs/updates.md#pin-v010-for-releases)
+The [consumer release lock](tools/release/salty.lock) pins the published v0.1.0 TAR independently of current development. On Windows x64 with BLOOD 0.0.25, `python -B tools/release/verify.py --pinned` restored the exact published files after staging a local checkout, passed the Counter test and built the release executable. [Release steps](docs/updates.md#pin-a-release)
 
 The app-facing updater is BLOOD. It keeps an explicit digest in the consuming project, switches between local and published library snapshots and can rebuild offline from a cached package. Windows checks cover a separate Counter app, a simulated upgrade and rollback, edited source protection, malformed packages and corrupted downloads. The independent application is the verification target. No consumer project was changed.
 
