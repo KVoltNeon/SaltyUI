@@ -1,6 +1,10 @@
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 const color = rgba => "#" + (rgba >>> 0).toString(16).padStart(8, "0");
-const font = (size, weight) => weight + " " + size + "px system-ui, sans-serif";
+function font(size, weight) {
+    const tag = weight & 0xfffff000;
+    const family = tag === 0x53551000 ? "Georgia, serif" : tag === 0x53552000 ? "monospace" : null;
+    return (family ? weight & 0xfff : weight) + " " + size + "px " + (family || "system-ui, sans-serif");
+}
 
 // src/premium.blood emits absolute DIP coordinates as unaligned little-endian
 // f32s. Validate every segment before committing the path to the canvas.
@@ -153,6 +157,7 @@ export function paintPremium(context, kind, x, y, w, h, bytes, a, b, radius, wid
 // Imported slices belong to BLOOD. Decode them synchronously and refresh the
 // memory view for every call, including after a possible WebAssembly memory.grow.
 export async function createHost(bytes, context, publish) {
+    const layers = [];
     let runtime, state = 0, width = 0, height = 0, scale = 1;
     const slice = (ptr, len) => new Uint8Array(runtime.memory.buffer, ptr >>> 0, len >>> 0);
     const read = (ptr, len) => utf8.decode(slice(ptr, len));
@@ -163,6 +168,8 @@ export async function createHost(bytes, context, publish) {
         context.clip();
     }
     const env = {
+        sui_render_install_font() { return 0; },
+        sui_render_backdrop() { return 0; },
         sui_render_begin(_window, bg) {
             context.setTransform(scale, 0, 0, scale, 0, 0);
             context.clearRect(0, 0, width, height);
@@ -194,6 +201,69 @@ export async function createHost(bytes, context, publish) {
         sui_render_clip: clip,
         sui_render_unclip() { context.restore(); },
         sui_render_premium(_window, kind, x, y, w, h, ptr, len, a, b, radius, width) {
+            if (kind === 14) {
+                if (a < 1 || b < 1 || a > 4096 || b > 4096 || len !== a * b * 4) return;
+                const src = slice(ptr, len);
+                const image = new ImageData(a, b);
+                const dst = image.data;
+                for (let i = 0; i < len; i += 4) {
+                    const alpha = src[i + 3];
+                    if (!alpha) continue;
+                    dst[i] = src[i + 2] * 255 / alpha;
+                    dst[i + 1] = src[i + 1] * 255 / alpha;
+                    dst[i + 2] = src[i] * 255 / alpha;
+                    dst[i + 3] = alpha;
+                }
+                const tile = new OffscreenCanvas(a, b);
+                tile.getContext("2d").putImageData(image, 0, 0);
+                const k = Math.max(w / a, h / b);
+                context.save();
+                context.beginPath();
+                context.roundRect(x, y, w, h, radius);
+                context.clip();
+                context.drawImage(tile, x + (w - a * k) / 2, y + (h - b * k) / 2, a * k, b * k);
+                context.restore();
+                return;
+            }
+            if (kind === 11) {
+                clip(_window, x, y, w, h);
+                context.fillStyle = color(a);
+                context.font = font(radius, b);
+                context.letterSpacing = width + "px";
+                context.textAlign = "left";
+                context.textBaseline = "middle";
+                context.fillText(read(ptr, len), x, y + h / 2);
+                context.restore();
+                return;
+            }
+            if (kind === 9 || kind === 12) {
+                const canvas = new OffscreenCanvas(context.canvas.width, context.canvas.height);
+                const parent = context.getTransform();
+                layers.push(context);
+                context = canvas.getContext("2d");
+                context.setTransform(parent);
+                if (kind === 9) {
+                    context.translate(x, y);
+                    context.scale(w, w);
+                    context.translate(-x, -y);
+                }
+                return;
+            }
+            if (kind === 10 || kind === 13) {
+                const layer = context.canvas;
+                context = layers.pop();
+                context.save();
+                if (kind === 13) {
+                    context.beginPath();
+                    context.roundRect(x, y, w, h, radius);
+                    context.clip();
+                }
+                context.resetTransform();
+                context.globalAlpha = width;
+                context.drawImage(layer, 0, 0);
+                context.restore();
+                return;
+            }
             paintPremium(context, kind, x, y, w, h, slice(ptr, len), a, b, radius, width);
         },
         sui_render_label(window, x, y, w, h, ptr, len, size, rgba, weight) {

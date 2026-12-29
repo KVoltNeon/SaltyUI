@@ -1,5 +1,44 @@
 namespace salty
 
+priv fn export_zoom(mut f: Frame, now: u64, disabled: bool = false) -> f32 {
+    f.begin_at(.{ width: 100.0,height: 40.0 },now)
+    assert f.mount(View.button("export","Export",.{ hover_scale: 1.05,press_scale: 0.90,disabled }))
+    f.commit()
+    let k = f.path(["export"])
+    assert k != 0 && f.scene.is_balanced()
+    if !disabled {
+        assert f.hit(0.0,0.0) == k && f.hit(99.9,39.9) == k && f.hit(100.0,20.0) == 0
+        assert f.access.entry(k) is .Some(node) && node.width == 100.0 && node.height == 40.0
+    }
+    for command in f.scene.commands {
+        if command is .Premium { kind,rect,.. } && kind == 9 {
+            assert rect.x == 50.0 && rect.y == 20.0
+            return rect.w
+        }
+    }
+    1.0
+}
+
+test "button scaling keeps hit and accessibility bounds and respects cancellation" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,40.0))
+    assert export_zoom(mut f,0) == 1.0
+    f.hover = f.path(["export"])
+    assert export_zoom(mut f,1) == 1.0
+    assert export_zoom(mut f,500000001) == 1.05
+    f.pressed = f.hover
+    assert export_zoom(mut f,500000002) == 1.05
+    let held = export_zoom(mut f,700000002)
+    assert held > 0.90 && held < 1.0
+    f.hover = 0
+    assert export_zoom(mut f,700000002) == held
+    assert export_zoom(mut f,1800000000) == 1.0
+    f.hover = f.pressed
+    f.set_reduced_motion(true)
+    assert export_zoom(mut f,1900000000) == 1.0
+    f.set_reduced_motion(false)
+    assert export_zoom(mut f,2000000000,true) == 1.0
+}
+
 test "custom paths stay clipped inside their target even at default size" {
     let box = Rect.new(4.0, 6.0, 38.0, 38.0)
     let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 320.0, 64.0))
@@ -157,7 +196,7 @@ test "press disabled and inherited foreground flow through custom contents" {
             f.hover = 42
             f.pressed = 42
             let row = View.row("parts", [View.glyph("icon", Icon.pause(), .{ length: 34.0 }), View.text("title", "Pause")])
-            assert f.visual_button(42, r, "Pause", row, .{ theme, disabled })
+            assert f.visual_button(42, r, "Pause", row, .{ theme, disabled, press_scale: 1.0 })
             f.commit()
             assert f.access.len() == 1 && f.access.actionable(42) == !disabled
             assert f.hit(28.0, 14.0) == (if disabled { 0 } else { 42 })
@@ -174,6 +213,24 @@ test "press disabled and inherited foreground flow through custom contents" {
             assert text && path
         }
     }
+}
+
+test "a stock icon action keeps its key while playback retargets" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,44.0,44.0))
+    let key: u64 = 0
+    for ms in [0u64,20,110,111,2000] {
+        let playing = ms == 20 || ms == 110
+        f.begin_at(.{ width: 44.0,height: 44.0 },1+ms*1000000)
+        let icon = if playing { Icon.pause() } else { Icon.play() }
+        assert f.mount(View.icon_action("toggle",if playing { "Pause" } else { "Play" },icon))
+        f.commit()
+        if ms == 0 { key = f.path(["toggle"]) }
+        assert key != 0 && f.hit(22.0,22.0) == key
+        let pose = f.animated_value(key,535) ?? -1.0
+        if ms == 110 || ms == 111 { assert pose > 0.0 && pose < 1.0 }
+        else { assert pose == 0.0 }
+    }
+    assert !f.animating()
 }
 
 test "compact and comfortable rectangular transport centers glyphs without enlarging targets" {
@@ -247,4 +304,129 @@ test "Save pulses keep 38 DIP semantics through reversal stalls reduction and re
         f.commit()
         assert !f.animating() && f.animation_deadline().is_none() && f.animation_count() == 0
     }
+}
+
+test "press feedback survives a click between paints and keyboard activation" {
+    let app = TrackProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,60.0))
+    let out = Commands.new()
+    let p = Packet { width: 320.0,height: 60.0 }
+    draw_at(app,mut f,p,0)
+    let k = f.path(["track"])
+    let click = Packet { key: 1,x: 24.0,y: 30.0 }
+    for i in 0..5u64 {
+        let time = 1000000+i*1500000000
+        if i == 4 { f.set_reduced_motion(true) }
+        if i == 0 || i == 4 {
+            let _ = dispatch(mut app,mut f,.{ kind: .Down,data: click,time_ns: time },mut out)
+            let _ = dispatch(mut app,mut f,.{ kind: .Up,data: click,time_ns: time },mut out)
+        } else if i == 3 {
+            let _ = dispatch(mut app,mut f,.{ kind: .Activate,data: .{ key: k },time_ns: time },mut out)
+        } else {
+            let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: if i == 1 { 13 } else { 32 } },time_ns: time },mut out)
+        }
+        assert app.calls == i+1 && app.key == k
+        draw_at(app,mut f,p,time)
+        draw_at(app,mut f,p,time+40000000)
+        let scale: f32 = 1.0
+        for cmd in f.scene.commands {
+            if cmd is .Premium { kind,rect,.. } && kind == 9 { scale = rect.w }
+        }
+        assert f.hit(1.0,1.0) == k && f.hit(319.0,59.0) == k && f.access.len() == 1
+        if i == 4 { assert scale == 1.0 && !f.animating() }
+        else { assert scale > 0.95 && scale < 0.999 }
+        draw_at(app,mut f,p,time+1200000000)
+        assert !f.animating() && app.calls == i+1
+    }
+}
+
+test "original button painting inherits access and reversible glyph interpolation" {
+    let r = Rect.new(0.0,0.0,64.0,46.0)
+    let f = Frame.new(0,0,r)
+    let a = Icon.outline("M5 8L12 15L19 8")
+    let b = Icon.outline("M5 16L12 9L19 16")
+    let mid: f32 = 0.0
+    for ms in [0u64,10,68,69,1000,1100] {
+        f.begin_at(.{width: 64.0,height: 46.0},ms*1000000)
+        let .Some(pose) = f.begin_button(9,r,"Expand",.{ disabled: ms == 1100 }) else { assert false; return }
+        f.scene.fill(r,0x222222ff,12.0)
+        assert f.symbol(9,r,ms == 10 || ms == 68,a,b)
+        pose.finish(mut f)
+        assert f.begin_button(9,r,"Duplicate").is_none()
+        f.commit()
+        assert f.scene.is_balanced() && f.access.len() == 1
+        assert f.hit(1.0,1.0) == (if ms == 1100 { 0 } else { 9 })
+        let value = f.animated_value(9,618) ?? -1.0
+        if ms == 68 { assert value > 0.0 && value < 1.0; mid = value }
+        if ms == 69 { assert (value-mid).abs() < 0.02 }
+        let paths: u64 = 0
+        for cmd in f.scene.commands {
+            if cmd is .Premium { kind,first,.. } && kind == 4 {
+                paths += 1
+                let y = std.f32.from_bits(std.bytes.load_u32_le(f.scene.bytes,first+5))
+                assert (y-(20.0+6.0*value)).abs() < 0.01
+            }
+        }
+        assert paths == 1
+    }
+}
+
+test "different path commands blend and stop immediately under reduction" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,48.0,48.0))
+    for ms in [0u64,10,70,71] {
+        if ms == 71 { f.set_reduced_motion(true) }
+        f.begin_at(.{width:48.0,height:48.0},ms*1000000)
+        assert f.mount(View.icon_toggle("mode","Favorite",ms != 0,Icon.chevron_down(),Icon.heart_filled()))
+        f.commit()
+        let paths = 0u64
+        for cmd in f.scene.commands {
+            if cmd is .Premium { kind,.. } && kind == 4 { paths += 1 }
+        }
+        assert paths == (if ms == 70 { 2 } else { 1 })
+        assert f.scene.is_balanced() && f.access.len() == 1
+        if ms == 71 { assert !f.animating() && f.animation_deadline().is_none() }
+    }
+}
+
+test "reflow couples intrinsic button width to sibling motion and hits" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,380.0,50.0))
+    for ms in [0u64,20,80,81,1500] {
+        let active = ms == 20 || ms == 80
+        f.begin_at(.{width:380.0,height:50.0},ms*1000000)
+        f.set_label_width("Add",14.0,600,30.0)
+        f.set_label_width("Remove item",14.0,600,100.0)
+        assert f.mount(View.toolbar("bar",[
+            View.button("action",if active { "Remove item" } else { "Add" }),
+            View.button("more","More",.{ length: 60.0 })
+        ]).reflow())
+        f.commit()
+        let k = f.path(["bar","action"])
+        let j = f.path(["bar","more"])
+        let .Some(first) = f.target_bounds(k) else { assert false; return }
+        let .Some(second) = f.target_bounds(j) else { assert false; return }
+        assert (second.x-first.right()-8.0).abs() < 0.01
+        assert f.hit(second.x+1.0,second.center().y) == j
+        if ms == 80 || ms == 81 { assert first.w > 58.0 && first.w < 128.0 }
+        if ms == 1500 { assert first.w == 58.0 && !f.animating() }
+    }
+}
+
+test "a changing caption rolls on one target and retires on reduction and unmount" {
+    let r = Rect.new(0.0,0.0,240.0,42.0)
+    let f = Frame.new(0,0,r)
+    for ms in [0u64,10,45,46,60,80] {
+        f.begin_at(.{ width:240.0,height:42.0 },ms*1000000)
+        if ms == 80 { f.set_reduced_motion(true) }
+        let label = if ms == 10 || ms == 45 { "Pause" } else { "Start" }
+        assert f.button(8,r,label)
+        f.commit()
+        assert f.hit(8.0,30.0) == 8 && f.access.len() == 1 && f.scene.is_balanced()
+        let count: u64 = 0
+        for cmd in f.scene.commands { if cmd is .Text { .. } { count += 1 } }
+        if ms == 45 || ms == 46 || ms == 60 { assert count == 2 && f.animating() }
+        if ms == 80 { assert count == 1 && !f.animating() }
+    }
+    f.begin_at(.{},100000000)
+    f.commit()
+    assert f.animation_count() == 0
 }

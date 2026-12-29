@@ -1,5 +1,16 @@
 namespace salty
 
+/// Paint one fixed display line with explicit inter-character spacing in DIPs.
+/// The caller supplies the bounds. Editable fields use the measured font defaults.
+pub fn Scene.tracked_text(mut s: Scene, rect: Rect, text: str, size: f32, color: u32,
+    weight: u32, spacing: f32) {
+    if !paintable(rect,0.0) || text.is_empty() || size <= 0.0 || !size.is_finite() ||
+        !spacing.is_finite() || (color & 255) == 0 { return }
+    let first = s.bytes.len()
+    s.bytes.push_bytes(text)
+    s.commands.push(.Premium { rect,kind: 11,first,last: s.bytes.len(),a: color,b: weight,radius: size,width: spacing })
+}
+
 priv fn paintable(r: Rect, radius: f32) -> bool {
     !r.is_empty() && r.x.is_finite() && r.y.is_finite() && r.right().is_finite() &&
         r.bottom().is_finite() && radius.is_finite()
@@ -13,10 +24,75 @@ priv fn Scene.decorated(mut s: Scene, rect: Rect, kind: u32, first: u64, a: u32,
 /// Center-crop a local image to cover a rounded rectangle. A missing image
 /// leaves the previous contents in place, so draw any placeholder first.
 pub fn Frame.image(mut f: Frame, rect: Rect, path: str, radius: f32) {
-    if !paintable(rect, radius) || path.is_empty() || path.contains("\u{0}") { return }
+    f.rotated_image(rect, path, radius, 0.0)
+}
+
+@derive(Copy)
+pub struct Crop {
+    /// Position inside the overflow. Zero keeps the left or top edge, one the right or bottom.
+    pub x: f32 = 0.5
+    pub y: f32 = 0.5
+    pub zoom: f32 = 1.0
+    pub radius: f32 = 0.0
+}
+
+/// Cover a fixed rounded mask. Animate zoom or pan without moving the mask or the hit region.
+pub fn Frame.artwork(mut f: Frame, rect: Rect, path: str, crop: Crop = .{}) -> bool {
+    if !paintable(rect,crop.radius) || path.is_empty() || path.contains("\u{0}") ||
+        !crop.zoom.is_finite() || !crop.x.is_finite() || !crop.y.is_finite() { return false }
     let first = f.scene.bytes.len()
     f.scene.bytes.push_bytes(path)
-    f.scene.decorated(rect, 1, first, 0, 0, radius, 0.0)
+    f.scene.decorated(rect,15,first,std.num.clamp(crop.x,0.0,1.0).to_bits(),
+        std.num.clamp(crop.y,0.0,1.0).to_bits(),crop.radius,std.num.clamp(crop.zoom,1.0,64.0))
+    true
+}
+
+/// Build once in application state. The input is straight RGBA in row order.
+pub struct Raster {
+    priv width: u32
+    priv height: u32
+    priv bytes: Vec<u8>
+}
+
+pub fn Raster.new(width: u32, height: u32) -> Raster {
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return Raster { width: 0, height: 0, bytes: [] }
+    }
+    Raster { width, height, bytes: [] }
+}
+
+/// Append one 0xRRGGBBAA sample. Reject invalid dimensions and overflow.
+pub fn Raster.push(mut image: Raster, rgba: u32) -> bool {
+    if image.bytes.len() >= 4*image.width.to_u64()*image.height.to_u64() { return false }
+    let a = rgba & 255
+    let r = ((rgba >> 24)*a+127)/255
+    let g = (((rgba >> 16) & 255)*a+127)/255
+    let b = (((rgba >> 8) & 255)*a+127)/255
+    image.bytes.push_u32_le((a << 24) | (r << 16) | (g << 8) | b)
+    true
+}
+
+/// Cover a rounded box with a completed procedural image, without a temporary file.
+pub fn Frame.pixels(mut f: Frame, rect: Rect, image: Raster, radius: f32 = 0.0) -> bool {
+    if !paintable(rect,radius) || image.width == 0 ||
+        image.bytes.len() != 4*image.width.to_u64()*image.height.to_u64() { return false }
+    let first = f.scene.bytes.len()
+    f.scene.bytes.push_bytes(image.bytes)
+    f.scene.decorated(rect,14,first,image.width,image.height,radius,0.0)
+    true
+}
+
+/// Rotate the texture clockwise in radians inside a stationary rounded mask.
+/// Cover the mask even at intermediate angles. A circular crop needs no extra zoom.
+pub fn Frame.rotated_image(mut f: Frame, rect: Rect, path: str, radius: f32, angle: f32) {
+    if !paintable(rect, radius) || !angle.is_finite() || path.is_empty() || path.contains("\u{0}") { return }
+    let first = f.scene.bytes.len()
+    f.scene.bytes.push_bytes(path)
+    let r = std.num.max(0.0, std.num.min(radius, std.num.min(rect.w,rect.h)*0.5))
+    let (sn,cs) = angle.sin_cos()
+    let w = (rect.w-2.0*r)*cs.abs()+(rect.h-2.0*r)*sn.abs()+2.0*r
+    let h = (rect.h-2.0*r)*cs.abs()+(rect.w-2.0*r)*sn.abs()+2.0*r
+    f.scene.decorated(rect, 1, first, w.to_bits(), h.to_bits(), radius, angle)
 }
 
 /// Two RGBA stops. Vertical gradients start at the top, horizontal at the left.
@@ -116,25 +192,45 @@ pub fn Frame.radial_gradient(mut f: Frame, rect: Rect, center: Point, radii: Poi
     f.scene.color_ramp(rect, 6, center, radii, focus, stops, radius, stroke)
 }
 
-/// Draw before the panel. Nested translucent fills sample a smooth falloff
-/// from the requested opacity at the edge to zero at the outer extent.
-pub fn Frame.shadow(mut f: Frame, rect: Rect, color: u32, radius: f32, blur: f32, offset_y: f32) {
+/// Draw behind the panel. A CSS blur radius is twice the standard deviation.
+/// Sample both sides of the outline so a straight edge is at half opacity.
+pub fn Frame.shadow(mut f: Frame, rect: Rect, color: u32, radius: f32, blur: f32, offset_y: f32,
+    isolated: bool = false) {
     if !paintable(rect, radius) || !blur.is_finite() || !offset_y.is_finite() || (color & 255) == 0 { return }
-    let extent = std.num.max(0.0, blur)
-    let count = std.num.max(1.0, std.num.min(24.0, extent.ceil())).to_u64()
-    let opacity = (color & 255).to_f32()
+    if blur <= 0.0 {
+        f.scene.fill(Rect.new(rect.x,rect.y+offset_y,rect.w,rect.h),color,radius)
+        return
+    }
+    // On dark surfaces repeated low-alpha fills can round to the background.
+    // Build the coverage at full strength and apply the tint opacity only once.
+    // Limit the temporary layer to the support of the outermost sample,
+    // with extra room for antialiasing and fractional positions.
+    let pad = blur*1.5+2.0
+    let extent = Rect.new(rect.x-pad,rect.y+offset_y-pad,rect.w+2.0*pad,rect.h+2.0*pad)
+    let bounded = isolated && finite_rect(extent) && (extent.w < f.bounds.w || extent.h < f.bounds.h)
+    if bounded { f.scene.clip(extent) }
+    let first = f.scene.len()
+    let count = std.num.clamp((blur*2.0).ceil(),4.0,if isolated { 64.0 } else { 24.0 }).to_u64()
+    let opacity = if isolated { 255.0 } else { (color & 255).to_f32() }
     let applied: f32 = 0.0
     for i in 1..count+1 {
-        let t = i.to_f32() / count.to_f32()
-        let target = opacity * t * t * (3.0 - 2.0 * t)
+        // Logistic approximation to the normal CDF, truncated at three sigma.
+        let z = i.to_f32()*6.0/count.to_f32()-3.0
+        let target = if i == count { opacity } else {
+            opacity/(1.0+(-z*(1.5976+0.070566*z*z)).to_f64().exp().to_f32())
+        }
         if applied >= 255.0 { break }
         let alpha = std.num.min(255.0, std.num.max(0.0, (target - applied) * 255.0 / (255.0 - applied) + 0.5)).to_u32()
         if alpha == 0 { continue }
         applied += (255.0 - applied) * alpha.to_f32() / 255.0
-        let d = (1.0 - t) * extent
+        let d = (3.0/count.to_f32()-z)*blur*0.5
         let layer = Rect.new(rect.x - d, rect.y + offset_y - d, rect.w + d * 2.0, rect.h + d * 2.0)
-        if paintable(layer, radius + d) { f.scene.fill(layer, (color & 0xffffff00) | alpha, radius + d) }
+        if paintable(layer, radius + d) {
+            f.scene.fill(layer, (color & 0xffffff00) | alpha, std.num.max(0.0,radius+d))
+        }
     }
+    if isolated { f.scene.fade_from(first,(color & 255).to_f32()/255.0) }
+    if bounded { f.scene.unclip() }
 }
 
 // Parse path data once into the same frame-owned byte buffer as text. Native
@@ -358,7 +454,8 @@ pub fn Frame.icon(mut f: Frame, rect: Rect, path: str, color: u32, stroke: f32) 
 }
 
 /// Paint a prevalidated path through the same scene protocol as vector.
-priv fn scaled_icon(mut f: Frame, rect: Rect, box: Rect, data: [u8], color: u32, fill: bool, width: f32) -> bool {
+priv fn scaled_icon(mut f: Frame, rect: Rect, box: Rect, data: [u8], color: u32, fill: bool, width: f32,
+    other: [u8] = [], progress: f32 = 0.0) -> bool {
     let first = f.scene.bytes.len()
     let scale = rect.w / std.num.max(box.w, box.h)
     let center = box.center()
@@ -367,12 +464,20 @@ priv fn scaled_icon(mut f: Frame, rect: Rect, box: Rect, data: [u8], color: u32,
     let pos = 0u64
     while pos < data.len() {
         let op = data[pos]
+        if progress > 0.0 && (other.len() != data.len() || other[pos] != op) {
+            f.scene.bytes.truncate(first)
+            return false
+        }
         f.scene.bytes.push(op)
         pos += 1
         let count: u64 = if op == 'C' { 3 } else if op == 'Z' { 0 } else { 1 }
         for i in 0..count {
             let x = std.f32.from_bits(std.bytes.load_u32_le(data, pos))
             let y = std.f32.from_bits(std.bytes.load_u32_le(data, pos + 4))
+            if progress > 0.0 {
+                x += (std.f32.from_bits(std.bytes.load_u32_le(other,pos))-x)*progress
+                y += (std.f32.from_bits(std.bytes.load_u32_le(other,pos+4))-y)*progress
+            }
             if !map.point(mut f.scene.bytes, Point { x, y }) {
                 f.scene.bytes.truncate(first)
                 return false

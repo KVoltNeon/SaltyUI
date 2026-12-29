@@ -1,5 +1,7 @@
 # Fit controls and text to the available width
 
+Use `TextStyle` with `.{ family: .Serif, size: 22.0, line_height: 32.0 }` for a reading sample and `.Mono` for code. The default `.System` uses the installed face where supported. The line height is a minimum in DIPs. Extra space is shared above and below the line. For a custom editor, pass the same `FontFamily.Serif.weight(400)` value to measurement, drawing, hit testing and caret placement.
+
 Use `View.stack` for a form. Put a `View.toolbar` inside it when a row should wrap. Controls follow declaration order as their positions change. The [packaged starter](../tests/consumer/starter.blood.in) includes an event handler and a test for this pattern.
 
 ```blood

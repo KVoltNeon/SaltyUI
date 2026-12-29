@@ -6,6 +6,38 @@ void sui_render_premium(uint64_t id_, uint32_t kind, float x, float y, float w, 
         SuiView *view = viewFor(id_);
         CGContextRef ctx = view.drawing;
         if (!ctx || w <= 0 || h <= 0) return;
+        if (kind == 11) {
+            drawTracked(id_,x,y,w,h,s,n,radius,a,b,width);
+            return;
+        }
+        if (kind == 12) {
+            CGContextSaveGState(ctx);
+            CGPathRef mask = CGPathCreateWithRoundedRect(CGRectMake(x,y,w,h),radius,radius,NULL);
+            CGContextAddPath(ctx,mask);
+            CGPathRelease(mask);
+            CGContextClip(ctx);
+            CGContextBeginTransparencyLayer(ctx,NULL);
+            return;
+        }
+        if (kind == 13) {
+            CGContextEndTransparencyLayer(ctx);
+            CGContextRestoreGState(ctx);
+            return;
+        }
+        if (kind == 9) {
+            CGContextSaveGState(ctx);
+            CGContextSetAlpha(ctx, width);
+            CGContextBeginTransparencyLayer(ctx, NULL);
+            CGContextTranslateCTM(ctx, x, y);
+            CGContextScaleCTM(ctx, w, w);
+            CGContextTranslateCTM(ctx, -x, -y);
+            return;
+        }
+        if (kind == 10) {
+            CGContextEndTransparencyLayer(ctx);
+            CGContextRestoreGState(ctx);
+            return;
+        }
         CGContextSaveGState(ctx);
         BOOL vector = kind == 7 || kind == 8;
         if (vector && (!s || a >= n)) { CGContextRestoreGState(ctx); return; }
@@ -44,7 +76,24 @@ void sui_render_premium(uint64_t id_, uint32_t kind, float x, float y, float w, 
             }
             if (vector && width == 0) CGContextEOClip(ctx);
             else CGContextClip(ctx);
-            if (kind == 1 && n && n < 32768 && !memchr(s, 0, n)) {
+            if (kind == 14 && valid_pixels(s,n,a,b)) {
+                CFDataRef data = CFDataCreate(NULL,(const UInt8 *)s,n);
+                CGDataProviderRef provider = data ? CGDataProviderCreateWithCFData(data) : NULL;
+                CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                CGImageRef frame = provider && space ? CGImageCreate(a,b,8,32,4*a,space,
+                    kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst,provider,NULL,true,
+                    kCGRenderingIntentDefault) : NULL;
+                if (frame) {
+                    SuiImagePose p = image_pose(kind,a,b,width,w,h,a,b);
+                    CGContextTranslateCTM(ctx,x+p.x,y+p.y+b*p.scale);
+                    CGContextScaleCTM(ctx,p.scale,-p.scale);
+                    CGContextDrawImage(ctx,CGRectMake(0,0,a,b),frame);
+                    CGImageRelease(frame);
+                }
+                if (space) CGColorSpaceRelease(space);
+                if (provider) CGDataProviderRelease(provider);
+                if (data) CFRelease(data);
+            } else if ((kind == 1 || kind == 15) && n && n < 32768 && !memchr(s, 0, n)) {
                 NSString *path = decode(s, n);
                 if (!view.pictures) {
                     view.pictures = [NSCache new];
@@ -61,9 +110,12 @@ void sui_render_premium(uint64_t id_, uint32_t kind, float x, float y, float w, 
                 CGImageRef frame = [image CGImageForProposedRect:NULL context:nil hints:nil];
                 if (frame) {
                     CGFloat iw = CGImageGetWidth(frame), ih = CGImageGetHeight(frame);
-                    CGFloat k = MAX(w / iw, h / ih);
-                    CGContextTranslateCTM(ctx, x + (w-iw*k)*.5, y + (h+ih*k)*.5);
-                    CGContextScaleCTM(ctx, k, -k);
+                    SuiImagePose p = image_pose(kind,a,b,width,w,h,iw,ih);
+                    CGContextTranslateCTM(ctx, x+w*.5, y+h*.5);
+                    CGContextRotateCTM(ctx, p.angle);
+                    CGContextTranslateCTM(ctx, -x-w*.5, -y-h*.5);
+                    CGContextTranslateCTM(ctx, x+p.x, y+p.y+ih*p.scale);
+                    CGContextScaleCTM(ctx, p.scale, -p.scale);
                     CGContextDrawImage(ctx, CGRectMake(0, 0, iw, ih), frame);
                 }
             } else if (kind == 2 || kind == 3) {

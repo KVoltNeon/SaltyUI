@@ -1,0 +1,330 @@
+namespace salty.studio.prism
+
+priv fn box(x: f32, y: f32, w: f32, h: f32) -> salty.Rect {
+    salty.Rect.new(x,y,w,h)
+}
+
+priv fn disk(x: f32, y: f32, r: f32) -> salty.Rect {
+    box(x-r,y-r,r*2.0,r*2.0)
+}
+
+priv fn center(mut f: salty.Frame, x: f32, y: f32, value: str, size: f32, ink: u32, weight: u32) {
+    let w = f.label_width(value,size,weight)
+    f.scene.text(box(x-w*0.5,y-size,w+5.0,size*2.0),value,size,ink,weight)
+}
+
+priv fn wave(r: f32) -> f32 {
+    let (s,c) = r.to_f64().sin_cos()
+    s.to_f32()
+}
+
+priv fn cos(r: f32) -> f32 { wave(r+1.5707963) }
+
+priv struct Transport {
+    priv base: f32 = 0.0
+    priv reverse: bool = false
+    priv running: bool = true
+    priv revision: u64 = 0
+    priv reduced: bool = false
+}
+
+priv fn wrap(p: f32) -> f32 {
+    if p < 0.0 { p+1.0 } else if p >= 1.0 { p-1.0 } else { p }
+}
+
+priv fn phase(clock: Transport, mut f: salty.Frame) -> f32 {
+    f.reduced_motion = f.prefers_reduced_motion() || clock.reduced
+    let p = clock.base
+    if clock.running && !f.reduced_motion {
+        let elapsed = f.play(1,1000,clock.revision,.{ duration_ns: 8000000000, cycles: 0 }).progress
+        p = wrap(p+if clock.reverse { -elapsed } else { elapsed })
+    }
+    f.animate(1,1001,p,.Tween { seconds: 0.0, easing: .Linear })
+}
+
+priv fn adjust(f: salty.Frame, e: salty.Event, key: u64, value: f32, step: f32 = 0.01) -> Option<f32> {
+    let .Some(rect) = f.target_bounds(key) else { return .None }
+    let slider = salty.Slider { key, rect, step }
+    slider.change(f,e,value)
+}
+
+priv fn control(mut clock: Transport, f: salty.Frame, e: salty.Event) -> bool {
+    let p = if clock.running && !clock.reduced { f.animated_value(1,1001) ?? clock.base } else { clock.base }
+    if adjust(f,e,5,p,1.0/240.0) is .Some(value) {
+        clock.running = false
+        clock.base = value
+    } else if e.kind == .Activate && e.data.key >= 1 && e.data.key <= 6 {
+        clock.base = p
+        match e.data.key {
+            1 => clock.running = !clock.running
+            2 | 3 => {
+                clock.running = false
+                clock.base = wrap(p+if e.data.key == 2 { -1.0/240.0 } else { 1.0/240.0 })
+            }
+            4 => clock.reverse = !clock.reverse
+            6 => clock.reduced = !clock.reduced
+            _ => return false
+        }
+    } else { return false }
+    clock.revision += 1
+    true
+}
+
+priv fn deck(mut f: salty.Frame, clock: Transport, p: f32, theme: salty.WidgetTheme) {
+    let y = f.bounds.h-48.0
+    let w = f.bounds.w
+    let style = salty.WidgetStyle { theme, intent: .Quiet, hover_scale: 1.08, press_scale: 0.89 }
+    let _ = f.icon_action(2,disk(47.0,y,20.0),"Previous frame",salty.Icon.previous(),style)
+    let playing = clock.running && !f.reduced_motion
+    let _ = f.icon_action(1,disk(98.0,y,24.0),if playing { "Pause" } else { "Play" },
+        if playing { salty.Icon.pause() } else { salty.Icon.play() },
+        .{ theme, disabled: f.reduced_motion, hover_scale: 1.05, press_scale: 0.92 })
+    let _ = f.icon_action(3,disk(149.0,y,20.0),"Next frame",salty.Icon.next(),style)
+    let toggle = style
+    toggle.selected = clock.reverse
+    let _ = f.icon_button(4,disk(196.0,y,20.0),"Reverse playback","M11 6L3 12L11 18ZM21 6L13 12L21 18Z",toggle)
+    let track = box(238.0,y-14.0,w-380.0,28.0)
+    for i in 0..48 {
+        let x = track.x+8.0+(track.w-16.0)*i.to_f32()/48.0
+        let d: f32 = if i%6 == 0 { 9.0 } else { 4.0 }
+        f.scene.line(x,y-10.0,x,y-10.0-d,theme.border,1.0)
+    }
+    let frame = (240.0*p).round().to_u64()
+    let _ = f.slider_value(.{ key: 5, rect: track, step: 1.0/240.0, style: .{ theme } },"Timeline",p,"Frame $frame")
+    center(mut f,w-82.0,y,"$frame   /   240",15.0,theme.text,600)
+}
+
+priv struct Sculpture {
+    priv clock: Transport = .{}
+    priv material: u64 = 0
+    priv shape: u64 = 0
+    priv twist: f32 = 0.53
+    priv depth: f32 = 0.74
+    priv density: f32 = 0.65
+}
+
+priv fn initial() -> Sculpture { Sculpture {} }
+
+@derive(Copy)
+priv struct Glass {
+    priv edge: u32
+    priv core: u32
+    priv flame: u32
+}
+
+priv fn colors(id: u64) -> Glass {
+    match id {
+        0 => Glass { edge: 0x64efffff, core: 0x7352ffff, flame: 0xff88daff }
+        1 => Glass { edge: 0xffdd87ff, core: 0xff581bff, flame: 0xff2d81ff }
+        2 => Glass { edge: 0xe5ffa2ff, core: 0x0ae5afff, flame: 0x1689ffff }
+        _ => Glass { edge: 0xffffffff, core: 0x657293ff, flame: 0xd6e8ffff }
+    }
+}
+
+priv fn form(mut f: salty.Frame, app: Sculpture, field: salty.Rect, phase: f32, ink: Glass) {
+    let center = field.center()
+    let size = std.num.min(field.w,field.h)*0.495
+    let t = phase*6.2831853
+    let ease = salty.Curve.Tween { seconds: 0.7, easing: .EaseInOut }
+    let helix = f.animate(40,1000,if app.shape == 1 { 1.0 } else { 0.0 },ease)
+    let shell = f.animate(40,1001,if app.shape == 2 { 1.0 } else { 0.0 },ease)
+    let bloom = 1.0-helix-shell
+    let count = (32.0+app.density*142.0).to_u64()
+    let path = salty.VectorPath.new()
+    path.arc(.{ x: 0.0, y: 0.0 },1.0,1.0,0.0,6.2831853)
+    path.close()
+    path.arc(.{ x: 0.0, y: 0.0 },0.82,0.82,0.0,6.2831853)
+    path.close()
+    for i in 0..count {
+        let k = i.to_f32()/count.to_f32()
+        let a = 6.2831853*k
+        let b = a+t
+        let lobe = wave(a*3.0-t*2.0)
+        let r = 0.52+0.14*lobe*app.depth
+        let x = bloom*r*cos(b)+helix*0.23*wave(a*2.0+t)+shell*0.09*wave(b)
+        let y = bloom*r*wave(b)+helix*1.19*(k-0.5)+shell*0.08*cos(b)
+        let angle = bloom*(b+0.72+app.twist*wave(a*3.0+t))+helix*(0.1+app.twist*0.67)*cos(a*2.0+t)+shell*(a*app.twist*2.0+t)
+        let rx = bloom*(0.34+0.07*lobe)+helix*(0.38+0.15*wave(a*2.0+t))+shell*(0.89-0.76*k)
+        let ry = rx*(0.11+0.46*app.depth+0.09*wave(b*2.0+t))
+        let matrix = salty.Transform2D {}.scale(rx*size,ry*size).rotate(angle).translate(center.x+x*size,center.y+y*size)
+        let hot = 0.5+0.5*wave(a*2.0-t)
+        let warm = salty.mix_color(ink.edge,ink.flame,hot)
+        let deep = salty.mix_color(0x090824ff,ink.core,0.18)
+        let from = matrix.map(.{ x: -0.9, y: -0.4 })
+        let to = matrix.map(.{ x: 0.9, y: 0.4 })
+        let _ = f.linear_path(path,from,to,[
+            salty.GradientStop.new(0.0,warm),
+            salty.GradientStop.new(0.19,ink.core),
+            salty.GradientStop.new(0.45,deep),
+            salty.GradientStop.new(0.62,ink.core),
+            salty.GradientStop.new(0.91,warm),
+            salty.GradientStop.new(1.0,0xdffaffff)],0.0,matrix)
+        let _ = f.draw_path(path,0,0xe6faff80,0.83,matrix)
+    }
+}
+
+priv fn caption(mut f: salty.Frame, x: f32, y: f32, value: str) {
+    f.scene.tracked_text(box(x,y,220.0,20.0),value,11.0,0xb4b2c5ff,600,1.7)
+}
+
+priv fn parameter(mut f: salty.Frame, x: f32, y: f32, key: u64, name: str, v: f32, t: salty.WidgetTheme) {
+    f.scene.text(box(x,y,150.0,22.0),name,15.0,t.text,500)
+    let number = (v*100.0).round().to_u64()
+    center(mut f,x+238.0,y+11.0,"$number%",13.0,t.accent,600)
+    let _ = f.slider(.{ key, rect: box(x-8.0,y+24.0,273.0,28.0), style: .{ theme: t } },name,v)
+}
+
+priv fn inspector(mut f: salty.Frame, app: Sculpture, x: f32, t: salty.WidgetTheme) {
+    caption(mut f,x,105.0,"FORM")
+    for i in 0..3 {
+        let label = if i == 0 { "Bloom" } else if i == 1 { "Helix" } else { "Shell" }
+        let glyph = if i == 0 { "M4 12C4 2 19 2 20 12C20 22 5 22 4 12ZM12 2C21 2 21 22 12 22C3 22 3 2 12 2Z" }
+            else if i == 1 { "M4 4C4 12 20 12 20 20M20 4C20 12 4 12 4 20M5 6H19M5 18H19M8 9H16M8 15H16" }
+            else { "M14 12A3 3 0 1 0 8 12A5 5 0 1 0 18 12A7 7 0 1 0 4 12A9 9 0 1 0 22 12" }
+        let r = box(x+88.0*i.to_f32(),140.0,80.0,77.0)
+        let key = 20+i
+        let _ = f.button(key,r,label,.{ theme: t, intent: .Quiet, selected: app.shape == i, hide_label: true })
+        let yes = app.shape == i
+        f.scene.fill(r,if yes { t.selection } else if f.hover == key { t.divider } else { t.subtle },10.0)
+        f.scene.stroke(r,if yes { t.accent } else { t.divider },10.0,1.0)
+        let col = if yes { t.accent } else { t.text }
+        let press = f.press_progress(key)
+        f.icon(disk(r.center().x,165.0,14.0-press*2.0),glyph,col,1.4)
+        center(mut f,r.center().x,195.0,label,13.0,col,600)
+    }
+    caption(mut f,x,252.0,"MATERIAL")
+    for i in 0..4 {
+        let key = 30+i
+        let c = x+23.0+i.to_f32()*70.0
+        let swatch = colors(i)
+        let area = disk(c,310.0,25.0)
+        let name = if i == 0 { "Opal" } else if i == 1 { "Ember" } else if i == 2 { "Lagoon" } else { "Silver" }
+        let _ = f.target(key,area)
+        let _ = f.access.add(key,.Button,name,"",area,.{ focused: f.has_focus(key), selected: app.material == i })
+        let radius = 18.0+2.0*f.hover_progress(key)-3.0*f.press_progress(key)
+        f.linear_gradient(disk(c,310.0,radius),.{ x: c-15.0, y: 297.0 },.{ x: c+15.0, y: 323.0 },[
+            salty.GradientStop.new(0.0,swatch.edge),salty.GradientStop.new(0.5,swatch.core),salty.GradientStop.new(1.0,swatch.flame)],radius)
+        if i == app.material { f.scene.stroke(disk(c,310.0,23.0),t.text,23.0,1.5) }
+        if f.has_focus(key) { f.scene.stroke(disk(c,310.0,26.0),t.focus,26.0,1.5) }
+        center(mut f,c,350.0,name,12.0,t.muted,500)
+    }
+    f.scene.line(x,391.0,x+256.0,391.0,t.divider,1.0)
+    caption(mut f,x,416.0,"GEOMETRY")
+    parameter(mut f,x,452.0,10,"Twist",app.twist,t)
+    parameter(mut f,x,520.0,11,"Depth",app.depth,t)
+    parameter(mut f,x,588.0,12,"Density",app.density,t)
+}
+
+impl salty.Application for Sculpture {
+    fn view(app: Sculpture, mut f: salty.Frame) {
+        let p = phase(app.clock,mut f)
+        let t = salty.WidgetTheme.dark()
+        t.canvas = 0x14141dff
+        t.surface = t.canvas
+        t.divider = 0x353543ff
+        t.border = 0x535367ff
+        t.accent = 0xc6a6ffff
+        t.hovered = 0xe2cfffff
+        t.pressed = 0xa486eeff
+        t.on_accent = 0x1a1327ff
+        t.selection = 0x382c4aff
+        t.subtle = 0x22222eff
+        t.muted = 0xbdbdcdff
+        t.radius = 11.0
+        let ink = colors(app.material)
+        let tween = salty.Curve.Tween { seconds: 0.42, easing: .EaseInOut }
+        ink.edge = f.animate_color(40,1010,ink.edge,tween)
+        ink.core = f.animate_color(40,1011,ink.core,tween)
+        ink.flame = f.animate_color(40,1012,ink.flame,tween)
+        let w = f.bounds.w
+        let h = f.bounds.h
+        let field = box(0.0,76.0,w-316.0,h-172.0)
+        f.set_background(t.canvas)
+        f.radial_gradient(field,field.center(),.{ x: field.w*0.58, y: field.h*0.62 },[
+            salty.GradientStop.new(0.0,salty.mix_color(0x131220ff,ink.core,0.096)),
+            salty.GradientStop.new(1.0,0x0b0b12ff)])
+        for i in 0..4 {
+            let x = if i%2 == 0 { 34.0 } else { field.w-34.0 }
+            let y = if i < 2 { 111.0 } else { field.bottom()-35.0 }
+            f.icon(disk(x,y,10.0),"M3 12H21M12 3V21",0x666378ff,1.0)
+        }
+        f.scene.clip(field)
+        form(mut f,app,field,p,ink)
+        f.scene.unclip()
+        f.scene.line(field.w,76.0,field.w,h-96.0,t.divider,1.0)
+        f.scene.line(0.0,76.0,w,76.0,t.divider,1.0)
+        f.scene.line(0.0,h-96.0,w,h-96.0,t.divider,1.0)
+        f.icon(box(28.0,20.0,36.0,36.0),"M2 21L12 2L22 21ZM7 21L14.5 7M12 21L17 12",t.accent,1.65)
+        f.scene.tracked_text(box(76.0,16.0,100.0,42.0),"Prism",26.0,t.text,700,-0.6)
+        f.scene.line(165.0,27.0,165.0,49.0,t.divider,1.0)
+        f.scene.text(box(186.0,18.0,205.0,40.0),"Sculpture studio",15.0,t.muted,500)
+        let _ = f.switch_control(6,box(w-326.0,17.0,165.0,42.0),"Reduce motion",app.clock.reduced,.{ theme: t })
+        let _ = f.button_with_icon(7,box(w-135.0,19.0,106.0,38.0),"Reset",
+            "M4 11A8 8 0 1 1 6 18M4 4V11H11",.{ theme: t, intent: .Secondary, press_scale: 0.94 })
+        inspector(mut f,app,field.w+30.0,t)
+        deck(mut f,app.clock,p,t)
+    }
+
+    fn event(mut app: Sculpture, e: salty.Event, f: salty.Frame, mut out: salty.Commands) -> salty.Update {
+        if control(mut app.clock,f,e) { return .Redraw }
+        if adjust(f,e,10,app.twist) is .Some(v) { app.twist = v; return .Redraw }
+        if adjust(f,e,11,app.depth) is .Some(v) { app.depth = v; return .Redraw }
+        if adjust(f,e,12,app.density) is .Some(v) { app.density = v; return .Redraw }
+        if e.kind != .Activate { return .Quiet }
+        match e.data.key {
+            7 => {
+                app.depth = 0.74
+                app.density = 0.65
+                app.twist = 0.53
+                app.shape = 0
+                app.material = 0
+                app.clock.base = 0.0
+                app.clock.reverse = false
+                app.clock.revision += 1
+            }
+            20 | 21 | 22 => app.shape = e.data.key-20
+            30 | 31 | 32 | 33 => app.material = e.data.key-30
+            _ => return .Quiet
+        }
+        .Redraw
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, salty.Desktop, salty.Graphics, salty.Services } {
+        let app = initial()
+        salty.run(mut app,[salty.WindowSpec { title: "Prism", width: 1180, height: 760,
+            min_width: 820, min_height: 746, dark_caption: true }])
+    }
+}
+
+test "sculpture material form geometry and deterministic transport" {
+    let app = initial()
+    let packet = salty.Packet { width: 1180.0, height: 760.0 }
+    let frame = salty.Frame.new(0,0,box(0.0,0.0,packet.width,packet.height))
+    let out = salty.Commands.new()
+    salty.draw_at(app,mut frame,packet,0)
+    let _ = salty.dispatch(mut app,mut frame,.{ kind: .Activate, data: .{ key: 21 } },mut out)
+    let _ = salty.dispatch(mut app,mut frame,.{ kind: .Activate, data: .{ key: 32 } },mut out)
+    assert app.shape == 1 && app.material == 2
+    frame.focus = 10
+    let _ = salty.dispatch(mut app,mut frame,.{ kind: .KeyDown, data: .{ key: 35 } },mut out)
+    assert app.twist == 1.0
+    assert frame.animating()
+    salty.draw_at(app,mut frame,packet,2000000000)
+    let _ = salty.dispatch(mut app,mut frame,.{ kind: .Activate, data: .{ key: 1 } },mut out)
+    assert !app.clock.running && (app.clock.base-0.25).abs() < 0.001
+    salty.draw_at(app,mut frame,packet,3000000000)
+    let _ = salty.dispatch(mut app,mut frame,.{ kind: .Activate, data: .{ key: 3 } },mut out)
+    assert app.clock.base > 0.25
+    let _ = salty.dispatch(mut app,mut frame,.{ kind: .Activate, data: .{ key: 4 } },mut out)
+    assert app.clock.reverse
+    let _ = salty.dispatch(mut app,mut frame,.{ kind: .Activate, data: .{ key: 3 } },mut out)
+    assert (app.clock.base-(0.25+2.0/240.0)).abs() < 0.001
+    let .Some(track) = frame.target_bounds(5) else { assert false; return }
+    let _ = salty.dispatch(mut app,mut frame,.{ kind: .Down, data: .{ key: 1, x: track.center().x, y: track.center().y } },mut out)
+    assert (app.clock.base-0.5).abs() < 0.001
+    frame.set_reduced_motion(true)
+    salty.draw_at(app,mut frame,packet,3100000000)
+    assert !frame.animating()
+}

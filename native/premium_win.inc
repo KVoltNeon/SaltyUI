@@ -22,7 +22,7 @@ struct DirWatch {
     size_t length, refs;
     HANDLE notify, parent;
     BY_HANDLE_FILE_INFORMATION id;
-    uint64_t gen, incarnation;
+    uint64_t gen, incarnation, capturedGen;
     uint64_t polledFrame;
     ULONGLONG checkedAt;
 };
@@ -42,7 +42,7 @@ struct ImageEntry {
 
 struct ImageCache {
     IWICImagingFactory *factory;
-    uint64_t clock, pixels;
+    uint64_t clock, pixels, revision;
     ImageEntry *entries;
     size_t capacity;
     size_t count;
@@ -196,6 +196,7 @@ void releaseDirectory(ImageCache *cache, int index) {
 
 void discardImage(ImageCache *cache, ImageEntry &e) {
     if (e.brush) {
+        ++cache->revision;
         releaseDirectory(cache, e.dirIndex);
         cache->pixels -= (uint64_t)e.width * e.height;
         if (cache->count) --cache->count;
@@ -348,6 +349,8 @@ ImageEntry *findImage(Surface *s, HWND hwnd, const char *bytes, size_t n) {
     int dirIndex = watchDirectory(cache, widePath, s->frameId);
     UINT w = 0, h = 0;
     FileStamp fileStamp = {};
+    s->unstableImageFrame = s->frameId;
+    ++cache->revision;
     auto brush = uploadImage(s, cache, widePath, w, h, fileStamp);
     if (!brush) {
         releaseDirectory(cache, dirIndex);
@@ -414,16 +417,24 @@ ID2D1PathGeometry *makeVector(Surface *s, const char *p, size_t n) {
 void paintVector(Surface *s, const char *p, size_t n, uint32_t fill, uint32_t stroke, float width,
                  ID2D1Brush *ramp = nullptr) {
     if (!p || !n) return;
-    // Adjacent paints often share a contour. Never retain borrowed scene bytes.
-    auto path = s->lastPath;
-    if (s->pathBytes != n || memcmp(s->pathKey, p, n) != 0) {
+    // Reuse small contours across frames. A hash collision only evicts an
+    // entry. The complete owned command stream must match before drawing.
+    Contour *slot = nullptr;
+    if (n <= sizeof(Contour::key)) {
+        uint32_t hash = hashBytes(p, n);
+        slot = &s->contours[(hash ^ (hash >> 16)) % ARRAYSIZE(s->contours)];
+    }
+    ID2D1PathGeometry *path;
+    if (slot && slot->path && slot->length == n && memcmp(slot->key, p, n) == 0) {
+        path = slot->path;
+    } else {
         path = makeVector(s, p, n);
         if (!path) return;
-        if (n <= sizeof(s->pathKey)) {
-            drop(s->lastPath);
-            s->lastPath = path;
-            memcpy(s->pathKey, p, n);
-            s->pathBytes = n;
+        if (slot) {
+            drop(slot->path);
+            slot->path = path;
+            memcpy(slot->key, p, n);
+            slot->length = n;
         }
     }
     if (ramp ? width == 0 : (fill & 255) != 0) {
@@ -439,7 +450,7 @@ void paintVector(Surface *s, const char *p, size_t n, uint32_t fill, uint32_t st
         if (!ramp) s->brush->SetColor(rgba(stroke));
         s->target->DrawGeometry(path, ramp ? ramp : s->brush, width, s->roundStroke);
     }
-    if (path != s->lastPath) drop(path);
+    if (!slot) drop(path);
 }
 }
 
@@ -460,18 +471,151 @@ extern "C" void sui_premium_release(uint64_t hwnd) {
     HeapFree(GetProcessHeap(), 0, cache);
 }
 
+// The legacy render target interpolates straight RGB. Subdivide only the
+// translucent spans to approximate premultiplied interpolation on both the
+// HWND and WIC paths. A transparent endpoint takes its visible neighbor's hue.
+static HRESULT makeStops(Surface *s, const D2D1_GRADIENT_STOP *stops, size_t count,
+                         ID2D1GradientStopCollection **out) {
+    D2D1_GRADIENT_STOP expanded[SUI_MAX_STOPS * 16];
+    UINT32 used = 0;
+    for (size_t i = 1; i < count; ++i) {
+        auto a = stops[i-1], b = stops[i];
+        auto x = a.color, y = b.color;
+        if (x.a == 0) a.color = {y.r, y.g, y.b, 0};
+        if (y.a == 0) b.color = {x.r, x.g, x.b, 0};
+        if (i == 1 || x.a == 0) expanded[used++] = a;
+        if (x.a != y.a && x.a > 0 && y.a > 0 && b.position > a.position) {
+            for (int j = 1; j < 16; ++j) {
+                float t = j/16.f, u = x.a*(1-t), v = y.a*t, alpha = u+v;
+                expanded[used++] = {a.position+(b.position-a.position)*t,
+                    {(x.r*u+y.r*v)/alpha,(x.g*u+y.g*v)/alpha,(x.b*u+y.b*v)/alpha,alpha}};
+            }
+        }
+        expanded[used++] = b;
+    }
+    return s->target->CreateGradientStopCollection(expanded, used, out);
+}
+
+// One opaque copy per surface, capped at 16 MiB. BLOOD checks the paint
+// stream. The backend checks the target and resources behind image paths.
+extern "C" uint32_t sui_render_backdrop(uint64_t hwnd, uint32_t save) {
+    auto s = surface(hwnd);
+    if (!s || !s->drawing || s->error || s->depth || s->skippedLayers ||
+        s->unstableImageFrame == s->frameId) return 0;
+    auto size = s->target->GetPixelSize();
+    auto format = s->target->GetPixelFormat();
+    if ((uint64_t)size.width * size.height > 4194304 ||
+        format.alphaMode != D2D1_ALPHA_MODE_IGNORE || format.format != DXGI_FORMAT_B8G8R8A8_UNORM) return 0;
+    float dx, dy;
+    s->target->GetDpi(&dx, &dy);
+    if (s->backdrop) {
+        float bx, by;
+        s->backdrop->GetDpi(&bx, &by);
+        auto old = s->backdrop->GetPixelSize();
+        if (bx != dx || by != dy || size.width != old.width || size.height != old.height)
+            drop(s->backdrop);
+    }
+    auto cache = (ImageCache *)GetPropW((HWND)(uintptr_t)hwnd, imageKey);
+    auto revision = cache ? cache->revision : 0;
+    if (!save && (!s->backdrop || s->backdropFrame + 1 != s->frameId ||
+                  revision != s->imageRevision)) return 0;
+    if (cache) {
+        for (auto &d : cache->dirs) {
+            if (!d.refs) continue;
+            pollDirWatch(d, s->frameId);
+            if (!d.notify || (!save && d.gen != d.capturedGen)) return 0;
+            if (save) d.capturedGen = d.gen;
+        }
+    }
+    if (save) {
+        if (!s->backdrop && FAILED(s->target->CreateBitmap(size, nullptr, 0,
+                D2D1::BitmapProperties(format, dx, dy), &s->backdrop))) return 0;
+        if (FAILED(s->backdrop->CopyFromRenderTarget(nullptr, s->target, nullptr))) {
+            drop(s->backdrop);
+            return 0;
+        }
+        s->imageRevision = revision;
+    } else {
+        s->target->DrawBitmap(s->backdrop, nullptr, 1.f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    }
+    s->backdropFrame = s->frameId;
+    return 1;
+}
+
 extern "C" void sui_render_premium(uint64_t hwnd, uint32_t kind, float x, float y, float w, float h,
         const char *bytes, size_t n, uint32_t a, uint32_t b, float radius, float width) {
     Surface *s = surface(hwnd);
     if (!s || !s->drawing || !(w > 0 && h > 0)) return;
     const auto r = D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), radius, radius);
-    if (kind == 1) {
+    if (kind == 11) {
+        drawLabel(hwnd,x,y,w,h,bytes,n,radius,a,b,&width);
+    } else if (kind == 9 || kind == 12) {
+        auto params = D2D1::LayerParameters();
+        params.opacity = width;
+        // A popped layer can be reused by a sibling or on the next frame.
+        // Nested groups must never share the same active layer.
+        ID2D1Layer *scratch = nullptr;
+        auto &layer = s->layerDepth < ARRAYSIZE(s->layers) ? s->layers[s->layerDepth] : scratch;
+        if (s->skippedLayers || (!layer && FAILED(s->target->CreateLayer(nullptr, &layer)))) {
+            ++s->skippedLayers;
+            s->error = true;
+            return;
+        }
+        ID2D1RoundedRectangleGeometry *mask = nullptr;
+        if (kind == 12) {
+            if (FAILED(s->d2d->CreateRoundedRectangleGeometry(r,&mask))) {
+                drop(scratch);
+                ++s->skippedLayers;
+                s->error = true;
+                return;
+            }
+            params.geometricMask = mask;
+        }
+        s->target->PushLayer(params, layer);
+        ++s->layerDepth;
+        drop(mask);
+        if (kind == 9 && w != 1.f) {
+            D2D1::Matrix3x2F m;
+            s->target->GetTransform(&m);
+            s->target->SetTransform(D2D1::Matrix3x2F::Scale(w,w,D2D1::Point2F(x,y)) * m);
+            ++s->scaledLayers;
+        }
+        drop(scratch);
+    } else if (kind == 10 || kind == 13) {
+        if (s->skippedLayers) --s->skippedLayers;
+        else if (!s->layerDepth) s->error = true;
+        else {
+            if (kind == 10 && w != 1.f && s->scaledLayers) {
+                D2D1::Matrix3x2F m;
+                s->target->GetTransform(&m);
+                if (--s->scaledLayers) {
+                    s->target->SetTransform(D2D1::Matrix3x2F::Scale(1.f/w,1.f/w,D2D1::Point2F(x,y)) * m);
+                } else s->target->SetTransform(D2D1::Matrix3x2F::Identity());
+            }
+            s->target->PopLayer();
+            --s->layerDepth;
+        }
+    } else if (kind == 14) {
+        if (!valid_pixels(bytes,n,a,b)) return;
+        ID2D1Bitmap *bitmap = nullptr;
+        ID2D1BitmapBrush *brush = nullptr;
+        auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+            D2D1_ALPHA_MODE_PREMULTIPLIED),96.f,96.f);
+        if (SUCCEEDED(s->target->CreateBitmap(D2D1::SizeU(a,b),bytes,a*4,&props,&bitmap)) &&
+            SUCCEEDED(s->target->CreateBitmapBrush(bitmap,&brush))) {
+            auto p = image_pose(kind,a,b,width,w,h,(float)a,(float)b);
+            brush->SetTransform(D2D1::Matrix3x2F(p.scale,0,0,p.scale,x+p.x,y+p.y));
+            s->target->FillRoundedRectangle(r,brush);
+        }
+        drop(brush);
+        drop(bitmap);
+    } else if (kind == 1 || kind == 15) {
         auto image = findImage(s, (HWND)(uintptr_t)hwnd, bytes, n);
+        if (!image || image->dirIndex < 0 || !image->file.valid) s->unstableImageFrame = s->frameId;
         if (!image) return;
-        float sx = w / image->width, sy = h / image->height;
-        float k = sx > sy ? sx : sy;
-        image->brush->SetTransform(D2D1::Matrix3x2F(k, 0, 0, k,
-            x + (w - image->width * k) * .5f, y + (h - image->height * k) * .5f));
+        auto p = image_pose(kind,a,b,width,w,h,(float)image->width,(float)image->height);
+        image->brush->SetTransform(D2D1::Matrix3x2F(p.scale,0,0,p.scale,x+p.x,y+p.y) *
+            D2D1::Matrix3x2F::Rotation(p.angle * 57.2957795f, D2D1::Point2F(x+w*.5f,y+h*.5f)));
         s->target->FillRoundedRectangle(r, image->brush);
     } else if (kind == 2 || kind == 3) {
         D2D1_GRADIENT_STOP stops[2] = {{0.f, rgba(a)}, {1.f, rgba(b)}};
@@ -479,7 +623,7 @@ extern "C" void sui_render_premium(uint64_t hwnd, uint32_t kind, float x, float 
         ID2D1LinearGradientBrush *brush = nullptr;
         auto props = D2D1::LinearGradientBrushProperties(D2D1::Point2F(x,y),
                         kind == 2 ? D2D1::Point2F(x+w,y) : D2D1::Point2F(x,y+h));
-        if (SUCCEEDED(s->target->CreateGradientStopCollection(stops, 2, &colors)) &&
+        if (SUCCEEDED(makeStops(s, stops, 2, &colors)) &&
             SUCCEEDED(s->target->CreateLinearGradientBrush(props, colors, &brush)))
             s->target->FillRoundedRectangle(r, brush);
         drop(brush);
@@ -495,7 +639,7 @@ extern "C" void sui_render_premium(uint64_t hwnd, uint32_t kind, float x, float 
         for (size_t i = 0; i < ramp.count; ++i)
             stops[i] = {ramp.stops[i].position, rgba(ramp.stops[i].color)};
         ID2D1GradientStopCollection *colors = nullptr;
-        if (FAILED(s->target->CreateGradientStopCollection(stops, (UINT32)ramp.count, &colors))) return;
+        if (FAILED(makeStops(s, stops, ramp.count, &colors))) return;
         const float *p = ramp.point;
         ID2D1LinearGradientBrush *linear = nullptr;
         ID2D1RadialGradientBrush *radial = nullptr;

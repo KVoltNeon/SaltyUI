@@ -4,6 +4,10 @@
 
 The local 0.4.0 checkout is unreleased. The design goal is a first working screen with clear hierarchy, correct actions, responsive layout and purposeful motion. A follow-up such as “move Save into the header on narrow windows” should preserve the item and its behavior. The library runs offline. The app owns its state and supplies the identity and intent of each control.
 
+## Choose motion by behavior
+
+Use the installed catalog's `motion.helpers` for exact parameters and source locations. Start with [button scaling and changing labels](controls.md) for a single action. Use [page motion](motion.md#page-changes) when replacing a surface. A shared element should have one stable identity and one visible copy during the move. Test reversal before the endpoint, pressure moving outside the hit area, keyboard operation and reduced motion. Inspect the pixels between endpoints as well as the accessible tree.
+
 ## Start with a playback toolbar
 
 Open the [package consumer recipe](../tests/consumer/recipes.blood.in). Its `transport` function builds Previous, Play or Pause, Next, Save and Queue with stock icons. One visual button wraps a glyph, title, artist and duration. The queue trigger owns the focus destination when the panel closes.
@@ -94,6 +98,8 @@ These sources support specific design choices. Their results are not estimates f
 One fresh Sol session on high used only the installed local starter to build an export dialog with JPEG, PNG and WebP choices, filename validation and an animated advanced metadata panel. The first draft compiled. Four headless tests passed in the scratch workspace, including one replacement app test and the three supplied recipes. The agent consulted the installed `src/app.blood` to see how arrow keys trigger activation. The [starter guide](../tools/release/starter.md) now explains that route. The pilot covered one draft and had no GUI review or comparison run.
 
 ## First-pass evaluation
+
+For new reference projects follow the [user approval gates and isolation rules](design-workflow.md) first. Keep the polished Rune reference and independent authoring trials separate.
 
 The baseline and blind trials remain open. For the baseline, install the published v0.3.0 package in isolation and freeze the candidate separately. Keep authoring a new app, editing an existing app and repairing a failed attempt as separate tasks.
 

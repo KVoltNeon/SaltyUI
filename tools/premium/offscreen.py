@@ -32,7 +32,7 @@ pub fn main() -> u8 {
 DRIVER = """
 pub fn paint_sample<A: Application>(app: A, mut frame: Frame, data: Packet, now: u64, present: bool = true) -> bool needs { Graphics } {
     draw_measured(app,mut frame,data,now)
-    !present || frame.scene.present(1,frame.background)
+    !present || present_frame(mut frame,1)
 }
 """
 STILLS = """
@@ -157,6 +157,9 @@ def stage_scene(tmp, args):
         client = tmp
         if args.app.resolve() == (ROOT/'examples/library.blood').resolve():
             shutil.copytree(ROOT/'assets/atlas', tmp/'assets/atlas')
+        if args.app.resolve() == (ROOT/'examples/sona.blood').resolve():
+            shutil.copytree(ROOT/'assets/sona', tmp/'assets/sona')
+            shutil.copy2(ROOT/'examples/sona_catalog.blood', tmp/'sona_catalog.blood')
     else:
         # Use the same isolated path dependency and capabilities as a downstream
         # consumer. Only the scratch copy links the memory renderer.
@@ -186,6 +189,10 @@ def stage_scene(tmp, args):
                 }}
             }}""")
     driver = (HERE/"scene.blood.in").read_text(encoding="utf8")
+    if args.app.resolve() == (ROOT/'examples/sona.blood').resolve():
+        driver = driver.replace("let app = @FACTORY@", """
+        if !salty.install_font("assets/sona/InterVariable.ttf",-0.14,24.0,-0.022) { return 5 }
+        let app = @FACTORY@""")
     driver = (driver.replace("@FACTORY@", args.factory)
               .replace("@WIDTH@", str(args.width)).replace("@HEIGHT@", str(args.height))
               .replace("@REDUCED@", str(args.reduced).lower())

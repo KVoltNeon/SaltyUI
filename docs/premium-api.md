@@ -14,6 +14,8 @@ f.icon(arrow, "M4 12H20M13 5L20 12L13 19", 0xffffffff, 1.8)
 
 | Method on a mutable frame | Behavior |
 | --- | --- |
+| `artwork(rect, path, .{ x: 0.8, y: 0.5, zoom: 1.03, radius: 16.0 })` | Cover the mask and align within the excess width or height. Zero preserves the leading edge, one preserves the trailing edge. Animate the crop independently of target bounds. True means recorded, with file decoding deferred to presentation. |
+| `pixels(rect, image, radius)` | Fill a fixed rounded mask with a complete `Raster`. Reuse the image in application state. See `tidal_print` in the [installed recipes](../tests/consumer/recipes.blood.in). |
 | `image(rect: Rect, path: str, radius: f32)` | Cover the bounds while preserving aspect ratio. Crop equally from opposite sides. Draw nothing for missing, empty or unsupported input. |
 | `gradient(rect: Rect, start: u32, end: u32, radius: f32, vertical: bool)` | Interpolate two colors from top to bottom when vertical, left to right otherwise. Each backend performs its own interpolation. |
 | `linear_gradient(rect, start, end, stops, radius = 0.0, stroke = 0.0)` | Choose any axis using absolute start and end points. Positive stroke width paints the centered border. |
@@ -22,7 +24,8 @@ f.icon(arrow, "M4 12H20M13 5L20 12L13 19", 0xffffffff, 1.8)
 | `radial_path(path, center, radii, stops, stroke = 0.0, transform = .{}, focal = .None)` | Apply a radial gradient to a transformed vector path. Returns true when a paint command was recorded. |
 | `icon(rect: Rect, path: str, color: u32, stroke: f32)` | Fit a 24 × 24 view box to the bounds. A zero width fills the path. Positive widths draw its outline. |
 | `vector(rect: Rect, path: str, fill: u32, stroke: u32, width: f32, view_size: f32)` | Map a square view box with origin at (0, 0) to the bounds. Transparent colors disable each paint independently. Uses even-odd fill followed by round caps and joins for positive stroke widths. |
-| `shadow(rect: Rect, color: u32, radius: f32, blur: f32, offset_y: f32)` | Draw up to 24 expanded fills with a smooth opacity falloff. Paint the panel on top. The blur argument controls the falloff extent. This approximation has no Gaussian filter. |
+| `shadow(rect: Rect, color: u32, radius: f32, blur: f32, offset_y: f32, isolated: bool = false)` | Sample a soft falloff on both sides of the rounded edge. For translucent shadows on dark surfaces, pass true to accumulate coverage in a separate layer and apply opacity once. Paint the panel on top. |
+| `rotated_image(rect: Rect, path: str, radius: f32, angle: f32)` | Rotate a desktop image clockwise in radians inside a fixed rounded crop. A circular mask keeps the same zoom. |
 
 Corner radii are clamped to half the shorter side. Vector coordinates scale independently along the two axes. To preserve proportions, use a square destination. A path may extend outside its view box. Call `f.scene.clip(rect)` and `f.scene.unclip()` for hard clipping. The drawing methods create no focus or accessibility nodes. Use a named control or a hit target and a corresponding semantic node for interactive artwork.
 
@@ -80,6 +83,20 @@ Changed directories trigger checks of last-write time, creation time and byte si
 [Linux](../native/premium_linux.inc) uses GdkPixbuf and Cairo, and [macOS](../native/premium_mac.inc) uses NSImage and Core Graphics. The decoder limits and cache policies differ. The Windows pixel test below covers Windows only.
 
 ## Native contract
+
+Save `let start = f.scene.len()` before drawing a group and call `f.scene.fade_from(start, alpha)` afterward. Balance clips inside the group. The group composites once, preserving occlusion between its children. Hit regions stay active, so draw outgoing controls on a detached frame. For geometry driven by an input, use `f.animate_rect_since(key, property, target, curve, event.time_ns)` to retarget all four components from one timestamp.
+
+Use `f.scene.clip_rounded_from(start, bounds, radius)` after painting a card's background and children. It applies one rounded mask to the whole group, including strokes, glows and shadows. Draw any exterior shadow before saving the start index. The radius clamps to half the shorter side. A nested mask or fade must close within the same group. The operation changes paint only.
+
+To scale a card and its contents together, use `f.scene.fade_from(start, alpha, scale, card.center())`. The transform changes paint only. To retire controls during a fade, call `let layer = f.begin_passive()`, paint through `layer` and finish with `f.end_passive(mut layer)` before using the original frame again. The pair transfers the display list and resolved label metrics back to the window. Targets, accessibility nodes and motion declarations in the temporary frame stay separate.
+
+`f.scene.tracked_text(rect, text, size, color, weight, spacing)` sets absolute letter spacing in DIPs on a single display line. Use a box wide enough for the result. Editable text and fitted labels still use the window font's metrics.
+
+Kind 14 borrows exactly `4*a*b` bytes of premultiplied BGRA8, top row first, for one call. The dimensions `a,b` are each 1 through 4096. `Raster.push` accepts straight `0xRRGGBBAA` samples. The scene copies the completed raster for each draw. Each host owns and releases any resources it creates. For large repeated images prefer the cached file path. Kind 15 uses the same UTF-8 file and ownership rules as kind 1. Arguments `a,b` hold f32 position bits from 0 through 1 and `width` holds zoom from 1 through 64. The mask stays fixed. File paths are for the desktop hosts.
+
+Kind 1 uses `width` for the rotation in radians. Arguments `a` and `b` hold the f32 bits of the crop footprint width and height in DIPs. Zero values use the original rectangle. Kinds 9 and 10 begin and end a nested opacity group with no byte payload. The scene passes the same unit opacity in `width`, pivot in `x,y` and positive scale in `w` at each end. Hosts own the temporary layers and restore the parent transform on pop. These groups share the current clip. Kind 11 borrows UTF-8 text for one call, with RGBA in `a`, weight in `b`, font size in `radius` and signed spacing in `width`. The desktop and Canvas hosts draw the line synchronously.
+
+Kinds 12 and 13 delimit a rounded mask. Both carry identical bounds in `x,y,w,h` and a corner radius in DIPs, with unit opacity, no bytes and no transfer of ownership. The host owns the temporary graphics resources and restores the previous clip at the end of the group. On Windows, Direct2D retains its geometric mask through the layer operation. The host releases its geometry and layer references after pushing the layer.
 
 `sui_render_premium(hwnd, kind, x, y, w, h, bytes, n, a, b, radius, width)` receives a borrowed byte slice for one call on the window thread. Kinds 1, 2, 3 and 4 select an image, a horizontal gradient, a vertical gradient and a vector respectively. Images carry the UTF-8 path. Gradients use colors a and b. Vectors use a for fill, b for stroke and width for stroke width. [The shared reader](../native/path_stream.h) consumes a one-byte M, L, C or Z tag followed by 2, 2, 6 or 0 little-endian, unaligned f32 values in absolute DIPs. No native callback retains the borrowed slice. Shadows use existing rounded fills.
 

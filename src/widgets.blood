@@ -11,6 +11,7 @@ pub struct WidgetMotion {
     pub layout: f32 = 0.22
     pub pulse: f32 = 0.24
     pub toggle: Curve = .Spring { seconds: 0.24, bounce: 0.10 }
+    pub playback: Curve = .Spring { seconds: 0.34, bounce: 0.0 }
 }
 
 /// Local palette for controls. Each color uses unpremultiplied 0xRRGGBBAA.
@@ -93,6 +94,9 @@ pub struct WidgetStyle {
     pub selected: bool = false
     /// Icon toggles animate the glyph while keeping the target steady.
     pub pulse: bool = false
+    /// Paint the entire button around its center. Keep layout and input fixed.
+    pub hover_scale: f32 = 1.0
+    pub press_scale: f32 = 0.965
     /// Center the checkbox or switch in its whole target, keeping its accessible name.
     pub hide_label: bool = false
 }
@@ -221,21 +225,24 @@ priv fn button_face(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle, row_
         }
     }
     let content = rect
-    if down && !f.reduced_motion && rect.h > t.size + 4.0 {
+    if down && !f.reduced_motion && !scale_enabled(style.press_scale) && rect.h > t.size + 4.0 {
         content.y += 2.0
         content.h -= 2.0
     }
     (text, content)
 }
 
-priv fn centered_label(mut f: Frame, rect: Rect, label: str, size: f32, color: u32, weight: u32) {
-    let width = f.label_width(label, size, weight)
+priv fn centered_label(mut f: Frame, rect: Rect, label: str, size: f32, color: u32, weight: u32, tracking: f32 = 0.0) {
+    let width = std.num.max(0.0,f.label_width(label, size, weight)+tracking_width(label,tracking))
     if width > rect.w {
         let _ = f.label(rect, label, .{ size, color, weight, align: .Center })
         return
     }
     let pad = (rect.w - width) * 0.5
-    f.scene.text(Rect.new(rect.x + pad, rect.y, rect.w - pad, rect.h), label, size, color, weight)
+    let box = Rect.new(rect.x + pad, rect.y, rect.w - pad, rect.h)
+    if tracking != 0.0 && tracking.is_finite() {
+        f.scene.tracked_text(box,label,size,color,weight,tracking)
+    } else { f.scene.text(box,label,size,color,weight) }
 }
 
 priv fn has_name(label: str) -> bool {
@@ -262,8 +269,10 @@ priv fn end_button(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle, hint:
 /// Registration returns false on invalid or duplicate identity, or no visible area.
 /// Handle Event.kind == .Activate with Event.data.key == key to perform the action.
 pub fn Frame.button(mut f: Frame, key: u64, rect: Rect, label: str, style: WidgetStyle = .{}) -> bool {
+    let first = f.scene.len()
     let .Some((color, content)) = start_button(mut f, key, rect, label, style) else { return false }
-    centered_label(mut f, content, label, style.theme.size, color, 600)
+    f.changing_label(key,content,label,style.theme.size,color)
+    scale_button(mut f,first,key,rect,style)
     end_button(mut f, key, rect, style)
     true
 }
@@ -277,12 +286,13 @@ priv fn selection_scale(mut f: Frame, key: u64, style: WidgetStyle) -> f32 {
 priv fn icon_control(mut f: Frame, key: u64, rect: Rect, label: str, icon: Icon,
     style: WidgetStyle, caption: bool, hint: str) -> bool {
     if !icon.valid() || hint.contains("\u{0}") { return false }
+    let first = f.scene.len()
     let .Some((color, content)) = start_button(mut f, key, rect, label, style) else { return false }
-    icon_content(mut f,key,rect,content,label,icon,style,caption,hint,color)
+    icon_content(mut f,key,rect,content,label,icon,style,caption,hint,color,first)
 }
 
 priv fn icon_content(mut f: Frame, key: u64, rect: Rect, content: Rect, label: str, icon: Icon,
-    style: WidgetStyle, caption: bool, hint: str, color: u32) -> bool {
+    style: WidgetStyle, caption: bool, hint: str, color: u32, first: u64) -> bool {
     let t = style.theme
     let d = std.num.min(icon.diameter(t), std.num.min(rect.w, rect.h))
     let c = content.center()
@@ -294,10 +304,11 @@ priv fn icon_content(mut f: Frame, key: u64, rect: Rect, content: Rect, label: s
         cell.x = c.x - combined * 0.5
         cell.w = d
         let left = cell.right() + t.gap
-        f.scene.text(Rect.new(left, content.y, rect.right() - left, content.h), label, t.size, color, 600)
+        f.changing_label(key,Rect.new(left,content.y,width,content.h),label,t.size,color)
     }
     let scale = selection_scale(mut f, key, style)
-    let ok = paint_icon(mut f, cell, icon, style, color, scale)
+    let ok = paint_icon(mut f, cell, icon, style, color, scale, key)
+    scale_button(mut f,first,key,rect,style)
     end_button(mut f, key, rect, style, if !show && hint.is_empty() { label } else { hint })
     ok
 }
@@ -343,8 +354,14 @@ pub fn Frame.icon_toggle(mut f: Frame, key: u64, rect: Rect, label: str, selecte
     let resolved = style
     resolved.selected = selected
     resolved.pulse = true
-    if selected { f.icon_action(key, rect, label, on, resolved, hint) }
-    else { f.icon_action(key, rect, label, off, resolved, hint) }
+    if hint.contains("\u{0}") { return false }
+    let first = f.scene.len()
+    let .Some((color, content)) = start_button(mut f,key,rect,label,resolved) else { return false }
+    let scale = selection_scale(mut f,key,resolved)
+    let ok = symbol_pair(mut f,key,content,selected,off,on,resolved,color,scale)
+    scale_button(mut f,first,key,rect,resolved)
+    end_button(mut f,key,rect,resolved,if hint.is_empty() { label } else { hint })
+    ok
 }
 
 priv fn control_label(mut f: Frame, rect: Rect, offset: f32, label: str, style: WidgetStyle) {

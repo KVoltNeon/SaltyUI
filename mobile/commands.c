@@ -21,6 +21,11 @@ static SuiOp *op(uint32_t kind, uint32_t rgba, float x, float y, float w, float 
     return item;
 }
 
+uint32_t sui_render_backdrop(uint64_t token, uint32_t save) {
+    (void)token; (void)save;
+    return 0;
+}
+
 uint32_t sui_render_begin(uint64_t token, uint32_t background) {
     if (!frame || token != 1) return 0;
     frame->background = background;
@@ -40,7 +45,9 @@ void sui_render_label(uint64_t token, float x, float y, float w, float h,
     SuiOp *item = op(2, rgba, x, y, w, h);
     if (!item || len >= sizeof(item->text)) { failed = 1; return; }
     item->size = size;
-    item->weight = weight;
+    /* The preview host only has the system face. Preserve its numeric weight. */
+    uint32_t family = weight & 0xfffff000u;
+    item->weight = (family == 0x53551000u || family == 0x53552000u) ? weight & 0xfffu : weight;
     if (len) memcpy(item->text, bytes, len);
 }
 

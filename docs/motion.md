@@ -2,7 +2,23 @@
 
 ## Declare targets in view
 
+Start with `View.toolbar(...).reflow()` to spring the immediate children into their measured positions. A stable name keeps caption replacement, button feedback and the moving hit box together. For custom surfaces use the `reading_tools` recipe in the installed starter. Use `contrast_ink` on the current opaque background for an animated theme. A photograph or gradient needs a separate check over the actual text region.
+
+For whole-button hover and press feedback, changing labels and animated icon pairs, see [controls](controls.md). For a shared item, keep its identity across both layouts, choose the current destination and draw it once with `f.animate_rect_since`. Use one common coordinate space outside both page fades. In the view tree, try `.identified(...)` with `animate_layout: true` for ordinary layout moves.
+
+### Page changes
+
+Call `let pose = f.page_transition(host_key, revision, changed_ns)` every paint. Change the revision when replacing the page, including back navigation. It can be any u64. Each host owns one track per window. The first mount is settled. A change retargets travel, arrival opacity and outgoing opacity from the previous motion at the event timestamp. Pass a fourth argument such as `.{ offset: .{ x: 18.0, y: 0.0 } }` for horizontal movement. The `travel`, `enter` and `exit` curves can be customized separately.
+
+1. While `pose.outgoing > 0.0`, draw the previous page using `f.begin_passive()` and `f.end_passive(mut layer)`. Enclose its commands with `f.scene.fade_from(first, pose.outgoing)`. Save `first = f.scene.len()` before drawing each group.
+2. Lay out the new page at `pose.offset` relative to its destination, including its targets. Fade that group with `pose.opacity`. The caller owns both pages and the order of shared artwork. The helper retains only motion state.
+3. Test immediate back navigation, an interrupted second change and reduced motion. Under reduction the new page appears at its destination and the old page receives zero opacity. Omit the host to retire its tracks. See [the controlled trace](../tests/render/animation_tests.blood).
+
+### Individual properties
+
 The [window runner](../src/app.blood) schedules [keyed transitions](../src/animation.blood) automatically. Change application values in `event` and request one redraw. In `view`, declare the desired value each time. Stock controls and keyed views use this same system.
+
+For continuous custom motion, call `f.request_animation_frame()` in each view while the animation is visible. It shares the window's next refresh deadline with other motion, allocates no property and stops when omitted or when reduced motion is enabled. Calculate position from `f.time_ns` so missed refreshes do not slow the animation. Keep application timers for state changes that must continue when painting stops. [Sona](../examples/sona.blood) uses a transport tick for track boundaries and samples the record angle at the paint timestamp.
 
 ```blood
 namespace salty

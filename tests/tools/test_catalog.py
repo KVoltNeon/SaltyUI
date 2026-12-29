@@ -74,6 +74,10 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertIn("segmented", control_names)
         self.assertIn("form_field", control_names)
         self.assertEqual(doc["icons"]["builtins"], sorted(expected_builtins))
+        self.assertEqual(set(doc["elements"]["roots"]), {"Frame.show", "Frame.place", "Frame.transition_from"})
+        for name in ("col", "row", "control", "symbol", "image", "text", "page"):
+            self.assertEqual(doc["elements"]["constructors"][name]["returns"], "El")
+        self.assertEqual([p["name"] for p in doc["elements"]["modifiers"]["on_press"]["params"]], ["id", "label"])
         self.assertEqual(
             [item["name"] for item in doc["icons"]["constructors"]],
             ["filled", "new", "outline"],
@@ -110,7 +114,21 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertEqual(doc["defaults"]["theme"]["compact"]["height"], 30.0)
 
         self.assertEqual(doc["motion"]["defaults"]["enter_ms"], 160)
+        self.assertEqual(doc["defaults"]["text_style"]["line_height"], 0.0)
+        self.assertIn("FontFamily", doc["enums"])
+        self.assertEqual(doc["artwork"]["crop"], {"x": 0.5, "y": 0.5, "zoom": 1.0, "radius": 0.0})
+        self.assertEqual(len(doc["artwork"]["helpers"]["Raster.new"]["params"]), 2)
+        self.assertEqual(set(doc["typography"]["helpers"]), {"Frame.label", "FontFamily.weight", "contrast_ink"})
+        for name in ("Frame.changing_label", "Frame.symbol", "Frame.begin_button", "ButtonFeedback.finish"):
+            self.assertIn(name, doc["motion"]["helpers"])
         self.assertEqual(doc["motion"]["defaults"]["exit_ms"], 110)
+        self.assertEqual(doc["defaults"]["style"]["hover_scale"], 1.0)
+        self.assertEqual(doc["defaults"]["style"]["press_scale"], 0.965)
+        self.assertFalse(doc["motion"]["button_scale"]["affects_hit_bounds"])
+        helpers = doc["motion"]["helpers"]
+        self.assertEqual(helpers["Frame.page_transition"]["returns"], "PagePose")
+        self.assertEqual(helpers["Frame.animated_label_width"]["params"][0]["name"], "key")
+        self.assertIn("Scene.clip_rounded_from", helpers)
         self.assertEqual(
             doc["motion"]["defaults"]["toggle"],
             {"curve": "Spring", "seconds": 0.24, "bounce": 0.1},
@@ -255,7 +273,7 @@ class CatalogGenerationTests(unittest.TestCase):
         for non_interactive in ("row", "column", "stack", "grid", "toolbar", "space", "text", "glyph", "artwork", "badge"):
             self.assertFalse(by_name[non_interactive]["actions"]["bindable"])
 
-        self.assertEqual(set(doc["modifiers"].keys()), {"identified", "issue", "on", "valid"})
+        self.assertEqual(set(doc["modifiers"].keys()), {"identified", "issue", "on", "valid", "reflow"})
 
     def test_catalog_tracks_source_validator_and_default_changes(self) -> None:
         version, files, orig_tar, recipes, workspace = _shipped_inputs()
@@ -301,6 +319,10 @@ class CatalogGenerationTests(unittest.TestCase):
 
         with zipfile.ZipFile(io.BytesIO(first)) as bundle:
             names = set(bundle.namelist())
+            self.assertIn("assets/atlas/README.md", names)
+            for i in range(7):
+                path = f"assets/atlas/{i}.jpg"
+                self.assertEqual(bundle.read(path), (package.ROOT / path).read_bytes())
             for required in ("components.json", "desk/recipes.blood", "desk/main.blood", "salty.lock", "README.md"):
                 self.assertIn(required, names)
             raw_catalog = bundle.read("components.json")

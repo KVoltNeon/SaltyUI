@@ -1,6 +1,21 @@
 # SaltyUI
 
-Read [BOARD.md](BOARD.md) before choosing work, and start code lookups from [docs/agent-map.md](docs/agent-map.md) instead of scanning the full repository. Inspect Git status and recent history. Keep changes confined to this repository and preserve unrelated changes. Put external checkouts and comparison binaries in a sibling `SaltyUI-references` directory.
+Read [BOARD.md](BOARD.md) before choosing work, and start code lookups from [docs/agent-map.md](docs/agent-map.md) instead of scanning the full repository. Inspect Git status and recent history. Keep framework changes confined to this repository and preserve unrelated changes. Put external checkouts, reference apps, captures and comparison binaries in a sibling `SaltyUI-references` directory.
+
+## UI development
+
+Follow the [design and release workflow](docs/design-workflow.md) for new UI experiences and substantive redesigns. Prioritize art direction, motion, interaction and ease of authoring. Correctness, accessibility, input safety, reduced motion and visible smoothness matter throughout. Defer dedicated runtime optimization until the experience is approved. Keep routine fixes and release maintenance focused.
+
+1. Study pinned Rune first. Delegate the reference to a fresh designer with a neutral Rune-only workspace, no inherited history, saved memory, SaltyUI material or knowledge of the comparison. Check isolation. Preserve the brief, assets, initial draft and unaided result. Use an independent critic, then refine the running reference and its motion.
+2. **Stop for the user's approval of the runnable Rune demo.** Show real recordings, stills, controls and limitations. Record the decision and approved revision on BOARD.md. No SaltyUI implementation of that experience, including the blind baseline, before approval.
+3. Freeze the reference. Run a fresh, isolated SaltyUI attempt with the original brief and matched resources before revealing the reference. Evaluate unaided authoring separately from a 1:1 reproduction. Reproduce intermediate states and interruptions as well as endpoints. Record friction, improve reusable APIs, defaults, tools and documentation, then retest on unseen work.
+4. **Stop for the user's approval of the reproduction** with side-by-side evidence and outstanding differences. Then optimize, check for visual regressions and validate the release.
+
+## Continuous improvement
+
+During substantial tasks, record recurring friction and test small, reversible improvements. At each release, delegate an independent retrospective. Compare alternative workflows with the previous process on matched tasks and a fresh case. Track time, retries, quality and human corrections. Recheck earlier changes, including the cost and effectiveness of the retrospective itself. Remove obsolete process. Keep evidence for adopted and rejected experiments in the [engineering record](docs/engineering/README.md) and update BOARD.md for the next cycle.
+
+Keep instructions short and load evidence on demand. Never optimize a score by weakening review, changing acceptance criteria mid-run, sharing answers with blind agents or skipping validation. Changes to user approvals, isolation, UI priorities, framework independence, attribution or quality requirements require explicit user direction.
 
 Do not load full `inventory/` tables, `build/` archives, `mobile/out/`, or raw `benchmarks/*.json` into context; use targeted lookups (`python -B tools/inventory/report.py --find uniform_list --limit 10`, `blood map`, `blood show`, or scoped `git grep`).
 

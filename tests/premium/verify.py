@@ -18,7 +18,7 @@ def run(compiler, folder, mode):
         shutil.copy2(ROOT / name, folder)
     for name in ("native", "src"):
         shutil.copytree(ROOT / name, folder / name)
-    for name in ("profile", "paint_probe", "cache_probe"):
+    for name in ("profile", "paint_probe", "cache_probe", "diagnostic"):
         shutil.copy2(HERE / (name + ".blood.in"), folder / (name + ".blood"))
     env = os.environ.copy()
     env.pop("BLOOD_DB", None)

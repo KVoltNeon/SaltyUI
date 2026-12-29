@@ -31,10 +31,12 @@ struct Local {
     bool composing;
     bool has_ime;
     bool releasing_capture;
+    bool mediaKeys;
     uint32_t buttons;
     HMONITOR monitor;
     uint32_t refresh_hz;
     float caption, left, right;
+    int minWidth, minHeight;
     float ime_x, ime_y;
 };
 
@@ -110,6 +112,16 @@ void pop() {
     free(m);
 }
 
+static int sizingInset(UINT dpi) {
+    return GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+}
+
+static int customTop(HWND h, UINT dpi) {
+    // Maximized windows extend the sizing border outside the work area.
+    // At normal size only reserve the visible DWM border above our content.
+    return IsZoomed(h) ? sizingInset(dpi) : GetSystemMetricsForDpi(SM_CYBORDER, dpi);
+}
+
 LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
     auto state = (Local *)GetWindowLongPtrW(h, GWLP_USERDATA);
     switch (msg) {
@@ -119,16 +131,27 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
         SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)data);
         break;
     }
+    case WM_GETMINMAXINFO:
+        if (state && (state->minWidth || state->minHeight)) {
+            DefWindowProcW(h, msg, w, l);
+            auto &p = ((MINMAXINFO *)l)->ptMinTrackSize;
+            UINT dpi = GetDpiForWindow(h);
+            RECT min = {0, 0, MulDiv(state->minWidth, dpi, 96), MulDiv(state->minHeight, dpi, 96)};
+            if (AdjustWindowRectExForDpi(&min, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi)) {
+                if (state->caption > 0) min.top = -GetSystemMetricsForDpi(SM_CYBORDER, dpi);
+                if (state->minWidth && min.right-min.left > p.x) p.x = min.right-min.left;
+                if (state->minHeight && min.bottom-min.top > p.y) p.y = min.bottom-min.top;
+            }
+            return 0;
+        }
+        break;
     case WM_NCCALCSIZE:
         if (state && state->caption > 0 && w) {
-            // Keep the regular sizing frame and maximized work area. Only
-            // the system caption height is returned to the client.
+            // DefWindowProc supplies the standard side and bottom insets.
             auto r = &((NCCALCSIZE_PARAMS *)l)->rgrc[0];
             int top = r->top;
             DefWindowProcW(h, msg, w, l);
-            UINT dpi = GetDpiForWindow(h);
-            r->top = top + GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) +
-                            GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+            r->top = top + customTop(h, GetDpiForWindow(h));
             return 0;
         }
         break;
@@ -139,6 +162,13 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
             ScreenToClient(h, &pt);
             GetClientRect(h, &r);
             if (!PtInRect(&r, pt)) return DefWindowProcW(h, msg, w, l);
+            UINT dpi = GetDpiForWindow(h);
+            int edge = sizingInset(dpi);
+            if (pt.y < edge - customTop(h, dpi)) {
+                if (pt.x < edge) return HTTOPLEFT;
+                if (pt.x >= r.right - edge) return HTTOPRIGHT;
+                return HTTOP;
+            }
             float k = scale(h);
             if (pt.y < state->caption*k && pt.x >= state->left*k && pt.x < r.right-state->right*k)
                 return HTCAPTION;
@@ -256,6 +286,22 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
         enqueue(h, WHEEL, 0, p.x, p.y, GET_WHEEL_DELTA_WPARAM(w) / 120.f);
         return 0;
     }
+    case WM_APPCOMMAND:
+        if (state && state->mediaKeys) {
+            uint64_t key = 0;
+            switch (GET_APPCOMMAND_LPARAM(l)) {
+            case APPCOMMAND_MEDIA_NEXTTRACK: key = VK_MEDIA_NEXT_TRACK; break;
+            case APPCOMMAND_MEDIA_PREVIOUSTRACK: key = VK_MEDIA_PREV_TRACK; break;
+            case APPCOMMAND_MEDIA_PLAY_PAUSE: key = VK_MEDIA_PLAY_PAUSE; break;
+            case APPCOMMAND_MEDIA_PLAY: key = 0x10000 + APPCOMMAND_MEDIA_PLAY; break;
+            case APPCOMMAND_MEDIA_PAUSE: key = 0x10000 + APPCOMMAND_MEDIA_PAUSE; break;
+            }
+            if (key && enqueue(h, KEY_DOWN, key)) {
+                enqueue(h, KEY_UP, key);
+                return TRUE;
+            }
+        }
+        break;
     case WM_KEYDOWN: case WM_KEYUP:
         if (w == VK_PROCESSKEY) return 0;
         enqueue(h, msg == WM_KEYDOWN ? KEY_DOWN : KEY_UP, w);
@@ -422,6 +468,15 @@ extern "C" uint64_t sui_open_config(const char *title, size_t len, int32_t width
             DwmSetWindowAttribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &instant, sizeof(instant));
         }
         if (flags & 2) SetPropW(hwnd, L"SaltyUI.Render.Adaptive", (HANDLE)1);
+        if (flags & 8) {
+            auto local = (Local *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            if (local) local->mediaKeys = true;
+        }
+        if (flags & 4) {
+            BOOL dark = TRUE;
+            // DWMWA_USE_IMMERSIVE_DARK_MODE may be absent from older SDKs.
+            DwmSetWindowAttribute(hwnd, 20, &dark, sizeof(dark));
+        }
         DragAcceptFiles(hwnd, TRUE);
         ShowWindow(hwnd, SW_SHOWNORMAL);
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -433,6 +488,11 @@ extern "C" uint64_t sui_open(const char *title, size_t len, int32_t width, int32
     return sui_open_config(title, len, width, height, 0);
 }
 
+extern "C" void sui_window_minimum(uint64_t hwnd, int32_t width, int32_t height) {
+    auto state = (Local *)GetWindowLongPtrW((HWND)hwnd, GWLP_USERDATA);
+    if (state) { state->minWidth = width; state->minHeight = height; }
+}
+
 extern "C" uint32_t sui_caption(uint64_t hwnd, float height, float left, float right) {
     HWND h = (HWND)hwnd;
     auto state = (Local *)GetWindowLongPtrW(h, GWLP_USERDATA);
@@ -441,7 +501,8 @@ extern "C" uint32_t sui_caption(uint64_t hwnd, float height, float left, float r
     state->caption = height;
     state->left = left;
     state->right = right;
-    int dy = GetSystemMetricsForDpi(SM_CYCAPTION, GetDpiForWindow(h));
+    UINT dpi = GetDpiForWindow(h);
+    int dy = GetSystemMetricsForDpi(SM_CYCAPTION, dpi) + sizingInset(dpi) - customTop(h, dpi);
     if (!SetWindowPos(h, nullptr, 0, 0, win.right-win.left, win.bottom-win.top-dy,
                       SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) {
         state->caption = 0;
@@ -499,11 +560,11 @@ extern "C" void sui_ime(uint64_t hwnd, float x, float y) {
     apply_ime(h, state);
 }
 
-extern "C" uint32_t sui_next(SuiEvent *event, uint32_t wait) {
+static uint32_t waitEvent(SuiEvent *event, LONGLONG budget) {
     // The budget starts before dispatch. Foreign window procedures may keep
     // posting work without ever producing a SaltyUI event or an empty queue.
-    const bool finite = wait != INFINITE;
-    const bool timed = !head && finite && wait;
+    const bool finite = budget >= 0;
+    const bool timed = !head && budget > 0;
     LARGE_INTEGER start = {};
     bool precise = timed && qpcFreq.QuadPart > 0 && QueryPerformanceCounter(&start);
     ULONGLONG startMillis = timed && !precise ? GetTickCount64() : 0;
@@ -522,10 +583,10 @@ extern "C" uint32_t sui_next(SuiEvent *event, uint32_t wait) {
         }
         if (head) break;
         // A nonblocking poll may drain a short burst, but must yield to BLOOD.
-        if (pumped && (!finite || (!wait && ++dispatched < 64))) continue;
+        if (pumped && (!finite || (!budget && ++dispatched < 64))) continue;
         DWORD timeout = INFINITE;
         if (finite) {
-            LONGLONG remaining = (LONGLONG)wait * 10000;
+            LONGLONG remaining = budget;
             if (precise) {
                 LARGE_INTEGER now;
                 QueryPerformanceCounter(&now);
@@ -556,6 +617,12 @@ extern "C" uint32_t sui_next(SuiEvent *event, uint32_t wait) {
     if (!head) { *event = {}; event->kind = IDLE; return 1; }
     *event = head->event;
     return 1 + (uint32_t)head->len;
+}
+extern "C" uint32_t sui_next(SuiEvent *event, uint32_t wait) {
+    return waitEvent(event, wait == INFINITE ? -1 : (LONGLONG)wait * 10000);
+}
+extern "C" uint32_t sui_next_ns(SuiEvent *event, uint32_t ns) {
+    return waitEvent(event, ((LONGLONG)ns + 99) / 100);
 }
 extern "C" void sui_take(char *buf, size_t len) {
     if (!head) return;

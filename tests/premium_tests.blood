@@ -1,5 +1,139 @@
 namespace salty
 
+test "procedural art preserves alpha and rejects incomplete or oversized images" {
+    let r = Rect.new(3.0,4.0,40.0,20.0)
+    let f = Frame.new(0,0,r)
+    let bad = Raster.new(4097,1)
+    assert !bad.push(0xffffffff) && !f.pixels(r,bad)
+    let tile = Raster.new(2,1)
+    assert tile.push(0x80402080)
+    assert !f.pixels(r,tile) && f.scene.bytes.is_empty()
+    assert tile.push(0xabcdef00) && !tile.push(0x010203ff)
+    assert f.pixels(r,tile,30.0)
+    assert f.scene.commands[0] is .Premium { kind: 14, a: 2, b: 1, radius, .. } && radius == 10.0
+    assert std.bytes.load_u32_le(f.scene.bytes,0) == 0x80402010
+    assert std.bytes.load_u32_le(f.scene.bytes,4) == 0
+    assert !f.artwork(r,"",.{}) && !f.artwork(r,"file",.{ x: std.f32.from_bits(0x7fc00000) })
+    assert f.artwork(r,"tile.jpg",.{ x: -0.1, y: 1.2, zoom: 0.9 })
+    assert f.scene.commands[1] is .Premium { kind: 15, first, a, b, width, .. } &&
+        first == 8 && a == 0 && std.f32.from_bits(b) == 1.0 && width == 1.0
+    assert f.scene.is_balanced()
+}
+
+test "a backdrop compares the complete prefix and preserves the open viewport" {
+    let s = Scene.new()
+    let prior = Backdrop {}
+    let r = Rect.new(4.0,5.0,30.0,40.0)
+    for i in 0..6 {
+        s.clear()
+        s.clip(r)
+        s.clip(Rect.new(8.0,9.0,12.0,16.0))
+        s.text(r,if i < 2 { "red" } else { "sky" },12.0,0xffffffff,400)
+        s.unclip()
+        s.fill(r,if i < 3 { 0xffffffff } else { 0x112233ff },1.0)
+        s.cache_background()
+        assert s.prefix == 5 && s.prefix_clip is .Some(clip) && clip.x == 4.0
+        s.fill(r,0xffffffff,i.to_f32())
+        s.unclip()
+        s.cache_background()
+        assert s.prefix == 5 && s.is_balanced()
+        let same = same_background(mut prior,s,if i < 4 { 0 } else { 1 })
+        assert same == (i == 1 || i == 5)
+    }
+    s.fade_from(0,0.5)
+    assert s.prefix == 0 && !same_background(mut prior,s,1)
+    assert prior.commands.is_empty() && prior.bytes.is_empty()
+}
+
+test "rounded masks enclose complete paint groups, clamp corners and preserve surrounding clips" {
+    let s = Scene.new()
+    let r = Rect.new(3.0,4.0,60.0,32.0)
+    s.clip(r)
+    let start = s.len()
+    s.fill(r,0xffffffff,0.0)
+    s.stroke(r,0x123456ff,12.0,1.0)
+    s.clip_rounded_from(start,r,30.0)
+    assert s.len() == 5
+    assert s.commands[1] is .Premium { kind,rect,radius,.. } && kind == 12 && radius == 16.0 && rect.x == 3.0
+    assert s.commands[4] is .Premium { kind,.. } && kind == 13
+    s.fade_from(2,0.5)
+    assert s.len() == 5
+    s.fade_from(start,0.6)
+    s.unclip()
+    assert s.len() == 8 && s.is_balanced()
+    s.clip_rounded_from(1,r,4.0)
+    assert s.len() == 8
+}
+
+test "outgoing labels keep resolved widths across a scaled fade without acquiring input" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,190.0))
+    f.set_label_width("Ctrl Left / Right",13.0,600,94.75)
+    let layer = f.begin_passive()
+    assert layer.label_width("Ctrl Left / Right",13.0,600) == 94.75
+    let _ = layer.target(12,layer.bounds)
+    layer.scene.tracked_text(layer.bounds,"Sona",28.0,0xffffffff,760,-1.4)
+    layer.scene.fade_from(0,0.5,0.96,layer.bounds.center())
+    f.end_passive(mut layer)
+    assert f.hit(100.0,80.0) != 12 && f.label_width("Ctrl Left / Right",13.0,600) == 94.75
+    assert f.scene.len() == 3 && f.scene.is_balanced()
+    assert f.scene.commands[0] is .Premium { kind,rect,.. } && kind == 9 && rect.x == 160.0 && rect.y == 95.0 && rect.w == 0.96
+    assert f.scene.commands[1] is .Premium { kind,width,radius,b,.. } && kind == 11 && width == -1.4 && radius == 28.0 && b == 760
+    assert f.scene.commands[2] is .Premium { kind,width,.. } && kind == 10 && width == 0.5
+    f.scene.fade_from(0,0.25,0.0)
+    assert f.scene.len() == 3
+}
+
+test "isolated shadow preserves half strength at the outline before composition" {
+    let r = Rect.new(0.0,0.0,360.0,200.0)
+    let f = Frame.new(0,0,r)
+    f.shadow(r,0x0000006b,19.0,36.0,14.0,true)
+    assert f.scene.commands[0] is .Premium { kind,width,.. } && kind == 9 && width == 107.0/255.0
+    let edge: f32 = 0.0
+    for cmd in f.scene.commands {
+        if cmd is .Box { rect,color,.. } && rect.x < 0.0 {
+            edge += (1.0-edge)*(color&255).to_f32()/255.0
+        }
+    }
+    assert edge > 0.49 && edge < 0.51 && f.scene.is_balanced()
+}
+
+test "a composited fade isolates a balanced suffix and leaves earlier clips intact" {
+    let r = Rect.new(0.0,0.0,32.0,32.0)
+    let f = Frame.new(0,0,r)
+    f.scene.clip(r)
+    let start = f.scene.len()
+    f.rotated_image(r,"a.jpg",16.0,1.0)
+    f.scene.fill(r,0xff0000ff,4.0)
+    f.scene.fade_from(start,0.4)
+    assert f.scene.len() == 5
+    assert f.scene.commands[1] is .Premium { kind,width,.. } && kind == 9 && width == 0.4
+    assert f.scene.commands[2] is .Premium { kind,a,b,width,.. } &&
+        kind == 1 && width == 1.0 && a == 32.0f32.to_bits() && b == a
+    assert f.scene.commands[4] is .Premium { kind,.. } && kind == 10
+    f.scene.fade_from(2,0.5)
+    assert f.scene.len() == 5
+    f.scene.fade_from(start,0.7)
+    f.scene.unclip()
+    assert f.scene.is_balanced() && f.scene.len() == 8
+}
+
+test "soft shadows straddle the outline and sharp shadows retain the requested bounds" {
+    let r = Rect.new(0.0,0.0,140.0,120.0)
+    let f = Frame.new(0,0,r)
+    f.shadow(r,0x00000080,12.0,20.0,4.0)
+    let alpha: f32 = 0.0
+    for cmd in f.scene.commands {
+        if cmd is .Box { rect,color,.. } && rect.x < 0.0 {
+            alpha += (255.0-alpha)*(color&255).to_f32()/255.0
+        }
+    }
+    assert alpha >= 62.0 && alpha <= 66.0
+    f.scene.clear()
+    f.shadow(r,0x00000080,12.0,0.0,4.0)
+    assert f.scene.len() == 1
+    assert f.scene.commands[0] is .Box { rect,.. } && rect.x == 0.0 && rect.y == 4.0
+}
+
 priv fn stream_num(bytes: [u8], pos: u64) -> f32 {
     std.f32.from_bits(std.bytes.load_u32_le(bytes, pos))
 }

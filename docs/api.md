@@ -2,6 +2,10 @@
 
 [The photo counter](../tests/consumer/starter.blood.in) demonstrates measured composition, appearance changes and search in a standalone package. [Gallery](../examples/gallery.blood) adds a virtual list, motion curves and a modal dialog. The [small Counter](../tests/consumer/main.blood.in) remains the compatibility fixture.
 
+## Text and image bindings
+
+Text operations borrow UTF-8 for the call. An ordinary numeric weight retains the default family. For `FontFamily.weight`, mask the weight word with `0xfffff000`. Tags `0x53551000` and `0x53552000` select serif and monospace. The low 12 bits encode a weight from 1 through 999. This descriptor owns no native resources. Include the full word in cache identity. The preview mobile bridge falls back to the numeric weight. Windows uses Georgia and Consolas. Other desktop hosts request available equivalents. The [image contract](premium-api.md) covers raster storage and image positioning.
+
 ## Start an application
 
 Implement `salty.Application`. Its two methods are pure with respect to the host. The caller supplies native providers at the entry point. BLOOD 0.0.25 requires trait methods to be pure, so every host operation requested by a view travels through a typed command.
@@ -47,6 +51,14 @@ On Windows, `WindowSpec.caption` accepts a `Caption` with a positive logical hei
 
 The optional Windows flags `instant` and `adaptive` are independent and default to false. The former skips system window transitions. The latter paints in software while preparing the hardware target. See [renderer lifetime](render.md) for caveats.
 
+`WindowSpec.dark_caption` requests a dark system caption on Windows. `media_keys` delivers foreground media commands as key events. Both default to false and use bits 4 and 8 respectively in `sui_open_config`. Next, previous and toggle use the corresponding Windows virtual keys. Separate play and pause use 0x1002E and 0x1002F. No global hotkeys are registered.
+
+`WindowSpec.min_width` and `min_height` set desktop client resize limits in logical units. Zero leaves that dimension at its platform default. On the window thread, `void sui_window_minimum(uint64_t handle, int32_t width, int32_t height)` borrows a live window handle and copies the limits into window state. Ownership and close behavior stay with the caller.
+
+For a private Windows font, call `salty.install_font(path, tracking, display_at, display_em)` with the Graphics capability before creating windows or measuring text. Tracking is in DIPs. At and above a positive display threshold, spacing becomes the font size times display_em. Drawing, measurement, caret and hit testing share the selection. The native call `uint32_t sui_render_install_font(const char *path, size_t n, float tracking, float display_at, float display_em)` borrows a nonempty UTF-8 path without embedded NUL for the call. A successful selection retains the private DirectWrite collection for the process lifetime. Keep the file available. No system font is installed. Invalid input, unsupported hosts and a second selection return zero and leave the current font in place.
+
+Private Windows fonts use grayscale antialiasing and fractional positioning for consistency across opacity layers. DirectWrite rendering parameters live alongside the private collection. The host falls back to the system rendering parameters if creation fails. See [tracked display text and passive frames](premium-api.md#native-contract).
+
 ## Lifetime and rendering
 
 1. [run](../src/app.blood) starts one UI thread's desktop session. The caller owns the model across all windows. Supply a nonempty slice of `WindowSpec` values. The spec index is stable even when another window closes. Dynamic windows take the next unused index. When a window closes, the runner drops its frame and cancels its outstanding timers. Handles are borrowed, native, thread-affine and invalid after close. A startup failure returns 2 and presentation failure returns 3. Normal termination returns 0.
@@ -55,6 +67,18 @@ The optional Windows flags `instant` and `adaptive` are independent and default 
 4. Return Quiet to leave paint alone, Redraw to request the source window, All to refresh the live windows, Close to close the source or Veto to reject an incoming close. Close requests are accepted unless explicitly vetoed. The shell cancels that window's timers and frees its resources.
 5. On Paint, the runner clears frame scratch buffers, applies dimensions and scale, calls view, then commits IDs and visible targets. Newly requested label widths can trigger a second view pass at the same timestamp. Only the final layout updates animation targets. [draw_at](../src/replay.blood) accepts the same paint timestamp for headless tests. [Scene](../src/render.blood) owns the commands and text bytes until the next frame. Native presentation precedes accessibility publication. After the first successful presentation of each window, the runner sends Ready with the frame index in data.key. Use that event to queue initial commands. The regular runner currently treats publication failure as best effort. The probe checks its return code.
 6. Commands are executed after the event callback. Replies are dispatched to the same application. Emit follow-up commands only when needed. An unbounded immediate reply cycle will block the UI. Timers, background work and replay each have different scheduling semantics.
+
+### Desktop animation waits
+
+`uint32_t sui_next_ns(SuiEvent *event, uint32_t ns)` has the same packet, return value and payload ownership as `sui_next`. The host borrows the output pointer for one call. A successful event still requires the matching `sui_take`. All durations are finite, including UINT32_MAX. Zero polls. Windows rounds up to the next 100 ns timer unit and keeps a single budget across message dispatch. Linux and macOS round up to whole milliseconds. The runner uses the shorter wait only for a pending animation that precedes the normal millisecond timeout. Input can wake the thread earlier. Timer resolution and display delivery remain host dependent.
+
+The Windows graphics binding borrows the active surface on the drawing thread between `sui_render_begin` and `sui_render_end`. Only calls for the same window can reuse this lookup. Ending or releasing the surface clears the borrow, including on device loss. The window retains ownership.
+
+### Repeated backgrounds
+
+Call `f.scene.cache_background()` immediately before the first continuously changing element. Keep drawing the entire frame, including the background. The desktop runner compares every command, data byte and clear color up to the first eligible hint. Only the graphics submission can be reused. Hit targets, accessibility, focus and animation still update on each frame. A fade or mask crossing the boundary cancels the hint. The hint accepts at most one open rectangular clip, 4,096 commands and 256 KiB of variable data. Direct `Scene.present` always replays the full scene.
+
+The graphics ABI `uint32_t sui_render_backdrop(uint64_t hwnd, uint32_t save)` borrows the window during an active draw with no open clips or layers. Pass 1 to copy the current target after two matching submissions, or 0 to draw the previous frame's copy when BLOOD has checked the prefix. Success returns 1. A zero result falls back to ordinary drawing. Direct2D owns at most one opaque BGRA bitmap of up to 16 MiB per surface, checks size, DPI, image revisions and directory notifications, and releases the copy on text reset, target replacement or destruction. Other backends currently return zero. No scene data crosses the call by reference.
 
 ## Identity and state
 

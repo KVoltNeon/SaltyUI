@@ -32,7 +32,7 @@ ISOLATED_CHECKS = {
 
 CORE_SMOKE_DEMOS = ("hello", "editor", "data", "workspace", "gallery")
 GUI_COPY_DEMOS = (*CORE_SMOKE_DEMOS, "atlas", "motion", "prism", "console", "library", "preferences")
-ALL_BUILD_PS1_DEMOS = (*GUI_COPY_DEMOS, "probe", "fairness")
+ALL_BUILD_PS1_DEMOS = (*GUI_COPY_DEMOS, "probe", "fairness", "sona")
 GUI_COPY_CHECKS = ("atlas-interaction", "atlas-lifetime", "prism-interaction")
 INLINE_TEST_EXAMPLES = {
     "examples/atlas.blood",
@@ -105,6 +105,8 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
                         "tests/segmented_tests.blood", "tests/reflow_tests.blood", "examples/console.blood",
                         "examples/preferences.blood"),
                        ("console", "library", "preferences"), ("picker-probe",)),
+    **{f"src/{module}.blood": (("tests/element_tests.blood", "tests/flow_tests.blood", "tests/render/animation_tests.blood"),
+                               (), ()) for module in ("element", "element_layout", "element_paint", "replacement")},
     "src/typography.blood": (("tests/flow_tests.blood", "tests/design_tests.blood", "examples/console.blood"),
                              ("console", "library"), ("picker-probe",)),
     **{f"src/{module}.blood": (("tests/services/button_content_tests.blood", "tests/design_tests.blood",
@@ -358,6 +360,8 @@ def build_all_plan(blood: str, py: str, include_gui: bool, is_windows: bool, cha
         checks.append(Check("consumer-verify", _ps_cmd("tests/consumer/verify.ps1", "-Blood", blood),
                             "independent package and documented API sample", triggers))
         checks.append(offscreen_scene_check(blood, py, triggers))
+        checks.append(Check("studio-review", [py, "-B", "tools/showcase/studio.py", "--blood", blood, "--review"],
+                            "build and replay desktop design studies", triggers))
     else:
         skipped.append(SkippedCheck("consumer-verify", "Windows PowerShell consumer probe", triggers))
         skipped.append(SkippedCheck("offscreen-scene", "Direct2D WIC scenes require Windows and FFmpeg", triggers))
@@ -485,9 +489,17 @@ def build_plan(
                     _add(gui, g, [path])
             if path == ".github/workflows/desktop.yml":
                 _add(special, "tools-unittest", [path])
+        elif path.startswith("examples/studio/") and path.endswith(".blood"):
+            blood_triggers.add(path)
+            _add(focused_tests, path, [path])
+            _add(special, "studio-review", [path])
+        elif path.startswith("tools/showcase/studio."):
+            _add(special, "studio-review", [path])
         elif path.startswith("examples/") and path.endswith(".blood"):
             blood_triggers.add(path)
             stem = Path(path).stem
+            if stem == "sona_catalog":
+                stem = "sona"
             if stem in ALL_BUILD_PS1_DEMOS:
                 _add(demos, stem, [path])
             elif stem == "scale2":
@@ -543,6 +555,8 @@ def build_plan(
             _add(special, "release-verify", [path])
         elif path == "upstream.lock.json" or path.startswith(("inventory/", "tools/inventory/")):
             _add(special, "inventory-check", [path])
+        elif path.startswith("assets/sona/"):
+            _add(demos, "sona", [path])
         elif path in ATLAS_REPORT_INPUTS or path.startswith("assets/atlas/"):
             _add(special, "atlas-report-check", [path])
             if path.startswith("assets/atlas/"):
@@ -603,6 +617,14 @@ def build_plan(
         checks.append(Check("atlas-report-check", [py, "-B", "tools/premium/report.py", "--check"], "Atlas benchmark evidence, assets, or docs/atlas.md changed", sorted(special["atlas-report-check"])))
     if "offscreen-scene" in special:
         checks.append(offscreen_scene_check(compiler, py, sorted(special["offscreen-scene"])))
+    if "studio-review" in special:
+        triggers = sorted(special["studio-review"])
+        apps = [] if any(t.startswith("tools/") for t in triggers) else [Path(t).stem for t in triggers]
+        if win:
+            checks.append(Check("studio-review", [py, "-B", "tools/showcase/studio.py", "--blood", compiler,
+                                                  "--review", *apps], "build and replay desktop design studies", triggers))
+        else:
+            skipped.append(SkippedCheck("studio-review", "Direct2D WIC scenes require Windows and FFmpeg", triggers))
     if "inspection-cost" in special:
         checks.append(Check("inspection-cost", [py, "-B", "tools/bench/inspection.py", "--blood", compiler],
                             "measure the staged inspection fixture", sorted(special["inspection-cost"])))

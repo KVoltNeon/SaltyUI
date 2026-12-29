@@ -4,7 +4,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d2d1.h>
-#include <dwrite.h>
+#include <dwrite_3.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
@@ -35,8 +35,15 @@ struct Label {
     Label *next;
     uint64_t stamp;
     uint32_t hash, weight, length;
-    float w, h, size;
+    float w, h, size, tracking;
+    bool explicitTracking;
     char key[96];
+};
+
+struct Contour {
+    ID2D1PathGeometry *path;
+    size_t length;
+    char key[256];
 };
 
 struct Surface {
@@ -45,17 +52,22 @@ struct Surface {
     ID2D1HwndRenderTarget *target;
     ID2D1SolidColorBrush *brush;
     ID2D1StrokeStyle *roundStroke;
-    ID2D1PathGeometry *lastPath;
-    size_t pathBytes;
-    char pathKey[256];
+    Contour contours[128];
     TextFormat formats[16];
     Label labels[labelSlots];
     Label *buckets[labelSlots];
     size_t labelCount;
     uint64_t labelClock;
     uint64_t frameId;
+    uint64_t textFrame;
+    ID2D1Bitmap *backdrop;
+    uint64_t backdropFrame, imageRevision, unstableImageFrame;
     unsigned next;
     unsigned depth;
+    ID2D1Layer *layers[3];
+    unsigned layerDepth;
+    unsigned skippedLayers;
+    unsigned scaledLayers;
     bool firstSoftwareFrame;
     bool requestHardware;
     bool drawing;
@@ -92,12 +104,19 @@ D2D1_COLOR_F rgba(uint32_t color) {
     return D2D1::ColorF(color >> 8, (color & 255) / 255.0f);
 }
 
+// The owning thread submits a display list synchronously. Borrow the
+// active target for that draw only, avoiding a window lookup per primitive.
+thread_local uint64_t activeWindow;
+thread_local Surface *activeSurface;
+
 Surface *surface(uint64_t hwnd) {
+    if (activeSurface && activeWindow == hwnd) return activeSurface;
     return (Surface *)GetPropW((HWND)(uintptr_t)hwnd, key);
 }
 
 void clearTextCache(Surface *s) {
     if (!s) return;
+    drop(s->backdrop);
     for (auto &slot : s->labels) { drop(slot.layout); slot = {}; }
     memset(s->buckets, 0, sizeof(s->buckets));
     s->labelCount = 0;
@@ -107,9 +126,11 @@ void clearTextCache(Surface *s) {
 }
 
 void clearVectorCache(Surface *s) {
-    drop(s->lastPath);
+    drop(s->backdrop);
+    for (auto &layer : s->layers) drop(layer);
+    s->layerDepth = 0;
+    for (auto &slot : s->contours) drop(slot.path);
     drop(s->roundStroke);
-    s->pathBytes = 0;
 }
 
 void destroy(Surface *s) {
@@ -145,9 +166,85 @@ IDWriteFactory *shared_write() {
     return created;
 }
 
-uint32_t hashLabel(const char *bytes, size_t n, uint32_t weight, float size, float w, float h) {
+// Selected on the UI thread before first measurement. No system font registration.
+// The private collection and factory remain available for the lifetime of the process.
+struct PrivateFace {
+    IDWriteFontCollection2 *collection;
+    IDWriteRenderingParams3 *params;
+    WCHAR family[256];
+    float tracking, displayAt, displayEm;
+};
+PrivateFace face = {};
+bool fontsInUse = false;
+
+extern "C" uint32_t sui_render_install_font(const char *path, size_t n, float tracking, float at, float em) {
+    if (fontsInUse || face.collection || !path || !n || n >= 32768 || memchr(path,0,n) ||
+        !isfinite(tracking) || !isfinite(at) || !isfinite(em) || at < 0) return 0;
+    WCHAR local[32768], absolute[32768];
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, (int)n, local, 32767);
+    if (!len) return 0;
+    local[len] = 0;
+    DWORD count = GetFullPathNameW(local, 32768, absolute, nullptr);
+    if (!count || count >= 32768) return 0;
+    auto *write = shared_write();
+    IDWriteFactory6 *factory = nullptr;
+    IDWriteFontSetBuilder2 *builder = nullptr;
+    IDWriteFontSet *set = nullptr;
+    IDWriteFontCollection2 *collection = nullptr;
+    IDWriteFontFamily *family = nullptr;
+    IDWriteLocalizedStrings *names = nullptr;
+    bool ok = write && SUCCEEDED(write->QueryInterface(IID_PPV_ARGS(&factory))) &&
+        SUCCEEDED(factory->CreateFontSetBuilder(&builder)) &&
+        SUCCEEDED(builder->AddFontFile(absolute)) &&
+        SUCCEEDED(builder->CreateFontSet(&set)) &&
+        SUCCEEDED(factory->CreateFontCollectionFromFontSet(set, DWRITE_FONT_FAMILY_MODEL_TYPOGRAPHIC, &collection)) &&
+        collection->GetFontFamilyCount() &&
+        SUCCEEDED(collection->GetFontFamily(0, &family)) &&
+        SUCCEEDED(family->GetFamilyNames(&names)) &&
+        SUCCEEDED(names->GetString(0, face.family, 256));
+    if (ok) factory->CreateCustomRenderingParams(2.2f,0,0,0,DWRITE_PIXEL_GEOMETRY_FLAT,
+        DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,DWRITE_GRID_FIT_MODE_DISABLED,&face.params);
+    drop(names); drop(family); drop(set); drop(builder); drop(factory);
+    if (!ok) { drop(collection); return 0; }
+    face.collection = collection;
+    face.tracking = tracking;
+    face.displayAt = at;
+    face.displayEm = em;
+    return 1;
+}
+
+// Keep the full descriptor in both caches. Resolve it only at the OS boundary.
+const WCHAR *systemFamily(uint32_t weight) {
+    switch (weight & 0xfffff000u) {
+        case 0x53551000u: return L"Georgia";
+        case 0x53552000u: return L"Consolas";
+        default: return nullptr;
+    }
+}
+
+void applyFace(IDWriteTextLayout *layout, float size, uint32_t weight) {
+    if (!face.collection || systemFamily(weight)) return;
+    IDWriteTextLayout4 *variable = nullptr;
+    if (FAILED(layout->QueryInterface(IID_PPV_ARGS(&variable)))) return;
+    DWRITE_TEXT_RANGE all = {0, UINT32_MAX};
+    DWRITE_FONT_AXIS_VALUE axes[] = {
+        {DWRITE_FONT_AXIS_TAG_WEIGHT, (float)weight},
+        {DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, size}
+    };
+    variable->SetFontAxisValues(axes, 2, all);
+    float delta = face.displayAt > 0 && size >= face.displayAt ? size * face.displayEm : face.tracking;
+    if (delta != 0) variable->SetCharacterSpacing(0, delta, 0, all);
+    drop(variable);
+}
+
+uint32_t hashBytes(const char *bytes, size_t n) {
     uint32_t hash = 2166136261u;
     for (size_t i = 0; i < n; ++i) hash = (hash ^ (uint8_t)bytes[i]) * 16777619u;
+    return hash;
+}
+
+uint32_t hashLabel(const char *bytes, size_t n, uint32_t weight, float size, float w, float h) {
+    uint32_t hash = hashBytes(bytes, n);
     uint32_t parts[4] = { weight, 0, 0, 0 };
     memcpy(&parts[1], &size, sizeof(float));
     memcpy(&parts[2], &w, sizeof(float));
@@ -362,8 +459,12 @@ void CALLBACK repaintAfterShow(HWND win, UINT, UINT_PTR timer, DWORD) {
 IDWriteTextFormat *make_font(IDWriteFactory *write, float size, uint32_t weight) {
     IDWriteTextFormat *font = nullptr;
     if (!isfinite(size) || !(size > 0)) return nullptr;
+    auto named = systemFamily(weight);
+    if (named) weight &= 0xfffu;
     if (weight < 1 || weight > 999) weight = 400;
-    if (FAILED(write->CreateTextFormat(L"Segoe UI", nullptr, (DWRITE_FONT_WEIGHT)weight,
+    fontsInUse = true;
+    auto family = named ? named : (face.collection ? face.family : L"Segoe UI");
+    if (FAILED(write->CreateTextFormat(family, named ? nullptr : face.collection, (DWRITE_FONT_WEIGHT)weight,
                 DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"", &font))) return nullptr;
     if (FAILED(font->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)) ||
         FAILED(font->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER))) drop(font);
@@ -392,6 +493,7 @@ struct Measure {
         font = make_font(write, size, weight);
         if (!font) return;
         if (FAILED(write->CreateTextLayout(value.ptr, value.len, font, w, h, &layout))) return;
+        applyFace(layout, size, weight);
         if (!centered && FAILED(layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR))) drop(layout);
     }
     ~Measure() { drop(layout); drop(font); }
@@ -429,6 +531,7 @@ extern "C" void sui_render_invalidate_text(uint64_t hwnd) {
 }
 
 extern "C" void sui_render_release(uint64_t hwnd) {
+    if (activeWindow == hwnd) activeSurface = nullptr;
     HWND win = (HWND)(uintptr_t)hwnd;
     cancelUpgrade(win);
     RemovePropW(win, L"SaltyUI.Render.Upgraded");
@@ -469,12 +572,15 @@ extern "C" uint32_t sui_render_begin(uint64_t hwnd, uint32_t bg) {
     s->target->Clear(rgba(bg));
     s->drawing = true;
     s->error = false;
+    activeWindow = hwnd;
+    activeSurface = s;
     return 1;
 }
 
 extern "C" uint32_t sui_render_end(uint64_t hwnd) {
     Surface *surf = surface(hwnd);
     if (!surf || !surf->drawing) return 0;
+    if (activeWindow == hwnd) activeSurface = nullptr;
     if (surf->depth) surf->error = true;
     while (surf->depth) { surf->target->PopAxisAlignedClip(); --surf->depth; }
     surf->drawing = false;
@@ -512,12 +618,18 @@ extern "C" void sui_render_line(uint64_t hwnd, float x, float y, float x2, float
     s->target->DrawLine(D2D1::Point2F(x,y), D2D1::Point2F(x2,y2), s->brush, stroke);
 }
 
-extern "C" void sui_render_label(uint64_t hwnd, float x, float y, float w, float h,
-        const char *bytes, size_t n, float size, uint32_t color, uint32_t weight) {
+static void drawLabel(uint64_t hwnd, float x, float y, float w, float h,
+        const char *bytes, size_t n, float size, uint32_t color, uint32_t weight, const float *tracking) {
     Surface *s = surface(hwnd);
     if (!s || !s->drawing || !n) return;
     s->brush->SetColor(rgba(color));
-    const auto flags = (D2D1_DRAW_TEXT_OPTIONS)(D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    if (face.params && s->textFrame != s->frameId) {
+        s->target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        s->target->SetTextRenderingParams(face.params);
+        s->textFrame = s->frameId;
+    }
+    const auto flags = (D2D1_DRAW_TEXT_OPTIONS)(D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT |
+        (face.params ? D2D1_DRAW_TEXT_OPTIONS_NO_SNAP : 0));
     const auto origin = D2D1::Point2F(x, y);
     bool cache = bytes && n <= sizeof(Label::key);
     uint32_t hash = 0;
@@ -525,7 +637,8 @@ extern "C" void sui_render_label(uint64_t hwnd, float x, float y, float w, float
         hash = hashLabel(bytes, n, weight, size, w, h);
         for (auto slot = s->buckets[hash % labelSlots]; slot; slot = slot->next) {
             if (slot->hash == hash && slot->length == n && slot->weight == weight && slot->size == size &&
-                slot->w == w && slot->h == h && memcmp(slot->key, bytes, n) == 0) {
+                slot->w == w && slot->h == h && slot->explicitTracking == (tracking != nullptr) &&
+                (!tracking || slot->tracking == *tracking) && memcmp(slot->key, bytes, n) == 0) {
                 slot->stamp = ++s->labelClock;
                 s->target->DrawTextLayout(origin, slot->layout, s->brush, flags);
                 return;
@@ -535,13 +648,28 @@ extern "C" void sui_render_label(uint64_t hwnd, float x, float y, float w, float
     Wide value(bytes, n);
     auto font = get_font(s, size, weight);
     if (!font || !value.ptr) { s->error = true; return; }
-    if (cache) {
+    if (cache || face.collection || tracking) {
         IDWriteTextLayout *layout = nullptr;
         if (SUCCEEDED(s->write->CreateTextLayout(value.ptr, value.len, font, w, h, &layout))) {
+            applyFace(layout, size, weight);
+            if (tracking) {
+                IDWriteTextLayout1 *spaced = nullptr;
+                if (SUCCEEDED(layout->QueryInterface(IID_PPV_ARGS(&spaced)))) {
+                    spaced->SetCharacterSpacing(0,*tracking,0,{0,UINT32_MAX});
+                    drop(spaced);
+                }
+            }
+            if (!cache) {
+                s->target->DrawTextLayout(origin, layout, s->brush, flags);
+                drop(layout);
+                return;
+            }
             Label *victim = cacheLabel(s, hash);
             victim->layout = layout;
             victim->length = (uint32_t)n;
             victim->weight = weight;
+            victim->explicitTracking = tracking != nullptr;
+            victim->tracking = tracking ? *tracking : 0.f;
             victim->w = w; victim->h = h; victim->size = size;
             victim->stamp = ++s->labelClock;
             memcpy(victim->key, bytes, n);
@@ -550,6 +678,11 @@ extern "C" void sui_render_label(uint64_t hwnd, float x, float y, float w, float
         }
     }
     s->target->DrawText(value.ptr, value.len, font, D2D1::RectF(x, y, x + w, y + h), s->brush, flags);
+}
+
+extern "C" void sui_render_label(uint64_t hwnd, float x, float y, float w, float h,
+        const char *bytes, size_t n, float size, uint32_t color, uint32_t weight) {
+    drawLabel(hwnd,x,y,w,h,bytes,n,size,color,weight,nullptr);
 }
 
 extern "C" void sui_render_clip(uint64_t hwnd, float x, float y, float w, float h) {
@@ -622,6 +755,7 @@ extern "C" void sui_render_mark(uint64_t hwnd, float x, float y, float w, float 
         s->error = true;
         return;
     }
+    applyFace(layout, size, weight);
     s->brush->SetColor(rgba(color));
     s->target->PushAxisAlignedClip(D2D1::RectF(x, y, x + w, y + h), D2D1_ANTIALIAS_MODE_ALIASED);
     if (a == b) {

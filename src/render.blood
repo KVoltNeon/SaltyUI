@@ -2,7 +2,9 @@ namespace salty
 
 /// All coordinates and sizes are logical DIPs, all colors are 0xRRGGBBAA.
 pub extern service Graphics {
+    fn install_font(path: [u8], tracking: f32, display_at: f32, display_em: f32) -> u32 = "sui_render_install_font"
     fn begin(hwnd: u64, bg: u32) -> u32 = "sui_render_begin"
+    fn backdrop(hwnd: u64, save: u32) -> u32 = "sui_render_backdrop"
     fn end(hwnd: u64) -> u32 = "sui_render_end"
     fn box(hwnd: u64, x: f32, y: f32, w: f32, h: f32, color: u32, radius: f32, stroke: f32) = "sui_render_box"
     fn line(hwnd: u64, x: f32, y: f32, x2: f32, y2: f32, color: u32, stroke: f32) = "sui_render_line"
@@ -14,6 +16,13 @@ pub extern service Graphics {
     fn metrics(value: [u8], size: f32, weight: u32, mut out: TextMetrics) -> u32 = "sui_render_metrics"
     fn caret(w: f32, h: f32, value: [u8], byte: u64, size: f32, weight: u32, mut out: CaretMetrics) -> u32 = "sui_render_caret"
     fn hit(value: [u8], size: f32, weight: u32, x: f32) -> u64 = "sui_render_hit"
+}
+
+/// Select one process-private font before creating any windows or measuring text.
+/// Returns false for unsupported hosts, invalid files or a second selection.
+pub fn install_font(path: str, tracking: f32 = 0.0, display_at: f32 = 0.0, display_em: f32 = 0.0) -> bool needs { Graphics } {
+    !path.is_empty() && !path.contains("\u{0}") && tracking.is_finite() && display_at.is_finite() &&
+        display_at >= 0.0 && display_em.is_finite() && Graphics.install_font(path,tracking,display_at,display_em) != 0
 }
 
 @repr(C) @derive(Copy)
@@ -58,7 +67,7 @@ pub fn text_hit(value: str, size: f32, weight: u32, x: f32) -> Option<u64> needs
     if (x - b.x).abs() <= (x - a.x).abs() { .Some(next) } else { .Some(prev) }
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 priv enum PaintCommand {
     Box { rect: Rect, color: u32, radius: f32, stroke: f32 }
     Line { x: f32, y: f32, x2: f32, y2: f32, color: u32, stroke: f32 }
@@ -76,6 +85,9 @@ pub struct Scene {
     priv depth: u64
     priv balanced: bool
     priv ime_target: u64 = 0
+    priv prefix: u64 = 0
+    priv prefix_bytes: u64 = 0
+    priv prefix_clip: Option<Rect> = .None
 }
 
 pub fn Scene.new() -> Scene {
@@ -88,9 +100,80 @@ pub fn Scene.clear(mut s: Scene) {
     s.depth = 0
     s.balanced = true
     s.ime_target = 0
+    s.prefix = 0
+    s.prefix_bytes = 0
+    s.prefix_clip = .None
+}
+
+/// Hint that the complete background up to here may repeat behind animated
+/// controls. Always build the full scene. Input and accessibility stay live.
+pub fn Scene.cache_background(mut s: Scene) {
+    if s.prefix != 0 || !s.balanced || s.depth > 1 || s.len() > 4096 || s.bytes.len() > 262144 { return }
+    // A scrolling surface may have one open viewport. Find its clip, skipping
+    // any nested clips that already closed. Leave the display list untouched.
+    s.prefix_clip = .None
+    if s.depth == 1 {
+        let i = s.len()
+        let closed: u64 = 0
+        while i > 0 {
+            i -= 1
+            match s.commands[i] {
+                .Unclip => { closed += 1 }
+                .Clip(r) => {
+                    if closed == 0 { s.prefix_clip = .Some(r); break }
+                    closed -= 1
+                }
+                _ => {}
+            }
+        }
+        if s.prefix_clip.is_none() { return }
+    }
+    s.prefix = s.len()
+    s.prefix_bytes = s.bytes.len()
 }
 
 pub fn Scene.len(s: Scene) -> u64 { s.commands.len() }
+
+/// Composite an already recorded, balanced section as one translucent layer.
+/// Save len() before painting the section. A fade never changes input targets.
+pub fn Scene.fade_from(mut s: Scene, start: u64, alpha: f32, scale: f32 = 1.0,
+    pivot: Point = .{ x: 0.0,y: 0.0 }) {
+    if start >= s.len() || !alpha.is_finite() || (alpha >= 1.0 && scale == 1.0) ||
+        !scale.is_finite() || scale <= 0.0 || !pivot.x.is_finite() || !pivot.y.is_finite() { return }
+    s.wrap_group(start,9,Rect.new(pivot.x,pivot.y,scale,1.0),0.0,std.num.clamp(alpha,0.0,1.0))
+}
+
+/// Constrain a recorded group to one antialiased rounded outline. The mask
+/// applies to all children together and leaves the current hit regions alone.
+pub fn Scene.clip_rounded_from(mut s: Scene, start: u64, rect: Rect, radius: f32) {
+    if start >= s.len() || !finite_rect(rect) || rect.is_empty() || !radius.is_finite() { return }
+    let r = std.num.clamp(radius,0.0,std.num.min(rect.w,rect.h)*0.5)
+    s.wrap_group(start,12,rect,r,1.0)
+}
+
+priv fn Scene.wrap_group(mut s: Scene, start: u64, tag: u32, rect: Rect, radius: f32, width: f32) {
+    let depth: u64 = 0
+    for i in start..s.len() {
+        match s.commands[i] {
+            .Clip(_) => { depth += 1 }
+            .Unclip => { if depth == 0 { return }; depth -= 1 }
+            .Premium { kind, .. } => {
+                if kind == 9 || kind == 12 { depth += 1 }
+                if kind == 10 || kind == 13 { if depth == 0 { return }; depth -= 1 }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 { return }
+    if start < s.prefix { s.prefix = 0 }
+    s.commands.push(.Premium { rect,kind: tag,first: 0,last: 0,a: 0,b: 0,radius,width })
+    let i = s.len()-1
+    while i > start {
+        s.commands.swap(i,i-1)
+        i -= 1
+    }
+    s.commands.push(.Premium { rect,kind: tag+1,first: 0,last: 0,a: 0,b: 0,radius,width })
+}
 
 pub fn Scene.is_balanced(s: Scene) -> bool { s.balanced && s.depth == 0 }
 
@@ -173,15 +256,45 @@ pub fn Scene.unclip(mut s: Scene) {
     s.commands.push(.Unclip)
 }
 
-/// Replays an intact scene on the window's owning thread. Rejects unbalanced clips.
-pub fn Scene.present(s: Scene, hwnd: u64, bg: u32) -> bool needs { Graphics } {
+priv struct Backdrop {
+    priv commands: Vec<PaintCommand> = []
+    priv bytes: Vec<u8> = []
+    priv background: u32 = 0
+    priv saved: bool = false
+}
+
+// Compare the entire prefix, including variable-length data. Only pay for
+// a device copy once two consecutive submissions agree.
+priv fn same_background(mut prior: Backdrop, s: Scene, bg: u32) -> bool {
+    if s.prefix == 0 {
+        prior.commands.clear()
+        prior.bytes.clear()
+        prior.saved = false
+        return false
+    }
+    if bg == prior.background && s.prefix == prior.commands.len() && s.prefix_bytes == prior.bytes.len() &&
+        s.commands[0..s.prefix] == prior.commands[..] && s.bytes[0..s.prefix_bytes] == prior.bytes[..] { return true }
+    prior.background = bg
+    prior.saved = false
+    prior.commands.clear()
+    prior.bytes.clear()
+    for i in 0..s.prefix { prior.commands.push(s.commands[i]) }
+    prior.bytes.push_bytes(s.bytes[0..s.prefix_bytes])
+    false
+}
+
+priv fn replay(s: Scene, hwnd: u64, bg: u32, mut prior: Backdrop, reuse: bool) -> bool needs { Graphics } {
     if !s.is_balanced() { return false }
     for attempt in 0..2 {
         let started = Graphics.begin(hwnd, bg)
         if started == 0 { return false }
         if started == 2 { return true }
-        for cmd in s.commands {
-            match cmd {
+        let restored = reuse && prior.saved && Graphics.backdrop(hwnd,0) != 0
+        prior.saved = restored
+        if restored && s.prefix_clip is .Some(r) { Graphics.clip(hwnd,r.x,r.y,r.w,r.h) }
+        let first_command = if restored { s.prefix } else { 0 }
+        for i in first_command..s.len() {
+            match s.commands[i] {
                 .Box { rect, color, radius, stroke } => Graphics.box(hwnd, rect.x, rect.y, rect.w, rect.h, color, radius, stroke),
                 .Line { x, y, x2, y2, color, stroke } => Graphics.line(hwnd, x, y, x2, y2, color, stroke),
                 .Text { rect, first, last, size, color, weight } => {
@@ -196,10 +309,26 @@ pub fn Scene.present(s: Scene, hwnd: u64, bg: u32) -> bool needs { Graphics } {
                 .Clip(r) => Graphics.clip(hwnd, r.x, r.y, r.w, r.h),
                 .Unclip => Graphics.unclip(hwnd)
             }
+            if reuse && i+1 == s.prefix {
+                if s.prefix_clip.is_some() { Graphics.unclip(hwnd) }
+                prior.saved = Graphics.backdrop(hwnd,1) != 0
+                if s.prefix_clip is .Some(r) { Graphics.clip(hwnd,r.x,r.y,r.w,r.h) }
+            }
         }
         let ended = Graphics.end(hwnd)
         if ended == 1 { return true }
         if ended != 2 || attempt == 1 { return false }
     }
     false
+}
+
+/// Replays an intact scene on the window's owning thread. Rejects unbalanced clips.
+pub fn Scene.present(s: Scene, hwnd: u64, bg: u32) -> bool needs { Graphics } {
+    let empty = Backdrop {}
+    replay(s,hwnd,bg,mut empty,false)
+}
+
+priv fn present_frame(mut f: Frame, hwnd: u64) -> bool needs { Graphics } {
+    let same = same_background(mut f.backdrop,f.scene,f.background)
+    replay(f.scene,hwnd,f.background,mut f.backdrop,same)
 }

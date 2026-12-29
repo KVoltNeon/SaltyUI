@@ -4,9 +4,56 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 [Source evidence](inventory/README.md) · [API](docs/api.md) · [Native captures](docs/screens/README.md) · [Platform checks](docs/validation.md) · [Measurements](docs/benchmarks.md) · [Pinned inputs](upstream.lock.json)
 
+## Active design work · Desktop demo refresh
+
+**Paused on 2026-12-29 at the user's request.** The [element authoring model](docs/authoring.md#compose-a-screen) and panel transitions are in the checkout. Three fresh authors used local runtime `2ce7ef47` in `../SaltyUI-references/composition-study/`. Preserve their submissions and the existing Rune recordings. That runtime passed 25/25 integration checks. The follow-up `e8cd2cc6` fixes pointer focus halos on composed buttons and letter spacing during caption animation. The 372 BLOOD tests passed. The full follow-up validation was stopped before completion.
+
+Eight of twelve paired replays finished. Check the editor and preferences submissions, then check where data and gallery stopped before resuming. The editor offers Open instead of New. Disclose any changed action. Verify both pins, complete the comparison and rerun integration before claiming a milestone. The release hold remains in place.
+
+The user first requested independent SaltyUI designs, then reviewed the twelve Rune counterparts and preferred their motion and artwork. On 2026-12-29 they requested another blind SaltyUI pass on the updated local package against the same Rune outputs. Preserve the first drafts and Rune builds. Sona stays locked. This is an authoring experiment. The classic demos remain available.
+
+The updated local runtime starts with SHA-256 `de204906efef82d7`. The earlier trial used `6796fba8dd56f3d8`. See the [framework changes and comparison protocol](docs/engineering/motion-review.md). Keep the installed package, independent designs and comparison binaries in the sibling references folder. Run `python -B tools/showcase/studio.py --review` for the repository's twelve studio examples and their controlled interaction checks.
+
+**Second blind review ready.** Open `../SaltyUI-references/field-study/Desktop comparison/Compare.html`. All twelve local builds passed 19 new interaction tests in total. The comparison includes 36 scripted clips and stills. Preserve these builds. The next authoring question is why all twelve designs still used manual scene drawing and none used the new button scope or container reflow. Test a custom painted control and an interrupted panel change on a held-out brief before promoting another helper. See the [findings](docs/engineering/motion-review.md#second-blind-results).
+
+## Desktop music player
+
+**Gates A and B passed on 2026-12-28.** The user approved Rune Sona v2, SHA-256 `EE0CEF26306E8FCD5D44BDB3D0510597C829282D4E871DFE713B6D22C7227C55`, reviewed Rove and approved the [SaltyUI reproduction](docs/sona.md) after the button and dial refinements. Runtime optimization is authorized. The 0.4.0 release hold is unchanged.
+
+The frozen target is `../SaltyUI-references/music-studio/approved-EE0CEF26.zip`. Use a writable copy to replay the app. The archive includes the source, assets, pin, original brief, visual specification, checksums, native recording and scripted samples. Preserve the first review and the live session separately. [Build identity, replay steps and limitations](docs/engineering/music-reference.md#second-review).
+
+**Rove is archived.** Open `../SaltyUI-references/studio-01/Rove/Rove.exe` from its folder or watch `review/Walkthrough.mp4` in the studio directory. [Authoring record and limitations](docs/engineering/music-reference.md#independent-saltyui-design). Keep both studios and reproduction evidence private from future blind authors.
+
+**Approved SaltyUI baseline.** Keep `../SaltyUI-references/sona-performance/approved-414F96DF.zip` read-only. The executable SHA-256 is `414f96df7a35616cc4fbbc5bf21ecb6bb100800bfddfc071cf289879fb7ee1cb`. Preserve the [button and dial review](docs/engineering/music-reference.md#button-and-dial-review) and [interaction refinement](docs/engineering/music-reference.md#interaction-refinement). Compare future candidates against both frozen builds using the [performance replay](docs/engineering/music-reference.md#performance-replay).
+
+[Permanent workflow](docs/design-workflow.md) · [Engineering record](docs/engineering/README.md) · [Authoring trials](docs/ai-ui.md#first-pass-evaluation)
+
+Use this sequence for each new demo. Record decisions with the exact reviewed version, evidence location, date and outstanding exceptions. An unchecked approval blocks the dependent steps.
+
+- [x] Study pinned Rune `51fd90cb` and give an independent designer a clean checkout, fresh context and an open creative brief. The external working directory is `../SaltyUI-references/music-studio/`. Keep the brief and design evidence away from blind authors.
+- [x] Preserve the first draft and independent result, obtain independent design criticism, refine interactions and prepare the runnable reference, recording and limitations.
+- [x] **User approves Rune.** Freeze the approved source, assets, toolchain, test inputs, motion samples and visual specification.
+- [x] Preserve the blind SaltyUI draft, attempts and independent result. Show the runnable submission and its limitations before revealing the reference to any reproduction engineer.
+- [x] User authorized reproduction after reviewing Rove. Preserve the blind result unchanged.
+- [x] Review the BLOOD reproduction and track visual, motion and authoring gaps.
+- [x] **User approves SaltyUI.** The user accepted the controls build and requested a performance comparison with Rune.
+- [ ] Use new matched trials for authoring comparisons and test improved defaults and APIs with new authors on an unseen brief.
+- [x] Run the first optimization and fidelity pass. The Windows candidate `706ED29B` reduced median scrubbing CPU by 51% and matched all 224 controlled motion frames. See `../SaltyUI-references/sona-performance/Sona-Comparison.html`.
+- [x] Measure [cover and record motion](docs/engineering/music-reference.md#cover-motion-and-frame-pacing) on the 144 Hz Windows display. Candidate `CA92A0F2` lifts steady vinyl from 59.1 to 143.2 captured FPS. The visible full suite passed 24/24 including Gallery and all 14 builds.
+- [x] [Reversal and playback CPU](docs/engineering/music-reference.md#reversal-and-playback-cpu) candidate `456E6526` matched Rune at 143.99 captured reversal FPS. Steady playback CPU fell from 357 to 164 ms/s. The signed-off visual baseline is unchanged.
+- [ ] Investigate the remaining opening CPU difference and shared transitions across clips. Track the intermittent Gallery pixel mismatch and session save reliability separately.
+
+Proposed follow-ups after music include a photo gallery, messaging, settings, a creative tool, a productivity workspace and large data views. Choose each for a distinct interaction challenge.
+
+## Every release · Improve the development workflow
+
+- [ ] Capture comparable task times, attempts, recurring errors, manual work, corrections and missed UI defects. Start with the music reference. Mark unavailable measurements unknown.
+- [ ] Ask a fresh reviewer to identify the largest avoidable cost. Test alternatives against the current workflow with fixed quality checks and an unseen case. Include a simpler option.
+- [ ] Record evidence, rejected ideas, reversible changes and remaining uncertainty. Recheck prior decisions and the overhead of the review itself. Prune stale rules and tools. Carry one concrete follow-up into the next release and renew this checklist.
+
 ## Local 0.4.0 · Build and revise a responsive UI
 
-**Release on hold.** All 24/24 integration checks and 11/11 demos passed. First fix the six reproduced defects and add regression tests for click-through while a picker closes, the missing focus ring with reduced motion, low contrast during the Save transition, data loss on Gallery Reset, clipped Tab targets in Gallery and keyboard seeking in Vesper. [Visual review and reproduction steps](docs/visual-review-0.4.md)
+**Release on hold.** All 24/24 integration checks and 11/11 demos passed. Before releasing, fix the six reproduced defects and add regression tests for click-through while a picker closes, the missing focus ring with reduced motion, low contrast during the Save transition, data loss on Gallery Reset, clipped Tab targets in Gallery and keyboard seeking in Vesper. [Visual review and reproduction steps](docs/visual-review-0.4.md)
 
 [Authoring guide](docs/authoring.md) · [Implementation checklist and tests](docs/ai-ui.md#implementation-checklist) · [Seven historical probes](docs/ai-ui-probes.md) · [Local validation](docs/validation.md#local-040-checks) · [Quick performance checks](docs/quick-perf.md)
 

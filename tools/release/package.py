@@ -82,6 +82,8 @@ def starter(version, data):
         workspace=workspace,
     )
     return archive({
+        **{f"assets/atlas/{i}.jpg": (ROOT / f"assets/atlas/{i}.jpg").read_bytes() for i in range(7)},
+        "assets/atlas/README.md": source_bytes(ROOT / "tools/release/artwork.md"),
         "workspace.blood": workspace,
         "desk/main.blood": main,
         "desk/recipes.blood": recipes,

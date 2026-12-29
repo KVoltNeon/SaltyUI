@@ -1,5 +1,15 @@
 # Buttons with artwork
 
+Keep the same button key when switching its icon between `Icon.play()` and `Icon.pause()`. The two shapes morph in place, including when the user reverses during playback. Update the action name at the same time. The theme's `motion.playback` curve controls the timing. For a custom transport, `f.playback_glyph(key, rect, playing, color)` draws just the glyph. Supply the hit target, focus behavior and accessible name separately.
+
+Buttons default to `press_scale: 0.965` and `hover_scale: 1.0`. A click between paints still gives feedback. To keep a flat surface use `press_scale: 1.0`. Text, icons, artwork and background scale around the center. The hit region, accessible bounds, focus outline and neighboring controls stay put. Disabled controls and reduced motion use the resting size. Nonpositive or nonfinite factors are ignored.
+
+For a custom control, unwrap `f.begin_button(key, bounds, name, style)`. Use `pose.hover` and `pose.pressure` to draw the surface, then call `pose.finish(mut f)` exactly once. This takes care of semantics, hit testing, scaling and focus. Clamp spring values before using them as opacity. Keep clips balanced within the group.
+
+Short button captions roll automatically on the same key. Use `View.toolbar(...).reflow()` so the neighbors follow the new width. For a custom label use `f.changing_label`. Use `View.icon_toggle` or `f.symbol(key, bounds, selected, a, b)` to morph compatible paths. Different path structures blend around a common center. A fill change on the same silhouette can use the selection pulse.
+
+For captions that change width, call `let fit = f.animated_label_width(key, caption, .{ padding: 16.0, leading: 24.0 }, changed_ns)`. Padding is per side and leading includes the icon and its gap. Use `fit.width` for layout, target and sibling placement. Use `fit.text` for the natural text advance. Set size and weight to match the painted font. Minimum and maximum constrain every sampled outer width. The parent decides how to fit long captions. The default property is reserved for one measured width per key. Give the glyph the same input timestamp. See the [Copy test](../tests/render/animation_tests.blood) and [Sona](../examples/sona.blood).
+
 Use one accessible name that describes the action. The icon inherits the resolved foreground, including the contrasting foreground on a primary button. Its default tooltip repeats the name. Supply the final `hint` argument for a shortcut or a longer explanation.
 
 ~~~blood

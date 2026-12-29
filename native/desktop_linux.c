@@ -7,6 +7,11 @@
 #include <limits.h>
 #include <string.h>
 
+uint32_t sui_render_install_font(const char *path, size_t n, float tracking, float at, float em) {
+    (void)path; (void)n; (void)tracking; (void)at; (void)em;
+    return 0;
+}
+
 typedef struct {
     uint64_t id;
     GtkWidget *win, *area;
@@ -238,6 +243,10 @@ uint64_t sui_open_config(const char *title, size_t len, int32_t width, int32_t h
     return sui_open(title, len, width, height);
 }
 uint32_t sui_caption(uint64_t id, float height, float left, float right) { return 0; }
+void sui_window_minimum(uint64_t id, int32_t width, int32_t height) {
+    Window *w = lookup(id);
+    if (w) gtk_widget_set_size_request(w->area, width ? width : -1, height ? height : -1);
+}
 uint32_t sui_reduced_motion(void) {
     gboolean enabled = TRUE;
     GtkSettings *settings = gtk_settings_get_default();
@@ -311,6 +320,9 @@ uint32_t sui_next(SuiEvent *packet, uint32_t wait) {
     *packet = m->packet;
     return m->length + 1;
 }
+uint32_t sui_next_ns(SuiEvent *packet, uint32_t ns) {
+    return sui_next(packet, ns / 1000000 + (ns % 1000000 != 0));
+}
 void sui_take(char *payload, size_t n) {
     Message *m = g_queue_pop_head(&queue);
     if (m && m->length && n >= m->length) memcpy(payload, m->bytes, m->length);
@@ -325,6 +337,11 @@ static void color(cairo_t *cr, uint32_t c) {
     cairo_set_source_rgba(cr, (c >> 24) / 255., ((c >> 16) & 255) / 255.,
                           ((c >> 8) & 255) / 255., (c & 255) / 255.);
 }
+uint32_t sui_render_backdrop(uint64_t id, uint32_t save) {
+    (void)id; (void)save;
+    return 0;
+}
+
 uint32_t sui_render_begin(uint64_t id, uint32_t bg) {
     Window *w = lookup(id);
     if (!w || w->cr || w->width <= 0 || w->height <= 0 || w->scale <= 0 ||
@@ -371,6 +388,7 @@ static void round_box(cairo_t *cr, float x, float y, float w, float h, float r) 
         cairo_close_path(cr);
     } else cairo_rectangle(cr, x, y, w, h);
 }
+static PangoLayout *layout(cairo_t *cr, const char *s, size_t n, float size, unsigned weight);
 #include "premium_linux.inc"
 void sui_render_box(uint64_t id, float x, float y, float w, float h, uint32_t c, float r, float stroke) {
     cairo_t *cr = context(id);
@@ -400,7 +418,10 @@ static PangoLayout *layout(cairo_t *cr, const char *s, size_t n, float size, uns
         g_object_unref(ctx);
     }
     PangoFontDescription *font = pango_font_description_new();
-    pango_font_description_set_family(font, "sans-serif");
+    const unsigned family = weight & 0xfffff000u;
+    pango_font_description_set_family(font, family == 0x53551000u ? "serif" :
+        family == 0x53552000u ? "monospace" : "sans-serif");
+    if (family == 0x53551000u || family == 0x53552000u) weight &= 0xfffu;
     pango_font_description_set_weight(font, weight > 0 && weight <= 999 ? (PangoWeight)weight : PANGO_WEIGHT_NORMAL);
     pango_font_description_set_absolute_size(font, size * PANGO_SCALE);
     pango_layout_set_font_description(l, font);

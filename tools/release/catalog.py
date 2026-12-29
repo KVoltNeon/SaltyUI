@@ -700,7 +700,7 @@ def _extract_validators(fns_by_key: dict[tuple[str | None, str], _FnDef], src_te
         _require_match(r"std\.num\.min\(([0-9.]+),", reveal_slide_body, "reveal_slide_max").group(1)
     )
     m_layout_anim = _require_match(
-        r"f\.animate_rect\(key,\s*(\d+),\s*local,\s*([^\n)]+)\)",
+        r"f\.animate_rect\(key,\s*(\d+),\s*local,\s*(\.Tween[^\n)]+)\)",
         render_view_fn.body,
         "layout_reflow",
     )
@@ -843,9 +843,9 @@ def _control_motion(fn: _FnDef, kind: str) -> list[str]:
         return ["feedback", "segmented", "layout_reflow"]
     # A captioned icon is a Button routed through Frame.icon_label.
     if kind == "Icon" or fn.name in ("button_with_icon", "icon_label"):
-        return ["feedback", "Pulse", "layout_reflow"]
+        return ["feedback", "Pulse", "layout_reflow", "button_scale", "playback"]
     if kind in ("Button", "VisualButton"):
-        return ["feedback", "layout_reflow"]
+        return ["feedback", "layout_reflow", "button_scale"]
     if kind == "Checkbox":
         return ["feedback", "check", "layout_reflow"]
     if kind == "Switch":
@@ -1306,6 +1306,7 @@ def build(
     enums = {
         "ButtonIntent": _parse_enum(src_texts["src/widgets.blood"], "ButtonIntent"),
         "TextRole": _parse_enum(src_texts["src/typography.blood"], "TextRole"),
+        "FontFamily": _parse_enum(src_texts["src/typography.blood"], "FontFamily"),
         "TextOverflow": _parse_enum(src_texts["src/typography.blood"], "TextOverflow"),
         "Alignment": _parse_enum(src_texts["src/composition.blood"], "Alignment"),
         "IconColor": _parse_enum(src_texts["src/icons.blood"], "IconColor"),
@@ -1410,8 +1411,50 @@ def build(
             mod_entry["doc"] = fn.doc
         modifiers[name] = mod_entry
 
+    motion_helpers = {}
+    for owner, names in {
+        "Frame": ("begin_button", "hover_progress", "press_progress", "changing_label", "animated_label_width", "animate_rect_since",
+                  "page_transition", "begin_passive", "end_passive", "request_animation_frame",
+                  "playback_glyph", "symbol", "morph"),
+        "ButtonFeedback": ("finish",),
+        "Scene": ("fade_from", "clip_rounded_from", "cache_background"),
+    }.items():
+        for name in names:
+            fn = fns_by_key[(owner, name)]
+            if fn.vis != "pub":
+                raise ValueError(f"Motion helper {owner}.{name} must be public")
+            motion_helpers[f"{owner}.{name}"] = {
+                "source": fn.source, "params": fn.params[1:], "returns": fn.return_type, "doc": fn.doc,
+            }
+
+    def describe(owner, name, *, static=False):
+        fn = fns_by_key[(owner, name)]
+        if fn.vis != "pub":
+            raise ValueError(f"Helper {name} must be public")
+        return {
+            "source": fn.source, "params": fn.params[1:] if owner and not static else fn.params,
+            "returns": fn.return_type, "doc": fn.doc,
+        }
+
+    type_helpers = {"FontFamily.weight": describe("FontFamily", "weight"),
+                    "Frame.label": describe("Frame", "label"), "contrast_ink": describe(None, "contrast_ink")}
+    art = {f"Frame.{name}": describe("Frame", name) for name in
+           ("artwork", "image", "rotated_image", "pixels", "linear_gradient", "radial_gradient")}
+    art["Raster.new"] = describe("Raster", "new", static=True)
+    art["Raster.push"] = describe("Raster", "push")
     return {
         "schema": SCHEMA_VERSION,
+        "artwork": {"helpers": art, "assets": "assets/atlas/README.md",
+                    "crop": {k: v for k, (_, v) in _parse_struct(src_texts["src/premium.blood"], "Crop").items()}},
+        "elements": {
+            "roots": {f"Frame.{name}": describe("Frame", name) for name in ("show", "place", "transition_from")},
+            "constructors": {fn.name: describe(None, fn.name) for fn in all_fns
+                             if fn.vis == "pub" and fn.owner is None and fn.return_type == "El"},
+            "modifiers": {fn.name: describe("El", fn.name) for fn in all_fns
+                          if fn.vis == "pub" and fn.owner == "El"},
+            "recipe": "desk/main.blood",
+        },
+        "typography": {"helpers": type_helpers},
         "package": pkg_name,
         "version": version,
         "toolchain": toolchain,
@@ -1445,6 +1488,10 @@ def build(
         "modifiers": modifiers,
         "motion": {
             "defaults": motion_defaults,
+            "helpers": motion_helpers,
+            "button_scale": {"props": ["style.hover_scale", "style.press_scale"],
+                             "affects_layout": False, "affects_hit_bounds": False},
+            "playback": {"icons": ["play", "pause"], "keep_key": True, "curve": motion_defaults["playback"]},
             "transitions": validators["transitions"],
             "toggle": {"slot": validators["toggle_slot"], "curve": motion_defaults["toggle"]},
             "segmented": {

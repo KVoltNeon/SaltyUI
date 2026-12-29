@@ -1,0 +1,100 @@
+namespace salty
+
+// Hold the last presented paint, never the old widgets, routes or app state.
+// Pending pictures are discarded during shaping, hover retries and rollback.
+priv struct Replacement {
+    priv key: u64
+    priv revision: u64
+    priv viewport: Rect
+    priv visible: Scene
+    priv previous: Scene
+    priv progress: Motion
+    priv interruptions: u64 = 0
+}
+
+priv fn copy_picture(mut dest: Scene, source: Scene, start: u64) -> bool {
+    if start > source.len() || source.len()-start > 4096 { return false }
+    let base = dest.bytes.len()
+    for i in start..source.len() {
+        let cmd = source.commands[i]
+        let pos = dest.bytes.len()
+        let translated = match cmd {
+            .Text { rect,first,last,size,color,weight } => {
+                if pos-base+last-first > 8388608 { return false }
+                dest.bytes.push_bytes(source.bytes[first..last])
+                PaintCommand.Text { rect,first: pos,last: dest.bytes.len(),size,color,weight }
+            }
+            .Mark { rect,start: a,end,first,last,size,color,weight } => {
+                if pos-base+end-a > 8388608 { return false }
+                dest.bytes.push_bytes(source.bytes[a..end])
+                PaintCommand.Mark { rect,start: pos,end: dest.bytes.len(),first,last,size,color,weight }
+            }
+            .Premium { rect,kind,first,last,a,b,radius,width } => {
+                if pos-base+last-first > 8388608 { return false }
+                dest.bytes.push_bytes(source.bytes[first..last])
+                PaintCommand.Premium { rect,kind,first: pos,last: dest.bytes.len(),a,b,radius,width }
+            }
+            _ => cmd
+        }
+        dest.commands.push(translated)
+    }
+    true
+}
+
+priv fn reverse_commands(mut scene: Scene, start: u64, end: u64) {
+    let left = start
+    let right = end
+    while left+1 < right {
+        right -= 1
+        scene.commands.swap(left,right)
+        left += 1
+    }
+}
+
+/// Call after painting one balanced panel. Only the new controls own input.
+/// Give each panel a stable key and change revision on a content replacement.
+/// Opaque panels dissolve over a fully painted prior surface without a luminance dip.
+pub fn Frame.transition_from(mut f: Frame, first: u64, key: u64, revision: u64, viewport: Rect,
+    opaque: bool = false, timing: Tempo = .Glide) {
+    if key == 0 || first > f.scene.len() || viewport.is_empty() || !finite_rect(viewport) ||
+        f.reduced_motion || timing == .Still || f.paint_only { return }
+    let next = Replacement { key,revision,viewport,visible: Scene.new(),previous: Scene.new(),progress: Motion.new(1.0) }
+    for old in f.replacements {
+        if old.key != key { continue }
+        let changed = revision != old.revision
+        if !changed && !old.progress.active() { break }
+        if old.viewport != viewport { break }
+        next.interruptions = old.interruptions
+        if changed {
+            if old.progress.active() { next.interruptions += 1 }
+            if next.interruptions > 4 || !copy_picture(mut next.previous,old.visible,0) { break }
+            next.progress = Motion.new(0.0)
+        } else {
+            if !copy_picture(mut next.previous,old.previous,0) { break }
+            next.progress = old.progress
+        }
+        break
+    }
+    if next.progress.target != 1.0 { next.progress.to(1.0,timing.curve(),f.time_ns,false) }
+    if next.progress.tick(f.time_ns) { f.animation.playing = true }
+    if next.progress.active() {
+        let t = std.num.clamp(next.progress.value(),0.0,1.0)
+        f.scene.fade_from(first,t)
+        let split = f.scene.len()
+        let _ = copy_picture(mut f.scene,next.previous,0)
+        if !opaque { f.scene.fade_from(split,1.0-t) }
+        // Rotate the two ranges. Their absolute byte references stay valid.
+        reverse_commands(mut f.scene,first,split)
+        reverse_commands(mut f.scene,split,f.scene.len())
+        reverse_commands(mut f.scene,first,f.scene.len())
+        if first < f.scene.prefix { f.scene.prefix = 0 }
+    } else { next.previous.clear() }
+    if copy_picture(mut next.visible,f.scene,first) {
+        f.pending_replacements.push(move next)
+    }
+}
+
+/// A stable container that retains outgoing paint across a content change.
+pub fn page(id: u64, revision: u64, move body: El) -> El {
+    el().transition(id,revision).child(move body)
+}

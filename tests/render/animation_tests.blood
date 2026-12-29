@@ -1,5 +1,97 @@
 namespace salty
 
+test "a page host separates outgoing and incoming paint across rapid navigation" {
+    let f = animation_frame()
+    let packet = Packet { width: 320.0,height: 200.0 }
+    f.begin_at(packet,1000000)
+    let first = f.page_transition(8,std.u64.MAX)
+    f.commit()
+    assert first.opacity == 1.0 && first.outgoing == 0.0 && first.offset.y == 0.0 && !f.animating()
+    f.begin_at(packet,34000000)
+    let mid = f.page_transition(8,0,2000000,.{ offset: .{ x: -24.0,y: 0.0 } })
+    f.commit()
+    assert mid.offset.x < 0.0 && mid.offset.x > -24.0 && mid.offset.y == 0.0
+    assert mid.opacity > 0.0 && mid.opacity < 1.0 && mid.outgoing > 0.0 && mid.outgoing < 1.0
+    assert f.animating()
+    f.begin_at(packet,36000000)
+    let again = f.page_transition(8,std.u64.MAX,35000000)
+    f.commit()
+    assert again.outgoing >= mid.outgoing && again.opacity <= mid.opacity
+    f.set_reduced_motion(true)
+    f.begin_at(packet,40000000)
+    let end = f.page_transition(8,2)
+    f.commit()
+    assert end.offset.y == 0.0 && end.opacity == 1.0 && end.outgoing == 0.0 && !f.animating()
+    f.begin_at(packet,50000000)
+    f.commit()
+    assert f.animation_count() == 0
+}
+
+test "measured action labels keep their advance when layout shrinks or reverses" {
+    let f = animation_frame()
+    let packet = Packet { width: 320.0,height: 200.0 }
+    let style = LabelSizing { padding: 10.0,leading: 22.0,maximum: 152.0 }
+    f.begin_at(packet,0)
+    f.set_label_width("Copy",14.0,600,35.0)
+    assert f.animated_label_width(42,"Copy",style).width == 77.0
+    f.commit()
+    f.begin_at(packet,65000000)
+    f.set_label_width("Copied to clipboard",14.0,600,144.0)
+    let mid = f.animated_label_width(42,"Copied to clipboard",style,1000000)
+    f.commit()
+    assert mid.text == 144.0 && mid.width > 77.0 && mid.width < 152.0
+    f.begin_at(packet,65000000)
+    f.set_label_width("Copy",14.0,600,35.0)
+    assert f.animated_label_width(42,"Copy",style).width == mid.width
+    f.commit()
+    f.set_reduced_motion(true)
+    f.begin_at(packet,66000000)
+    f.set_label_width("Copied to clipboard",14.0,600,144.0)
+    assert f.animated_label_width(42,"Copied to clipboard",style).width == 152.0
+    f.commit()
+    assert !f.animating()
+}
+
+test "custom frame requests share refresh deadlines and stop on omission or reduction" {
+    let f = animation_frame()
+    let p = Packet { width: 320.0,height: 200.0 }
+    f.set_refresh_rate(144)
+    f.begin_at(p,100)
+    f.request_animation_frame()
+    f.request_animation_frame()
+    f.commit()
+    assert f.animation_deadline() == .Some(6944544) && f.animation_count() == 0
+    assert f.take_animation_wake(6944544) && !f.take_animation_wake(6944544)
+    f.begin_at(p,6944544)
+    f.commit()
+    assert !f.animating() && f.animation_deadline().is_none()
+    f.set_reduced_motion(true)
+    f.begin_at(p,16000000)
+    f.request_animation_frame()
+    f.commit()
+    assert !f.animating() && f.animation_deadline().is_none()
+}
+
+priv fn transport_pose(mut f: Frame, now: u64, playing: bool) -> f32 {
+    f.begin_at(Packet { width: 320.0,height: 200.0 },now)
+    f.playback_glyph(4,Rect.new(20.0,20.0,24.0,24.0),playing,0xffffffff)
+    f.commit()
+    assert f.scene.len() == 2 && f.scene.is_balanced()
+    f.animated_value(4,535) ?? -1.0
+}
+
+test "play pause reversal retains the visible pose and reduced motion settles both contours" {
+    let f = animation_frame()
+    assert transport_pose(mut f,1,false) == 0.0
+    assert transport_pose(mut f,2,true) == 0.0 && f.animating()
+    let mid = transport_pose(mut f,72000002,true)
+    assert mid > 0.0 && mid < 1.0
+    assert transport_pose(mut f,72000002,false) == mid
+    assert transport_pose(mut f,1600000000,false) == 0.0 && !f.animating()
+    f.set_reduced_motion(true)
+    assert transport_pose(mut f,1600000001,true) == 1.0 && !f.animating()
+}
+
 priv fn animation_frame(index: u64 = 0) -> Frame {
     Frame.new(index, index + 1, Rect.new(0.0, 0.0, 320.0, 200.0))
 }
@@ -9,6 +101,29 @@ priv fn scroll_sample(mut f: Frame, now: u64, goal: f32, direct: bool = false) -
     let y = f.scroll_offset(4,1,goal,now,direct)
     f.commit()
     y
+}
+
+test "shared bounds use input time while matching an on-time interruption" {
+    let late = animation_frame()
+    let exact = animation_frame()
+    let p = Packet { width: 320.0,height: 200.0 }
+    let from = Rect.new(14.0,170.0,20.0,20.0)
+    let to = Rect.new(36.0,8.0,160.0,160.0)
+    let spring = Curve.Spring { seconds: 0.52,bounce: 0.025 }
+    for ms in [0u64,25,72,113,150,1400] {
+        let time = ms*1000000+1
+        let target = if ms >= 25 && ms < 113 { to } else { from }
+        exact.begin_at(p,time)
+        let pose = exact.animate_rect(8,1,target,spring)
+        exact.commit()
+        if ms == 25 || ms == 113 { continue }
+        late.begin_at(p,time)
+        let current = late.animate_rect_since(8,1,target,spring,if ms >= 113 { 113000001 } else { 25000001 })
+        late.commit()
+        assert current.x == pose.x && current.y == pose.y && current.w == pose.w && current.h == pose.h
+        if ms == 72 { assert current.w > from.w && current.w < to.w }
+    }
+    assert !late.animating()
 }
 
 test "wheel motion moves on a same-clock paint and reverses from the committed position" {

@@ -6,8 +6,24 @@ pub enum TextRole { Body, Heading, Caption }
 @derive(Copy, Eq)
 pub enum TextOverflow { Ellipsis, Wrap, Clip }
 
+/// System uses the app's installed face when present. Serif and Mono
+/// use the platform's reading and fixed-width families in the same scene.
+@derive(Copy, Eq)
+pub enum FontFamily { System, Serif, Mono }
+
+/// A font descriptor for low-level text, metrics, hit testing and carets.
+/// The original numeric weight remains the default family on every host.
+pub fn FontFamily.weight(family: FontFamily, value: u32 = 400) -> u32 {
+    if family == .System { return value }
+    let w = if value >= 1 && value <= 999 { value } else { 400 }
+    if family == .Serif { 0x53551000 | w } else { 0x53552000 | w }
+}
+
 @derive(Copy)
 pub struct TextStyle {
+    pub family: FontFamily = .System
+    /// Minimum line box in DIPs. Extra leading is shared above and below.
+    pub line_height: f32 = 0.0
     pub role: TextRole = .Body
     pub align: Alignment = .Start
     pub vertical: Alignment = .Center
@@ -40,6 +56,7 @@ priv fn font_style(style: TextStyle, t: WidgetTheme) -> TextStyle {
         }
     }
     if font.weight == 0 { font.weight = if style.role == .Heading { 600 } else { 400 } }
+    font.weight = font.family.weight(font.weight)
     if font.color == 0 { font.color = if style.role == .Caption { t.muted } else { t.text } }
     font
 }
@@ -56,8 +73,10 @@ priv fn view_font(v: View, widget: WidgetStyle, weight: u32, decorative: bool = 
 priv fn line_metrics(mut f: Frame, caption: str, font: TextStyle, mut fit: TextFit) -> TextMetrics {
     let i = request_label(mut f, caption, font.size, font.weight)
     if f.metrics.labels[i].estimated { fit.estimated = true }
-    TextMetrics { width: f.metrics.labels[i].width, height: f.metrics.labels[i].height,
-        baseline: f.metrics.labels[i].baseline }
+    let natural = f.metrics.labels[i].height
+    let height = if font.line_height.is_finite() { std.num.max(natural,font.line_height) } else { natural }
+    TextMetrics { width: f.metrics.labels[i].width, height,
+        baseline: f.metrics.labels[i].baseline+(height-natural)*0.5 }
 }
 
 /// Measure complete candidates, keeping the same shaping context as the painted string.
@@ -178,6 +197,19 @@ priv fn align_origin(start: f32, slack: f32, align: Alignment) -> f32 {
     start + alignment_offset(std.num.max(0.0, slack).to_f64(), align).to_f32()
 }
 
+priv fn place_line(mut f: Frame, bounds: Rect, font: TextStyle, paint: bool, mut fit: TextFit,
+    y: f32, text: str, m: TextMetrics) {
+    let x = align_origin(bounds.x, bounds.w - m.width, font.align)
+    let area = Rect.new(x, y, m.width, m.height)
+    if fit.lines == 0 { fit.baseline = y + m.baseline }
+    fit.lines += 1
+    fit.bounds = fit.bounds.join(area.intersect(bounds))
+    if paint {
+        // Give rasterizers the remainder of the line to absorb fractional overhangs.
+        f.scene.text(Rect.new(x, y, bounds.right() - x, m.height), text, font.size, font.color, font.weight)
+    }
+}
+
 priv fn layout_label(mut f: Frame, bounds: Rect, caption: str, font: TextStyle, paint: bool) -> TextFit {
     let fit = TextFit { bounds: Rect.new(bounds.x, bounds.y, 0.0, 0.0) }
     if caption.is_empty() || !finite_box(bounds) ||
@@ -189,6 +221,16 @@ priv fn layout_label(mut f: Frame, bounds: Rect, caption: str, font: TextStyle, 
         fit.shortened = true
         return fit
     }
+    // A complete line needs neither a paragraph copy nor a vector of owned lines.
+    if !caption.contains("\n") && !caption.contains("\r") {
+        let m = line_metrics(mut f, caption, font, mut fit)
+        if m.width <= bounds.w && m.height <= bounds.h {
+            fit.intrinsic = m.width
+            let y = align_origin(bounds.y, bounds.h - m.height, font.vertical)
+            place_line(mut f, bounds, font, paint, mut fit, y, caption, m)
+            return fit
+        }
+    }
     let lines = break_lines(mut f, caption, bounds, font, mut fit)
     let total: f32 = 0.0
     for line in lines { total += line.metrics.height }
@@ -196,17 +238,8 @@ priv fn layout_label(mut f: Frame, bounds: Rect, caption: str, font: TextStyle, 
     if total > bounds.h { fit.shortened = true }
     if paint && fit.shortened { f.scene.clip(bounds) }
     for line in lines {
-        let m = line.metrics
-        let x = align_origin(bounds.x, bounds.w - m.width, font.align)
-        let area = Rect.new(x, y, m.width, m.height)
-        if fit.lines == 0 { fit.baseline = y + m.baseline }
-        fit.lines += 1
-        fit.bounds = fit.bounds.join(area.intersect(bounds))
-        if paint {
-            // Give rasterizers the remainder of the line to absorb fractional overhangs.
-            f.scene.text(Rect.new(x, y, bounds.right() - x, m.height), line.text, font.size, font.color, font.weight)
-        }
-        y += m.height
+        place_line(mut f, bounds, font, paint, mut fit, y, line.text, line.metrics)
+        y += line.metrics.height
     }
     if paint && fit.shortened { f.scene.unclip() }
     fit

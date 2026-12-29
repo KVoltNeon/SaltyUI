@@ -1,0 +1,107 @@
+namespace salty
+
+priv fn tracking_width(value: str, tracking: f32) -> f32 {
+    if tracking == 0.0 || !tracking.is_finite() { return 0.0 }
+    let offset = 0u64
+    let extra = 0.0f32
+    while offset < value.len() {
+        offset = std.text.next_grapheme(value,offset)
+        extra += tracking
+    }
+    extra
+}
+
+priv fn prepare_el(mut f: Frame, mut e: El, theme: WidgetTheme, font: TextStyle, available: f32) {
+    if e.face.is_none() { e.face = .Some(font.family) }
+    if e.weight == 0 { e.weight = font.weight }
+    if e.type_size == 0.0 { e.type_size = font.size }
+    let face = e.face ?? .System
+    let w = if e.width >= 0.0 { e.width } else { available }
+    let inner = std.num.max(0.0,w-2.0*e.px)
+    let x = 0.0f32
+    let y = 0.0f32
+    if !e.caption.is_empty() {
+        let index = request_label(mut f,e.caption,e.type_size,face.weight(e.weight))
+        x = f.metrics.labels[index].width
+        y = std.num.max(e.leading,f.metrics.labels[index].height)
+        x += tracking_width(e.caption,e.spacing_text)
+        // Allow fractional text advances to survive subtraction of the parent's padding.
+        x = std.num.max(0.0,x).ceil()
+        y = y.ceil()
+    }
+    if e.widget is .Some(v) {
+        x = inner
+        y = f.content_height(v,inner,theme)
+    }
+    let first = true
+    for child in mut e.children {
+        prepare_el(mut f,mut child,theme,.{ size: e.type_size, weight: e.weight, family: face },inner)
+        if child.pin.is_some() { continue }
+        let gap = if first { 0.0 } else { e.spacing }
+        first = false
+        x = if e.axis == .Across { x+gap+child.natural_w } else { std.num.max(x,child.natural_w) }
+        y = if e.axis == .Down { y+gap+child.natural_h } else { std.num.max(y,child.natural_h) }
+    }
+    e.natural_w = if e.width >= 0.0 { e.width } else { x+2.0*e.px }
+    e.natural_h = if e.height >= 0.0 { e.height } else { y+2.0*e.py }
+}
+
+priv fn el_content(e: El, box: Rect) -> Rect {
+    Rect.new(box.x+e.px,box.y+e.py,std.num.max(0.0,box.w-2.0*e.px),std.num.max(0.0,box.h-2.0*e.py))
+}
+
+// Flexible children divide the remainder. Preserve explicit extents before
+// shrinking intrinsic labels, including when a measured toolbar gets narrower.
+priv fn el_children(mut f: Frame, e: El, box: Rect, parent: u64, theme: WidgetTheme,
+    decorative: bool, origin: Point, offset: Point) {
+    let area = el_content(e,box)
+    let row_axis = e.axis == .Across
+    let overlay = e.axis == .Overlay
+    let fixed = 0.0f32
+    let natural = 0.0f32
+    let shares = 0.0f32
+    let first = true
+    for c in e.children {
+        if c.pin.is_some() || overlay { continue }
+        if !first { fixed += e.spacing }
+        first = false
+        let length = if row_axis { c.natural_w } else { c.natural_h }
+        if c.flex > 0.0 { shares += c.flex }
+        else if (row_axis && c.width >= 0.0) || (!row_axis && c.height >= 0.0) { fixed += length }
+        else { natural += length }
+    }
+    let total = if row_axis { area.w } else { area.h }
+    let extra = std.num.max(0.0,total-fixed-natural)
+    let ratio = if natural > 0.0 { std.num.clamp((total-fixed)/natural,0.0,1.0) } else { 1.0 }
+    let cursor = if shares > 0.0 { 0.0 } else { align_origin(0.0,extra,if row_axis { e.horizontal } else { e.vertical }) }
+    for c in e.children {
+        let r = Rect.new(area.x,area.y,c.natural_w,c.natural_h)
+        if c.pin is .Some(pin) {
+            r.x += pin.x
+            r.y += pin.y
+        } else {
+            if !row_axis || overlay {
+                if c.width < 0.0 { r.w = if e.stretch { area.w } else { std.num.min(area.w,r.w) } }
+                r.x = align_origin(area.x,area.w-r.w,e.horizontal)
+            }
+            if row_axis || overlay {
+                if c.height < 0.0 { r.h = if e.stretch { area.h } else { std.num.min(area.h,r.h) } }
+                r.y = align_origin(area.y,area.h-r.h,e.vertical)
+            }
+            if !overlay {
+                if row_axis {
+                    r.x += cursor
+                    if c.flex > 0.0 { r.w = extra*c.flex/shares }
+                    else if c.width < 0.0 { r.w *= ratio }
+                    cursor += r.w+e.spacing
+                } else {
+                    r.y += cursor
+                    if c.flex > 0.0 { r.h = extra*c.flex/shares }
+                    else if c.height < 0.0 { r.h *= ratio }
+                    cursor += r.h+e.spacing
+                }
+            }
+        }
+        render_el(mut f,c,r,parent,theme,decorative,origin,offset)
+    }
+}

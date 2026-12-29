@@ -43,6 +43,21 @@ class CheckChangedMappingTests(unittest.TestCase):
                 check = next(c for c in plan.checks if c.name == "blood-test")
                 self.assertIn("tests/binding_tests.blood", check.argv)
 
+    def test_studio_examples_do_not_build_the_legacy_namesake(self) -> None:
+        path = "examples/studio/hello.blood"
+        checks = {c.name: c.argv for c in self._plan([path]).checks}
+        self.assertEqual(checks["blood-test"], ["blood.exe", "test", path])
+        self.assertEqual(checks["studio-review"][-2:], ["--review", "hello"])
+        self.assertNotIn("build-demos", checks)
+        for plan in (self._plan([path, "tools/showcase/studio.html"]), self._plan([], run_all=True)):
+            self.assertEqual(next(c.argv for c in plan.checks if c.name == "studio-review")[-1], "--review")
+
+    def test_sona_catalog_and_artwork_rebuild_the_app(self) -> None:
+        for path in ("examples/sona_catalog.blood", "assets/sona/hero.png", "examples/sona.blood"):
+            plan = self._plan([path])
+            build = next(c for c in plan.checks if c.name == "build-demos")
+            self.assertIn("@('sona')", build.argv[-1])
+
     def test_quick_and_inspection_tools_have_focused_checks(self) -> None:
         quick = self._plan(["tools/premium/quick.py"], include_gui=True)
         self.assertEqual([c.name for c in quick.checks], ["tools-unittest"])

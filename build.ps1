@@ -3,8 +3,8 @@ param(
     [string]$Blood,
     [switch]$Verify,
     [switch]$Smoke,
-    [ValidateSet("hello", "editor", "data", "workspace", "gallery", "atlas", "motion", "prism", "console", "library", "preferences", "probe", "fairness")]
-    [string[]]$Demos = @("hello", "editor", "data", "workspace", "gallery", "atlas", "motion", "prism", "console", "library", "preferences", "probe", "fairness"),
+    [ValidateSet("hello", "editor", "data", "workspace", "gallery", "atlas", "motion", "prism", "console", "library", "preferences", "probe", "fairness", "sona")]
+    [string[]]$Demos = @("hello", "editor", "data", "workspace", "gallery", "atlas", "motion", "prism", "console", "library", "preferences", "probe", "fairness", "sona"),
     [ValidateRange(1, 3)]
     [int]$Jobs = [Math]::Min(3, [Environment]::ProcessorCount)
 )
@@ -20,6 +20,10 @@ try {
     if (Test-Path -LiteralPath (Join-Path $llvm 'clang.exe')) { $env:Path = "$llvm;$env:Path" }
     Write-Host $version
     New-Item build -ItemType Directory -Force | Out-Null
+    if ($Smoke -or $Demos -contains "sona") {
+        New-Item build\assets -ItemType Directory -Force | Out-Null
+        Copy-Item -LiteralPath 'assets\sona' -Destination 'build\assets' -Recurse -Force
+    }
     if ($Smoke -or $Demos -contains 'atlas' -or $Demos -contains 'library') {
         New-Item 'build\assets' -ItemType Directory -Force | Out-Null
         Copy-Item -LiteralPath 'assets\atlas' -Destination 'build\assets' -Recurse -Force
@@ -31,7 +35,7 @@ try {
             if ($LASTEXITCODE) { throw "BLOOD $verb failed" }
         }
     }
-    if ($Smoke) { $Demos = @("hello", "editor", "data", "workspace", "gallery", "atlas", "motion", "prism", "console", "library", "preferences", "probe", "fairness") }
+    if ($Smoke) { $Demos = @("hello", "editor", "data", "workspace", "gallery", "atlas", "motion", "prism", "console", "library", "preferences", "probe", "fairness", "sona") }
     # Explicit databases conflict with --slot. Repeated names share an output path.
     if ($env:BLOOD_DB -or @($Demos | Sort-Object -Unique).Count -lt $Demos.Count) { $Jobs = 1 }
     if ($Jobs -eq 1 -or $Demos.Count -le 1) {

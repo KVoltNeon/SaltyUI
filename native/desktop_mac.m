@@ -312,6 +312,15 @@ uint64_t sui_open_config(const char *title, size_t len, int32_t width, int32_t h
     return sui_open(title, len, width, height);
 }
 uint32_t sui_caption(uint64_t token, float height, float left, float right) { return 0; }
+void sui_window_minimum(uint64_t token, int32_t width, int32_t height) {
+    @autoreleasepool {
+        NSWindow *window = windows[@(token)];
+        NSSize size = window.contentMinSize;
+        if (width > 0) size.width = width;
+        if (height > 0) size.height = height;
+        window.contentMinSize = size;
+    }
+}
 uint32_t sui_reduced_motion(void) {
     @autoreleasepool { return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion ? 1 : 0; }
 }
@@ -392,6 +401,9 @@ uint32_t sui_next(SuiEvent *out, uint32_t wait) {
     }
 }
 
+uint32_t sui_next_ns(SuiEvent *packet, uint32_t ns) {
+    return sui_next(packet, ns / 1000000 + (ns % 1000000 != 0));
+}
 void sui_take(char *out, size_t capacity) {
     @autoreleasepool {
         if (!queue.count) return;
@@ -410,7 +422,14 @@ static void ink(CGContextRef context, uint32_t rgba) {
     CGContextSetRGBStrokeColor(context, r, g, b, a);
 }
 
+static void drawTracked(uint64_t token, float x, float y, float w, float h, const char *bytes,
+                        size_t count, float size, uint32_t color, uint32_t weight, float spacing);
 #include "premium_mac.inc"
+
+uint32_t sui_render_backdrop(uint64_t token, uint32_t save) {
+    (void)token; (void)save;
+    return 0;
+}
 
 uint32_t sui_render_begin(uint64_t token, uint32_t background) {
     @autoreleasepool {
@@ -528,12 +547,24 @@ static NSFontWeight fontWeight(uint32_t weight) {
     return NSFontWeightUltraLight;
 }
 
-static CTLineRef createLine(NSString *text, float size, uint32_t weight, SuiMetrics *metrics) {
+static CTLineRef spacedLine(NSString *text, float size, uint32_t weight, SuiMetrics *metrics, NSNumber *spacing) {
     if (!text || !(size > 0) || !isfinite(size)) return NULL;
-    NSFont *font = [NSFont systemFontOfSize:size weight:fontWeight(weight)];
-    NSAttributedString *attributed = [[NSAttributedString alloc] initWithString:text attributes:@{
+    uint32_t family = weight & 0xfffff000u;
+    NSFont *font = nil;
+    if (family == 0x53551000u || family == 0x53552000u) {
+        weight &= 0xfffu;
+        if (family == 0x53551000u) {
+            font = [NSFont fontWithName:(weight >= 600 ? @"Georgia-Bold" : @"Georgia") size:size];
+        } else {
+            font = [NSFont monospacedSystemFontOfSize:size weight:fontWeight(weight)];
+        }
+    }
+    if (!font) font = [NSFont systemFontOfSize:size weight:fontWeight(weight)];
+    NSMutableDictionary *attributes = [@{
         NSFontAttributeName: font, (__bridge NSString *)kCTForegroundColorFromContextAttributeName: @YES
-    }];
+    } mutableCopy];
+    if (spacing) attributes[NSKernAttributeName] = spacing;
+    NSAttributedString *attributed = [[NSAttributedString alloc] initWithString:text attributes:attributes];
     CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attributed);
     if (line && metrics) {
         CGFloat ascent, descent, leading;
@@ -542,6 +573,15 @@ static CTLineRef createLine(NSString *text, float size, uint32_t weight, SuiMetr
         metrics->height = metrics->baseline + MAX(descent, -font.descender) + MAX(leading, 0);
     }
     return line;
+}
+
+static CTLineRef createLine(NSString *text, float size, uint32_t weight, SuiMetrics *metrics) {
+    return spacedLine(text,size,weight,metrics,nil);
+}
+
+uint32_t sui_render_install_font(const char *path, size_t n, float tracking, float at, float em) {
+    (void)path; (void)n; (void)tracking; (void)at; (void)em;
+    return 0;
 }
 
 uint32_t sui_render_metrics(const char *bytes, size_t count, float size, uint32_t weight, SuiMetrics *out) {
@@ -594,11 +634,16 @@ uint32_t sui_render_caret(float w, float h, const char *bytes, size_t count, uin
 
 void sui_render_label(uint64_t token, float x, float y, float w, float h,
                       const char *bytes, size_t count, float size, uint32_t color, uint32_t weight) {
+    drawTracked(token,x,y,w,h,bytes,count,size,color,weight,NAN);
+}
+
+static void drawTracked(uint64_t token, float x, float y, float w, float h, const char *bytes,
+                        size_t count, float size, uint32_t color, uint32_t weight, float spacing) {
     @autoreleasepool {
         CGContextRef context = viewFor(token).drawing;
         if (!context) return;
         SuiMetrics metrics;
-        CTLineRef line = createLine(decode(bytes, count), size, weight, &metrics);
+        CTLineRef line = spacedLine(decode(bytes,count),size,weight,&metrics,isfinite(spacing) ? @(spacing) : nil);
         if (!line) return;
         CGContextSaveGState(context);
         CGContextClipToRect(context, CGRectMake(x, y, w, h));

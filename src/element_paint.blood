@@ -1,0 +1,159 @@
+namespace salty
+
+priv fn el_label(mut f: Frame, e: El, rect: Rect, theme: WidgetTheme, parent: u64, decorative: bool) {
+    let family = e.face ?? .System
+    let weight = family.weight(e.weight)
+    let key = if e.id != 0 { e.id } else { f.key(parent,"#text-${f.element_count}") ?? 0 }
+    let fit = TextFit { bounds: rect }
+    if e.id != 0 && e.horizontal == .Center && e.timing != .Still && !e.caption.contains("\n") {
+        f.changing_label(key,rect,e.caption,e.type_size,theme.text,weight,e.spacing_text)
+    } else if e.spacing_text != 0.0 && e.natural_w <= rect.w+2.0*e.px+0.01 {
+        let x = align_origin(rect.x,rect.w-e.natural_w+2.0*e.px,e.horizontal)
+        f.scene.clip(rect)
+        f.scene.tracked_text(Rect.new(x,rect.y,rect.right()-x,rect.h),e.caption,e.type_size,theme.text,weight,e.spacing_text)
+        f.scene.unclip()
+    } else {
+        fit = f.label(rect,e.caption,.{ size: e.type_size, family, weight: e.weight, color: theme.text,
+            align: e.horizontal, vertical: e.vertical, line_height: e.leading })
+    }
+    let visible = f.bounds.intersect(rect)
+    if !decorative && !f.paint_only && !visible.is_empty() {
+        let _ = f.access.add(key,.Text,e.caption,"",visible,.{})
+        if f.recording {
+            f.details.push(ControlInfo { key,parent,name: "text",role: "text",label: e.caption.clone(),
+                bounds: rect,target: rect,hit: visible,clip: f.bounds,shortened: fit.shortened,
+                estimated: fit.estimated,intrinsic: fit.intrinsic,available: rect.w })
+        }
+    }
+}
+
+priv fn render_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: WidgetTheme,
+    decorative: bool, origin: Point, offset: Point) {
+    if f.failure.is_some() { return }
+    f.element_count += 1
+    let key = e.id
+    let interactive = !e.name.is_empty()
+    if !finite_rect(target) || !e.rounding.is_finite() || !e.alpha.is_finite() {
+        f.failure = bad_view(e.name,"bounds","Use finite dimensions and paint values")
+        return
+    }
+    if key != 0 && !reserve_view(mut f.ids.live,"?el/$key") {
+        f.failure = bad_view(e.name,"key","Use a distinct element key for each layer")
+        return
+    }
+    if (interactive && (key == 0 || !has_name(e.name))) || (key == 0 && e.revision.is_some()) {
+        f.failure = bad_view(e.name,"key","Use a positive key and a descriptive control name")
+        return
+    }
+    let moving = key != 0 && e.timing != .Still
+    let curve = e.timing.curve()
+    let box = target
+    let bg = e.background
+    let ink = e.ink
+    let radius = e.rounding
+    let alpha = e.alpha
+    let zoom = e.zoom
+    let outline = e.outline
+    if moving {
+        box = f.animate_rect(key,640,Rect.new(target.x-origin.x,target.y-origin.y,target.w,target.h),curve)
+        box.x += origin.x
+        box.y += origin.y
+        bg = f.animate_color(key,641,bg,curve)
+        radius = f.animate(key,642,radius,curve)
+        alpha = f.animate(key,643,alpha,curve)
+        zoom = f.animate(key,646,zoom,curve)
+        outline = f.animate_color(key,647,outline,curve)
+        if ink != 0 { ink = f.animate_color(key,644,ink,curve) }
+    }
+    box.x += offset.x
+    box.y += offset.y
+    radius = std.num.clamp(radius,0.0,std.num.min(box.w,box.h)*0.5)
+    let theme = inherited
+    if ink != 0 { theme.text = ink }
+    let style = WidgetStyle { theme, disabled: e.inactive, selected: e.chosen, hover_scale: e.over, press_scale: e.down_scale }
+    style.theme.radius = radius
+    let visible = !f.bounds.intersect(box).is_empty()
+    let group = f.group_hover
+    if e.fade is .Some(range) { alpha *= range.x+(range.y-range.x)*group }
+    let active = interactive && visible && alpha > 0.0 && e.alpha > 0.0
+    let over = 0.0f32
+    let pressure = 0.0f32
+    if active {
+        let role: AccessibleRole = if e.check.is_some() { .CheckBox } else { .Button }
+        if !register_widget(mut f,key,box,role,e.name,"",style,e.check ?? false) {
+            f.failure = bad_view(e.name,"key","Check the control name and duplicate targets")
+            return
+        }
+        if !e.inactive && !f.paint_only {
+            over = f.hover_progress(key)
+            pressure = f.press_progress(key)
+        }
+    }
+    if e.hot_bg is .Some(hot) { bg = mix_color(bg,hot,over) }
+    if e.hot_line is .Some(line) { outline = mix_color(outline,line,over) }
+    if interactive { f.group_hover = over }
+    let first = f.scene.len()
+    let previous = f.bounds
+    if e.shade != 0 { f.shadow(box,e.shade,radius,e.blur,e.drop) }
+    let inside = f.scene.len()
+    if e.mask { f.bounds = previous.intersect(box) }
+    if e.stop is .Some(end) {
+        let stop = if moving { f.animate_color(key,645,end,curve) } else { end }
+        f.gradient(box,bg,stop,radius,e.down)
+    } else { f.scene.fill(box,bg,radius) }
+    if !e.picture.is_empty() {
+        let crop = e.crop
+        crop.radius = radius
+        let _ = f.artwork(box,e.picture,crop)
+    }
+    let area = el_content(e,box)
+    let prior_passive = f.paint_only
+    f.paint_only = prior_passive || e.alpha <= 0.0 || alpha <= 0.0 || e.inactive
+    if !e.caption.is_empty() { el_label(mut f,e,area,theme,parent,decorative || interactive) }
+    if e.other.present() {
+        let _ = f.symbol(key,area,e.on,e.glyph,e.other,style)
+    } else if e.glyph.present() {
+        let _ = paint_icon(mut f,area,e.glyph,style,theme.text,1.0,key)
+    }
+    if e.widget is .Some(view) {
+        f.failure = validate_tree(view,mut f.ids.live,0)
+        if f.failure.is_none() && !render_view(mut f,view,0,area,WidgetStyle { theme,disabled: e.inactive },400) && f.failure.is_none() {
+            f.failure = bad_view(view.name,"key","Check the embedded control and its key")
+        }
+    }
+    if !e.children.is_empty() {
+        let next_origin = if moving { Point { x: target.x, y: target.y } } else { origin }
+        el_children(mut f,e,target,if key != 0 { key } else { parent },theme,decorative || interactive,
+            next_origin,.{ x: box.x-target.x,y: box.y-target.y })
+    }
+    f.paint_only = prior_passive
+    f.group_hover = group
+    f.bounds = previous
+    if over > 0.0 && e.wash != 0 { f.scene.fill(box,mix_color(0,e.wash,over),radius) }
+    if e.mask { f.scene.clip_rounded_from(inside,box,radius) }
+    if outline != 0 { f.scene.stroke(box,outline,radius,e.stroke) }
+    if active && !f.reduced_motion { apply_button_scale(mut f,first,box,style,over,pressure) }
+    if e.inactive { alpha *= 0.48 }
+    if alpha < 1.0 || zoom != 1.0 { f.scene.fade_from(first,alpha,std.num.max(0.001,zoom),box.center()) }
+    if e.revision is .Some(revision) {
+        f.transition_from(first,key,revision,box,(bg & 255) == 255 && alpha >= 1.0,e.timing)
+    }
+    if active && key != f.pointer_focus { end_button(mut f,key,box,style) }
+}
+
+/// Place a composed root in an exact viewport. The frame owns measurement,
+/// input, the accessibility tree and the animation clock.
+pub fn Frame.place(mut f: Frame, bounds: Rect, move root: El, theme: WidgetTheme = .{}) -> bool {
+    if f.failure.is_some() { return false }
+    f.mounted = true
+    prepare_el(mut f,mut root,theme,.{ size: theme.size, weight: 400 },bounds.w)
+    render_el(mut f,root,bounds,0,theme,false,.{ x: 0.0,y: 0.0 },.{ x: 0.0,y: 0.0 })
+    if f.failure.is_none() { finish_picker(mut f) }
+    f.failure.is_none()
+}
+
+/// Fill the window with a composed root.
+pub fn Frame.show(mut f: Frame, move root: El, theme: WidgetTheme = .{}) -> bool {
+    let bounds = f.bounds
+    f.place(bounds,move root,theme)
+}

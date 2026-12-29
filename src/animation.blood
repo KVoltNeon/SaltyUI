@@ -57,12 +57,26 @@ priv struct Playback {
     priv settled: bool = false
 }
 
+@derive(Copy)
+priv struct CaptionMotion {
+    priv first: u64
+    priv length: u64
+    priv prior: u64 = 0
+    priv old_length: u64 = 0
+    priv direction: f32 = 1.0
+    priv progress: Motion
+}
+
 priv struct FrameAnimation {
     priv scalars: Properties<Motion>
     priv boxes: Properties<BoxMotion>
     priv colors: Properties<TintMotion>
     priv layers: Properties<Motion>
     priv clocks: Properties<Playback>
+    priv pages: Properties<PageMotion>
+    priv captions: Properties<CaptionMotion>
+    priv text: std.bytes.Bytes
+    priv pending_text: std.bytes.Bytes
     priv interval: u64 = 16666667
     priv painted_ns: u64 = 0
     priv due: Option<u64> = .None
@@ -74,7 +88,8 @@ priv struct FrameAnimation {
 priv fn new_animation() -> FrameAnimation {
     FrameAnimation {
         scalars: Properties.new(), boxes: Properties.new(), colors: Properties.new(),
-        layers: Properties.new(), clocks: Properties.new()
+        layers: Properties.new(), clocks: Properties.new(), pages: Properties.new(),
+        captions: Properties.new(), text: std.bytes.Bytes.new(), pending_text: std.bytes.Bytes.new()
     }
 }
 
@@ -84,6 +99,9 @@ priv fn begin_animation(mut a: FrameAnimation) {
     a.colors.next.clear()
     a.layers.next.clear()
     a.clocks.next.clear()
+    a.pages.next.clear()
+    a.captions.next.clear()
+    a.pending_text.clear()
     a.playing = false
     a.waiting = .None
 }
@@ -95,6 +113,9 @@ priv fn commit_animation(mut a: FrameAnimation, now: u64) {
     a.colors.commit()
     a.layers.commit()
     a.clocks.commit()
+    a.pages.commit()
+    a.captions.commit()
+    std.mem.swap(mut a.text,mut a.pending_text)
     let next = a.waiting
     if a.playing {
         // Carry the cadence across sub-frame host jitter. After a stall
@@ -129,13 +150,21 @@ pub fn Frame.set_refresh_rate(mut f: Frame, hz: u32) {
 /// Deadline for the next paint. No token from the application's timer space.
 pub fn Frame.animation_deadline(f: Frame) -> Option<u64> { f.animation.due }
 
+/// Request one more paint at the window's animation cadence. Call again
+/// from view while a custom animation is visible. Sample frame.time_ns for
+/// its position. Reduced motion and a later paint without a request stop it.
+pub fn Frame.request_animation_frame(mut f: Frame) {
+    if !f.reduced_motion { f.animation.playing = true }
+}
+
 /// True while at least one committed property needs another paint.
 pub fn Frame.animating(f: Frame) -> bool { f.animation.playing || f.animation.waiting.is_some() }
 
 /// Number of committed properties, including resting targets of mounted controls.
 pub fn Frame.animation_count(f: Frame) -> u64 {
     f.animation.scalars.live.len() + f.animation.boxes.live.len() + f.animation.colors.live.len() +
-        f.animation.layers.live.len() + f.animation.clocks.live.len()
+        f.animation.layers.live.len() + f.animation.clocks.live.len() + f.animation.pages.live.len() +
+        f.animation.captions.live.len()
 }
 
 /// For custom event loops. Invalidate once, then wait for the next commit.
@@ -223,11 +252,18 @@ pub fn Frame.animated_velocity(f: Frame, key: u64, property: u64) -> Option<f32>
 
 /// Declare the layout target. Use the return value for paint, hit and semantics.
 pub fn Frame.animate_rect(mut f: Frame, key: u64, property: u64, target: Rect, curve: Curve) -> Rect {
+    f.animate_rect_since(key,property,target,curve,0)
+}
+
+/// Start all four edges from the same event timestamp. The clock is bounded
+/// by the last committed paint and the current paint, as for animate_since.
+pub fn Frame.animate_rect_since(mut f: Frame, key: u64, property: u64, target: Rect, curve: Curve,
+    changed_ns: u64) -> Rect {
     let m = if f.animation.boxes.find(key, property) is .Some(i) {
         let old = f.animation.boxes.live[i].value
         BoxMotion {
-            x: f.sample_motion(old.x, target.x, curve), y: f.sample_motion(old.y, target.y, curve),
-            w: f.sample_motion(old.w, target.w, curve), h: f.sample_motion(old.h, target.h, curve)
+            x: f.sample_motion(old.x, target.x, curve, changed_ns), y: f.sample_motion(old.y, target.y, curve, changed_ns),
+            w: f.sample_motion(old.w, target.w, curve, changed_ns), h: f.sample_motion(old.h, target.h, curve, changed_ns)
         }
     } else {
         BoxMotion { x: Motion.new(target.x), y: Motion.new(target.y), w: Motion.new(target.w), h: Motion.new(target.h) }
@@ -312,4 +348,146 @@ pub fn Frame.play(mut f: Frame, key: u64, property: u64, revision: u64, clock: T
     }
     f.animation.clocks.next.push(Property<Playback> { key, id: property, value: p })
     sample
+}
+
+@derive(Copy)
+pub struct PageTransition {
+    pub offset: Point = .{ x: 0.0, y: 14.0 }
+    pub travel: Curve = .Spring { seconds: 0.36, bounce: 0.0 }
+    pub enter: Curve = .Spring { seconds: 0.225, bounce: 0.0 }
+    pub exit: Curve = .Spring { seconds: 0.115, bounce: 0.0 }
+}
+
+@derive(Copy)
+pub struct PagePose {
+    pub offset: Point
+    pub opacity: f32
+    pub outgoing: f32
+}
+
+@derive(Copy)
+priv struct PageMotion {
+    priv revision: u64
+    priv travel: Motion
+    priv enter: Motion
+    priv exit: Motion
+}
+
+/// One key per page host. A changed revision starts a new arrival, even
+/// when navigating back. Render any outgoing content on a passive frame.
+pub fn Frame.page_transition(mut f: Frame, key: u64, revision: u64, changed_ns: u64 = 0,
+    style: PageTransition = .{}) -> PagePose {
+    let m = PageMotion { revision, travel: Motion.new(0.0), enter: Motion.new(0.0), exit: Motion.new(0.0) }
+    if f.animation.pages.find(key,0u64) is .Some(i) {
+        let old = f.animation.pages.live[i].value
+        // Rebase at rest so a long-running host never loses subpixel motion.
+        if old.travel.active() || old.enter.active() || old.exit.active() { m = old }
+        let goal = m.travel.target + if old.revision == revision { 0.0 } else { 1.0 }
+        m.revision = revision
+        m.travel = f.sample_motion(m.travel,goal,style.travel,changed_ns)
+        m.enter = f.sample_motion(m.enter,goal,style.enter,changed_ns)
+        m.exit = f.sample_motion(m.exit,goal,style.exit,changed_ns)
+    }
+    f.animation.pages.next.push(Property<PageMotion> { key, id: 0, value: m })
+    let distance = std.num.clamp(m.travel.target-m.travel.value(),0.0,1.0)
+    PagePose { offset: .{ x: style.offset.x*distance, y: style.offset.y*distance },
+        opacity: 1.0-std.num.clamp(m.enter.target-m.enter.value(),0.0,1.0),
+        outgoing: std.num.clamp(m.exit.target-m.exit.value(),0.0,1.0) }
+}
+
+priv fn press_motion(mut f: Frame, key: u64, down: bool) -> f32 {
+    // A whole click may fit between presentations. Give the spring
+    // velocity, never a position jump or a delayed application action.
+    if !down && key != 0 && key == f.feedback_key && !f.paint_only && !f.reduced_motion &&
+        f.animation.scalars.find(key,616u64) is .Some(i) {
+        let previous = f.animation.scalars.live[i].value
+        if previous.value() < 0.4 {
+            let time = if f.feedback_ns == 0 { f.time_ns }
+                else { std.num.clamp(f.feedback_ns,f.animation.painted_ns,f.time_ns) }
+            let m = Motion.new(previous.value())
+            m.sample.v = 48.0*(1.0-m.sample.x)
+            m.to(0.0,.Spring { seconds: 0.26, bounce: 0.12 },time,false)
+            if m.tick(f.time_ns) { f.animation.playing = true }
+            f.animation.scalars.next.push(Property<Motion> { key, id: 616, value: m })
+            return m.value()
+        }
+    }
+    f.animate(key,616,if down { 1.0 } else { 0.0 },
+        .Spring { seconds: if down { 0.105 } else { 0.26 }, bounce: if down { 0.0 } else { 0.12 } })
+}
+
+// Keep at most two strings per currently declared key. A measurement
+// pass or failed tree never advances the published caption.
+priv fn same_caption(text: std.bytes.Bytes, first: u64, length: u64, label: str) -> bool {
+    if label.len() != length { return false }
+    for i in 0..length { if text.byte(first+i) != label.byte(i) { return false } }
+    true
+}
+
+/// Animate a centered replacement without changing the control name or hit bounds.
+/// Use a stable key for a status or short action, not a continuously edited field.
+pub fn Frame.changing_label(mut f: Frame, key: u64, rect: Rect, label: str, size: f32,
+    color: u32, weight: u32 = 600, tracking: f32 = 0.0) {
+    if key == 0 || f.paint_only || f.reduced_motion || label.is_empty() {
+        centered_label(mut f,rect,label,size,color,weight,tracking)
+        return
+    }
+    let pose = CaptionMotion { first: f.animation.pending_text.len(), length: label.len(), progress: Motion.new(1.0) }
+    f.animation.pending_text.push_str(label)
+    if f.animation.captions.find(key,0u64) is .Some(i) {
+        let old = f.animation.captions.live[i].value
+        let same = same_caption(f.animation.text,old.first,old.length,label)
+        let curve = Curve.Spring { seconds: 0.185, bounce: 0.0 }
+        let start = old.prior
+        let count = old.old_length
+        if same {
+            pose.progress = f.sample_motion(old.progress,1.0,curve)
+            pose.direction = old.direction
+        } else {
+            let progress = Motion.new(0.0)
+            let reverse = same_caption(f.animation.text,old.prior,old.old_length,label)
+            if reverse {
+                progress = Motion.new(1.0-old.progress.value())
+                progress.sample.v = -old.progress.sample.v
+                pose.direction = -old.direction
+            }
+            // A third value interrupts from the more visible caption.
+            if reverse || old.progress.value() >= 0.5 || count == 0 {
+                start = old.first
+                count = old.length
+            }
+            pose.progress = f.sample_motion(progress,1.0,curve)
+        }
+        if pose.progress.active() && count > 0 {
+            pose.prior = f.animation.pending_text.len()
+            pose.old_length = count
+            let bytes: Vec<u8> = []
+            for j in 0..count {
+                let byte = f.animation.text.byte(start+j)
+                f.animation.pending_text.push_byte(byte)
+                bytes.push(byte)
+            }
+            let last = std.text.from_utf8(bytes) ?? ""
+            let t = std.num.clamp(pose.progress.value(),0.0,1.0)
+            let distance = std.num.min(size*0.7,rect.h*0.35)*pose.direction
+            f.scene.clip(rect)
+            if t < 1.0 {
+                let before = f.scene.len()
+                let top = rect
+                top.y -= distance*t
+                centered_label(mut f,top,last,size,color,weight,tracking)
+                f.scene.fade_from(before,1.0-t,1.0-0.10*t,top.center())
+            }
+            if t > 0.0 {
+                let next = f.scene.len()
+                let bottom = rect
+                bottom.y += distance*(1.0-t)
+                centered_label(mut f,bottom,label,size,color,weight,tracking)
+                f.scene.fade_from(next,t,0.9+0.10*t,bottom.center())
+            }
+            f.scene.unclip()
+        }
+    }
+    if pose.old_length == 0 { centered_label(mut f,rect,label,size,color,weight,tracking) }
+    f.animation.captions.next.push(Property<CaptionMotion> { key,id: 0,value: pose })
 }

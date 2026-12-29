@@ -7,6 +7,8 @@
 
 **Local 0.4.0 (not yet released)** · [App authoring](docs/authoring.md) · [Migration](docs/migration.md) · [Buttons and icons](docs/controls.md) · [Flow and typography](docs/flow.md) · [Bounded edits](docs/edits.md)
 
+For the current desktop work see [motion and artwork findings](docs/engineering/motion-review.md), [drawing and image APIs](docs/premium-api.md) and the [offline starter recipes](tests/consumer/recipes.blood.in).
+
 <p align="center">
   <a href="examples/gallery.blood"><img src="docs/screens/030/release/gallery-1280-light.png" width="900" alt="Gallery with appearance controls, a preset editor, adjustable spring preview and component search"></a>
 </p>

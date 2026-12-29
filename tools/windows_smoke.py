@@ -238,13 +238,23 @@ def gallery(proc, hwnd):
     def near(color, expected):
         return all(abs((color >> shift & 255) - (expected >> shift & 255)) <= 2
                    for shift in (0, 8, 16))
+    reference = None
+    since = 0.0
     def ready():
-        # The canvas and track can appear before the orb finishes painting.
-        # Allow rounding across renderers only when taking the reference.
+        nonlocal reference, since
+        # The startup spring passes through the color tolerance before
+        # settling. Require a steady center and highlight before taking
+        # the reference. Both endpoint comparisons below stay exact.
         if at(42, 151) == 0xfbf6f3 and at(600, 353) == 0xf8f0ea:
             center = at(536, 351)
-            if near(center, 0xea9758) and near(at(531, 345), 0xfef5b1):
-                return center
+            highlight = at(531, 345)
+            if near(center, 0xea9758) and near(highlight, 0xfef5b1):
+                if reference != (center, highlight):
+                    reference, since = (center, highlight), time.monotonic()
+                if time.monotonic() - since >= 0.15:
+                    return center
+                return None
+        reference = None
     try:
         left = wait_for(proc, ready)
     except TimeoutError as err:

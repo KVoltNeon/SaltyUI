@@ -21,6 +21,7 @@ pub struct IconStyle {
 /// an ordinary text button from one given an invalid leading icon.
 pub struct Icon {
     priv supplied: bool = false
+    priv playback: Option<bool> = .None
     priv data: Vec<u8> = []
     pub style: IconStyle = .{}
 }
@@ -44,7 +45,7 @@ pub fn Icon.filled(path: str) -> Icon { Icon.new(path, .{ fill: true, stroke: 0.
 priv fn duplicate_icon(icon: Icon) -> Icon {
     let data: Vec<u8> = []
     data.append_cloned(icon.data)
-    Icon { supplied: icon.supplied, data: move data, style: icon.style }
+    Icon { supplied: icon.supplied, playback: icon.playback, data: move data, style: icon.style }
 }
 
 pub fn Icon.present(icon: Icon) -> bool { icon.supplied }
@@ -79,7 +80,57 @@ pub fn Frame.glyph(mut f: Frame, bounds: Rect, icon: Icon, style: WidgetStyle = 
     paint_icon(mut f, bounds, icon, style, style.theme.text, 1.0)
 }
 
-priv fn paint_icon(mut f: Frame, bounds: Rect, icon: Icon, style: WidgetStyle, foreground: u32, scale: f32) -> bool {
+/// Morph matching SVG commands. Unrelated silhouettes crossfade at the same
+/// optical center. The key owns progress, including when the action reverses.
+pub fn Frame.symbol(mut f: Frame, key: u64, bounds: Rect, on: bool, a: Icon, b: Icon,
+    style: WidgetStyle = .{}) -> bool {
+    if key == 0 || !a.valid() || !b.valid() || !paintable(bounds,0.0) { return false }
+    symbol_pair(mut f,key,bounds,on,a,b,style,style.theme.text,1.0)
+}
+
+priv fn symbol_pair(mut f: Frame, key: u64, bounds: Rect, on: bool, a: Icon, b: Icon,
+    style: WidgetStyle, ink: u32, scale: f32) -> bool {
+    // A change of fill on the exact same silhouette is a selection cue.
+    // Keep the immediate ink and the existing pulse, without a second clock.
+    let same = style.pulse && a.style.fill != b.style.fill && a.data.len() == b.data.len()
+    if same {
+        for i in 0..a.data.len() {
+            if a.data[i] != b.data[i] { same = false; break }
+        }
+    }
+    if same || a.playback.is_some() && b.playback.is_some() {
+        if on { return paint_icon(mut f,bounds,b,style,ink,scale,key) }
+        return paint_icon(mut f,bounds,a,style,ink,scale,key)
+    }
+    let t = f.animate(key,618,if on { 1.0 } else { 0.0 },.Spring { seconds: 0.23,bounce: 0.0 })
+    if t <= 0.0 { return paint_icon(mut f,bounds,a,style,ink,scale) }
+    if t >= 1.0 { return paint_icon(mut f,bounds,b,style,ink,scale) }
+    let x = a.style
+    let y = b.style
+    let box = x.view_box
+    if x.fill == y.fill && x.view_box.x == y.view_box.x && x.view_box.y == y.view_box.y &&
+        box.w == y.view_box.w && box.h == y.view_box.h && a.data.len() == b.data.len() {
+        let start = a.diameter(style.theme)
+        let d = std.num.min((start+(b.diameter(style.theme)-start)*t)*scale,std.num.min(bounds.w,bounds.h))
+        let c = bounds.center()
+        let r = Rect.new(c.x+(x.offset_x+(y.offset_x-x.offset_x)*t-0.5)*d,
+            c.y+(x.offset_y+(y.offset_y-x.offset_y)*t-0.5)*d,d,d)
+        let color = mix_color(icon_color(x.color,style,ink),icon_color(y.color,style,ink),t)
+        f.scene.clip(bounds)
+        let ok = scaled_icon(mut f,r,box,a.data,color,x.fill,x.stroke+(y.stroke-x.stroke)*t,b.data,t)
+        f.scene.unclip()
+        if ok { return true }
+    }
+    let first = f.scene.len()
+    let left = paint_icon(mut f,bounds,a,style,ink,scale*(1.0-t*0.24))
+    f.scene.fade_from(first,1.0-t)
+    let next = f.scene.len()
+    let right = paint_icon(mut f,bounds,b,style,ink,scale*(0.76+t*0.24))
+    f.scene.fade_from(next,t)
+    left && right
+}
+
+priv fn paint_icon(mut f: Frame, bounds: Rect, icon: Icon, style: WidgetStyle, foreground: u32, scale: f32, key: u64 = 0) -> bool {
     if !icon.valid() || !paintable(bounds, scale) { return false }
     let s = icon.style
     let d = std.num.min(icon.diameter(style.theme) * scale, std.num.min(bounds.w, bounds.h))
@@ -87,7 +138,13 @@ priv fn paint_icon(mut f: Frame, bounds: Rect, icon: Icon, style: WidgetStyle, f
     let rect = Rect.new(center.x + (s.offset_x - 0.5) * d, center.y + (s.offset_y - 0.5) * d, d, d)
     let color = icon_color(s.color, style, foreground)
     f.scene.clip(bounds)
-    let ok = scaled_icon(mut f, rect, s.view_box, icon.data, color, s.fill, s.stroke)
+    let ok = true
+    if key != 0 && icon.playback is .Some(playing) && s.fill && s.stroke == 0.0 &&
+        s.view_box.x == 0.0 && s.view_box.y == 0.0 && s.view_box.w == 24.0 && s.view_box.h == 24.0 {
+        f.playback_glyph(key,rect,playing,color,style.theme.motion.playback)
+    } else {
+        ok = scaled_icon(mut f, rect, s.view_box, icon.data, color, s.fill, s.stroke)
+    }
     f.scene.unclip()
     ok
 }
@@ -95,11 +152,55 @@ priv fn paint_icon(mut f: Frame, bounds: Rect, icon: Icon, style: WidgetStyle, f
 // Original 24-unit transport silhouettes. The play triangle is shifted right
 // so its area centroid sits close to the pause bars' optical axis.
 pub fn Icon.play() -> Icon {
-    Icon.filled("M6 4 C6 2.9 7 2.5 8 3.1 L21 10.8 Q22.8 12 21 13.2 L8 20.9 C7 21.5 6 21.1 6 20 Z")
+    let icon = Icon.filled("M6 4 C6 2.9 7 2.5 8 3.1 L21 10.8 Q22.8 12 21 13.2 L8 20.9 C7 21.5 6 21.1 6 20 Z")
+    icon.playback = .Some(false)
+    move icon
 }
 
 pub fn Icon.pause() -> Icon {
-    Icon.filled("M5 4 Q5 3 6 3 H9 Q10 3 10 4 V20 Q10 21 9 21 H6 Q5 21 5 20 Z M14 4 Q14 3 15 3 H18 Q19 3 19 4 V20 Q19 21 18 21 H15 Q14 21 14 20 Z")
+    let icon = Icon.filled("M5 4 Q5 3 6 3 H9 Q10 3 10 4 V20 Q10 21 9 21 H6 Q5 21 5 20 Z M14 4 Q14 3 15 3 H18 Q19 3 19 4 V20 Q19 21 18 21 H15 Q14 21 14 20 Z")
+    icon.playback = .Some(true)
+    move icon
+}
+
+// The shared seam overlaps by a fraction of a unit in the triangular pose.
+// Draw each contour independently so even-odd filling cannot cut a hole.
+priv fn playback_part(mut f: Frame, rect: Rect, ink: u32, left: f32, right: f32,
+    hl: f32, hr: f32, rl: f32, rr: f32) {
+    let a = left+rl
+    let b = right-rr
+    let slope = (hr-hl)/(right-left)
+    let ha = hl+slope*rl
+    let hb = hr-slope*rr
+    let l = hl-std.num.min(rl,hl)
+    let r = hr-std.num.min(rr,hr)
+    let p = VectorPath.new()
+    p.move_to(left,12.0-l)
+    p.quad_to(.{ x: left,y: 12.0-hl },.{ x: a,y: 12.0-ha })
+    p.line_to(b,12.0-hb)
+    p.quad_to(.{ x: right,y: 12.0-hr },.{ x: right,y: 12.0-r })
+    p.line_to(right,12.0+r)
+    p.quad_to(.{ x: right,y: 12.0+hr },.{ x: b,y: 12.0+hb })
+    p.line_to(a,12.0+ha)
+    p.quad_to(.{ x: left,y: 12.0+hl },.{ x: left,y: 12.0+l })
+    p.close()
+    let map = Transform2D { xx: rect.w/24.0, yy: rect.h/24.0, tx: rect.x, ty: rect.y }
+    let first = f.scene.bytes.len()
+    if encode_pair(mut f.scene.bytes,p,p,0.0,map) {
+        f.scene.commands.push(.Premium { rect,kind: 4,first,last: f.scene.bytes.len(),a: ink,b: 0,radius: 0.0,width: 0.0 })
+    } else { f.scene.bytes.truncate(first) }
+}
+
+/// A single, reversible play/pause glyph. Supply the same key every frame.
+/// The parent button owns the label, hit area and activation.
+pub fn Frame.playback_glyph(mut f: Frame, key: u64, rect: Rect, playing: bool, color: u32,
+    curve: Curve = .Spring { seconds: 0.34, bounce: 0.0 }, changed_ns: u64 = 0) {
+    if !paintable(rect,0.0) { return }
+    let t = std.num.clamp(f.animate_since(key,535,if playing { 1.0 } else { 0.0 },curve,changed_ns),0.0,1.0)
+    if (color & 255) == 0 { return }
+    let u = 1.0-t
+    playback_part(mut f,rect,color,5.25*u+5.0*t,12.95*u+10.0*t,9.45*u+8.6*t,5.05*u+8.6*t,2.5*u+1.45*t,1.45*t)
+    playback_part(mut f,rect,color,12.35*u+14.0*t,21.6*u+19.0*t,5.4*u+8.6*t,0.12*u+8.6*t,1.45*t,1.7*u+1.45*t)
 }
 
 pub fn Icon.previous() -> Icon { Icon.outline("M4 4 V20 M20 5 L8 12 L20 19 Z") }
@@ -111,3 +212,30 @@ pub fn Icon.chevron_down() -> Icon { Icon.outline("M5 9 L12 16 L19 9") }
 priv const HEART_PATH: str = "M12 21 L3.9 13 C-2 6.4 6 0 12 6.7 C18 0 26 6.4 20.1 13 Z"
 pub fn Icon.heart() -> Icon { Icon.outline(HEART_PATH) }
 pub fn Icon.heart_filled() -> Icon { Icon.filled(HEART_PATH) }
+
+// Original navigation, editing and utility outlines on the same 24 DIP grid.
+pub fn Icon.search() -> Icon { Icon.outline("M18 10.5 C18 20.5 3 20.5 3 10.5 C3 0.5 18 0.5 18 10.5 Z M16 16 L21 21") }
+pub fn Icon.close() -> Icon { Icon.outline("M5 5 L19 19 M5 19 L19 5") }
+pub fn Icon.plus() -> Icon { Icon.outline("M5 12 H19 M12 5 V19") }
+pub fn Icon.minus() -> Icon { Icon.outline("M5 12 H19") }
+pub fn Icon.check() -> Icon { Icon.outline("M4 12 L9 17 L20 6") }
+pub fn Icon.chevron_up() -> Icon { Icon.outline("M5 15 L12 8 L19 15") }
+pub fn Icon.chevron_left() -> Icon { Icon.outline("M15 5 L8 12 L15 19") }
+pub fn Icon.chevron_right() -> Icon { Icon.outline("M9 5 L16 12 L9 19") }
+pub fn Icon.arrow_right() -> Icon { Icon.outline("M3 12 H21 M14 5 L21 12 L14 19") }
+pub fn Icon.arrow_left() -> Icon { Icon.outline("M21 12 H3 M10 5 L3 12 L10 19") }
+pub fn Icon.arrow_up_right() -> Icon { Icon.outline("M5 19 L19 5 M6 5 H19 V18") }
+pub fn Icon.sort() -> Icon { Icon.outline("M3 5 H21 M3 12 H16 M3 19 H10") }
+pub fn Icon.filter() -> Icon { Icon.outline("M3 7 H8 M12 7 H21 M3 17 H13 M17 17 H21 M8 4 V10 M16 14 V20") }
+pub fn Icon.moon() -> Icon { Icon.outline("M20.8 14.4 C15 17 7 11 10.2 3 C4.6 4 1.2 10.2 3.9 15.7 C7.7 23.3 18.2 22.2 20.8 14.4 Z") }
+pub fn Icon.sun() -> Icon { Icon.outline("M16.5 12 C16.5 18 7.5 18 7.5 12 C7.5 6 16.5 6 16.5 12 Z M12 2 V4 M12 20 V22 M2 12 H4 M20 12 H22 M5 5 L6.4 6.4 M17.6 17.6 L19 19 M5 19 L6.4 17.6 M17.6 6.4 L19 5") }
+pub fn Icon.bookmark() -> Icon { Icon.outline("M5 21 V5 Q5 3 7 3 H17 Q19 3 19 5 V21 L12 16.5 Z") }
+pub fn Icon.reset() -> Icon { Icon.outline("M3 4 V10 H9 M3.5 10 C6 -1 22 2 20.6 13 C19.5 22 8 24 4.4 16") }
+pub fn Icon.save() -> Icon { Icon.outline("M4 3 H16 L21 8 V21 H3 V3 Z M8 3 V9 H15 V3 M8 21 V14 H16 V21") }
+pub fn Icon.folder() -> Icon { Icon.outline("M3 5 Q3 4 4 4 H9 L12 7 H20 Q21 7 21 8 V18 Q21 20 19 20 H5 Q3 20 3 18 Z M3 10 H21") }
+pub fn Icon.edit() -> Icon { Icon.outline("M4 15 L16 3 Q17 2 18 3 L21 6 L8 19 L3 21 Z M14 5 L18 9") }
+pub fn Icon.undo() -> Icon { Icon.outline("M9 4 L3 10 L9 16 M3 10 H14 Q21 10 21 17 V19") }
+pub fn Icon.redo() -> Icon { Icon.outline("M15 4 L21 10 L15 16 M21 10 H10 Q3 10 3 17 V19") }
+pub fn Icon.download() -> Icon { Icon.outline("M12 3 V15 M6 9 L12 15 L18 9 M4 15 V20 H20 V15") }
+pub fn Icon.pin() -> Icon { Icon.outline("M12 22 C9 18 4.5 14 4.5 9.5 C4.5 -0.5 19.5 -0.5 19.5 9.5 C19.5 14 15 18 12 22 Z M14.5 9.5 C14.5 13 9.5 13 9.5 9.5 C9.5 6 14.5 6 14.5 9.5 Z") }
+pub fn Icon.expand() -> Icon { Icon.outline("M3 9 V3 H9 M15 3 H21 V9 M21 15 V21 H15 M9 21 H3 V15") }

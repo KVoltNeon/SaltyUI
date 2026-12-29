@@ -66,6 +66,11 @@ def probe(exe, folder, target):
                 (x, y), actual, expected, tolerance)
 
         def images():
+            check(176, 314, (255, 0, 0))
+            check(164, 302, (255, 255, 255))
+            check(208, 314, (0, 0, 255))
+            check(236, 314, (34, 68, 204), 1)
+            check(268, 314, (255, 127, 127), 1)
             # Only the middle third of each 3:1 bitmap should be visible.
             for x in (18, 40, 62):
                 check(x, 40, (0, 255, 0))
@@ -114,11 +119,15 @@ def probe(exe, folder, target):
         check(250, 15, (230, 0, 25), 18)
         check(250, 65, (20, 0, 235), 18)
         assert rgb(180, 154)[0] < rgb(180, 162)[0] < rgb(180, 170)[0]
+        check(525, 123, (32, 62, 70))
+        check(525, 165, (20, 30, 43))
         # The decoder must release file handles. A second paint must use the cache.
         for name in ("論文.png", "photo.jpg"):
             (folder / name).rename(folder / (name + ".moved"))
         send_key(hwnd, 116)
         wait_for(proc, lambda: rgb(250, 120) == (0, 255, 255))
+        check(525, 123, (20, 30, 43))
+        check(525, 165, (32, 62, 70))
         images()
         ramps()
         post(hwnd, 0x10)
@@ -190,6 +199,7 @@ def probe_cache(exe, folder, target):
 
         # 1. Stale overwrite reload + Option A retention when file disappears.
         wait_tick(0)
+        check(525, 123, (32, 62, 70))
         check(50, 50, (0, 255, 0))
         mutable = folder / "mutable.png"
         before_stat = mutable.stat()
@@ -215,6 +225,7 @@ def probe_cache(exe, folder, target):
 
         # 2. >32 unique images under 96 MiB (48 x 128x128 = 3 MiB) stay cached without thrashing.
         step(117)
+        check(525, 165, (32, 62, 70))
         for i in (0, 15, 31, 32, 47):
             check(26 + (i % 8) * 32, 26 + (i // 8) * 32, small_color(i))
         for i in range(48):
@@ -227,9 +238,11 @@ def probe_cache(exe, folder, target):
         quads = [(70, 58), (190, 58), (70, 154), (190, 154)]
         for _ in range(3):
             step(118)
+            check(525, 207, (32, 62, 70))
             for idx, (x, y) in enumerate(quads):
                 check(x, y, BIG_COLORS[idx])
             step(119)
+            check(525, 249, (32, 62, 70))
             for idx, (x, y) in enumerate(quads):
                 check(x, y, BIG_COLORS[4 + idx])
 
