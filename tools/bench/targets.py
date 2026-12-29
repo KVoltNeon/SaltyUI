@@ -15,7 +15,7 @@ from windows_lights import ROOT, REF, machine, summary, trial
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--blood", type=Path, default=REF / "blood-0.0.25/bin/blood.exe")
+    parser.add_argument("--blood", type=Path, default=REF / "blood-0.0.26/bin/blood.exe")
     parser.add_argument("--output", type=Path, default=ROOT / "build/windows-targets.json")
     parser.add_argument("--rounds", type=int, default=5)
     args = parser.parse_args()

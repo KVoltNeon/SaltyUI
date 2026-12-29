@@ -1,0 +1,156 @@
+namespace salty
+
+test "control targets validate names, bounds and hits before either registration" {
+    let area = Rect.new(0.0,0.0,80.0,40.0)
+    let f = Frame.new(0,0,area)
+    for name in ["", " \t\u{200b}", "Go\u{0}back"] { assert !f.control_target(1,area,name) }
+    assert !f.control_target(0,area,"Go")
+    assert !f.control_target(1,area,"Go",.Button,.{ expanded:true,collapsed:true })
+    assert !f.control_target(1,area,"Level",.Slider,.{},"1\u{0}2")
+    assert !f.control_target(1,Rect.new(1.0,1.0,0.0,10.0),"Go")
+    for bad in [Rect.new(0.0,0.0,-1.0,1.0),Rect.new(std.f32.NAN,0.0,2.0,2.0),Rect.new(3e38,0.0,3e38,2.0)] {
+        assert !f.control_target(1,bad,"Go")
+        assert !f.control_target(1,area,"Go",.Button,.{},"",.Some(bad))
+    }
+    assert f.order.is_empty() && f.access.len() == 0
+    let hit = Rect.new(-3.0,0.0,36.0,23.0)
+    let box = Rect.new(-1.0,2.0,32.0,18.0)
+    f.enable_inspection(true)
+    let title = "Level"
+    let name = "$title 1"
+    assert f.control_target(1,box,name,.Slider,.{},"79%",.Some(hit))
+    name = "Changed"
+    assert name == "Changed" && !f.access.actionable(1)
+    assert !f.control_target(1,area,"Again")
+    let .Some(node) = f.access.entry(1) else { assert false; return }
+    assert node.x == -1.0 && node.width == 32.0 && node.height == 18.0 && node.role == 8
+    assert f.hit(-1.0,22.0) == 0 && f.hit(32.0,22.0) == 1 && f.hit(33.0,22.0) == 0
+    f.commit()
+    assert f.locate("Level 1") == .Some(1)
+    assert f.scene.len() == 0 && f.animation_count() == 0 && !f.animating()
+}
+
+test "control targets reject occupied input, semantics and focus without stray actions" {
+    let box = Rect.new(0.0,0.0,160.0,40.0)
+    let f = Frame.new(0,0,box)
+    assert f.target(1,box)
+    assert !f.control_target(1,box,"Conflict")
+    assert !f.control_target(1,box,"Off",.Button,.{ disabled:true })
+    assert !f.text_field(Field.new(5),box,"Bad\u{0}label")
+    assert !f.tabs(9,box,[Tab { key:8,label:"First" },Tab { key:1,label:"Taken" }],8)
+    assert !f.access.contains(8)
+    assert !f.button(1,box,"Disabled",.{ disabled:true })
+    assert !f.access.contains(1)
+    assert f.access.add(2,.Text,"Caption","",box,.{ focused:true })
+    assert !f.control_target(2,box,"Conflict") && f.target_bounds(2).is_none()
+    f.focused = true
+    f.focus = 3
+    assert !f.control_target(3,box,"Other")
+    assert !f.button(3,box,"Other")
+    assert !f.text_field(Field.new(3),box,"Other")
+    assert f.fields.is_empty() && f.order.len() == 1 && f.hit(10.0,10.0) == 1
+    assert f.access.len() == 1 && f.scene.len() == 0
+    assert !f.tabs(9,box,[Tab { key:3,label:"Other" }],3)
+    assert f.target_bounds(3).is_none() && !f.access.contains(3)
+}
+
+test "control targets honor disabled, inactive window and popup focus" {
+    let box = Rect.new(0.0,0.0,160.0,40.0)
+    let f = Frame.new(0,0,box)
+    f.focus = 1
+    f.paint_only = true
+    assert f.control_target(1,box,"Leaving")
+    assert f.text_field(Field.new(4),box,"Leaving") && f.fields.is_empty()
+    assert f.access.len() == 0 && f.order.is_empty()
+    f.paint_only = false
+    assert f.control_target(1,box,"Off",.Button,.{ focused:true,disabled:true,selected:true,expanded:true })
+    assert f.access.entry(1) is .Some(off) && off.state == 26
+    assert !f.access.actionable(1) && f.tab_order().is_empty()
+    f.focus = 2
+    assert f.control_target(3,box,"Other",.Button,.{ focused:true })
+    assert f.access.entry(3) is .Some(other) && other.state == 0
+    assert f.control_target(2,box,"Local",.Button,.{ focused:true })
+    assert f.access.entry(2) is .Some(local) && local.state == 1
+    f.begin(.{width:160.0,height:40.0})
+    f.focused = true
+    f.focus_scope = 10
+    assert f.control_target(2,box,"Behind",.Button,.{ focused:true })
+    assert f.access.entry(2) is .Some(behind) && behind.state == 0
+    f.begin_popup(10,box,2)
+    assert f.control_target(2,box,"Inside",.CheckBox,.{ checked:true })
+    assert f.access.entry(2) is .Some(top) && top.state == 5 && top.role == 4
+}
+
+priv struct PaintedActions { priv keys: Vec<u64> }
+impl Application for PaintedActions {
+    fn view(_a: PaintedActions, mut _f: Frame) {}
+    fn event(mut a: PaintedActions, e: Event, _f: Frame, mut _out: Commands) -> Update {
+        if e.kind == .Activate { a.keys.push(e.data.key) }
+        if e.kind == .Text { a.keys.push(0) }
+        .Quiet
+    }
+}
+
+test "control targets keep empty hits keyboard reachable and never transfer presses" {
+    let box = Rect.new(0.0,0.0,80.0,40.0)
+    let f = Frame.new(0,0,box)
+    let a = PaintedActions { keys:[] }
+    let out = Commands.new()
+    let mouse = Packet { key:1,x:15.0,y:10.0 }
+    assert f.control_target(1,box,"Edit")
+    f.commit()
+    let _ = dispatch(mut a,mut f,.{ kind:.Down,data:mouse },mut out)
+    f.begin(.{width:80.0,height:40.0})
+    let empty = Rect.new(0.0,0.0,0.0,0.0)
+    assert f.control_target(1,box,"Edit",.Button,.{},"",.Some(empty))
+    assert f.control_target(2,box,"Remove")
+    assert f.control_target(3,box,"Blocked",.Button,.{ disabled:true })
+    f.commit()
+    let _ = dispatch(mut a,mut f,.{ kind:.Up,data:mouse },mut out)
+    assert f.focus == 1 && f.hover == 2 && a.keys.is_empty()
+    assert f.tab_order().contains(1) && f.access.actionable(1)
+    for key in [13u64,32u64] {
+        let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key } },mut out)
+    }
+    let _ = dispatch(mut a,mut f,.{ kind:.Text,data:.{},text:" " },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind:.Activate,data:.{ key:3 } },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind:.Activate,data:.{ key:1 } },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind:.Down,data:mouse },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind:.Up,data:mouse },mut out)
+    assert a.keys == [1u64,1u64,1u64,2u64]
+}
+
+test "control target validation leaves existing label policies intact" {
+    let box = Rect.new(0.0,0.0,240.0,60.0)
+    let f = Frame.new(0,0,box)
+    assert f.text_field(Field.new(1),box,"")
+    assert f.checkbox(2,box," ",true)
+    assert !f.checkbox(3,box," ",true,.{ hide_label:true })
+    assert !f.button(4,box," ")
+    assert f.tabs(5,box,[Tab { key:6,label:" " }],6)
+    let p = Picker.new(7,0)
+    assert p.add(8,"")
+    assert f.selection_list(p,box,"")
+    assert f.access.contains(8) && !f.tab_order().contains(8)
+}
+
+test "control target collisions cannot redirect inline list activation" {
+    let box = Rect.new(0.0,0.0,240.0,90.0)
+    let f = Frame.new(0,0,box)
+    assert f.button(3,box,"Earlier action")
+    let p = Picker.new(1,0)
+    assert p.add(2,"First") && p.add(3,"Second")
+    f.focus = 3
+    assert !f.selection_list(p,box,"Choice")
+    assert !f.selection_list(p,Rect.new(0.0,0.0,240.0,38.0),"Only first row")
+    assert f.focus == 3 && f.tab_order().contains(3)
+    assert !f.access.contains(1) && !f.access.contains(2)
+    assert p.handle_list(.{ kind:.Activate,data:.{key:3} },f) == .Ignored && p.selected == 0
+    f.begin_modal()
+    assert !f.selection_list(p,box,"Bad\u{0}label") && f.focus == 3
+    assert f.selection_list(p,box,"Valid") && f.focus == 1
+    assert f.tab_order() == [1u64]
+    assert f.control_target(4,box,"Previous owner")
+    assert p.add(4,"New in the model")
+    assert p.handle_list(.{ kind:.Activate,data:.{ key:4 } },f) == .Ignored && p.selected == 0
+}

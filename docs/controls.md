@@ -1,10 +1,12 @@
 # Buttons with artwork
 
-Keep the same button key when switching its icon between `Icon.play()` and `Icon.pause()`. The two shapes morph in place, including when the user reverses during playback. Update the action name at the same time. The theme's `motion.playback` curve controls the timing. For a custom transport, `f.playback_glyph(key, rect, playing, color)` draws just the glyph. Supply the hit target, focus behavior and accessible name separately.
+Keep the same button key when switching its icon between `Icon.play()` and `Icon.pause()`. The two shapes morph in place, including when the user reverses during playback. Update the action name at the same time. The theme's `motion.playback` curve controls the timing. For a custom transport, `f.playback_glyph(key, rect, playing, color)` draws just the glyph. Pair it with `f.control_target(key, rect, name)` and `f.focus_ring(key, rect)`. Handle `.Activate` once for that key.
 
 Buttons default to `press_scale: 0.965` and `hover_scale: 1.0`. A click between paints still gives feedback. To keep a flat surface use `press_scale: 1.0`. Text, icons, artwork and background scale around the center. The hit region, accessible bounds, focus outline and neighboring controls stay put. Disabled controls and reduced motion use the resting size. Nonpositive or nonfinite factors are ignored.
 
-For a custom control, unwrap `f.begin_button(key, bounds, name, style)`. Use `pose.hover` and `pose.pressure` to draw the surface, then call `pose.finish(mut f)` exactly once. This takes care of semantics, hit testing, scaling and focus. Clamp spring values before using them as opacity. Keep clips balanced within the group.
+For built-in button feedback on a custom surface, unwrap `f.begin_button(key, bounds, name, style)`. Use `pose.hover` and `pose.pressure` to draw the surface, then call `pose.finish(mut f)` exactly once. This takes care of semantics, hit testing, scaling and focus. Clamp spring values before using them as opacity. Keep clips balanced within the group.
+
+For custom motion, call `f.control_target` once per live control. It pairs input and accessibility without painting. It returns false on a blank name, empty bounds or an occupied key and adds nothing. For a slider, use `f.control_target(key, bounds, name, .Slider, .{}, readout, .Some(hit))` and handle range changes in the app. An empty hit keeps the tab stop. A disabled control exposes only semantics.
 
 Short button captions roll automatically on the same key. Use `View.toolbar(...).reflow()` so the neighbors follow the new width. For a custom label use `f.changing_label`. Use `View.icon_toggle` or `f.symbol(key, bounds, selected, a, b)` to morph compatible paths. Different path structures blend around a common center. A fill change on the same silhouette can use the selection pulse.
 
@@ -58,9 +60,24 @@ let mark = Icon.new("M0 0 L32 8 L0 16 Z", .{
 
 The view box fits uniformly into a centered square. Stroke width and optional size use DIPs. A zero size follows the theme. Optical offsets use fractions of the square from -0.5 to 0.5. A narrow target limits the glyph. Fill and stroke share the resolved color. Choose `.Foreground`, `.Muted`, `.Accent`, `.Danger` or `.Custom(ink)`. Disabled ink takes precedence over all roles. `Icon.filled(path)` and `Icon.outline(path)` are convenience constructors for 24-unit art.
 
+## Values between paints
+
+Use `f.change_from` when a slider, checkbox or switch can receive multiple edits between paints. Supply the same message used by `.on(...)` and the latest value accepted by the app. For example, route Vesper's slider before checking global keyboard shortcuts.
+
+~~~blood
+if f.change_from(e,Intent.Seek(app.current),.Range(app.elapsed.to_f32())) is .Some(edit) && edit.change is .Range(value) {
+    app.elapsed = value.to_u64()
+    return .Redraw
+}
+~~~
+
+For a checkbox, pass `f.change_from(e,Intent.Pin,.Checked(app.pinned))`. Include the item ID in the message for repeated controls. The committed frame supplies focus, capture, geometry and enabled state. A repeated drag to the same value or a step past a limit returns `.None`. Reject an edit by keeping the old model value. The next event will use that value. Use `f.change<Intent>(e)` to propose edits from the last painted values. See the [binding tests](../tests/binding_tests.blood) for both paths.
+
 ## Library example
 
 [The Vesper example](../examples/library.blood) uses the Atlas project's [original local artwork](atlas.md) and a silent transport model. The narrow layout moves Save into the masthead. Activate any part of a track to select it, press K to toggle the transport, or use Tab and Space on each control. The queue button and Escape close the list. The sun or moon switches palettes. Choose Saved and remove the last heart to see the empty state. F2, F3 and F4 show loading, failure and the loaded fixture. Retry transitions through loading. The app owns its clock for elapsed seconds. The controls own their animation clocks.
+
+Focus Position to seek with the arrow keys in one-second steps or Page Up and Page Down in ten-second steps. Home and End jump to the track boundaries.
 
 The [cover](../src/button_content.blood) uses `View.poster` to compose a local image and decorative overlay. To restyle the example, change the color tokens, corner radius and motion in `ink`, the title scale in `player` and row spacing in `track`. Artwork and track names live with the app.
 
@@ -78,7 +95,7 @@ The heart reuses Atlas's original cubic silhouette in stroked and filled states.
 
 The pinned Rune comparison covers [button content and state](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-kit-core/src/controls/actions.rs#L294-L332) and [centering an icon in a rectangular target](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-kit-core/src/controls/actions/icon_button_tests.rs#L608-L622). SaltyUI's shared face and registration live in [widgets](../src/widgets.blood). The [content constructors](../src/button_content.blood) and [icon values](../src/icons.blood) use the existing scene and path protocol.
 
-On Windows x64, run the window-free checks with BLOOD 0.0.25 and LLVM on PATH.
+On Windows x64, run the window-free checks with BLOOD 0.0.26 and LLVM on PATH.
 
 ~~~powershell
 blood test tests/services/button_content_tests.blood tests/design_tests.blood tests/services/widgets_tests.blood examples/atlas.blood

@@ -5,6 +5,7 @@
 typedef struct SuiEvent {
     uint64_t window, key;
     uint32_t kind, modifiers;
+    // delta is the WHEEL distance, or 1 on a host-reported KEY_DOWN repeat.
     float x, y, width, height, scale, delta;
 } SuiEvent;
 

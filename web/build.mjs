@@ -21,13 +21,20 @@ try {
     // Append inside the same file to preserve Lights' private fields and native example.
     const example = readFileSync(join(root, "examples", "hello.blood"), "utf8");
     const bridge = readFileSync(join(web, "bridge.blood.in"), "utf8");
-    writeFileSync(join(source, "hello.blood"), example + "\n" + bridge);
-    const result = spawnSync(process.env.BLOOD || "blood", [
-        "build", ".", "--release", "--target", "wasm32-unknown-unknown",
-        "--emit", "cdylib", "-o", join(output, "lights.wasm")
-    ], { cwd: work, env, stdio: "inherit" });
-    if (result.error) throw result.error;
-    if (result.status !== 0) process.exitCode = result.status || 1;
+    // A separate entry exercises the shared renderer without shipping test code in Lights.
+    const probe = readFileSync(join(web, "paint_probe.blood.in"), "utf8");
+    for (const [name, entry] of [["lights", example + "\n" + bridge], ["paint_probe", probe]]) {
+        writeFileSync(join(source, "hello.blood"), entry);
+        const result = spawnSync(process.env.BLOOD || "blood", [
+            "build", ".", "--release", "--target", "wasm32-unknown-unknown",
+            "--emit", "cdylib", "-o", join(output, name + ".wasm")
+        ], { cwd: work, env, stdio: "inherit" });
+        if (result.error) throw result.error;
+        if (result.status !== 0) {
+            process.exitCode = result.status || 1;
+            break;
+        }
+    }
 } finally {
     rmSync(work, { force: true, recursive: true });
 }

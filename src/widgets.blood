@@ -112,7 +112,21 @@ priv fn focus_radius(rect: Rect, ring: Rect, base_radius: f32) -> f32 {
 }
 
 priv fn paint_focus(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle) {
-    if !is_focused(f, key, style) { return }
+    if !is_focused(f, key, style) {
+        if f.focused && f.focus != 0 && !f.paint_only && !style.disabled {
+            for panel in f.panels {
+                if panel.members.contains(f.focus) && f.ids.live.lookup(panel.restore) == .Some(key) {
+                    f.panel_rings.push(PanelRing { key,bounds: rect,clip: f.bounds,style })
+                    break
+                }
+            }
+        }
+        return
+    }
+    paint_focus_ring(mut f,rect,style)
+}
+
+priv fn paint_focus_ring(mut f: Frame, rect: Rect, style: WidgetStyle) {
     let halo: f32 = 3.5
     let stroke: f32 = 2.0
     let margin = halo * 0.5
@@ -121,34 +135,28 @@ priv fn paint_focus(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle) {
     let top = std.num.max(f.bounds.y + margin, rect.y - 3.0)
     let right = std.num.min(f.bounds.right() - margin, rect.right() + 3.0)
     let bottom = std.num.min(f.bounds.bottom() - margin, rect.bottom() + 3.0)
-    if right <= left || bottom <= top {
+    let compact = right <= left || bottom <= top
+    if compact {
         let half = stroke * 0.5
         left = std.num.max(f.bounds.x + half, rect.x)
         top = std.num.max(f.bounds.y + half, rect.y)
         right = std.num.min(f.bounds.right() - half, rect.right())
         bottom = std.num.min(f.bounds.bottom() - half, rect.bottom())
         if right <= left || bottom <= top { return }
-        let ring = Rect.new(left, top, right - left, bottom - top)
-        let radius = focus_radius(rect, ring, style.theme.radius)
-        f.scene.stroke(ring, style.theme.focus, radius, stroke)
-        return
     }
     let ring = Rect.new(left, top, right - left, bottom - top)
     let radius = focus_radius(rect, ring, style.theme.radius)
-    f.scene.stroke(ring, style.theme.surface, radius, halo)
+    if !compact { f.scene.stroke(ring, style.theme.surface, radius, halo) }
     f.scene.stroke(ring, style.theme.focus, radius, stroke)
 }
 
-priv fn register_widget(mut f: Frame, key: u64, rect: Rect, role: AccessibleRole,
-    label: str, value: str, style: WidgetStyle, checked: bool) -> bool {
+priv fn register_widget(mut f: Frame, key: u64, rect: Rect, label: str, style: WidgetStyle,
+    role: AccessibleRole = .Button, value: str = "", checked: bool = false, open: Option<bool> = .None) -> bool {
     if f.paint_only { return true }
-    if key == 0 || f.access.contains(key) || label.contains("\u{0}") || value.contains("\u{0}") { return false }
     let visible = f.bounds.intersect(rect)
-    if visible.w <= 0.0 || visible.h <= 0.0 { return false }
-    if !style.disabled && !f.target(key, visible) { return false }
-    let focused = is_focused(f, key, style)
-    let selected = style.selected && role is .Button
-    f.access.add(key, role, label, value, visible, .{ focused, disabled: style.disabled, checked, selected })
+    !visible.is_empty() && register_control(mut f,key,visible,role,label,value,
+        .{ disabled: style.disabled, checked, selected: style.selected && role is .Button,
+            expanded: open == .Some(true), collapsed: open == .Some(false) })
 }
 
 /// A two-tone halo that stays inside the current clip.
@@ -201,8 +209,10 @@ priv fn button_face(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle, row_
     let t = style.theme
     let (bg, fg) = button_colors(f, key, style)
     let curve = tint_curve(f, key, t)
-    let fill = palette_tint(mut f, key, 300, bg, curve, t.surface)
-    let text = palette_tint(mut f, key, 301, fg, curve, t.surface)
+    // Disabled palettes can invert the lightness of both ink and surface.
+    // Retire both tint tracks together and resume hover from the enabled pair.
+    let fill = if style.disabled { bg } else { palette_tint(mut f, key, 300, bg, curve, t.surface) }
+    let text = if style.disabled { fg } else { palette_tint(mut f, key, 301, fg, curve, t.surface) }
     let down = !style.disabled && f.hover == key && f.pressed == key
     let raised = !style.disabled && style.intent != .Quiet
     if raised && !down {
@@ -256,8 +266,8 @@ priv fn has_name(label: str) -> bool {
 // Single registration and face for all button content. Only the owning button
 // participates in focus, tooltip routing and accessibility.
 priv fn start_button(mut f: Frame, key: u64, rect: Rect, label: str, style: WidgetStyle, row_marker: bool = false) -> Option<(u32, Rect)> {
-    if !has_name(label) || !paintable(rect, style.theme.radius) ||
-        !register_widget(mut f, key, rect, .Button, label, "", style, false) { return .None }
+    if !has_name(label) || !paintable(rect,style.theme.radius) ||
+        !register_widget(mut f,key,rect,label,style) { return .None }
     .Some(button_face(mut f, key, rect, style, row_marker))
 }
 
@@ -374,7 +384,7 @@ priv fn control_label(mut f: Frame, rect: Rect, offset: f32, label: str, style: 
 /// Checked state belongs to the application. The entire label is a hit target.
 pub fn Frame.checkbox(mut f: Frame, key: u64, rect: Rect, label: str, checked: bool, style: WidgetStyle = .{}) -> bool {
     if style.hide_label && !has_name(label) { return false }
-    if !register_widget(mut f, key, rect, .CheckBox, label, "", style, checked) { return false }
+    if !register_widget(mut f,key,rect,label,style,.CheckBox,"",checked) { return false }
     let t = style.theme
     let hover = !style.disabled && f.hover == key
     let down = hover && f.pressed == key
@@ -414,7 +424,7 @@ pub fn Frame.checkbox(mut f: Frame, key: u64, rect: Rect, label: str, checked: b
 pub fn Frame.switch_control(mut f: Frame, key: u64, rect: Rect, label: str, checked: bool,
     style: WidgetStyle = .{}) -> bool {
     if style.hide_label && !has_name(label) { return false }
-    if !register_widget(mut f, key, rect, .CheckBox, label, "", style, checked) { return false }
+    if !register_widget(mut f,key,rect,label,style,.CheckBox,"",checked) { return false }
     let t = style.theme
     let h = std.num.max(0.0, std.num.min(t.height * 0.65, std.num.min(rect.h, rect.w * 0.55)))
     let w = h * 1.8
@@ -494,9 +504,8 @@ pub fn Frame.slider(mut f: Frame, s: Slider, label: str, value: f32) -> bool {
 pub fn Frame.slider_value(mut f: Frame, s: Slider, label: str, value: f32, formatted: str) -> bool {
     if !s.valid() || !std.f32.is_finite(value) { return false }
     let current = std.num.clamp(value, s.min, s.max)
-    if formatted.is_empty() {
-        if !register_widget(mut f, s.key, s.rect, .Slider, label, "$current", s.style, false) { return false }
-    } else if !register_widget(mut f, s.key, s.rect, .Slider, label, formatted, s.style, false) { return false }
+    if !register_widget(mut f,s.key,s.rect,label,s.style,.Slider,
+        if formatted.is_empty() { "$current" } else { formatted }) { return false }
     let ratio = (current - s.min) / (s.max - s.min)
     let x = s.rect.x + 8.0
     let y = s.rect.y + s.rect.h * 0.5

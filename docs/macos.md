@@ -9,9 +9,9 @@ for the source revision and cross-platform archive comparison.
 
 ## Building on a Mac
 
-Use a native Apple Silicon Mac with Command Line Tools and BLOOD 0.0.25. The pinned
-compiler's [package manifest tests](https://github.com/anomalyco/blood/blob/427981f4d5a53da52eaa1f70b75170bd23c2de46/compiler/drive_core/workspace/pkg_manifest_tests.blood#L7)
-and [Objective-C emitter tests](https://github.com/anomalyco/blood/blob/427981f4d5a53da52eaa1f70b75170bd23c2de46/compiler/emit/native_tests.blood#L465)
+Use a native Apple Silicon Mac with Command Line Tools and BLOOD 0.0.26. The pinned
+compiler's [package manifest tests](https://github.com/anomalyco/blood/blob/5e39bf1df33b6f948a10ad29dc8060682bf0233d/compiler/drive_core/workspace/pkg_manifest_tests.blood#L7)
+and [Objective-C emitter tests](https://github.com/anomalyco/blood/blob/5e39bf1df33b6f948a10ad29dc8060682bf0233d/compiler/emit/native_tests.blood#L465)
 cover `.m` input, ARC and Apple frameworks. The host must run on the main thread.
 
 ```sh

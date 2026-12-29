@@ -1,0 +1,477 @@
+namespace salty
+
+priv struct PageProbe {
+    priv delivered: u64 = 0
+    priv edges: u64 = 0
+}
+
+impl Application for PageProbe {
+    fn view(_app: PageProbe, mut _f: Frame) {}
+    fn event(mut app: PageProbe, event: Event, _f: Frame, mut _out: Commands) -> Update {
+        if event.kind == .Activate { app.delivered = event.data.key }
+        if event.kind == .Down || event.kind == .Up { app.edges += 1 }
+        .Quiet
+    }
+}
+
+priv fn probe_event(mut app: PageProbe, mut f: Frame, event: Event) {
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,event,mut out)
+}
+
+priv fn probe_click(mut app: PageProbe, mut f: Frame) {
+    let data = Packet { key: 1,x: 4.0,y: 4.0 }
+    probe_event(mut app,mut f,.{ kind: .Down,data })
+    probe_event(mut app,mut f,.{ kind: .Up,data })
+}
+
+priv fn probe_page(mut f: Frame, revision: u64, id: u64, now: u64) {
+    f.begin_at(.{ width: 100.0,height: 100.0 },now)
+    let card = el().on_press(id,if revision == 1 { "A" } else { "B" })
+    let bg: u32 = if revision == 1 { 0xaabbccff } else { 0x112233ff }
+    assert f.show(page(55,revision,move card).fill(bg).motion(.Glide))
+    f.commit()
+    assert f.scene.is_balanced()
+}
+
+test "immediate ownership gives the incoming page both pointer edges at zero opacity" {
+    for key in 1u64..3 {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,100.0))
+        let app = PageProbe {}
+        probe_page(mut f,1,1,0)
+        probe_page(mut f,2,key,10000000)
+        assert f.scene.commands[0] is .Box { color,.. } && color == 0xaabbccff
+        assert f.scene.commands[1] is .Premium { kind,width,.. } && kind == 9 && width == 0.0
+        assert f.access.actionable(key) && f.access.strings.byte(0) == 66 && f.hit(4.0,4.0) == key
+        probe_click(mut app,mut f)
+        assert f.focus == key && app.delivered == key && app.edges == 2
+        probe_page(mut f,1,1,10000000)
+        assert f.replacements[0].progress.value() == 0.0 && f.access.strings.byte(0) == 65
+        probe_click(mut app,mut f)
+        assert f.focus == 1 && app.delivered == 1 && app.edges == 4
+        f.set_reduced_motion(true)
+        probe_page(mut f,2,key,20000000)
+        assert f.replacements.is_empty() && !f.animating()
+        probe_click(mut app,mut f)
+        assert app.delivered == key && app.edges == 6
+    }
+}
+
+test "paint-only rounding keeps the rectangular child action in a fully masked corner" {
+    let app = PageProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,100.0))
+    let child = el().fill(0xffffffff).size(8.0,8.0).absolute(0.0,0.0).on_press(17,"Corner")
+    assert f.show(el().clip().radius(50.0).child(move child))
+    f.commit()
+    assert f.scene.commands[0] is .Premium { kind,radius,.. } && kind == 12 && radius == 50.0
+    assert f.hit(4.0,4.0) == 17 && f.access.actionable(17)
+    probe_click(mut app,mut f)
+    assert f.focus == 17 && app.delivered == 17 && app.edges == 2
+}
+
+test "guarded rounded ancestors skip fully masked actions and retain a generous visible button target" {
+    let app = PageProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,100.0))
+    let child = el().fill(0xffffffff).size(8.0,8.0).absolute(0.0,0.0).on_press(17,"Corner")
+    let live = el().size(40.0,40.0).absolute(30.0,30.0).on_press(18,"Live").hover_scale(1.04)
+    let inner = el().clip().radius(4.0).guarded().child(move child).child(move live)
+    assert f.show(el().clip().radius(50.0).guarded().child(move inner))
+    f.commit()
+    assert f.scene.is_balanced() && f.hit(4.0,4.0) == 0 && !f.access.contains(17)
+    probe_click(mut app,mut f)
+    probe_event(mut app,mut f,.{ kind: .Activate,data: .{ key: 17 } })
+    assert f.focus == 0 && app.delivered == 0 && f.tab_order().len() == 1
+    probe_event(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 9 } })
+    probe_event(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 13 } })
+    assert f.focus == 18 && app.delivered == 18 && f.hit(30.1,30.1) == 18
+}
+
+test "guarded circles need shared area inside the action" {
+    for y in [79.9f32,80.0f32,80.1f32] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,100.0))
+        // Radius 50, centers separated by (60,y). At 79.9 only a thin
+        // lens near (80,90) remains visible, away from the action's center.
+        let child = el().on_press(7,"Remove").size(21.0,100.0)
+        let inner = el().absolute(60.0,y).size(100.0,100.0).clip().radius(50.0).guarded().child(move child)
+        assert f.show(el().clip().radius(50.0).guarded().child(move inner))
+        f.commit()
+        let app = PageProbe {}
+        let data = Packet { key: 1,x: 80.0,y: 90.0 }
+        probe_event(mut app,mut f,.{ kind: .Down,data })
+        probe_event(mut app,mut f,.{ kind: .Up,data })
+        let live = y < 80.0
+        assert f.scene.is_balanced() && f.access.actionable(7) == live && f.tab_order().contains(7) == live
+        assert app.delivered == (if live { 7 } else { 0 })
+    }
+    // The circles overlap below this target but only touch its bottom edge.
+    let masks = [ElMask { box: Rect.new(0.0,0.0,100.0,100.0),radius: 50.0 },
+        ElMask { box: Rect.new(60.0,0.0,100.0,100.0),radius: 50.0 }]
+    assert !el_visible(Rect.new(60.0,0.0,40.0,10.0),masks)
+    assert el_visible(Rect.new(60.0,0.0,40.0,10.01),masks)
+    // Unequal circles touch at a non-binary coordinate.
+    assert !el_visible(Rect.new(1.0,0.0,1.0,2.0),[
+        ElMask { box: Rect.new(0.0,0.0,2.0,2.0),radius: 1.0 },
+        ElMask { box: Rect.new(1.0,0.0,8.0,8.0),radius: 4.0 }])
+    assert !el_visible(Rect.new(1.0,0.0,1.0,2.0),[
+        ElMask { box: Rect.new(0.0,0.0,2.0,2.0),radius: 1.0 },
+        ElMask { box: Rect.new(1.0,-1150.0,2400.0,2400.0),radius: 1200.0 }])
+}
+
+priv fn guarded_page(mut f: Frame, revision: u64, id: u64, now: u64, width: f32 = 100.0) {
+    f.begin_at(.{ width,height: 100.0 },now)
+    let card = el().fill(0x112233ff).on_press(id,"Page $revision")
+    let panel = page(55,revision,move card).guarded()
+    assert f.show(el().child(el().on_press(80,"Behind")).child(move panel)
+        .child(el().size(10.0,10.0).absolute(90.0,90.0).on_press(81,"Above")))
+    f.commit()
+    assert f.scene.is_balanced() && f.hit(92.0,92.0) == 81 && f.access.actionable(80)
+}
+
+test "guarded replacement consumes both edges, cancels reused keys and restores after a rejected paint" {
+    for key in 1u64..3 {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,100.0))
+        let app = PageProbe {}
+        guarded_page(mut f,1,1,0)
+        let data = Packet { key: 1,x: 4.0,y: 4.0 }
+        probe_event(mut app,mut f,.{ kind: .Down,data })
+        assert f.pressed == 1
+        guarded_page(mut f,2,key,10000000)
+        assert f.focus == 0 && f.pressed == 0 && f.hit(4.0,4.0) == 0
+        assert !f.access.contains(key) && !f.access.contains(1) && f.replacements[0].progress.value() == 0.0
+        probe_event(mut app,mut f,.{ kind: .Up,data })
+        probe_click(mut app,mut f)
+        probe_event(mut app,mut f,.{ kind: .Activate,data: .{ key } })
+        assert app.delivered == 0 && app.edges == 2
+        f.begin_at(.{ width: 100.0,height: 100.0 },20000000)
+        assert !f.show(row().child(el().key(2)).child(el().key(2)))
+        f.commit()
+        assert f.hit(4.0,4.0) == 0 && f.barriers.len() == 1 && f.issue().is_some()
+        guarded_page(mut f,2,key,88000000)
+        probe_event(mut app,mut f,.{ kind: .Down,data })
+        guarded_page(mut f,1,1,88000000)
+        guarded_page(mut f,1,1,2000000000)
+        probe_event(mut app,mut f,.{ kind: .Up,data })
+        assert app.delivered == 0 && app.edges == 2 && f.hit(4.0,4.0) == 1
+        assert f.access.actionable(1) && f.barriers.is_empty() && !f.animating()
+        probe_event(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 9 } })
+        probe_event(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 9 } })
+        probe_event(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 13 } })
+        assert f.focus == 1 && app.delivered == 1
+    }
+}
+
+test "guarded pages release immediately on interruption cap, resize and reduced motion" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,100.0))
+    for i in 1u64..8 {
+        guarded_page(mut f,i,1,i*10000000)
+        if i == 6 { assert f.replacements[0].interruptions == 4 && f.hit(4.0,4.0) == 0 }
+    }
+    let fifth = f.hit(4.0,4.0)
+    assert fifth == 1 && !f.animating()
+    guarded_page(mut f,8,2,80000000,120.0)
+    let resized = f.hit(4.0,4.0)
+    assert resized == 2 && !f.replacements[0].progress.active()
+    f.set_reduced_motion(true)
+    guarded_page(mut f,9,3,90000000)
+    let app = PageProbe {}
+    let data = Packet { key: 1,x: 4.0,y: 4.0 }
+    probe_event(mut app,mut f,.{ kind: .Down,data })
+    guarded_page(mut f,10,3,100000000)
+    probe_event(mut app,mut f,.{ kind: .Up,data })
+    assert app.delivered == 0 && f.barriers.is_empty() && !f.animating()
+    probe_click(mut app,mut f)
+    assert app.delivered == 3 && f.access.actionable(3)
+}
+
+test "a guarded page consumes empty space through rollback until a new modal takes over" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,100.0))
+    let app = PageProbe {}
+    for revision in 1u64..3 {
+        f.begin_at(.{ width: 100.0,height: 100.0 },revision*10000000)
+        let card = el().fill(if revision == 1 { 0x112233ff } else { 0x445566ff })
+        assert f.show(page(55,revision,move card).guarded())
+        f.commit()
+    }
+    assert f.order.is_empty() && f.animating()
+    probe_click(mut app,mut f)
+    assert app.edges == 0
+    f.begin(.{ width: 100.0,height: 100.0 })
+    assert !f.show(row().child(el().key(1)).child(el().key(1)))
+    f.commit()
+    probe_click(mut app,mut f)
+    assert app.edges == 0
+    f.begin_modal()
+    probe_click(mut app,mut f)
+    assert app.edges == 2
+}
+
+priv fn transfer_tile(mut f: Frame, now: u64, right: bool, x: f32 = 100.0, clip: bool = false,
+    matched: bool = true) -> Rect {
+    f.begin_at(.{ width: 320.0,height: 200.0,scale: 1.25 },now)
+    let a = el().key(11).absolute(0.0,0.0).size(40.0,40.0)
+    let b = el().key(12).absolute(x,0.0).size(160.0,160.0)
+    if clip { b = b.clip() }
+    let side = if right { 160.0f32 } else { 40.0f32 }
+    let tag = el().size(side,side).fill(0x654321ff).on_press(17,"Move")
+    if matched { tag = tag.matched() }
+    if right { b.push(move tag) } else { a.push(move tag) }
+    assert f.show(el().child(move a).child(move b))
+    f.commit()
+    assert f.scene.is_balanced()
+    for cmd in f.scene.commands {
+        if cmd is .Box { rect,color,.. } && color == 0x654321ff { return rect }
+    }
+    assert false
+    Rect.new(0.0,0.0,0.0,0.0)
+}
+
+test "matched transfers sample window coordinates, reverse with velocity, resize and rest" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,200.0))
+    f.set_refresh_rate(120)
+    let a = transfer_tile(mut f,0,false)
+    f.focus = 17
+    assert transfer_tile(mut f,0,true) == a
+    let x = Motion.new(0.0)
+    let side = Motion.new(40.0)
+    let curve = Tempo.Settle.curve()
+    x.to(100.0,curve,0,false)
+    side.to(160.0,curve,0,false)
+    for i in 1u64..11 {
+        let now = i*8333333
+        let r = transfer_tile(mut f,now,true)
+        let _ = x.tick(now)
+        let _ = side.tick(now)
+        assert (r.x-x.value()).abs() < 0.01 && (r.w-side.value()).abs() < 0.01 && r.w == r.h
+        assert f.focus == 17 && f.hit(r.center().x,r.center().y) == 17 && f.access.len() == 1
+        assert f.target_bounds(17) is .Some(box) && box == f.bounds.intersect(r)
+        if i == 10 {
+            assert transfer_tile(mut f,now,false) == r
+            let verified = false
+            for prop in f.animation.boxes.live {
+                if prop.key == 17 && prop.id == 648 {
+                    verified = (prop.value.x.velocity()-x.velocity()).abs() < 0.01
+                }
+            }
+            assert verified
+        }
+    }
+    let r = transfer_tile(mut f,120000000,false)
+    assert transfer_tile(mut f,120000000,true,140.0) == r
+    f.begin_at(.{ width: 320.0,height: 200.0 },130000000)
+    assert !f.show(row().child(el().matched().key(17)).child(el().key(17)))
+    f.commit()
+    assert f.issue().is_some() && f.hit(r.center().x,r.center().y) == 17
+    assert transfer_tile(mut f,2000000000,true,140.0) == Rect.new(140.0,0.0,160.0,160.0)
+    assert !f.animating() && f.animation_deadline().is_none()
+    f.set_reduced_motion(true)
+    assert transfer_tile(mut f,2000000000,false) == a && !f.animating()
+    f.set_reduced_motion(false)
+    f.begin(.{ width: 320.0,height: 200.0 })
+    f.commit()
+    assert transfer_tile(mut f,2000000000,true).x == 100.0 && !f.animating()
+}
+
+test "default transfer remains local and matched input follows the destination clip" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,200.0))
+    let _ = transfer_tile(mut f,0,false,100.0,false,false)
+    assert transfer_tile(mut f,0,true,100.0,false,false).x == 100.0
+    let a = transfer_tile(mut f,0,false)
+    assert transfer_tile(mut f,0,true,100.0,true) == a
+    assert f.target_bounds(17).is_none() && !f.access.contains(17)
+    let r = transfer_tile(mut f,60000000,true,100.0,true)
+    assert r.x < 100.0 && r.right() > 100.0
+    assert f.hit(99.9,4.0) == 0 && f.hit(100.1,4.0) == 17
+    assert f.access.entry(17) is .Some(node) && node.x == 100.0
+}
+
+test "growing control wraps at its assigned width before the following action is placed" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,280.0,480.0))
+    let caption = "A much longer caption that must take more lines in the available space when the inspector opens."
+    let narrow = f.content_height(View.body("copy",caption),184.0)
+    assert narrow > f.content_height(View.body("copy",caption),280.0)
+    let threshold = 280.0f32
+    while threshold < 600.0 && f.content_height(View.body("copy",caption),threshold-96.0) == narrow {
+        threshold += 1.0
+    }
+    assert threshold < 600.0
+    f.set_reduced_motion(true)
+    for width in [280.0f32,360.0f32,600.0f32,threshold-1.0,threshold] {
+        f.begin(.{ width,height: 480.0 })
+        let expected = f.content_height(View.body("copy",caption),width-96.0)
+        let copy = control(View.body("copy",caption)).grow()
+        let line = row().child(el().w(96.0).h(16.0).on_press(2,"Before")).child(move copy)
+        assert f.show(col().child(move line).child(row().on_press(3,"Next").h(36.0)))
+        f.commit()
+        let .Some(bounds) = f.target_bounds(3) else { assert false; return }
+        assert bounds.y == expected && f.hit(10.0,expected+1.0) == 3
+        assert f.tab_order()[0] == 2 && f.tab_order()[1] == 3
+        let key = f.path(["copy"])
+        assert f.access.entry(key) is .Some(node) && node.height == expected && node.width == width-96.0
+    }
+    f.begin(.{ width: 280.0,height: 480.0 })
+    let line = row().child(el().w(96.0)).child(control(View.body("copy",caption)).grow().h(24.0))
+    assert f.show(col().child(move line).child(row().on_press(3,"Next").h(36.0)))
+    f.commit()
+    assert f.target_bounds(3) is .Some(next) && next.y == 24.0
+}
+
+test "opaque animated row padding covers earlier hits without a synthetic tab stop" {
+    for mode in 0..4 {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,100.0))
+        let app = PageProbe {}
+        f.begin_at(.{ width: 100.0,height: 100.0 },0)
+        assert f.place(Rect.new(-1.0,0.0,100.0,100.0),row().key(41).motion(.Reflow)
+            .fill(if mode == 2 { 0x11223300 } else { 0x112233ff }).radius(if mode == 1 { 30.0 } else { 0.0 }))
+        f.commit()
+        f.begin_at(.{ width: 100.0,height: 100.0 },10000000)
+        let area = if mode == 3 { Rect.new(60.0,60.0,20.0,20.0) } else { f.bounds }
+        assert f.target(42,area)
+        let face = row().key(41).motion(.Reflow).padding(20.0,20.0)
+            .fill(if mode == 2 { 0x11223300 } else { 0x112233ff })
+            .radius(if mode == 1 { 30.0 } else { 0.0 })
+            .child(el().on_press(43,"Foreground").size(60.0,60.0))
+        assert f.show(move face)
+        f.commit()
+        assert f.tab_order().len() == 2 && f.hit(50.0,50.0) == 43
+        if mode == 0 {
+            assert f.hit(4.0,4.0) == 0
+            probe_event(mut app,mut f,.{ kind: .Down,data: .{ key: 1,x: 4.0,y: 4.0 } })
+            f.begin(.{ width: 100.0,height: 100.0 })
+            assert f.target(42,f.bounds)
+            f.commit()
+            probe_event(mut app,mut f,.{ kind: .Up,data: .{ key: 1,x: 4.0,y: 4.0 } })
+            assert app.delivered == 0 && app.edges == 0
+        } else {
+            if mode == 1 { assert f.hit(4.0,50.0) == 0 }
+            probe_click(mut app,mut f)
+            if mode == 3 { assert app.edges == 2 }
+            else { assert app.delivered == 42 }
+        }
+    }
+}
+
+test "moving controls respect stationary padding and the rounded ancestor of a moving cover" {
+    for mode in 0..4 {
+        let front = mode == 0
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,300.0,100.0))
+        let app = PageProbe {}
+        for i in 0..2 {
+            f.begin_at(.{ width: 300.0,height: 100.0 },i+1)
+            let x = 120.0*i.to_f32()
+            let behind = if mode == 2 { control(View.button("remove","Remove")).key(60) }
+                else if mode == 3 { control(View.button("remove","Remove",.{ animate_layout: true })) }
+                else { el().on_press(60,"Remove") }
+            behind = behind.size(80.0,80.0).absolute(if front { 0.0 } else { x },0.0)
+            let tile = el().fill(0x003366ff).pad(20.0).child(el().on_press(61,"Inspect"))
+            let top = el().key(62).size(80.0,80.0).radius(40.0).clip().guarded()
+                .absolute(if front { x } else { 0.0 },0.0).child(move tile)
+            assert f.show(el().child(move behind).child(move top))
+            f.commit()
+        }
+        let key = if mode < 2 { 60 } else { f.path(["remove"]) }
+        assert f.access.actionable(key) && f.hit(2.0,2.0) == key && f.hit(8.0,40.0) == 0
+        assert f.hit(40.0,0.0) == 0 && f.hit(40.0,40.0) == 61
+        // A rejected replacement must leave the prior hit geometry and masks together.
+        f.begin(.{ width: 300.0,height: 100.0 })
+        assert !f.show(row().child(el().key(1)).child(el().key(1)))
+        f.commit()
+        assert f.hit(2.0,2.0) == key && f.hit(8.0,40.0) == 0
+        probe_event(mut app,mut f,.{ kind: .Down,data: .{ key: 1,x: 8.0,y: 40.0 } })
+        probe_event(mut app,mut f,.{ kind: .Down,data: .{ key: 2,x: 200.0,y: 40.0 } })
+        probe_event(mut app,mut f,.{ kind: .Up,data: .{ key: 1,x: 8.0,y: 40.0 } })
+        assert app.delivered == 0 && app.edges == 1
+    }
+}
+
+test "moving padding routes the wheel to its owning list" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,80.0))
+    let app = PageProbe {}
+    for i in 0..3 {
+        f.begin_at(.{ width: 320.0,height: 80.0 },i+1)
+        let tile = el().key(62).size(80.0,80.0).pad(20.0).fill(0x003366ff)
+            .absolute(if i == 0 { 0.0 } else { 120.0 },0.0).child(el().on_press(61,"Inspect"))
+        assert f.show(col().named("rail").scroll().child(el().h(160.0).named("group").child(move tile)))
+        f.commit()
+        if i == 1 { probe_event(mut app,mut f,.{ kind: .Wheel,data: .{ x: 8.0,y: 25.0,delta: -0.5 },time_ns: 2 }) }
+    }
+    assert f.scroll_info(f.path(["rail"])) is .Some(info) && info.offset == 40.0
+}
+
+test "inline row migration cannot inherit clicks or accept another list's published key" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,560.0,320.0))
+    let left = Rect.new(10.0,20.0,200.0,140.0)
+    let right = Rect.new(260.0,20.0,200.0,140.0)
+    let a = Picker.new(1,0)
+    let b = Picker.new(2,0)
+    let app = PageProbe {}
+    let event = Event { kind: .Activate,data: .{ key: 20 } }
+    assert a.add(10,"First") && b.add(20,"Second")
+    assert f.selection_list(b,right,"B") && f.selection_list(a,left,"A")
+    f.commit()
+    probe_event(mut app,mut f,.{ kind: .Down,data: .{ key: 1,x: 270.0,y: 30.0 } })
+    assert f.pressed == 20 && b.remove(20) && a.add(20,"Second")
+    assert b.handle_list(event,f) == .Ignored
+    assert a.handle_list(event,f) == .Ignored && a.selected == 0
+    f.begin(.{ width: 560.0,height: 320.0 })
+    assert f.selection_list(a,right,"A")
+    f.commit()
+    assert f.pressed == 0
+    probe_event(mut app,mut f,.{ kind: .Up,data: .{ key: 1,x: 270.0,y: 73.0 } })
+    assert app.delivered == 0
+    assert a.handle_list(event,f) == .Chosen(20)
+}
+
+test "a disclosure carries element and View hits under stationary padding through repeated samples" {
+    for embedded in [true,false] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,100.0))
+        let app = PageProbe {}
+        let data = Packet { key: 1,x: 72.0,y: 50.0 }
+        for now in [0u64,10000000,60000000,60000000,60000001,1000000000] {
+            if embedded && now == 1000000000 { f.set_reduced_motion(true) }
+            f.begin_at(.{ width: 320.0,height: 100.0 },now)
+            let drawer = el().named("panel").size(160.0,80.0).shown(now > 0)
+            let action = if embedded { control(View.button("remove","Remove")) } else { el().on_press(1,"Remove") }
+            let line = row().child(el().on_press(3,"Fixed").size(20.0,80.0))
+                .child(move drawer).child(action.size(40.0,80.0))
+            let panel = el().absolute(60.0,10.0).size(80.0,80.0).pad(20.0)
+                .fill(0x112233ff).child(el().on_press(2,"Inspect"))
+            let fixed = el().absolute(0.0,10.0).size(20.0,80.0).fill(0x112233ff).child(el())
+            assert f.show(el().child(move line).child(move panel).child(move fixed))
+            f.commit()
+            let key = if embedded { f.path(["remove"]) } else { 1 }
+            assert f.hit(100.0,50.0) == 2 && f.hit(4.0,50.0) == 3
+            assert f.access.actionable(key) && f.tab_order().contains(key)
+            if now == 60000000 || now == 60000001 {
+                assert f.target_bounds(key) is .Some(box) && box.contains(data.x,data.y)
+                assert f.hit(data.x,data.y) == 0
+                probe_event(mut app,mut f,.{ kind: .Down,data })
+                probe_event(mut app,mut f,.{ kind: .Up,data })
+                assert app.edges == 0 && app.delivered == 0
+            }
+            if now == 1000000000 { assert f.hit(185.0,50.0) == key && f.barriers.is_empty() }
+        }
+    }
+}
+
+test "guarded corners preserve underlying presses while the visible panel blocks input" {
+    for replace in [true,false] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,100.0))
+        let app = PageProbe {}
+        let data = Packet { key: 1,x: 4.0,y: 4.0 }
+        for ms in [0u64,10,60,1000] {
+            f.begin_at(.{ width: 100.0,height: 100.0 },ms*1000000)
+            let panel = el().size(80.0,80.0).absolute(0.0,0.0).fill(0x112233ff)
+                .child(el().size(8.0,8.0).absolute(0.0,0.0).on_press(2,"Hidden"))
+            if replace { panel = panel.transition(5,if ms == 0 { 1 } else { 2 }).guarded() }
+            else { panel = panel.named("detail").shown(ms > 0) }
+            let circle = el().clip().radius(50.0).guarded().child(move panel)
+            assert f.show(el().child(el().on_press(1,"Behind")).child(move circle))
+            f.commit()
+            assert !f.access.actionable(2) && f.hit(4.0,4.0) == 1
+            if ms == 0 { probe_event(mut app,mut f,.{ kind: .Down,data }) }
+            if ms == 10 { probe_event(mut app,mut f,.{ kind: .Up,data }) }
+            if ms == 10 || ms == 60 { assert f.hit(40.0,40.0) == 0 && app.delivered == 1 }
+        }
+        assert f.barriers.is_empty()
+    }
+}

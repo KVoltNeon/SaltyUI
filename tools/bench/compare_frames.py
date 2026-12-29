@@ -15,7 +15,7 @@ from windows_lights import ROOT, REF, machine
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--blood", type=Path, default=REF / "blood-0.0.25/bin/blood.exe")
+    parser.add_argument("--blood", type=Path, default=REF / "blood-0.0.26/bin/blood.exe")
     parser.add_argument("--output", type=Path, default=ROOT / "build/windows-frames.json")
     args = parser.parse_args()
     compiler = args.blood.resolve(strict=True)

@@ -1,0 +1,292 @@
+namespace salty
+
+priv fn drawer_pose(mut f: Frame, open: bool, ms: u64, width: f32 = 320.0, matched: bool = false) -> f32 {
+    f.begin_at(.{ width,height: 80.0 },ms*1000000)
+    let list = el().grow().h(80.0).on_press(10,"List")
+    let drawer = el().named("details").size(88.0,80.0).fill(0xaabbccff)
+        .child(el().on_press(11,"Edit")).shown(open,.{ x: 18.0 })
+    if matched { drawer = drawer.matched() }
+    assert f.show(row().gap(12.0).child(move list).child(move drawer))
+    f.commit()
+    assert f.scene.is_balanced() && f.path(["details"]) != 0
+    let .Some(bounds) = f.target_bounds(10) else { assert false; return 0.0 }
+    let p = (width-bounds.w)/100.0
+    let count = 0u64
+    for cmd in f.scene.commands {
+        if cmd is .Box { rect,color,.. } && color == 0xaabbccff {
+            count += 1
+            assert rect.w == 88.0 && (rect.x-bounds.w-12.0*p-18.0*(1.0-p)).abs() < 0.001
+        }
+    }
+    if p > 0.0 { assert count == 1 } else { assert count == 0 }
+    p
+}
+
+test "a matched disclosure follows its sampled slot in window coordinates" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,80.0))
+    for ms in [0u64,20,100,150,180,1000] {
+        let _ = drawer_pose(mut f,ms >= 20 && ms < 150,ms,320.0,true)
+    }
+    assert !f.animating() && f.hit(319.0,10.0) == 10
+}
+
+test "one spring drives the panel, gap, growing sibling and hit geometry through interruption" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,80.0))
+    assert drawer_pose(mut f,false,0) == 0.0 && !f.animating()
+    assert drawer_pose(mut f,true,200) == 0.0 && f.animating()
+    let spring = Motion.new(0.0)
+    spring.to(1.0,Tempo.Settle.curve(),200000000,false)
+    for ms in [216u64,316,350] {
+        let _ = spring.tick(ms*1000000)
+        let p = drawer_pose(mut f,true,ms)
+        assert (spring.value()-p).abs() < 0.0001
+        assert !f.access.contains(11) && f.tab_order().len() == 1
+    }
+    spring.to(0.0,Tempo.Snap.curve(),350000000,false)
+    for ms in [350u64,366,400,916] {
+        let _ = spring.tick(ms*1000000)
+        let p = drawer_pose(mut f,false,ms)
+        assert (spring.value()-p).abs() < 0.0001
+        assert f.hit(319.0,10.0) != 11 && !f.access.contains(11)
+    }
+    assert !f.animating() && f.animation_deadline().is_none()
+    assert drawer_pose(mut f,true,1000) == 0.0
+    assert drawer_pose(mut f,true,1800) == 1.0 && f.hit(319.0,10.0) == 11
+    assert !f.animating() && f.animation_deadline().is_none()
+}
+
+@derive(Copy, std.Json)
+priv enum DrawerAction { Toggle, Edit(u64), Top }
+
+@derive(Copy)
+priv struct DrawerInput {
+    priv edges: u64 = 0
+    priv activations: u64 = 0
+}
+
+impl Application for DrawerInput {
+    fn view(_app: DrawerInput, mut _f: Frame) {}
+    fn event(mut app: DrawerInput, event: Event, f: Frame, mut _out: Commands) -> Update {
+        if event.kind == .Down || event.kind == .Up { app.edges += 1 }
+        if f.action<DrawerAction>(event).is_some() { app.activations += 1 }
+        .Quiet
+    }
+}
+
+priv fn overlay_pose(mut f: Frame, open: bool, ms: u64, item: u64 = 1) {
+    f.begin_at(.{ width: 240.0,height: 100.0 },ms*1000000)
+    let trigger = el().named("toggle").press("Toggle",DrawerAction.Toggle)
+    let button = control(View.button("edit","Edit").on(DrawerAction.Edit(item)))
+    let cover = el().named("details").fill(0x335577ff).child(move button)
+        .size(140.0,64.0).absolute(10.0,10.0).shown(open,.{ x: 12.0,restore: "toggle" })
+    let above = el().named("above").size(24.0,24.0).absolute(8.0,8.0).press("Top",DrawerAction.Top)
+    assert f.show_actions<DrawerAction>(el().named("root").child(move trigger).child(move cover).child(move above))
+    f.commit()
+    assert f.scene.is_balanced() && f.hit(15.0,15.0) == f.path(["root","above"])
+}
+
+test "a closing overlay consumes paired edges, restores local focus and drops typed routes" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    let a = DrawerInput {}
+    let out = Commands.new()
+    let point = Packet { key: 1,x: 50.0,y: 40.0 }
+    f.focused = true
+    overlay_pose(mut f,true,0)
+    let edit = f.path(["root","details","edit"])
+    let toggle = f.path(["root","toggle"])
+    assert edit != 0 && toggle != 0 && !f.animating()
+    let _ = dispatch(mut a,mut f,.{ kind: .Down,data: point },mut out)
+    assert f.pressed == edit && f.focus == edit
+    overlay_pose(mut f,false,10)
+    assert f.focus == toggle && f.pressed == 0 && !f.access.contains(edit)
+    assert f.access.entry(toggle) is .Some(entry) && (entry.state & 1) != 0
+    assert !restored_ring(f).is_empty()
+    assert f.hit(50.0,40.0) == 0 && f.hit(190.0,40.0) == toggle
+    assert f.action<DrawerAction>(Event { kind: .Activate,data: .{ key: edit } }).is_none()
+    let _ = dispatch(mut a,mut f,.{ kind: .Up,data: point },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind: .Down,data: point },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind: .Activate,data: .{ key: edit } },mut out)
+    overlay_pose(mut f,false,1000)
+    let _ = dispatch(mut a,mut f,.{ kind: .Up,data: point },mut out)
+    assert a.edges == 2 && a.activations == 0 && f.hit(50.0,40.0) == toggle
+    assert !f.animating() && f.barriers.is_empty() && f.animation.layers.live.is_empty()
+    assert f.path(["root","details","edit"]) == 0
+    overlay_pose(mut f,true,1010,2)
+    assert f.hit(50.0,40.0) == 0 && f.tab_order().len() == 2
+    let _ = dispatch(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 9 } },mut out)
+    assert f.focus == f.path(["root","above"])
+    overlay_pose(mut f,true,1060,2)
+    assert f.tab_order().len() == 2 && f.hit(50.0,40.0) == 0
+    overlay_pose(mut f,true,2000,2)
+    let next = f.hit(50.0,40.0)
+    assert next != edit && f.tab_order().len() == 3
+    assert f.action<DrawerAction>(Event { kind: .Activate,data: .{ key: next } }) is .Some(.Edit(2))
+}
+
+test "an in-flight overlay cancels an earlier underlying press and rolls back a failed close" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    let a = DrawerInput {}
+    let out = Commands.new()
+    let point = Packet { key: 1,x: 50.0,y: 40.0 }
+    overlay_pose(mut f,false,0)
+    let _ = dispatch(mut a,mut f,.{ kind: .Down,data: point },mut out)
+    assert f.pressed != 0
+    overlay_pose(mut f,true,100)
+    assert f.pressed == 0
+    overlay_pose(mut f,false,100)
+    let _ = dispatch(mut a,mut f,.{ kind: .Up,data: point },mut out)
+    assert a.activations == 0
+    overlay_pose(mut f,true,200)
+    overlay_pose(mut f,true,240)
+    let due = f.animation_deadline()
+    let revision = f.revision()
+    let key = f.path(["root","details"])
+    f.begin_at(.{ width: 240.0,height: 100.0 },250000000)
+    assert !f.show(el().named("root").child(el().named("details").shown(false))
+        .child(el().key(8)).child(el().key(8)))
+    f.commit()
+    assert f.issue().is_some() && f.revision() == revision && due == f.animation_deadline()
+    assert f.hit(50.0,40.0) == 0 && f.path(["root","details"]) == key
+    overlay_pose(mut f,true,260)
+    assert f.animation.layers.live.len() == 1 && f.animation.layers.live[0].value.target == 1.0
+    f.begin_at(.{ width: 240.0,height: 100.0 },270000000)
+    assert f.show(el())
+    f.commit()
+    assert !f.animating() && f.barriers.is_empty() && f.animation_count() == 0
+    assert f.path(["root","details"]) == 0
+}
+
+test "resize, hidden viewport, immediate timing and reduced motion leave no pending disclosure" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,80.0))
+    assert drawer_pose(mut f,true,0) == 1.0 && !f.animating()
+    assert drawer_pose(mut f,false,20) == 1.0 && f.animating()
+    assert drawer_pose(mut f,false,80) < 1.0
+    assert drawer_pose(mut f,false,90,360.0) == 0.0 && !f.animating()
+    assert drawer_pose(mut f,true,100,360.0) == 0.0
+    assert drawer_pose(mut f,true,130,360.0) > 0.0
+    f.set_reduced_motion(true)
+    assert drawer_pose(mut f,true,160,360.0) == 1.0 && !f.animating()
+    f.set_reduced_motion(false)
+    assert drawer_pose(mut f,false,180,360.0) == 1.0 && f.animating()
+    f.begin_at(.{ width: 0.0,height: 0.0 },200000000)
+    assert f.show(el().named("details").shown(false))
+    f.commit()
+    assert f.animation_count() == 0 && f.animation_deadline().is_none()
+    assert drawer_pose(mut f,false,300) == 0.0
+    for open in [true,false] {
+        f.begin(.{ width: 320.0,height: 80.0 })
+        assert f.show(el().named("details").shown(open,.{ enter: .Still,exit: .Still }).child(el().on_press(1,"Edit")))
+        f.commit()
+        assert !f.animating() && f.access.contains(1) == open
+    }
+}
+
+test "closed rows release every gap and nested animated groups fade once" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,260.0))
+    for ms in [0u64,10,110,900] {
+        let open = ms != 0
+        let panel = col().named("tray").h(40.0).shown(open)
+            .child(el().named("ink").fill(0x552233ff).h(40.0).shown(open))
+        let group = col().named("group").gap(8.0)
+            .child(el().named("a").h(16.0).shown(open))
+            .child(el().h(24.0))
+            .child(move panel)
+            .child(el().named("b").h(16.0).shown(open))
+            .child(el().h(24.0))
+            .child(el().named("c").h(16.0).shown(open))
+        f.begin_at(.{ width: 240.0,height: 260.0 },ms*1000000)
+        assert f.show(col().child(move group).child(el().on_press(55,"After").h(36.0)))
+        f.commit()
+        let .Some(after) = f.target_bounds(55) else { assert false; return }
+        let p = (after.y-56.0)/120.0
+        if ms <= 10 { assert p == 0.0 }
+        if ms == 900 { assert p == 1.0 && !f.animating() }
+        if ms == 110 {
+            assert p > 0.0 && p < 1.0 && f.hit(8.0,after.y+1.0) == 55
+            let fades = 0u64
+            for command in f.scene.commands {
+                if command is .Premium { kind,width,.. } && kind == 9 {
+                    fades += 1
+                    assert (width-p).abs() < 0.0001
+                }
+            }
+            assert fades == 1 && f.scene.is_balanced()
+        }
+    }
+}
+
+test "growing disclosures share space with fixed content and their last share collapses" {
+    for pair in [true,false] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,400.0,100.0))
+        for ms in [0u64,20,100,1000] {
+            let root = row().gap(10.0)
+                .child(el().grow().named("item").shown(ms == 0).h(40.0))
+                .child(el().size(40.0,40.0).on_press(9,"Next"))
+            if pair { root.push(el().grow().h(40.0).on_press(8,"End")) }
+            f.begin_at(.{ width: 400.0,height: 100.0 },ms*1000000)
+            assert f.show(move root)
+            f.commit()
+            let .Some(next) = f.target_bounds(9) else { assert false; return }
+            if ms <= 20 { assert next.x == if pair { 180.0 } else { 360.0 } }
+            if ms == 100 { assert next.x > 0.0 && next.x < 180.0 }
+            if ms == 1000 { assert next.x == 0.0 && !f.animating() }
+            if pair {
+                assert f.target_bounds(8) is .Some(last) && (last.right()-400.0).abs() < 0.001 &&
+                    (last.x-next.right()-10.0).abs() < 0.001
+            }
+        }
+    }
+}
+
+test "malformed disclosures leave the committed controls and clock untouched" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    overlay_pose(mut f,true,0)
+    let key = f.hit(50.0,40.0)
+    let revision = f.revision()
+    for i in 0u64..3 {
+        f.begin_at(.{ width: 240.0,height: 100.0 },i*10000000)
+        let child = if i == 0 { el().shown(false) }
+            else if i == 1 { el().named("drawer").shown(true,.{ restore: " " }) }
+            else { el().named("drawer").shown(false,.{ x: std.f32.NAN }) }
+        assert !f.show(row().named("layout").child(move child))
+        f.commit()
+        let path = if i == 0 { "layout/shown" } else { "layout/drawer" }
+        assert f.issue() is .Some(error) && error.property == "shown" && error.path == path
+        assert f.revision() == revision && !f.animating() && f.hit(50.0,40.0) == key
+        assert f.access.actionable(key) && f.barriers.is_empty()
+    }
+}
+
+test "fixed groups and independent pins keep their own rectangle springs during a disclosure" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,420.0,120.0))
+    for ms in [0u64,10,100] {
+        let open = ms != 0
+        f.begin_at(.{ width: 420.0,height: 120.0 },ms*1000000)
+        let detail = el().named("drawer").shown(open).h(28.0)
+        let pin = el().absolute(if open { 90.0 } else { 0.0 },10.0).size(18.0,18.0).on_press(74,"Pin")
+        let fixed = col().size(180.0,100.0).child(move detail).child(move pin)
+        let side = el().size(if open { 120.0 } else { 40.0 },36.0).on_press(75,"Side")
+        assert f.show(row().child(move fixed).child(move side))
+        f.commit()
+        let .Some(tile) = f.target_bounds(74) else { assert false; return }
+        let .Some(after) = f.target_bounds(75) else { assert false; return }
+        if ms <= 10 { assert tile.x == 0.0 && after.w == 40.0 }
+        else { assert tile.x > 0.0 && tile.x < 90.0 && after.w > 40.0 && after.w < 120.0 }
+    }
+}
+
+test "large live exits paint beyond the retained picture cap without a ghost" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,120.0,100.0))
+    for ms in [0u64,10,60,900] {
+        f.begin_at(.{ width: 120.0,height: 100.0 },ms*1000000)
+        let root = el().named("samples").shown(ms == 0)
+        for _ in 0u64..600 {
+            root.push(el().fill(0xaa9988ff).border(0x445566ff).shadow().opacity(0.9).clip())
+        }
+        assert f.show(move root)
+        f.commit()
+        assert f.scene.is_balanced() && f.replacements.is_empty()
+        if ms == 900 { assert f.scene.len() == 0 && !f.animating() }
+        else { assert f.scene.len() > 4096 }
+    }
+}

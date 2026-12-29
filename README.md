@@ -13,7 +13,7 @@ For the current desktop work see [motion and artwork findings](docs/engineering/
   <a href="examples/gallery.blood"><img src="docs/screens/030/release/gallery-1280-light.png" width="900" alt="Gallery with appearance controls, a preset editor, adjustable spring preview and component search"></a>
 </p>
 
-Build this branch with BLOOD 0.0.25. Run Gallery to reverse a spring, try the compact dark theme, or filter 10,000 samples. Atlas now expands thumbnails into reversible previews and searches by title or location.
+Build this branch with BLOOD 0.0.26. Run Gallery to reverse a spring, try the compact dark theme, or filter 10,000 samples. Atlas now expands thumbnails into reversible previews and searches by title or location.
 
 <p align="center">
   Build native desktop apps in <a href="https://blood-lang.org/">BLOOD</a>.<br>
@@ -102,7 +102,7 @@ The [starter](tests/consumer/starter.blood.in) keeps the same control keys when 
 
 ## Build from source
 
-Use BLOOD 0.0.25 and the native toolchain for your platform. GitHub's language breakdown currently omits `.blood` files.
+Use BLOOD 0.0.26 and the native toolchain for your platform. GitHub's language breakdown currently omits `.blood` files.
 
 | Source | What runs there |
 | --- | --- |
@@ -110,7 +110,7 @@ Use BLOOD 0.0.25 and the native toolchain for your platform. GitHub's language b
 | [Platform bindings](native) | C++ calls Win32, Direct2D and DirectWrite. Objective-C calls Cocoa and Core Graphics. C connects to GTK, Cairo and Pango. |
 | [Maintainer tools](tools) | Python and PowerShell automate packaging, capture and testing. Rust and Cargo build the optional Rune and GPUI comparisons. |
 
-**[Windows](docs/toolchain.md)** · Install LLVM, Visual Studio C++ Build Tools and a Windows SDK. The build script verifies the compiler download and keeps it outside the repository.
+**[Windows](docs/toolchain.md)** · Install LLVM, Visual Studio C++ Build Tools and a Windows SDK. The build script verifies and installs BLOOD outside the repository. If it reports `could not start clang.exe`, set `$env:BLOOD_CC` to the full path of your LLVM installation's `clang.exe` in the build shell.
 
 ~~~powershell
 .\build.ps1 -Verify

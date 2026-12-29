@@ -33,14 +33,134 @@ test "typed mount validates every route before publishing a replacement" {
     assert f.revision() == revision+1 && f.action<BindingIntent>(activation).is_none()
 }
 
-priv fn controls_for_input(disabled: bool = false) -> View {
+priv fn controls_for_input(disabled: bool = false, level: f32 = 0.5, pinned: bool = true) -> View {
     View.column("tools",[
-        View.checkbox("pin","Pin",true).on(BindingIntent.Pin),
+        View.checkbox("pin","Pin",pinned).on(BindingIntent.Pin),
         View.switch_control("sort","Sort",false).on(BindingIntent.Sort),
-        View.slider("level","Level",0.5,.{},0.0,1.0,0.25).on(BindingIntent.Level),
+        View.slider("level","Level",level,.{},0.0,1.0,0.25).on(BindingIntent.Level),
         View.field("filter",Field.new(16,"Private"),"Filter").on(BindingIntent.Filter),
         View.button("reset","Reset").on(BindingIntent.Reset)
     ],.{ disabled })
+}
+
+test "typed relative changes use accepted edits regardless of paint cadence" {
+    for paint_each in [false,true] {
+        for reject_first in [false,true] {
+            for second in [39u64,37] {
+                let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,200.0))
+                let value = 0.5f32
+                let checked = true
+                assert f.mount_actions<BindingIntent>(controls_for_input())
+                f.commit()
+                let level = f.path(["tools","level"])
+                let pin = f.path(["tools","pin"])
+                f.focus = level
+                let activate = Event { kind: .Activate, data: .{ key: pin } }
+                for i in 0..2u64 {
+                    let e = Event { kind: .KeyDown, data: .{ key: if i == 0 { 39 } else { second } } }
+                    let .Some(step) = f.change_from(e,BindingIntent.Level,.Range(value)) else { assert false; return }
+                    let .Some(toggle) = f.change_from(activate,BindingIntent.Pin,.Checked(checked)) else { assert false; return }
+                    assert step.action is .Level && step.key == level && toggle.action is .Pin && toggle.key == pin
+                    let .Range(next) = step.change else { assert false; return }
+                    let .Checked(state) = toggle.change else { assert false; return }
+                    if i != 0 || !reject_first { value = next; checked = state }
+                    if paint_each || i == 1 {
+                        f.begin(.{ width: 240.0, height: 200.0 })
+                        assert f.mount_actions<BindingIntent>(controls_for_input(false,value,checked))
+                        f.commit()
+                    }
+                }
+                let expected = if second == 39 { 1.0f32 } else { 0.5f32 }
+                assert value == (if reject_first { expected-0.25 } else { expected })
+                assert checked == !reject_first
+                assert f.access.entry(pin) is .Some(entry) && ((entry.state & 4) != 0) == checked
+            }
+        }
+    }
+}
+
+test "typed drags use committed geometry and the latest value without mutating the snapshot" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,200.0))
+    assert f.mount_actions<BindingIntent>(controls_for_input())
+    f.commit()
+    let key = f.path(["tools","level"])
+    f.focus = key
+    f.pressed = key
+    let drag = Event { kind: .Move, data: .{ x: 176.0 } }
+    let right = Event { kind: .KeyDown, data: .{ key: 39 } }
+    let pin = Event { kind: .Activate, data: .{ key: f.path(["tools","pin"]) } }
+    let sort = Event { kind: .Activate, data: .{ key: f.path(["tools","sort"]) } }
+    assert f.change_from(drag,BindingIntent.Level,.Range(0.0)) is .Some(moved) && moved.change is .Range(x) && x == 0.75
+    assert f.change_from(drag,BindingIntent.Level,.Range(0.75)).is_none()
+    assert f.change_from(right,BindingIntent.Level,.Range(1.0)).is_none()
+    let beyond = Event { kind: .Move, data: .{ x: 360.0 } }
+    assert f.change_from(beyond,BindingIntent.Level,.Range(0.5)) is .Some(end) && end.change is .Range(y) && y == 1.0
+    assert f.change_from(pin,BindingIntent.Sort,.Checked(true)).is_none()
+    assert f.change_from(drag,BindingIntent.Pin,.Range(0.25)).is_none()
+    assert f.change_from(pin,BindingIntent.Pin,.Range(0.25)).is_none()
+    assert f.change_from(sort,BindingIntent.Sort,.Checked(true)) is .Some(off) && off.change is .Checked(false)
+    for _ in 0..2 {
+        assert f.change<BindingIntent>(right) is .Some(step) && step.change is .Range(z) && z == 0.75
+        assert f.change<BindingIntent>(sort) is .Some(on) && on.change is .Checked(true)
+    }
+    let packet = Packet { width: 240.0, height: 200.0 }
+    f.begin(packet)
+    assert !f.mount_actions<BindingIntent>(View.slider("other","Other",0.5))
+    f.commit()
+    assert f.change_from(right,BindingIntent.Level,.Range(0.75)) is .Some(last) && last.change is .Range(v) && v == 1.0
+    f.begin(packet)
+    assert f.mount_actions<BindingIntent>(controls_for_input(true))
+    f.commit()
+    assert f.change_from(right,BindingIntent.Level,.Range(0.25)).is_none()
+    assert f.change_from(pin,BindingIntent.Pin,.Checked(true)).is_none()
+}
+
+priv struct BoundItem {
+    priv id: u64 = 1
+    priv invalid: bool = false
+    priv checked: bool = false
+    priv edits: u64 = 0
+}
+
+impl Application for BoundItem {
+    fn view(app: BoundItem, mut f: Frame) {
+        let label = if app.invalid { "" } else { "Archive" }
+        let control = View.checkbox("item",label,app.checked).identified("archive").on(OtherIntent.Archive(app.id))
+        let _ = f.mount_actions<OtherIntent>(control)
+    }
+    fn event(mut app: BoundItem, e: Event, f: Frame, mut _out: Commands) -> Update {
+        let .Some(item) = f.change_from(e,OtherIntent.Archive(app.id),.Checked(app.checked)) else { return .Quiet }
+        let .Checked(next) = item.change else { return .Quiet }
+        app.checked = next
+        app.edits += 1
+        .Redraw
+    }
+}
+
+test "a checked action cannot inherit a press after its payload changes" {
+    let app = BoundItem {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,40.0))
+    let out = Commands.new()
+    let packet = Packet { width: 240.0, height: 40.0 }
+    let point = Packet { x: 24.0, y: 20.0, key: 1 }
+    draw(app,mut f,packet)
+    let old = f.identified("archive")
+    for reject in [true,false] {
+        let _ = dispatch(mut app,mut f,Event { kind: .Down, data: point },mut out)
+        assert old != 0 && f.pressed == old
+        app.id = 2
+        app.invalid = reject
+        draw(app,mut f,packet)
+        if reject {
+            assert f.issue().is_some() && f.pressed == old && f.identified("archive") == old
+            app.id = 1
+        } else {
+            assert f.issue().is_none() && f.pressed == 0 && f.identified("archive") != old
+            assert f.hit(point.x,point.y) == f.identified("archive")
+        }
+        let _ = dispatch(mut app,mut f,Event { kind: .Up, data: point },mut out)
+        assert app.edits == 1 && app.checked
+    }
 }
 
 test "typed changes separate activation checked range and focused text" {

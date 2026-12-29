@@ -29,7 +29,7 @@ pub struct ButtonFeedback {
 pub fn Frame.begin_button(mut f: Frame, key: u64, bounds: Rect, label: str,
     style: WidgetStyle = .{}) -> Option<ButtonFeedback> {
     if !has_name(label) || !paintable(bounds,style.theme.radius) ||
-        !register_widget(mut f,key,bounds,.Button,label,"",style,false) { return .None }
+        !register_widget(mut f,key,bounds,label,style) { return .None }
     let live = !style.disabled && !f.paint_only
     let hover = if live { f.hover_progress(key) } else { 0.0 }
     let pressure = if live { f.press_progress(key) } else { 0.0 }
@@ -107,6 +107,15 @@ priv struct Panel {
     priv restore: str
 }
 
+// A trigger can be painted before its closing panel. Remember its real
+// geometry until the final tab order determines whether focus returns.
+priv struct PanelRing {
+    priv key: u64
+    priv bounds: Rect
+    priv clip: Rect
+    priv style: WidgetStyle
+}
+
 @derive(Copy, Eq)
 pub enum Transition { Selection, Feedback, Disclosure, Pulse }
 
@@ -170,9 +179,7 @@ priv fn panel_track(parent: View, child: View) -> PanelTrack {
 /// Keep this wrapper declared when closing. The child is drawn during exit
 /// without claiming input. Restore focus to an identified trigger if supplied.
 pub fn View.reveal(name: str, open: bool, move child: View, style: Style = .{}, restore: str = "") -> View {
-    let children: Vec<View> = []
-    children.push(move child)
-    View { name: name.clone(), kind: .Reveal(open), children: move children, hint: restore.clone(), style }
+    View { name: name.clone(), kind: .Reveal(open), children: [move child], hint: restore.clone(), style }
 }
 
 // Overlays have no flowing track. Retain their last location during exit.
@@ -191,13 +198,20 @@ priv fn restore_panel_focus(mut f: Frame) {
     if f.focus == 0 || f.order.contains(f.focus) { return }
     for prior in f.panels {
         if !prior.members.contains(f.focus) { continue }
-        for panel in f.pending_panels {
-            if panel.key == prior.key && !panel.members.is_empty() { return }
-        }
+        if f.pending_panels.any({ p => p.key == prior.key && !p.members.is_empty() }) { return }
         let .Some(trigger) = f.ids.live.lookup(prior.restore) else { continue }
         if !f.order.contains(trigger) { continue }
         f.focus = trigger
         if f.focused {
+            for ring in f.panel_rings {
+                if ring.key == trigger {
+                    let clip = f.bounds
+                    f.bounds = ring.clip
+                    paint_focus_ring(mut f,ring.bounds,ring.style)
+                    f.bounds = clip
+                    break
+                }
+            }
             for entry in mut f.access.entries {
                 if entry.key == f.focus {
                     entry.state |= 1
@@ -211,7 +225,7 @@ priv fn restore_panel_focus(mut f: Frame) {
 }
 
 priv fn draw_panel(mut f: Frame, v: View, key: u64, pose: RevealPose, target: Rect, rect: Rect,
-    widget: WidgetStyle, weight: u32, origin_x: f32, origin_y: f32, full: Rect, measured: bool) -> bool {
+    widget: WidgetStyle, weight: u32, origin_x: f32, origin_y: f32, full: Rect, measured: bool, decorative: bool) -> bool {
     let destination = inset(full,v.style.padding)
     let area = inset(Rect.new(rect.x,rect.y,full.w,full.h),v.style.padding)
     let clip = inset(rect,v.style.padding)
@@ -224,7 +238,7 @@ priv fn draw_panel(mut f: Frame, v: View, key: u64, pose: RevealPose, target: Re
     f.bounds = original.intersect(area)
     f.scene.clip(clip)
     let nested = measured && v.children[0].kind is .Reveal { .. }
-    let ok = render_view(mut f,v.children[0],key,destination,widget,weight,false,
+    let ok = render_view(mut f,v.children[0],key,destination,widget,weight,decorative,
         origin_x,origin_y,pose.bounds.x-destination.x,pose.bounds.y-destination.y,
         if nested { .Height } else { .Overlay })
     f.scene.unclip()
@@ -234,7 +248,7 @@ priv fn draw_panel(mut f: Frame, v: View, key: u64, pose: RevealPose, target: Re
     // including at zero progress. Constrain pointer and published geometry
     // to the actual viewport after laying out all descendants at full size.
     if pose.progress < 1.0 {
-        for i in first..f.boxes.len() { f.boxes[i] = f.boxes[i].intersect(clip) }
+        for i in first..f.boxes.len() { f.boxes[i].rect = f.boxes[i].rect.intersect(clip) }
         for i in semantic..f.access.entries.len() {
             let item = f.access.entries[i]
             let visible = Rect.new(item.x,item.y,item.width,item.height).intersect(clip)
@@ -248,10 +262,9 @@ priv fn draw_panel(mut f: Frame, v: View, key: u64, pose: RevealPose, target: Re
             f.details[i].visible = !f.details[i].clip.intersect(f.details[i].bounds).is_empty()
         }
     }
-    let members: Vec<u64> = []
-    if pose.live && !v.hint.is_empty() && first < f.order.len() {
-        for i in first..f.order.len() { members.push(f.order[i]) }
-    }
+    let members: Vec<u64> = if pose.live && !v.hint.is_empty() && first < f.order.len() {
+        f.order.slice(first,f.order.len())
+    } else { [] }
     let restore = if members.is_empty() { "" } else { "@${v.hint}" }
     f.pending_panels.push(Panel { key, target, bounds: rect, members: move members, restore: move restore })
     ok

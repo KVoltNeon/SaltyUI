@@ -116,6 +116,14 @@ def main():
         work = root / "counter"
         with zipfile.ZipFile(starter) as z:
             z.extractall(work)
+        # BLOOD 0.0.26 refuses older checkout pins. Migrate the scratch client
+        # exactly as an existing user would, leaving the release archive intact.
+        workspace = work / "workspace.blood"
+        old_workspace = workspace.read_bytes()
+        old_pin = b'toolchain: "0.0.25"'
+        check(old_workspace.count(old_pin) == 1, "Unexpected starter toolchain")
+        migrated = old_workspace.replace(old_pin, b'toolchain: "0.0.26"')
+        workspace.write_bytes(migrated)
         script = work / "salty.blood"
         updater = script.read_bytes()
         text = updater.decode("utf8")
@@ -150,6 +158,7 @@ def main():
         after = verify_install(work, OLD, OLD_SHA)
         check(original == lock.read_bytes() and before == after, "Rollback did not restore all files")
         check(app.read_bytes() == counter, "Counter source changed during update")
+        check(workspace.read_bytes() == migrated, "Update changed the client's compiler pin")
         run("test")
         route = "public starter and public rollback" if args.candidate else "local mirror"
         if args.published:

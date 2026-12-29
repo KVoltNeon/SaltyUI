@@ -26,7 +26,7 @@ try {
     mkdirSync(output, { recursive: true });
     writeFileSync(join(work, "package.blood"), `Package {
         name: "salty"
-        toolchain: "0.0.25"
+        toolchain: "0.0.26"
         src: "src"
         ffi: .Some { value: Ffi {
             symbols: ["sui_*"]

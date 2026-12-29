@@ -21,14 +21,38 @@ pub fn Tempo.curve(t: Tempo) -> Curve {
 @derive(Copy, Eq)
 priv enum Direction { Across, Down, Overlay }
 
+// Presence behavior informed by Rune 4db55851, rune-el and rune-motion
+// (MIT, copyright 2026 Anomaly, see NOTICE.md).
+/// A reversible disclosure. Offsets in DIPs describe the hidden pose.
+/// Set restore to a trigger name in this layer's parent scope.
+pub struct Presence {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub fade: bool = true
+    /// Delay the fade until this fraction of the slot is open (0 to less than 1).
+    pub fade_after: f32 = 0.0
+    pub enter: Tempo = .Settle
+    pub exit: Tempo = .Snap
+    pub restore: str = ""
+}
+
 /// A measured paint layer. Any layer can receive a key, styling and input.
 /// Keys are window-local and share the numeric namespace used by Event.data.key.
 pub struct El {
     priv axis: Direction = .Overlay
     priv children: Vec<El> = []
+    priv ordinal: u64 = 0
     priv id: u64 = 0
+    priv explicit_id: bool = false
+    priv conflict: Option<u64> = .None
+    priv local_name: str = ""
+    priv scope: u64 = 0
+    priv message: str = ""
+    priv binding_error: bool = false
+    priv has_press: bool = false
     priv name: str = ""
     priv check: Option<bool> = .None
+    priv expanded_state: Option<bool> = .None
     priv chosen: bool = false
     priv inactive: bool = false
     priv width: f32 = -1.0
@@ -67,6 +91,14 @@ pub struct El {
     priv over: f32 = 1.0
     priv down_scale: f32 = 0.965
     priv timing: Tempo = .Settle
+    priv window_motion: bool = false
+    priv guard_input: bool = false
+    priv presence: Option<Presence> = .None
+    priv viewport: Option<Scroll> = .None
+    priv open: bool = true
+    priv entering: bool = false
+    priv progress: f32 = 1.0
+    priv reflowing: bool = false
     priv alpha: f32 = 1.0
     priv revision: Option<u64> = .None
     priv caption: str = ""
@@ -78,57 +110,153 @@ pub struct El {
     priv widget: Option<View> = .None
 }
 
+/// Overlay children back to front, stretching unspecified dimensions to the content box.
 pub fn el() -> El { El {} }
+/// Lay out children left to right, vertically centered by default. Flexible children share remaining width.
 pub fn row() -> El { El { axis: .Across, stretch: false } }
+/// Stack children top to bottom, stretching auto widths by default. Flexible children share remaining height.
 pub fn col() -> El { El { axis: .Down, vertical: .Start } }
+/// Insert an empty layer with one grow share in a row or column.
 pub fn spacer() -> El { El { flex: 1.0 } }
+/// Measure one caption using inherited typography. Center and key short changing labels for motion. Use control(View.body(...)) for paragraphs.
 pub fn text(value: str) -> El { El { caption: value.clone() } }
+/// Cover the layer from a local image path with a centered crop by default. Give it room with size, grow or a stretching parent.
 pub fn image(path: str, crop: Crop = .{}) -> El { El { picture: path.clone(), crop, rounding: crop.radius } }
+/// Draw a glyph in a square, 18 DIPs by default. Use on_press for a button or place inside one as decoration.
 pub fn icon(move glyph: Icon, size: f32 = 18.0) -> El {
     glyph.style.size = size
     El { glyph: move glyph, width: size, height: size }
 }
+/// Switch between two glyphs with a stable positive key. Compatible paths morph and unrelated silhouettes crossfade. Supply on_press separately for input.
 pub fn symbol(id: u64, on: bool, move a: Icon, move b: Icon, size: f32 = 18.0) -> El {
     a.style.size = size
     b.style.size = size
-    El { id, on, glyph: move a, other: move b, width: size, height: size }
+    El { id, explicit_id: true, on, glyph: move a, other: move b, width: size, height: size }
 }
+/// Embed a measured View and its own input routes. Use .on(...) on the View for typed actions. In a row, give the layer a width or grow share.
 pub fn control(move view: View) -> El { El { widget: .Some(move view) } }
 
-pub fn El.key(move e: El, id: u64) -> El { e.id = id; move e }
+// Keep the first declaration and first disagreement even if a later setter
+// repeats the original key. Frame.commit can then reject the entire paint.
+priv fn assign_el_key(mut e: El, id: u64) {
+    if !e.explicit_id {
+        e.id = id
+        e.explicit_id = true
+    } else if e.id != id && e.conflict.is_none() { e.conflict = .Some(id) }
+}
+
+/// Give the layer a unique positive window key for layout and paint motion. All ID setters on this layer must agree. A key alone adds no action.
+pub fn El.key(move e: El, id: u64) -> El { assign_el_key(mut e,id); move e }
+/// Give this layer a stable motion and inspection name within its nearest named ancestor.
+/// Repeat local names under different rows. Use either a name or a numeric key on one layer.
+pub fn El.named(move e: El, name: str) -> El {
+    if !has_name(name) || name.contains("\u{0}") || (!e.local_name.is_empty() && e.local_name != name) {
+        e.binding_error = true
+    }
+    e.local_name = name.clone()
+    move e
+}
+/// Set the layer width in DIPs. A growing row child instead receives its share of remaining space. The viewport sets root width.
 pub fn El.w(move e: El, width: f32) -> El { e.width = width; move e }
+/// Set the layer height in DIPs. A growing column child instead receives its share of remaining space. The viewport sets root height.
 pub fn El.h(move e: El, height: f32) -> El { e.height = height; move e }
+/// Set width and height in DIPs including padding. The parent assigns grow space and the viewport sizes the root.
 pub fn El.size(move e: El, width: f32, height: f32) -> El { e.width = width; e.height = height; move e }
+/// Divide leftover main-axis space by positive shares after gaps and fixed or intrinsic siblings. The default share is one.
 pub fn El.grow(move e: El, share: f32 = 1.0) -> El { e.flex = share; move e }
+/// Set the spacing in DIPs between adjacent in-flow children of a row or column.
 pub fn El.gap(move e: El, space: f32) -> El { e.spacing = space; move e }
+/// Inset the content on all sides by the same number of DIPs.
 pub fn El.pad(move e: El, all: f32) -> El { e.px = all; e.py = all; move e }
+/// Inset content by x DIPs on both horizontal sides and y DIPs on both vertical sides.
 pub fn El.padding(move e: El, x: f32, y: f32) -> El { e.px = x; e.py = y; move e }
+/// Pin the child relative to the padded parent origin in DIPs. Exclude it from flow and parent measurement.
 pub fn El.absolute(move e: El, x: f32, y: f32) -> El { e.pin = .Some(Point { x,y }); move e }
+/// Center children and caption on both axes. Turn off automatic child stretching.
 pub fn El.center(move e: El) -> El { e.horizontal = .Center; e.vertical = .Center; e.stretch = false; move e }
+/// Align children and caption horizontally and vertically. Turn off automatic child stretching.
 pub fn El.align(move e: El, x: Alignment, y: Alignment) -> El { e.horizontal = x; e.vertical = y; e.stretch = false; move e }
+/// Set the RGBA background or the first stop of an existing gradient. Key the layer for color changes.
 pub fn El.fill(move e: El, color: u32) -> El { e.background = color; move e }
+/// Blend two RGBA stops top to bottom. Pass false for left to right.
 pub fn El.gradient(move e: El, a: u32, b: u32, vertical: bool = true) -> El { e.background = a; e.stop = .Some(b); e.down = vertical; move e }
+/// Round the surface corners in DIPs, capped at half the shorter side. Add clip to mask descendants.
 pub fn El.radius(move e: El, value: f32) -> El { e.rounding = value; move e }
+/// Clip child paint to the rounded bounds. Add guarded to suppress fully masked descendant element actions.
 pub fn El.clip(move e: El) -> El { e.mask = true; move e }
+/// Stroke the rounded bounds after child paint with an RGBA color and a width in DIPs.
 pub fn El.border(move e: El, color: u32, width: f32 = 1.0) -> El { e.outline = color; e.stroke = width; move e }
+/// Draw a shadow outside the layer's own clip. Blur and vertical offset are in DIPs.
 pub fn El.shadow(move e: El, color: u32 = 0x10192822, blur: f32 = 16.0, y: f32 = 5.0) -> El { e.shade = color; e.blur = blur; e.drop = y; move e }
+/// Set inherited text and glyph ink in RGBA. Zero inherits the surrounding ink.
 pub fn El.color(move e: El, ink: u32) -> El { e.ink = ink; move e }
+/// Set the inherited caption size in DIPs, weight and family. Defaults to regular system type.
 pub fn El.font(move e: El, size: f32, weight: u32 = 400, family: FontFamily = .System) -> El { e.type_size = size; e.weight = weight; e.face = .Some(family); move e }
+/// Reserve a minimum caption line height in DIPs on this layer.
 pub fn El.line_height(move e: El, height: f32) -> El { e.leading = height; move e }
+/// Adjust spacing per grapheme in DIPs on a single line that fits.
 pub fn El.tracking(move e: El, width: f32) -> El { e.spacing_text = width; move e }
-pub fn El.on_press(move e: El, id: u64, label: str) -> El { e.id = id; e.name = label.clone(); move e }
+/// Register one button for pointer, keyboard and accessible activation. Use a unique positive ID and a nonblank label without NUL. Handle .Activate by ID.
+pub fn El.on_press(move e: El, id: u64, label: str) -> El {
+    assign_el_key(mut e,id)
+    e.has_press = true
+    e.name = label.clone()
+    move e
+}
+/// Bind one owned app message to a named layer. Supply its accessible label here.
+/// Use show_actions<T> to validate the tree, then Frame.action<T> on semantic activation.
+pub fn El.press<T: std.Json>(move e: El, label: str, message: T) -> El {
+    if e.has_press { e.binding_error = true }
+    e.has_press = true
+    e.name = label.clone()
+    e.message = std.json.encode(message)
+    move e
+}
+/// Expose an on_press layer as a checkbox with this state. Update the value and artwork from app state on activation.
 pub fn El.checked(move e: El, on: bool) -> El { e.check = .Some(on); move e }
+/// Expose selection on a button. Style its selected appearance from app state.
 pub fn El.selected(move e: El, on: bool) -> El { e.chosen = on; move e }
+/// Call on the element with press or on_press. Match the drawer's shown value.
+/// A control wrapping a View keeps the View's own semantic state.
+pub fn El.expanded(move e: El, open: bool) -> El { e.expanded_state = .Some(open); move e }
+/// By default, dim this layer and disable its input. Descendants paint without input. Pass false to enable.
 pub fn El.disabled(move e: El, off: bool = true) -> El { e.inactive = off; move e }
+/// Tint the surface and children with an RGBA overlay on hover. Pass zero to remove the wash.
 pub fn El.hover(move e: El, color: u32) -> El { e.wash = color; move e }
+/// Animate the background toward this color on hover and clear the overlay wash.
 pub fn El.hover_fill(move e: El, color: u32) -> El { e.hot_bg = .Some(color); e.wash = 0; move e }
+/// Animate the border toward this RGBA color while the pointer hovers over the button.
 pub fn El.hover_border(move e: El, color: u32) -> El { e.hot_line = .Some(color); move e }
+/// Multiply this layer's opacity by a value interpolated between rest and hovered using the enclosing button's hover progress.
 pub fn El.group_opacity(move e: El, rest: f32, hovered: f32) -> El { e.fade = .Some(Point { x: rest,y: hovered }); move e }
+/// Scale paint about the center while keeping layout and the hit box fixed. One is original size.
 pub fn El.scale(move e: El, value: f32) -> El { e.zoom = value; move e }
+/// Scale button paint on hover while keeping the target fixed. Reduced motion skips this effect.
 pub fn El.hover_scale(move e: El, zoom: f32) -> El { e.over = zoom; move e }
+/// Scale button paint during a press, defaulting to 0.965. Use one to keep the original size. Reduced motion skips this effect.
 pub fn El.press_scale(move e: El, zoom: f32) -> El { e.down_scale = zoom; move e }
+/// Choose a tempo for keyed layout, paint and panel changes. The default is Settle. Changes retarget in flight. Still and reduced motion settle these tracks immediately.
 pub fn El.motion(move e: El, timing: Tempo) -> El { e.timing = timing; move e }
+/// Keep a named layer declared in both states. Animate its space, gap and paint together.
+/// Input waits for full entry and leaves on close. Reduced motion settles immediately.
+pub fn El.shown(move e: El, open: bool, move style: Presence = .{}) -> El {
+    e.open = open
+    e.presence = .Some(move style)
+    move e
+}
+/// Set group opacity from zero to one. A zero target immediately removes input even while the layer fades.
 pub fn El.opacity(move e: El, value: f32) -> El { e.alpha = value; move e }
-pub fn El.transition(move e: El, id: u64, revision: u64) -> El { e.id = id; e.revision = .Some(revision); move e }
+/// Keep the ID stable and change revision to dissolve from the last shown picture. Outgoing paint is passive. Resize and reduced motion settle directly.
+pub fn El.transition(move e: El, id: u64, revision: u64) -> El {
+    assign_el_key(mut e,id)
+    e.revision = .Some(revision)
+    move e
+}
+/// Animate this keyed rectangle in window coordinates across parents. Use on both endpoints. Destination clips and sibling order still apply.
+pub fn El.matched(move e: El) -> El { e.window_motion = true; move e }
+/// Reserve a transitioning page's bounds until it settles. On a rounded clip, suppress fully masked descendant element actions.
+pub fn El.guarded(move e: El) -> El { e.guard_input = true; move e }
+/// Move a child into the layer and return the layer for chaining. Later children paint above earlier ones.
 pub fn El.child(move e: El, move item: El) -> El { e.children.push(move item); move e }
+/// Append a child by move to a mutable layer, for example while building a list in a loop.
 pub fn El.push(mut e: El, move item: El) { e.children.push(move item) }

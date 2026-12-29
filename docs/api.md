@@ -8,7 +8,7 @@ Text operations borrow UTF-8 for the call. An ordinary numeric weight retains th
 
 ## Start an application
 
-Implement `salty.Application`. Its two methods are pure with respect to the host. The caller supplies native providers at the entry point. BLOOD 0.0.25 requires trait methods to be pure, so every host operation requested by a view travels through a typed command.
+Implement `salty.Application`. Its two methods are pure with respect to the host. The caller supplies native providers at the entry point. BLOOD 0.0.26 requires trait methods to be pure, so every host operation requested by a view travels through a typed command.
 
 ~~~blood
 namespace desk
@@ -63,10 +63,12 @@ Private Windows fonts use grayscale antialiasing and fractional positioning for 
 
 1. [run](../src/app.blood) starts one UI thread's desktop session. The caller owns the model across all windows. Supply a nonempty slice of `WindowSpec` values. The spec index is stable even when another window closes. Dynamic windows take the next unused index. When a window closes, the runner drops its frame and cancels its outstanding timers. Handles are borrowed, native, thread-affine and invalid after close. A startup failure returns 2 and presentation failure returns 3. Normal termination returns 0.
 2. [next_event](../src/window.blood) decodes the host packet and transfers owned UTF-8 into an Event. Host events, timeouts and the Ready event carry monotonic nanoseconds. Synchronous command replies can have time_ns set to zero. [Frame animation](motion.md) samples one paint timestamp across all controls. Each window owns one animation wake independent of application timer tokens. The event loop waits for the nearest deadline or input.
-3. [dispatch](../src/app.blood) uses the most recently committed hit targets. Later targets win. Tab traverses eligible targets. Shift reverses traversal. A matching primary press and release, Enter or Space produces Activate when the raw event returns Quiet. A button or checkbox activated by Space suppresses the paired text space, even when the action moves focus. An intervening composition, key event, focus loss or pointer down clears suppression. A control can also be activated by an accessibility adapter. Capture loss or focus loss clears the press. Ctrl+Shift+I toggles the frame inspector.
+3. [dispatch](../src/app.blood) uses the most recently committed hit targets. Later targets win. Tab traverses eligible targets. Shift reverses traversal. A matching primary press and release, Enter or Space produces Activate when the raw event returns Quiet. The app still receives held keys. A reported Enter or Space repeat skips default activation and picker acceptance. Arrow and Tab navigation still repeat. Buttons and checkboxes suppress the paired text space for Space activation and its repeats, even if the action moves focus. A fresh key, composition, focus loss or pointer down clears suppression. A control can also be activated by an accessibility adapter. Capture loss or focus loss clears the press. Ctrl+Shift+I toggles the frame inspector.
 4. Return Quiet to leave paint alone, Redraw to request the source window, All to refresh the live windows, Close to close the source or Veto to reject an incoming close. Close requests are accepted unless explicitly vetoed. The shell cancels that window's timers and frees its resources.
 5. On Paint, the runner clears frame scratch buffers, applies dimensions and scale, calls view, then commits IDs and visible targets. Newly requested label widths can trigger a second view pass at the same timestamp. Only the final layout updates animation targets. [draw_at](../src/replay.blood) accepts the same paint timestamp for headless tests. [Scene](../src/render.blood) owns the commands and text bytes until the next frame. Native presentation precedes accessibility publication. After the first successful presentation of each window, the runner sends Ready with the frame index in data.key. Use that event to queue initial commands. The regular runner currently treats publication failure as best effort. The probe checks its return code.
-6. Commands are executed after the event callback. Replies are dispatched to the same application. Emit follow-up commands only when needed. An unbounded immediate reply cycle will block the UI. Timers, background work and replay each have different scheduling semantics.
+6. In `event`, append commands with `out.send(...)`. Leave earlier entries intact. The desktop runner executes commands in issue order after the callback. Immediate replies go to the same application and new commands join the tail of the queue. An unbounded reply cycle will block the UI. Headless `dispatch` applies newly appended `Focus`, `RevealRow` and `ReduceMotion` commands in order and keeps the command log for inspection. Both paths skip pending commands on `Close`. See [reply timing](#inspection-and-tests) when replaying host operations.
+
+For a custom keyboard action, check `e.key_repeat()` to recognize a held key. On `KeyDown`, Win32 and AppKit set `Packet.delta` to `1.0` for auto-repeat. Use the same marker in synthetic events. An unmarked down counts as a fresh press, even if the previous release was missed. The GTK 3 host leaves repeats unmarked. Wheel distance and modifier bits are unchanged.
 
 ### Desktop animation waits
 
@@ -96,7 +98,8 @@ Manual control keys are positive integers below 2^63. Zero means absent. [Frame.
 | Menu | Native context menu with one-based result in Menu. Zero means cancelled. |
 | Hit | Measure a single line. Hit returns a UTF-8 byte offset adjusted by start. A failed hit has no reply. |
 | OpenWindow | Open a WindowSpec, then send WindowOpened with the new logical index in data.key to the requesting frame. Failure sends Error. Requests are processed in order and do not run after Close. |
-| Focus | Focus an existing target, or clear focus with zero. |
+| Focus | Focus a live target, including a mounted editor in a clipped row. An unmounted target releases the old editor immediately and waits for the next paint. Repeating the same target stays quiet unless it supersedes pending navigation. Zero clears focus. |
+| RevealRow | Bring a mounted direct row of a [scrolling column](element-scroll.md) into view by key on the next paint. The list ignores missing keys and requests made during thumb capture. |
 | Ime | Set a logical composition position. Native support varies. |
 | After | Request a Timeout with a token and delay in milliseconds. The most recent deadline for the same window and token wins. The loop gives native input and paint a turn between due timers. |
 | ReduceMotion | Override the current window's motion preference. True settles on the next paint, false restores the desktop preference. A change requests a redraw. |
@@ -127,6 +130,8 @@ The browser and mobile probes use a separate, smaller frame ABI. Their current h
 
 ## Inspection and tests
 
-[Tape](../src/replay.blood) copies input including timestamps, scrubs the native window value and replays it against one frame. Record explicit Paint events for layout and explicit replies for effects. Replay collects pending commands and a per-event Trace. It never performs the recorded side effects. The trace contains target IDs, command and semantic counts and the invalidation decision. Recordings contain user text. Keep them local unless scrubbed for sharing.
+[Tape](../src/replay.blood) copies input including timestamps, scrubs the native window value and replays it against one frame. Record explicit Paint events for layout and supply replies for host operations. Replay collects the command log and a per-event Trace with target IDs, command and semantic counts and the invalidation decision. Recordings contain user text. Keep them local unless scrubbed for sharing.
+
+The [desktop runner](../tests/command_queue_tests.blood) delivers an immediate reply before the next queued command. Headless `dispatch`, `interact` and `Tape.run` finish the current input's frame commands before a recorded reply can arrive. If editor A has focus and a callback sends `Paste` then `Focus(B)`, the desktop pastes into A. [Replaying the paste](../tests/element_scroll_tests.blood) as the next input sends it to B. To paste into a mounted editor B in both paths, send `Focus(B)` first.
 
 See also [composition](view.md), [layout](layout.md), [variable-height lists](row_heights.md), [key sequences](keymap.md), [Windows input](ime.md), [native drawing](render.md), [controls](services.md), [animations](motion.md), [tasks](work.md) and [validation](validation.md).

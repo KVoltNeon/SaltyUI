@@ -1,9 +1,10 @@
 namespace salty
 
-priv fn el_label(mut f: Frame, e: El, rect: Rect, theme: WidgetTheme, parent: u64, decorative: bool) {
+priv fn el_label(mut f: Frame, e: El, rect: Rect, theme: WidgetTheme, parent: u64, decorative: bool, masks: [ElMask]) {
     let family = e.face ?? .System
     let weight = family.weight(e.weight)
-    let key = if e.id != 0 { e.id } else { f.key(parent,"#text-${f.element_count}") ?? 0 }
+    // Anonymous captions must never consume a legal app path segment.
+    let key = if e.id != 0 { e.id } else { f.key(parent,"\u{0}text-${e.ordinal}") ?? 0 }
     let fit = TextFit { bounds: rect }
     if e.id != 0 && e.horizontal == .Center && e.timing != .Still && !e.caption.contains("\n") {
         f.changing_label(key,rect,e.caption,e.type_size,theme.text,weight,e.spacing_text)
@@ -17,32 +18,159 @@ priv fn el_label(mut f: Frame, e: El, rect: Rect, theme: WidgetTheme, parent: u6
             align: e.horizontal, vertical: e.vertical, line_height: e.leading })
     }
     let visible = f.bounds.intersect(rect)
-    if !decorative && !f.paint_only && !visible.is_empty() {
-        let _ = f.access.add(key,.Text,e.caption,"",visible,.{})
-        if f.recording {
-            f.details.push(ControlInfo { key,parent,name: "text",role: "text",label: e.caption.clone(),
-                bounds: rect,target: rect,hit: visible,clip: f.bounds,shortened: fit.shortened,
-                estimated: fit.estimated,intrinsic: fit.intrinsic,available: rect.w })
+    let shown = el_visible(visible,masks)
+    let exposed = !decorative && !f.paint_only && shown
+    if exposed { let _ = f.access.add(key,.Text,e.caption,"",visible,.{}) }
+    let named = !e.local_name.is_empty()
+    if f.recording && (exposed || (named && !e.has_press)) {
+        f.details.push(ControlInfo { key,parent: if named { e.scope } else { parent },
+            name: if named { e.local_name.clone() } else { "text" },role: "text",label: e.caption.clone(),
+            bounds: rect,target: rect,hit: visible,clip: f.bounds,shortened: fit.shortened,
+            visible: shown,exiting: f.paint_only,
+            estimated: fit.estimated,intrinsic: fit.intrinsic,available: rect.w })
+    }
+}
+
+@derive(Copy)
+priv struct ElMask {
+    priv box: Rect
+    priv radius: f32
+}
+
+// A rounded rectangle is its central inset expanded by a disk. Compare the
+// nearest point of the clipped target to that inset, excluding a tangent.
+priv fn mask_overlaps(mask: ElMask, rect: Rect) -> bool {
+    let r = mask.radius
+    let dx = std.num.max(0.0,std.num.max(mask.box.x+r-rect.right(),rect.x-(mask.box.right()-r)))
+    let dy = std.num.max(0.0,std.num.max(mask.box.y+r-rect.bottom(),rect.y-(mask.box.bottom()-r)))
+    let d = dx*dx+dy*dy
+    d < r*r || (rect.w == 0.0 && d == r*r)
+}
+
+priv fn within_masks(masks: [ElMask], x: f32, y: f32) -> bool {
+    let point = Rect.new(x,y,0.0,0.0)
+    masks.all({ mask => mask_overlaps(mask,point) })
+}
+
+priv fn el_visible(rect: Rect, masks: [ElMask]) -> bool {
+    if rect.is_empty() || !masks.all({ mask => mask_overlaps(mask,rect) }) { return false }
+    masks.len() < 2 || mask_center(rect,masks).is_some()
+}
+
+// Return a visible y for a focused control when an edge alignment misses.
+priv fn mask_center(rect: Rect, masks: [ElMask]) -> Option<f32> {
+    // Vertical slices of the common clip have a convex top and concave bottom.
+    // Find a positive gap even when a narrow lens misses the target's center.
+    let left = rect.x.to_f64()
+    let right = rect.right().to_f64()
+    // Ignore roundoff at tangency, well below the layout's f32 precision.
+    let tolerance = rect.h.to_f64()*1e-12
+    while left < right {
+        let x = (left+right)*0.5
+        if x == left || x == right { break }
+        let top = rect.y.to_f64()
+        let bottom = rect.bottom().to_f64()
+        let upper = 0.0
+        let lower = 0.0
+        for mask in masks {
+            let r = mask.radius.to_f64()
+            let from_left = x-mask.box.x.to_f64()
+            let from_right = mask.box.right().to_f64()-x
+            // Use distance from the edge to avoid cancellation near a large arc's tip.
+            let d = std.num.clamp(std.num.min(from_left,from_right),0.0,r)
+            let extent = (d*(2.0*r-d)).sqrt()
+            let direction = if from_left < from_right { d/r-1.0 } else { 1.0-d/r }
+            let y0 = mask.box.y.to_f64()+r-extent
+            let y1 = mask.box.bottom().to_f64()-r+extent
+            if y0 > top { top = y0; upper = direction }
+            if y1 < bottom { bottom = y1; lower = direction }
+        }
+        if bottom-top > tolerance { return .Some(((top+bottom)*0.5).to_f32()) }
+        // A circular arc's slope is odd and increasing in its signed horizontal
+        // offset divided by radius. The sum tells which half can widen the gap.
+        if upper+lower == 0.0 { break }
+        if upper+lower > 0.0 { right = x } else { left = x }
+    }
+    .None
+}
+
+priv fn render_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: WidgetTheme,
+    decorative: bool, origin: Point, offset: Point, mut masks: Vec<ElMask>,
+    slot: Direction = .Overlay, snap_layout: bool = false, parent_fade: f32 = 1.0) {
+    if f.failure.is_some() || !e.open && e.progress == 0.0 { return }
+    // The sampled allocation already moves siblings. Applying a second
+    // rectangle spring would separate their edges from the growing clip.
+    let resolved = snap_layout || e.reflowing || e.viewport.is_some()
+    let .Some(s) = e.presence else {
+        paint_el(mut f,e,target,parent,inherited,decorative,origin,offset,mut masks,resolved,parent_fade)
+        return
+    }
+    let previous = f.bounds
+    let passive = f.paint_only
+    let first = f.order.len()
+    let moving = !e.open || e.entering
+    let slide = offset
+    if moving {
+        let clip = Rect.new(target.x+offset.x,target.y+offset.y,target.w,target.h)
+        slide.x += s.x*(1.0-e.progress)
+        slide.y += s.y*(1.0-e.progress)
+        if slot == .Across { clip.w *= e.progress }
+        if slot == .Down { clip.h *= e.progress }
+        if slot == .Overlay {
+            clip = clip.join(Rect.new(target.x+slide.x,target.y+slide.y,target.w,target.h))
+        }
+        block_pointer(mut f,clip,.None,masks)
+        if !passive && f.pressed != 0 && f.order.contains(f.pressed) && f.pointer is .Some(p) &&
+            f.bounds.intersect(clip).contains(p.x,p.y) && within_masks(masks,p.x,p.y) { f.pressed = 0 }
+        if e.progress == 0.0 { return }
+        f.paint_only = true
+        f.bounds = previous.intersect(clip)
+        f.scene.clip(clip)
+    }
+    // Synchronized disclosures fade once. A later child keeps its own
+    // progress when its parent settles. Explicit delays multiply the group.
+    let fade = if !moving || !s.fade { parent_fade }
+        else if s.fade_after > 0.0 { parent_fade*std.num.max(0.0,(e.progress-s.fade_after)/(1.0-s.fade_after)) }
+        else { std.num.min(parent_fade,e.progress) }
+    let start = f.scene.len()
+    paint_el(mut f,e,target,parent,inherited,decorative,origin,slide,mut masks,resolved,fade)
+    if fade < parent_fade { f.scene.fade_from(start,fade/parent_fade) }
+    if moving { f.scene.unclip() }
+    f.paint_only = passive
+    f.bounds = previous
+    if !s.restore.is_empty() && first < f.order.len() {
+        let members = f.order.slice(first,f.order.len())
+        f.pending_panels.push(Panel { key: e.id,target,bounds: target,members: move members,
+            restore: "${e.scope}/${s.restore}" })
+    }
+}
+
+// A disclosure samples sibling layout directly, so the box already equals
+// its target. Keep changed hits moving through repeated or rounded samples.
+priv fn mark_reflow_hits(mut f: Frame, first: u64) {
+    if first >= f.order.len() || !f.staging || !f.presence_active { return }
+    for i in first..f.order.len() {
+        let key = f.order[i]
+        let j = i
+        if i >= f.saved[0].order.len() || f.saved[0].order[i] != key {
+            let .Some(index) = f.saved[0].order.find_index({ prior => prior == key }) else { continue }
+            j = index
+        }
+        let old = f.saved[0].boxes[j]
+        if old.moving || old.rect != f.boxes[i].rect {
+            f.boxes[i].moving = true
+            f.moving_hits = true
         }
     }
 }
 
-priv fn render_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: WidgetTheme,
-    decorative: bool, origin: Point, offset: Point) {
+priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: WidgetTheme,
+    decorative: bool, origin: Point, offset: Point, mut masks: Vec<ElMask>, snap_layout: bool, parent_fade: f32) {
     if f.failure.is_some() { return }
-    f.element_count += 1
     let key = e.id
-    let interactive = !e.name.is_empty()
-    if !finite_rect(target) || !e.rounding.is_finite() || !e.alpha.is_finite() {
+    let interactive = e.has_press
+    if !finite_rect(target) {
         f.failure = bad_view(e.name,"bounds","Use finite dimensions and paint values")
-        return
-    }
-    if key != 0 && !reserve_view(mut f.ids.live,"?el/$key") {
-        f.failure = bad_view(e.name,"key","Use a distinct element key for each layer")
-        return
-    }
-    if (interactive && (key == 0 || !has_name(e.name))) || (key == 0 && e.revision.is_some()) {
-        f.failure = bad_view(e.name,"key","Use a positive key and a descriptive control name")
         return
     }
     let moving = key != 0 && e.timing != .Still
@@ -55,9 +183,16 @@ priv fn render_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Wid
     let zoom = e.zoom
     let outline = e.outline
     if moving {
-        box = f.animate_rect(key,640,Rect.new(target.x-origin.x,target.y-origin.y,target.w,target.h),curve)
-        box.x += origin.x
-        box.y += origin.y
+        if e.window_motion {
+            let carried = snap_layout && e.presence.is_some()
+            let window = if carried { Rect.new(target.x+offset.x,target.y+offset.y,target.w,target.h) } else { target }
+            box = sample_rect(mut f,key,648,window,curve,0,carried)
+        } else {
+            let local = Rect.new(target.x-origin.x,target.y-origin.y,target.w,target.h)
+            box = sample_rect(mut f,key,640,local,curve,0,snap_layout)
+            box.x += origin.x
+            box.y += origin.y
+        }
         bg = f.animate_color(key,641,bg,curve)
         radius = f.animate(key,642,radius,curve)
         alpha = f.animate(key,643,alpha,curve)
@@ -65,35 +200,62 @@ priv fn render_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Wid
         outline = f.animate_color(key,647,outline,curve)
         if ink != 0 { ink = f.animate_color(key,644,ink,curve) }
     }
-    box.x += offset.x
-    box.y += offset.y
+    if !moving || !e.window_motion {
+        box.x += offset.x
+        box.y += offset.y
+    }
     radius = std.num.clamp(radius,0.0,std.num.min(box.w,box.h)*0.5)
     let theme = inherited
     if ink != 0 { theme.text = ink }
     let style = WidgetStyle { theme, disabled: e.inactive, selected: e.chosen, hover_scale: e.over, press_scale: e.down_scale }
     style.theme.radius = radius
-    let visible = !f.bounds.intersect(box).is_empty()
+    let visible = el_visible(f.bounds.intersect(box),masks)
+    let prior_passive = f.paint_only
+    let first_target = f.order.len()
+    let replacement: Option<Replacement> = .None
+    if e.revision is .Some(revision) {
+        let viewport = if e.guard_input { target } else { box }
+        replacement = prepare_replacement(mut f,key,revision,viewport,e.timing,e.guard_input)
+        if e.guard_input && replacement is .Some(next) && next.progress.active() {
+            block_pointer(mut f,box,.None,masks)
+            f.paint_only = true
+        }
+    }
     let group = f.group_hover
     if e.fade is .Some(range) { alpha *= range.x+(range.y-range.x)*group }
-    let active = interactive && visible && alpha > 0.0 && e.alpha > 0.0
+    let active = interactive && visible && alpha > 0.0 && e.alpha > 0.0 && !f.paint_only
+    if f.scrolling && interactive && !e.inactive && alpha > 0.0 && e.alpha > 0.0 &&
+        (visible || scroll_candidate(f,box,masks)) { let _ = scroll_stop(mut f,key,box) }
     let over = 0.0f32
     let pressure = 0.0f32
     if active {
         let role: AccessibleRole = if e.check.is_some() { .CheckBox } else { .Button }
-        if !register_widget(mut f,key,box,role,e.name,"",style,e.check ?? false) {
+        if !register_widget(mut f,key,box,e.name,style,role,"",e.check ?? false,e.expanded_state) {
             f.failure = bad_view(e.name,"key","Check the control name and duplicate targets")
             return
         }
         if !e.inactive && !f.paint_only {
+            if !e.message.is_empty() {
+                f.routes.push(Route { key,message: e.message.clone(),boolean: e.check.is_some() })
+            }
             over = f.hover_progress(key)
             pressure = f.press_progress(key)
         }
     }
     if e.hot_bg is .Some(hot) { bg = mix_color(bg,hot,over) }
     if e.hot_line is .Some(line) { outline = mix_color(outline,line,over) }
+    // Shield hits when either the target or its opaque cover moves.
+    let shifted = !same_box(box,target)
+    if !interactive && !decorative && visible && first_target > 0 && !e.children.is_empty() &&
+        alpha >= 1.0 && zoom == 1.0 && (bg & 255) == 255 && e.stop.is_none() &&
+        (shifted || f.moving_hits) {
+        block_pointer(mut f,box,.Some(.{ box,radius }),masks,shifted)
+    }
     if interactive { f.group_hover = over }
     let first = f.scene.len()
     let previous = f.bounds
+    let row_clip = f.scroll_clip
+    if f.scrolling && e.mask { f.scroll_clip = .Some((row_clip ?? box).intersect(box)) }
     if e.shade != 0 { f.shadow(box,e.shade,radius,e.blur,e.drop) }
     let inside = f.scene.len()
     if e.mask { f.bounds = previous.intersect(box) }
@@ -107,27 +269,43 @@ priv fn render_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Wid
         let _ = f.artwork(box,e.picture,crop)
     }
     let area = el_content(e,box)
-    let prior_passive = f.paint_only
-    f.paint_only = prior_passive || e.alpha <= 0.0 || alpha <= 0.0 || e.inactive
-    if !e.caption.is_empty() { el_label(mut f,e,area,theme,parent,decorative || interactive) }
+    if f.recording && !e.local_name.is_empty() && (interactive || e.caption.is_empty()) {
+        f.details.push(ControlInfo { key,parent: e.scope,name: e.local_name.clone(),role: el_role(e),
+            label: e.name.clone(),bounds: box,target,hit: f.bounds.intersect(box),clip: f.bounds,
+            visible: visible && alpha > 0.0,exiting: f.paint_only,moving: !same_box(target,box) })
+    }
+    f.paint_only = f.paint_only || e.alpha <= 0.0 || alpha <= 0.0 || e.inactive
+    if !e.caption.is_empty() { el_label(mut f,e,area,theme,parent,decorative || interactive,masks) }
     if e.other.present() {
         let _ = f.symbol(key,area,e.on,e.glyph,e.other,style)
     } else if e.glyph.present() {
         let _ = paint_icon(mut f,area,e.glyph,style,theme.text,1.0,key)
     }
     if e.widget is .Some(view) {
-        f.failure = validate_tree(view,mut f.ids.live,0)
-        if f.failure.is_none() && !render_view(mut f,view,0,area,WidgetStyle { theme,disabled: e.inactive },400) && f.failure.is_none() {
+        let passive = f.paint_only
+        let clipped = f.bounds.intersect(area)
+        if !masks.is_empty() && !el_visible(clipped,masks) && !scroll_candidate(f,area,masks) { f.paint_only = true }
+        let scope = if e.local_name.is_empty() { e.scope } else { key }
+        let local_y = if f.scrolling { area.y } else { 0.0 }
+        if f.failure.is_none() && !render_view(mut f,view,scope,area,WidgetStyle { theme,disabled: e.inactive },
+            400,decorative || interactive,0.0,local_y) && f.failure.is_none() {
             f.failure = bad_view(view.name,"key","Check the embedded control and its key")
         }
+        f.paint_only = passive
     }
-    if !e.children.is_empty() {
+    if shifted { mark_moving(mut f,first_target) }
+    else if snap_layout { mark_reflow_hits(mut f,first_target) }
+    if !e.children.is_empty() || e.viewport.is_some() {
         let next_origin = if moving { Point { x: target.x, y: target.y } } else { origin }
+        let guarded_mask = e.mask && e.guard_input && radius > 0.0
+        if guarded_mask { masks.push(ElMask { box,radius }) }
         el_children(mut f,e,target,if key != 0 { key } else { parent },theme,decorative || interactive,
-            next_origin,.{ x: box.x-target.x,y: box.y-target.y })
+            next_origin,.{ x: box.x-target.x,y: box.y-target.y },mut masks,snap_layout,parent_fade)
+        if guarded_mask { let _ = try masks.pop() }
     }
     f.paint_only = prior_passive
     f.group_hover = group
+    f.scroll_clip = row_clip
     f.bounds = previous
     if over > 0.0 && e.wash != 0 { f.scene.fill(box,mix_color(0,e.wash,over),radius) }
     if e.mask { f.scene.clip_rounded_from(inside,box,radius) }
@@ -135,8 +313,13 @@ priv fn render_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Wid
     if active && !f.reduced_motion { apply_button_scale(mut f,first,box,style,over,pressure) }
     if e.inactive { alpha *= 0.48 }
     if alpha < 1.0 || zoom != 1.0 { f.scene.fade_from(first,alpha,std.num.max(0.001,zoom),box.center()) }
-    if e.revision is .Some(revision) {
-        f.transition_from(first,key,revision,box,(bg & 255) == 255 && alpha >= 1.0,e.timing)
+    if replacement.take() is .Some(next) {
+        paint_replacement(mut f,first,move next,(bg & 255) == 255 && alpha >= 1.0)
+    }
+    if e.guard_input && f.pressed != 0 && e.revision is .Some(revision) &&
+        f.replacements.any({ old => old.key == key && old.revision != revision }) &&
+        first_target < f.order.len() && f.order[first_target..].any({ id => id == f.pressed }) {
+        f.pressed = 0
     }
     if active && key != f.pointer_focus { end_button(mut f,key,box,style) }
 }
@@ -146,8 +329,12 @@ priv fn render_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Wid
 pub fn Frame.place(mut f: Frame, bounds: Rect, move root: El, theme: WidgetTheme = .{}) -> bool {
     if f.failure.is_some() { return false }
     f.mounted = true
-    prepare_el(mut f,mut root,theme,.{ size: theme.size, weight: 400 },bounds.w)
-    render_el(mut f,root,bounds,0,theme,false,.{ x: 0.0,y: 0.0 },.{ x: 0.0,y: 0.0 })
+    let declarations = Set.new<str>()
+    prepare_el(mut f,mut root,.{ size: theme.size, weight: 400 },bounds.w,mut declarations)
+    if f.failure.is_some() { return false }
+    measure_el_height(mut f,mut root,bounds.w,theme)
+    let masks: Vec<ElMask> = []
+    render_el(mut f,root,bounds,0,theme,false,.{ x: 0.0,y: 0.0 },.{ x: 0.0,y: 0.0 },mut masks)
     if f.failure.is_none() { finish_picker(mut f) }
     f.failure.is_none()
 }
@@ -156,4 +343,13 @@ pub fn Frame.place(mut f: Frame, bounds: Rect, move root: El, theme: WidgetTheme
 pub fn Frame.show(mut f: Frame, move root: El, theme: WidgetTheme = .{}) -> bool {
     let bounds = f.bounds
     f.place(bounds,move root,theme)
+}
+
+/// Fill the window and require typed press bindings throughout the tree,
+/// including embedded View controls. Read committed actions with Frame.action<T>.
+pub fn Frame.show_actions<T: std.Json>(mut f: Frame, move root: El, theme: WidgetTheme = .{}) -> bool {
+    if f.failure.is_some() { return false }
+    f.failure = check_el_bindings<T>(root,0)
+    if f.failure.is_some() { return false }
+    f.show(move root,theme)
 }

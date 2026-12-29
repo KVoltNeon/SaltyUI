@@ -6,7 +6,7 @@ Run the following from the repository root on an interactive Windows desktop.
 & .\tests\services\ime.ps1
 ~~~
 
-The [PowerShell runner](../tests/services/ime.ps1) prints the configured languages and input methods, stages the current library and native sources in a temporary directory and builds a short-lived [BLOOD application](../tests/services/ime.blood.in). Pass `-Blood` to select an installed BLOOD 0.0.25 executable. The [test-only Windows bridge](../tests/services/ime_win.cpp.in) checks the class, thread and process owning the test window before sending an allowlisted message or reading the input context. It uses no system-wide input simulation, keyboard layout changes or clipboard operations.
+The [PowerShell runner](../tests/services/ime.ps1) prints the configured languages and input methods, stages the current library and native sources in a temporary directory and builds a short-lived [BLOOD application](../tests/services/ime.blood.in). Pass `-Blood` to select an installed BLOOD 0.0.26 executable. The [test-only Windows bridge](../tests/services/ime_win.cpp.in) checks the class, thread and process owning the test window before sending an allowlisted message or reading the input context. It uses no system-wide input simulation, keyboard layout changes or clipboard operations.
 
 ## What the probe observes
 

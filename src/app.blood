@@ -54,6 +54,7 @@ pub struct Frame {
     priv paint_only: bool = false
     priv panels: Vec<Panel> = []
     priv pending_panels: Vec<Panel> = []
+    priv panel_rings: Vec<PanelRing> = []
     priv saved: Vec<Publication> = []
     priv before_paint: Option<PaintState> = .None
     priv saved_keys: Option<Map<str,u64>> = .None
@@ -62,6 +63,11 @@ pub struct Frame {
     priv group_hover: f32 = 0.0
     priv replacements: Vec<Replacement> = []
     priv pending_replacements: Vec<Replacement> = []
+    priv scrolls: Vec<ScrollPane> = []
+    priv pending_scrolls: Vec<ScrollPane> = []
+    priv scrolling: bool = false
+    priv scroll_clip: Option<Rect> = .None
+    priv scroll_row: u64 = 0
     priv staging: bool = false
     priv failure: Option<ViewIssue> = .None
     priv routes: Vec<Route> = []
@@ -69,7 +75,8 @@ pub struct Frame {
     priv sliders: Vec<Slider>
     priv segments: Vec<Vec<u64>> = []
     priv ready: bool = false
-    priv space_activation: bool = false
+    // Some(0) keeps ownership of a held button key between text echoes.
+    priv space_echoes: Option<u64> = .None
     // Keep activation feedback through measurement and rejected paints.
     priv feedback_key: u64 = 0
     priv feedback_ns: u64 = 0
@@ -83,6 +90,7 @@ pub struct Frame {
     priv pending_focus: Option<u64> = .None
     pub hover: u64 = 0
     pub pressed: u64 = 0
+    priv pressed_list: u64 = 0
     priv pointer: Option<Point> = .None
     priv keyboard: bool = false
     // A pointer can focus a large surface without requesting a keyboard halo.
@@ -91,14 +99,19 @@ pub struct Frame {
     priv hint_request: Option<HintRequest> = .None
     priv ids: Ids
     priv order: Vec<u64>
-    priv boxes: Vec<Rect>
+    priv boxes: Vec<HitBox>
+    priv barriers: Vec<PointerBarrier> = []
+    priv barrier_clips: Vec<ElMask> = []
+    priv last_blocker: u64 = 0
     priv tab_exclusions: Vec<u64>
     priv fields: Vec<FieldHit>
     priv composing_field: u64 = 0
     priv popup: Option<PopupScope> = .None
     priv last_popup: Option<PopupScope> = .None
     priv last_popup_focus: u64 = 0
-    priv swallow_button: u64 = 0
+    priv swallowed: Vec<u64> = []
+    priv moving_hits: bool = false
+    priv presence_active: bool = false
 }
 
 pub fn Frame.new(index: u64, handle: u64, bounds: Rect) -> Frame {
@@ -145,18 +158,99 @@ pub fn Frame.find_key(f: Frame, parent: u64, name: str) -> Option<u64> {
 /// Register an enabled, focusable region. A later hit target sits above earlier ones.
 pub fn Frame.target(mut f: Frame, key: u64, rect: Rect) -> bool {
     if key == 0 || f.order.contains(key) { return false }
-    f.order.push(key)
-    f.boxes.push(f.bounds.intersect(rect))
+    push_target(mut f,key,rect)
     true
 }
 
-pub fn Frame.hit(f: Frame, x: f32, y: f32) -> u64 {
-    let i = f.order.len()
+@derive(Copy)
+priv struct HitBox {
+    priv rect: Rect
+    priv moving: bool = false
+}
+
+priv fn push_target(mut f: Frame, key: u64, rect: Rect) {
+    f.order.push(key)
+    f.boxes.push(HitBox { rect: f.bounds.intersect(rect) })
+}
+
+priv fn mark_moving(mut f: Frame, first: u64) {
+    if first >= f.boxes.len() { return }
+    f.moving_hits = true
+    for i in first..f.boxes.len() { f.boxes[i].moving = true }
+}
+
+/// Register custom input and accessibility without painting.
+/// Use positive bounds. Only hits clip. Empty hits keep keyboard access.
+/// Focus follows has_focus. Set focused to retain the current key on blur.
+pub fn Frame.control_target(mut f: Frame, key: u64, bounds: Rect, label: str,
+    role: AccessibleRole = .Button, flags: AccessibleState = .{}, value: str = "",
+    hit: Option<Rect> = .None) -> bool {
+    if f.paint_only { return true }
+    if !has_name(label) || !paintable(bounds,0.0) { return false }
+    if hit is .Some(box) && (!finite_rect(box) || box.w < 0.0 || box.h < 0.0) { return false }
+    register_control(mut f,key,bounds,role,label,value,flags,hit)
+}
+
+priv fn register_control(mut f: Frame, key: u64, bounds: Rect, role: AccessibleRole,
+    label: str, value: str = "", flags: AccessibleState = .{}, hit: Option<Rect> = .None) -> bool {
+    let state = flags
+    state.focused = !flags.disabled && (f.has_focus(key) ||
+        flags.focused && f.focus == key && f.focus_scope == 0)
+    if f.order.contains(key) || !f.access.add(key,role,label,value,bounds,state) { return false }
+    if !flags.disabled { push_target(mut f,key,hit ?? bounds) }
+    true
+}
+
+priv struct PointerBarrier {
+    priv clip_start: u64
+    priv clip_end: u64
+    priv moving: bool
+    priv pane: u64 = 0
+    priv face: Option<ElMask> = .None
+    priv bounds: Rect
+    priv first: u64
+}
+
+// Keep later overlays interactive without creating a synthetic focus target.
+priv fn block_pointer(mut f: Frame, bounds: Rect, face: Option<ElMask> = .None,
+    clips: [ElMask] = [], moving: bool = false) {
+    let area = f.bounds.intersect(bounds)
+    if !area.is_empty() && !f.paint_only {
+        let pane = if f.scrolling && face.is_some() { f.pending_scrolls[f.pending_scrolls.len()-1].key } else { 0 }
+        let clip_start = f.barrier_clips.len()
+        for clip in clips { f.barrier_clips.push(clip) }
+        f.barriers.push(PointerBarrier { face,pane,clip_start,clip_end: f.barrier_clips.len(),
+            moving,bounds: area,first: f.order.len() })
+        if face.is_none() { f.last_blocker = f.barriers.len() }
+    }
+}
+
+// None consumes the press. Some(0) leaves empty space available for raw input.
+priv fn Frame.pointer_hit(f: Frame, x: f32, y: f32) -> Option<u64> {
+    let top = f.order.len()
+    while top > 0 && !f.boxes[top-1].rect.contains(x,y) { top -= 1 }
+    // Only a panel or popup can consume empty space. Skip later padding.
+    let i = if top == 0 { f.last_blocker } else { f.barriers.len() }
     while i > 0 {
         i -= 1
-        if f.boxes[i].contains(x, y) { return f.order[i] }
+        let b = f.barriers[i]
+        if top > b.first { break }
+        if !b.bounds.contains(x,y) || !within_masks(f.barrier_clips[b.clip_start..b.clip_end],x,y) { continue }
+        if b.face is .Some(mask) {
+            if top == 0 { continue }
+            let point = Rect.new(x,y,0.0,0.0)
+            if mask.radius > 0.0 && !mask_overlaps(mask,point) { continue }
+            // Defer the overlap test to padding under the pointer.
+            if !b.moving && !f.boxes[top-1].moving &&
+                !f.boxes[..b.first].any({ hit => hit.moving && hit.rect.intersects(mask.box) }) { continue }
+        }
+        return if b.pane == 0 { .None } else { .Some(b.pane) }
     }
-    0
+    .Some(if top == 0 { 0 } else { f.order[top-1] })
+}
+
+pub fn Frame.hit(f: Frame, x: f32, y: f32) -> u64 {
+    f.pointer_hit(x,y) ?? 0
 }
 
 pub fn Frame.begin(mut f: Frame, data: Packet) {
@@ -167,6 +261,7 @@ pub fn Frame.begin_at(mut f: Frame, data: Packet, time_ns: u64) {
     stage_paint(mut f)
     f.mounted = false
     f.element_count = 0
+    f.pending_scrolls.clear()
     f.pending_replacements.clear()
     f.time_ns = std.num.max(f.time_ns, time_ns)
     f.reduced_motion = f.prefers_reduced_motion()
@@ -189,38 +284,49 @@ pub fn Frame.set_background(mut f: Frame, color: u32) {
     f.background = color
 }
 
-/// Focus a current target immediately, or defer until the next Frame.begin
-/// when the target is about to be mounted or scrolled into view.
+/// Transfer keyboard focus to a live target, including a clipped list editor.
+/// For a target awaiting mount, release the old editor and defer until begin.
 pub fn Frame.request_focus(mut f: Frame, key: u64) -> bool {
-    if key == 0 || f.order.contains(key) {
-        f.pending_focus = .None
-        if f.focus == key { return false }
-        f.focus = key
-        return true
+    // An entering control may need another frame before it joins the tab order.
+    if f.focus == key && f.pending_focus.is_none() && (key == 0 || f.order.contains(key)) { return false }
+    focus_input(mut f,key)
+}
+
+// A fresh input can target the same button twice before paint. Stop only
+// that pane's queued navigation, leaving a captured thumb in control.
+priv fn focus_input(mut f: Frame, key: u64) -> bool {
+    let live = key == 0 || f.order.contains(key)
+    let target = if live { key } else { 0 }
+    let changed = if live { f.focus != key || f.pending_focus.is_some() } else { f.pending_focus != .Some(key) }
+    if key != 0 {
+        for p in mut f.scrolls {
+            if !p.active || !scroll_owns(p,key) { continue }
+            target = key
+            if !f.staging && p.input.grip.is_none() {
+                changed = changed || p.input.request != 0 || p.input.goal != p.info.offset ||
+                    (!live && p.input.intent == .Manual)
+                if changed { p.input = ScrollInput { goal: p.info.offset,intent: .Focus } }
+            }
+            break
+        }
     }
-    f.pending_focus = .Some(key)
-    true
+    f.pending_focus = if live { .None } else { .Some(key) }
+    f.focus = target
+    changed
 }
 
 /// A modal layer keeps the painted background but replaces its tab order,
 /// pointer targets and accessibility snapshot for the rest of this frame.
 pub fn Frame.begin_modal(mut f: Frame) {
+    for p in mut f.pending_scrolls { p.active = false; p.input.grip = .None }
     if f.recording { for detail in mut f.details { detail.modal_blocked = true } }
-    f.hint_request = .None
     f.scene.ime_target = 0
-    f.fields.clear()
-    f.composing_field = 0
-    f.routes.clear()
-    f.sliders.clear()
-    f.segments.clear()
-    f.tab_exclusions.clear()
     f.popup = .None
-    f.order.clear()
-    f.boxes.clear()
-    f.access.clear()
+    clear_targets(mut f)
 }
 
 pub fn Frame.commit(mut f: Frame) {
+    if f.failure.is_none() { f.failure = scroll_conflict(f) }
     if f.failure.is_some() {
         reject_paint(mut f)
         return
@@ -230,11 +336,12 @@ pub fn Frame.commit(mut f: Frame) {
     f.saved_keys = .None
     f.revision += 1
     std.mem.swap(mut f.replacements,mut f.pending_replacements)
+    std.mem.swap(mut f.scrolls,mut f.pending_scrolls)
+    f.pending_scrolls.clear()
     f.pending_replacements.clear()
     restore_panel_focus(mut f)
-    let previous = std.mem.replace(mut f.panels, [])
-    previous.clear()
-    f.panels = std.mem.replace(mut f.pending_panels, move previous)
+    std.mem.swap(mut f.panels,mut f.pending_panels)
+    f.pending_panels.clear()
     commit_hint(mut f)
     commit_animation(mut f.animation, f.time_ns)
     f.feedback_key = 0
@@ -242,7 +349,9 @@ pub fn Frame.commit(mut f: Frame) {
     commit_popup(mut f)
     if !f.order.contains(f.focus) { f.focus = 0 }
     if !f.order.contains(f.hover) { f.hover = 0 }
-    if !f.order.contains(f.pressed) { f.pressed = 0 }
+    if f.pressed != 0 && (!f.order.contains(f.pressed) || list_owner(f.access,f.pressed) != f.pressed_list) {
+        f.pressed = 0
+    }
     if f.inspect { f.draw_inspector() }
 }
 
@@ -250,10 +359,10 @@ priv fn Frame.draw_inspector(mut f: Frame) {
     let commands = f.scene.len()
     for i in 0..f.boxes.len() {
         let color: u32 = if f.hover == f.order[i] { 0xf07132ff } else { 0x16b694cc }
-        f.scene.stroke(f.boxes[i], color, 2.0, 1.5)
+        f.scene.stroke(f.boxes[i].rect, color, 2.0, 1.5)
     }
     let bar = Rect.new(0.0, 0.0, f.bounds.w, 28.0)
-    f.scene.fill(bar, 0x11192bf0, 0.0)
+    f.scene.fill(bar, 0x11192bf0)
     let text = "   ${f.scale}x    $commands commands    ${f.access.len()} nodes    hover ${f.hover}    focus ${f.focus}"
     f.scene.text(bar, text, 13.0, 0xffffffff, 500)
 }
@@ -263,49 +372,68 @@ pub trait Application {
     fn event(mut app: Self, e: Event, frame: Frame, mut out: Commands) -> Update
 }
 
-/// Apply a single input without touching the native queue. Activation is
-/// synthesized for a matching press and release, Enter, Space or segment navigation.
+/// Apply one input and its new frame commands in order. The outbox keeps
+/// the complete command log for inspection and recorded host replies.
 pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Commands) -> Update {
+    let first = out.items.len()
+    let update = route_input(mut app,mut f,e,mut out)
+    if update != .Close {
+        for i in first..out.items.len() {
+            update = frame_command(mut f,out.items[i],update)
+        }
+    }
+    update
+}
+
+priv fn route_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Commands) -> Update {
     let hint_changed = track_pointer(mut f,e)
     // The closing paint can expose a new target between a press and its release.
     if e.kind == .Cancel || e.kind == .Blur {
         f.feedback_key = 0
-        f.swallow_button = 0
-        f.space_activation = false
+        f.swallowed.clear()
     }
-    if e.kind == .Up && f.swallow_button != 0 && e.data.key == f.swallow_button {
-        f.swallow_button = 0
-        f.pressed = 0
-        return .Quiet
+    // Repeated Space downs can all precede their text, even across a
+    // focus transfer, clipboard reply or KeyUp. Consume exactly those echoes.
+    if f.space_echoes is .Some(count) {
+        if count > 0 && e.kind == .Text && e.text == " " {
+            f.space_echoes = .Some(count - 1)
+            return .Quiet
+        }
+        if e.key_repeat() && e.data.key == 32 && !e.control() && !e.alt() && !e.shift() {
+            f.space_echoes = .Some(count.saturating_add(1))
+        } else if (e.kind is .KeyDown | .Text | .Composition | .Blur | .Cancel | .Down) ||
+            (e.kind == .KeyUp && e.data.key == 32 && count == 0) {
+            f.space_echoes = .None
+        }
     }
-    if e.kind == .Down {
-        f.swallow_button = 0
-        if f.popup is .Some(layer) && !layer.bounds.contains(e.data.x, e.data.y) {
-            f.swallow_button = e.data.key
+    if (e.kind is .Up | .Down) && f.swallowed.find_index({ key => key == e.data.key }) is .Some(i) {
+        let _ = f.swallowed.try_remove(i)
+        if e.kind == .Up {
+            if e.data.key == 1 { f.pressed = 0 }
+            return if scroll_thumb(mut f,e) { .Redraw } else { .Quiet }
+        }
+    }
+    let down_hit = if e.kind == .Down {
+        // None blocks the press. Some(0) is empty space and can dismiss a popup.
+        let hit = f.pointer_hit(e.data.x,e.data.y)
+        if hit.is_none() || (f.popup is .Some(layer) && !layer.bounds.contains(e.data.x,e.data.y)) {
+            f.swallowed.push(e.data.key)
             f.pressed = 0
             f.hover = 0
-            f.space_activation = false
-            return app.event(e, f, mut out)
+            return if hit.is_none() { .Redraw } else { app.event(e,f,mut out) }
         }
-    }
-    // A button action may transfer focus before the host commits the same
-    // Space keystroke as text. Never filter a new key or a composition.
-    if f.space_activation {
-        let paired = e.kind == .Text && e.text == " "
-        if e.kind == .Text || e.kind == .KeyDown ||
-            e.kind == .Composition || e.kind == .Blur || e.kind == .Down {
-            f.space_activation = false
-        }
-        if paired { return .Quiet }
-    }
+        hit ?? 0
+    } else { 0 }
+    // A captured press never reaches the editor, so its preedit is still live.
+    if scroll_thumb(mut f,e) { return .Redraw }
     // Several keystrokes can arrive before the composing field is repainted.
     if e.kind == .Composition {
-        f.composing_field = if !e.text.is_empty() && field_hit(f,f.focus).is_some() { f.focus } else { 0 }
-    } else if e.kind == .Text || e.kind == .Paste || e.kind == .Blur || e.kind == .Cancel ||
-        e.kind == .Down || e.kind == .KeyDown && e.data.key == 27 {
+        f.composing_field = if !e.text.is_empty() && (field_hit(f,f.focus).is_some() || pending_editor(f,f.focus)) { f.focus } else { 0 }
+    } else if (e.kind is .Text | .Paste | .Blur | .Cancel | .Down) || e.kind == .KeyDown && e.data.key == 27 {
         f.composing_field = 0
     }
-    if f.popup.is_none() && (f.composing_field == 0 || f.focus != f.composing_field) &&
+    let composing = f.composing_field != 0 && f.focus == f.composing_field
+    if f.popup.is_none() && !composing &&
         e.kind == .KeyDown && e.control() && e.shift() && !e.alt() && e.data.key == 73 {
         f.inspect = !f.inspect
         return .Redraw
@@ -313,9 +441,8 @@ pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Com
     if e.kind == .Activate {
         let key = e.data.key
         if key == 0 { return .Quiet }
-        if f.access.contains(key) {
-            if !f.access.actionable(key) { return .Quiet }
-        } else if !f.order.contains(key) { return .Quiet }
+        let enabled = if f.access.contains(key) { f.access.actionable(key) } else { f.order.contains(key) }
+        if !enabled { return .Quiet }
     }
     let old_focus = f.focus
     let old_pointer_focus = f.pointer_focus
@@ -327,21 +454,22 @@ pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Com
         .Focus => {
             f.focused = true
             if e.data.key != 0 && f.order.contains(e.data.key) {
-                f.focus = e.data.key
-                f.pending_focus = .None
+                let _ = focus_input(mut f,e.data.key)
             }
         }
         .Blur => { f.focused = false; f.pressed = 0; f.hover = 0 }
         .Cancel => f.pressed = 0
         .Leave => f.hover = 0
         .Down => {
-            f.hover = f.hit(e.data.x, e.data.y)
-            f.focus = f.hover
+            f.hover = down_hit
+            let _ = focus_input(mut f,f.hover)
             f.pointer_focus = f.focus
-            f.pending_focus = .None
-            if e.data.key == 1 { f.pressed = f.hover }
+            if e.data.key == 1 {
+                f.pressed = f.hover
+                f.pressed_list = list_owner(f.access,f.hover)
+            }
         }
-        .Move => f.hover = f.hit(e.data.x, e.data.y)
+        .Move => f.hover = f.hit(e.data.x,e.data.y)
         .Up => {
             f.hover = f.hit(e.data.x, e.data.y)
             if e.data.key == 1 {
@@ -350,44 +478,44 @@ pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Com
             }
         }
         .KeyDown => {
-            if !e.control() && !e.alt() {
+            if !composing && !e.control() && !e.alt() {
                 if e.data.key == 9 {
                     if f.popup is .Some(layer) && !layer.modal {
                         let closing = layer
                         closing.restore = if e.shift() { layer.before } else { layer.after }
                         f.popup = .Some(closing)
-                    } else { f.focus = next_tab(f, segment_anchor(f), e.shift()) }
-                    f.pending_focus = .None
+                        f.pending_focus = .None
+                    } else {
+                        let next = scroll_tab(f,f.scrolls,f.pending_focus ?? segment_anchor(f),e.shift())
+                        let _ = focus_input(mut f,next)
+                    }
                 }
                 if !e.shift() && f.pending_focus.is_none() {
-                    if e.data.key == 13 || e.data.key == 32 { activate = f.focus }
-                    else if segment_step(f, e.data.key) is .Some(next) { activate = next }
+                    if e.data.key == 13 || e.data.key == 32 {
+                        if !e.key_repeat() { activate = f.focus }
+                    } else if segment_step(f, e.data.key) is .Some(next) { activate = next }
                 }
             }
         }
         _ => {}
     }
     let update = app.event(e, f, mut out)
-    if e.kind == .Activate && f.access.is_button(e.data.key) {
-        f.feedback_key = e.data.key
-        f.feedback_ns = e.time_ns
-    }
     if e.kind == .Close && update != .Veto { return .Close }
-    if activate != 0 && update == .Quiet {
-        if e.kind == .KeyDown {
-            // A handled navigation key belongs to the app. Move only for activation.
-            f.focus = activate
-            if e.data.key == 32 { f.space_activation = f.access.is_button(activate) }
-        }
-        let data = e.data
-        data.key = activate
-        if f.access.is_button(activate) {
-            f.feedback_key = activate
-            f.feedback_ns = e.time_ns
-        }
+    let synthesize = activate != 0 && update == .Quiet && f.scroll_info(activate).is_none()
+    let action = if synthesize { activate } else if e.kind == .Activate { e.data.key } else { 0 }
+    if action != 0 && f.access.is_button(action) {
+        f.feedback_key = action
+        f.feedback_ns = e.time_ns
+        if e.kind == .KeyDown && e.data.key == 32 { f.space_echoes = .Some(1) }
+    }
+    if synthesize {
+        // A handled navigation key belongs to the app. Move only for activation.
+        if e.kind == .KeyDown { let _ = focus_input(mut f,activate) }
+        let data = Packet { key: activate,..e.data }
         update = app.event(Event { kind: .Activate, data, time_ns: e.time_ns }, f, mut out)
     }
     if update != .Quiet { return update }
+    if scroll_event(mut f,e) || (e.kind == .KeyDown && e.data.key == 9 && f.pending_focus.is_some()) { return .Redraw }
     if f.feedback_key != 0 && (e.kind == .Activate || activate != 0) { return .Redraw }
     if hint_changed || old_focus != f.focus || old_hover != f.hover || old_press != f.pressed ||
         (old_pointer_focus != 0 && old_pointer_focus == f.focus && f.pointer_focus == 0) ||
@@ -456,17 +584,21 @@ priv fn draw_native<A: Application>(app: A, mut f: Frame, packet: Packet, time_n
     draw_measured(app,mut f,packet,time_ns)
 }
 
-priv fn draw_measured<A: Application>(app: A, mut f: Frame, packet: Packet, time_ns: u64)
+/// Headless layout with the desktop text measurement loop. Uses Graphics
+/// without presenting a window. The view may run again at the same clock
+/// (up to eight measurement retries). Missing metrics keep their estimates.
+/// Use draw_at for pure replay with explicit metrics or estimates.
+pub fn draw_measured<A: Application>(app: A, mut f: Frame, packet: Packet, time_ns: u64)
     needs { Graphics } {
     let input = saved_input(f)
-    layout_at(app,mut f,packet,time_ns,input)
+    layout_at(app,mut f,packet,time_ns,input,true)
     for _pass in 0..8 {
         if f.failure.is_some() || !resolve_labels(mut f) { break }
         // Keep the provisional path ids. Discard its motion targets so a new
         // element mounts at the measured rectangle, never the estimate.
         retry_ids(mut f)
         restore_input(mut f,input)
-        layout_at(app,mut f,packet,time_ns,input)
+        layout_at(app,mut f,packet,time_ns,input,true)
     }
     f.commit()
 }

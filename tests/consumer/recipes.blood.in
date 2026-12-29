@@ -1,4 +1,4 @@
-namespace desk
+namespace desk.recipes
 
 test "utility icon contact sheet" {
     let symbols = [
@@ -26,15 +26,15 @@ test "utility icon contact sheet" {
         salty.Icon.redo(),
         salty.Icon.download(),
         salty.Icon.pin(),
-        salty.Icon.expand()
+        salty.Icon.expand(),
+        salty.Icon.star(),
+        salty.Icon.star_filled()
     ]
-    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,256.0,256.0))
-    f.begin(.{ width: 256.0, height: 256.0 })
-    for i in 0..5 {
-        for j in 0..5 {
-            assert symbols[5*i+j].valid()
-            assert f.glyph(salty.Rect.new(j.to_f32()*48.0,i.to_f32()*48.0,48.0,48.0),symbols[5*i+j])
-        }
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,288.0,240.0))
+    f.begin(.{ width: 288.0, height: 240.0 })
+    for i in 0..symbols.len() {
+        assert symbols[i].valid()
+        assert f.glyph(salty.Rect.new((i%6).to_f32()*48.0,(i/6).to_f32()*48.0,48.0,48.0),symbols[i])
     }
     f.commit()
     assert f.scene.is_balanced()
@@ -295,4 +295,141 @@ test "an export action carries its neighbor during a page change" {
     assert export_actions(mut f,false,2,69000000)
     f.commit()
     assert !f.animating() && f.animation_deadline().is_none()
+}
+
+// Keep the motion key on the layer and the action on its one named button.
+@derive(std.Json)
+priv enum CardAction { Move(u64) }
+
+priv struct CardPreview {
+    priv title: str = "Draft"
+    priv right: bool = false
+}
+
+impl salty.Application for CardPreview {
+    fn view(app: CardPreview, mut f: salty.Frame) {
+        let arrow = if app.right { salty.Icon.arrow_left() } else { salty.Icon.arrow_right() }
+        let face = salty.View.row("face",[
+            salty.View.glyph("direction",arrow,.{ length: 26.0 }),
+            salty.View.text("title",app.title)
+        ],.{ gap: 6.0 })
+        let button = salty.View.visual_button("card","Move ${app.title}",move face)
+            .on(CardAction.Move(42)).identified("card-42")
+        let track = salty.row()
+        if app.right { track.push(salty.spacer()) }
+        let _ = f.show(track.child(salty.control(move button).size(140.0,44.0).key(1)))
+    }
+    fn event(mut app: CardPreview, e: salty.Event, f: salty.Frame, mut _out: salty.Commands) -> salty.Update {
+        if f.action<CardAction>(e) is .Some(.Move(42)) {
+            app.right = !app.right
+            return .Redraw
+        }
+        .Quiet
+    }
+}
+
+test "preview a typed card, edit its title and reverse in flight" {
+    let app = CardPreview {}
+    let out = salty.Commands.new()
+    let packet = salty.Packet { width: 360.0,height: 64.0 }
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,360.0,64.0))
+    f.enable_inspection(true)
+    salty.draw_at(app,mut f,packet,0)
+    let before = f.snapshot()
+    let key = f.identified("card-42")
+    assert key != 0 && before.locate("card-42") == .Some(key)
+    assert salty.interact(mut app,mut f,mut out,before,"card-42",.Click) is .Delivered(_)
+    assert app.right
+    salty.draw_at(app,mut f,packet,10000000)
+    salty.draw_at(app,mut f,packet,80000000)
+    let during = f.snapshot()
+    let .Some(hit) = f.target_bounds(key) else { assert false; return }
+    assert during.animating && hit.x > 0.0 && hit.x < 220.0 && f.hit(hit.center().x,hit.center().y) == key
+    assert !during.changed(before).is_empty()
+
+    // Edit the visible and accessible captions together, keeping the same item.
+    app.title = "Notes"
+    salty.draw_at(app,mut f,packet,80000000)
+    let edited = f.snapshot()
+    assert edited.locate("card-42") == .Some(key) && edited.json().contains("Move Notes")
+    assert salty.interact(mut app,mut f,mut out,during,"card-42",.Click) is .Stale
+    assert salty.interact(mut app,mut f,mut out,edited,"card-42",.Click) is .Delivered(_)
+    assert !app.right
+    salty.draw_at(app,mut f,packet,80000000)
+    assert f.target_bounds(key) == .Some(hit)
+    salty.draw_at(app,mut f,packet,1500000000)
+    assert f.target_bounds(key) is .Some(last) && last.x == 0.0
+    // The card moved away from the pointer. Let hover feedback finish too.
+    salty.draw_at(app,mut f,packet,2500000000)
+    assert !f.animating() && f.animation_deadline().is_none()
+}
+
+@derive(Copy, std.Json)
+priv enum NoteAction { Pin(u64), Open(u64) }
+
+priv fn note_row(id: u64, title: str, pinned: bool) -> salty.El {
+    salty.row().named("note-$id").h(44.0).gap(8.0)
+        .child(salty.row().named("pin").press("Pin $title",NoteAction.Pin(id)).checked(pinned)
+            .size(36.0,36.0).center().radius(9.0).hover_scale(1.05)
+            .fill(if pinned { 0xd5f4e5ff } else { 0xf5f5f5ff })
+            .child(salty.icon(salty.Icon.pin())))
+        .child(salty.control(salty.View.button("open",title).on(NoteAction.Open(id))).grow())
+}
+
+test "named rows share typed actions with embedded controls" {
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,320.0,88.0))
+    let notes = salty.col().child(note_row(10,"Draft",true)).child(note_row(42,"Agenda",false))
+    assert f.show_actions<NoteAction>(move notes)
+    f.commit()
+    let key = f.path(["note-42","pin"])
+    assert key != 0 && f.hit(18.0,66.0) == key && f.access.len() == 4
+    assert f.action<NoteAction>(salty.Event { kind: .Activate,data: .{ key } }) is .Some(.Pin(42))
+    let open = f.path(["note-10","open"])
+    assert f.action<NoteAction>(salty.Event { kind: .Activate,data: .{ key: open } }) is .Some(.Open(10))
+}
+
+// A named drawer and its toggle share the row's scope. Keep the closing
+// content available until it has slid out. The frame owns the clock.
+@derive(Copy, std.Json)
+priv enum PrintAction { Inspect, Close }
+
+priv fn print_row(open: bool) -> salty.El {
+    let cover = salty.row().named("toggle").press("Inspect Cypress",PrintAction.Inspect)
+        .grow().h(112.0).padding(18.0,0.0).radius(16.0).expanded(open)
+        .gradient(0x174640ff,0x102e38ff).color(0xfff3d4ff)
+        .child(salty.text("Cypress").font(24.0,600,.Serif)).child(salty.spacer())
+        .child(salty.icon(if open { salty.Icon.arrow_left() } else { salty.Icon.arrow_right() }))
+    let details = salty.col().named("details").size(156.0,112.0).pad(12.0).gap(8.0)
+        .fill(0xf4eedfff).color(0x233c37ff).radius(16.0)
+        .child(salty.text("Print 07 of 40").font(15.0,600).grow())
+        .child(salty.control(salty.View.button("done","Done").on(PrintAction.Close)).h(36.0))
+        .shown(open,.{ x: 16.0,restore: "toggle" })
+    salty.row().gap(12.0).child(move cover).child(move details)
+}
+
+test "open a print inspector and return focus while it closes" {
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,440.0,112.0))
+    let packet = salty.Packet { width: 440.0,height: 112.0 }
+    assert f.show_actions<PrintAction>(print_row(false))
+    f.commit()
+    let toggle = f.path(["toggle"])
+    assert f.access.find(toggle,.Button,.{ collapsed: true }).is_some()
+    assert f.action<PrintAction>(salty.Event { kind: .Activate,data: .{ key: toggle } }) is .Some(.Inspect)
+    for ms in [200u64,316,1000] {
+        f.begin_at(packet,ms*1000000)
+        assert f.show_actions<PrintAction>(print_row(true))
+        f.commit()
+        assert f.access.find(toggle,.Button,.{ expanded: true }).is_some()
+        if ms == 316 {
+            assert f.target_bounds(toggle) is .Some(box) && box.w > 272.0 && box.w < 440.0
+            assert f.tab_order().len() == 1
+        }
+    }
+    let done = f.path(["details","done"])
+    assert f.request_focus(done)
+    assert f.action<PrintAction>(salty.Event { kind: .Activate,data: .{ key: done } }) is .Some(.Close)
+    f.begin_at(packet,1050000000)
+    assert f.show_actions<PrintAction>(print_row(false))
+    f.commit()
+    assert f.focus == toggle && !f.access.contains(done) && f.animating()
 }

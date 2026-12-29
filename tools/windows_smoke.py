@@ -269,6 +269,9 @@ def gallery(proc, hwnd):
     press(60, 300)
     wait_for(proc, lambda: at(42, 151) == 0x241810)
     press(846, 550)
+    # Reset belongs to the spring card. Only the switch restores light mode.
+    wait_for(proc, lambda: at(42, 151) == 0x241810 and at(536, 351) == left)
+    press(60, 300)
     wait_for(proc, lambda: at(42, 151) == 0xfbf6f3 and at(536, 351) == left)
     press(183, 179)
     wait_for(proc, lambda: at(192, 200) == 0xbc5826)

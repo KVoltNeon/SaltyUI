@@ -105,8 +105,11 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
                         "tests/segmented_tests.blood", "tests/reflow_tests.blood", "examples/console.blood",
                         "examples/preferences.blood"),
                        ("console", "library", "preferences"), ("picker-probe",)),
-    **{f"src/{module}.blood": (("tests/element_tests.blood", "tests/flow_tests.blood", "tests/render/animation_tests.blood"),
-                               (), ()) for module in ("element", "element_layout", "element_paint", "replacement")},
+    **{f"src/{module}.blood": (("tests/element_tests.blood", "tests/element_authoring_tests.blood",
+                               "tests/element_motion_tests.blood", "tests/element_presence_tests.blood",
+                               "tests/element_action_tests.blood", "tests/element_scroll_tests.blood",
+                               "tests/flow_tests.blood", "tests/render/animation_tests.blood"),
+                               (), ()) for module in ("element", "element_layout", "element_paint", "element_scroll", "replacement")},
     "src/typography.blood": (("tests/flow_tests.blood", "tests/design_tests.blood", "examples/console.blood"),
                              ("console", "library"), ("picker-probe",)),
     **{f"src/{module}.blood": (("tests/services/button_content_tests.blood", "tests/design_tests.blood",
@@ -115,7 +118,8 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
        for module in ("icons", "button_content")},
     "src/edits.blood": (("tests/edits_tests.blood", "tests/authoring_tests.blood"), (), ()),
     "src/animation.blood": (("tests/render/animation_tests.blood", "tests/render/stepped_tests.blood", "tests/render/motion_tests.blood",
-                             "tests/segmented_tests.blood", "tests/reflow_tests.blood", "examples/atlas.blood", "examples/gallery.blood"),
+                             "tests/element_presence_tests.blood", "tests/segmented_tests.blood", "tests/reflow_tests.blood",
+                             "examples/atlas.blood", "examples/gallery.blood"),
                             ("gallery", "atlas", "workspace"), ("atlas-interaction", "windows-smoke")),
     **{f"src/{module}.blood": (("tests/picker_tests.blood", "tests/dispatch_tests.blood", "tests/form_field_tests.blood",
                                "examples/atlas.blood", "examples/gallery.blood"),
@@ -202,7 +206,7 @@ def resolve_blood(root: Path, explicit: str | None = None, is_windows: bool | No
         return env_blood
     win = (os.name == "nt") if is_windows is None else is_windows
     exe = "blood.exe" if win else "blood"
-    sibling = root.parent / "SaltyUI-references" / "blood-0.0.25" / "bin" / exe
+    sibling = root.parent / "SaltyUI-references" / "blood-0.0.26" / "bin" / exe
     if sibling.is_file():
         return str(sibling)
     return which(exe) or which("blood") or (str(sibling) if win else "blood")
@@ -875,7 +879,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--jobs", type=int, default=3, help="maximum concurrent headless commands (default 3, use 1 for serial logs)")
     parser.add_argument("--all", action="store_true", help="plan or run platform integration checks including bridge builds (Node.js), release and inventory. Windows adds consumer, renderer, input and interactive checks.")
     parser.add_argument("--keep-going", action="store_true", help="continue running remaining checks after a failure (still exits non-zero)")
-    parser.add_argument("--blood", help="explicit path to the BLOOD 0.0.25 executable")
+    parser.add_argument("--blood", help="explicit path to the BLOOD 0.0.26 executable")
     parser.add_argument("--root", type=Path, default=REPO_ROOT, help="repository root directory")
     parser.add_argument("--json", action="store_true", help="output the plan as JSON")
     args = parser.parse_args(argv)

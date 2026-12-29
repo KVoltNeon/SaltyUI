@@ -46,7 +46,7 @@ The Rune references above are source inspections. The pin includes a [now-playin
 
 ## Implementation checklist
 
-Each check covers the local behavior described on that line. Run the linked BLOOD tests from the checkout root with [BLOOD 0.0.25](toolchain.md) and LLVM on PATH. The consumer templates require the [starter packaging step](../tools/release/package.py). The [validation record](validation.md) tracks host runs separately.
+Each check covers the local behavior described on that line. Run the linked BLOOD tests from the checkout root with [BLOOD 0.0.26](toolchain.md) and LLVM on PATH. The consumer templates require the [starter packaging step](../tools/release/package.py). The [validation record](validation.md) tracks host runs separately.
 
 ### P0. Controls, actions and safe edits
 

@@ -145,6 +145,33 @@ def stage(tmp, w, h, movie, demo, program=None):
     return frames
 
 
+def scene_events(clicks, keys, times, width, height):
+    events = []
+    for ms, x, y in clicks:
+        if ms not in times[1:] or not (0 <= x < width and 0 <= y < height):
+            raise ValueError("Clicks need a sample after the initial paint and a point in the viewport")
+        events.append(f"""
+            if ms == {ms} {{
+                if frame.hit({x}.0,{y}.0) == 0 {{ return 3 }}
+                let mouse = salty.Packet {{ key: 1, x: {x}.0, y: {y}.0 }}
+                for kind in [salty.Kind.Down, salty.Kind.Up] {{
+                    let event = salty.Event {{ kind, data: mouse, time_ns: now }}
+                    if salty.dispatch(mut app,mut frame,event,mut out) == .Close {{ return 4 }}
+                }}
+            }}""")
+    for ms, key in keys:
+        if ms not in times[1:] or not 1 <= key <= 254:
+            raise ValueError("Keys need a sample after the initial paint and a virtual key from 1 to 254")
+        events.append(f"""
+            if ms == {ms} {{
+                for kind in [salty.Kind.KeyDown, salty.Kind.KeyUp] {{
+                    let event = salty.Event {{ kind, data: .{{ key: {key} }}, time_ns: now }}
+                    if salty.dispatch(mut app,mut frame,event,mut out) == .Close {{ return 4 }}
+                }}
+            }}""")
+    return "".join(events)
+
+
 def stage_scene(tmp, args):
     source = args.app.read_text(encoding="utf-8-sig")
     namespace = re.search(r"^namespace ([\w.]+)\s*$", source, re.MULTILINE)
@@ -177,17 +204,9 @@ def stage_scene(tmp, args):
             if path != args.app and path.name != "package.blood":
                 shutil.copy2(path, client/path.name)
 
-    events = []
-    for ms, x, y in args.click:
-        events.append(f"""
-            if ms == {ms} {{
-                if frame.hit({x}.0,{y}.0) == 0 {{ return 3 }}
-                let mouse = salty.Packet {{ key: 1, x: {x}.0, y: {y}.0 }}
-                for kind in [salty.Kind.Down, salty.Kind.Up] {{
-                    let event = salty.Event {{ kind, data: mouse, time_ns: now }}
-                    if salty.dispatch(mut app,mut frame,event,mut out) == .Close {{ return 4 }}
-                }}
-            }}""")
+    if args.assets:
+        shutil.copytree(args.assets, tmp/"assets", dirs_exist_ok=True)
+    events = scene_events(args.click, args.key, args.times_ms, args.width, args.height)
     driver = (HERE/"scene.blood.in").read_text(encoding="utf8")
     if args.app.resolve() == (ROOT/'examples/sona.blood').resolve():
         driver = driver.replace("let app = @FACTORY@", """
@@ -197,7 +216,7 @@ def stage_scene(tmp, args):
               .replace("@WIDTH@", str(args.width)).replace("@HEIGHT@", str(args.height))
               .replace("@REDUCED@", str(args.reduced).lower())
               .replace("@TIMES@", ",".join(f"{ms}u64" for ms in args.times_ms))
-              .replace("@EVENTS@", "".join(events)))
+              .replace("@EVENTS@", events))
     # Preserve helpers and tests that follow the normal desktop entry.
     source = re.sub(r"^pub fn main\(\)", "priv fn original_desktop_main()", source, flags=re.MULTILINE)
     (client/args.app.name.removesuffix(".in")).write_text(source + driver, encoding="utf8")
@@ -301,9 +320,11 @@ def export_scene(prefix, raw, output, args, ffmpeg):
     report = {
         "scene": args.scene, "source": str(args.app), "factory": args.factory,
         "host": platform.platform(), "renderer": "Direct2D software / WIC bitmap / DirectWrite",
-        "font": "Segoe UI with system fallback", "scale": 1, "dpi": 96,
+        "font": "Inter Variable" if args.app.resolve() == (ROOT/"examples/sona.blood").resolve()
+                else "Segoe UI with system fallback unless installed by the scene factory",
+        "assets": str(args.assets) if args.assets else None, "scale": 1, "dpi": 96,
         "width": w, "height": h, "reduced_motion": args.reduced,
-        "clicks_ms_xy": args.click, "strip": strip, "samples": samples,
+        "clicks_ms_xy": args.click, "keys_ms_vk": args.key, "strip": strip, "samples": samples,
         "watch": args.watch, "max_step_dip": args.max_step, "allow_snap": args.allow_snap,
         "allow_overshoot": args.allow_overshoot, "issues": issues,
     }
@@ -321,6 +342,10 @@ def main():
     parser.add_argument("--movie", action="store_true")
     parser.add_argument("--atlas", action="store_true", help="Render the fixed 1200 by 800 photo scene")
     parser.add_argument("--app", type=Path, help="BLOOD application entry source or fixture")
+    parser.add_argument("--assets", type=Path, help="copy this directory to assets/ in the scratch scene")
+    parser.add_argument("--out", type=Path, help="directory for exported frames and reports")
+    parser.add_argument("--key", nargs=2, type=int, action="append", default=[], metavar=("MS","VK"),
+                        help="dispatch key down and up after any clicks at the same sample")
     parser.add_argument("--factory", default="scene()", help="BLOOD expression returning the initial application")
     parser.add_argument("--scene", default="scene", help="capture name for this run")
     parser.add_argument("--times-ms", nargs="+", type=int, default=[0], help="ordered sample times, starting with zero")
@@ -331,7 +356,7 @@ def main():
     parser.add_argument("--max-step", type=float, default=48, help="per-sample limit for each bounds component (DIPs)")
     parser.add_argument("--allow-snap", action="store_true", help="allow an instant state change")
     parser.add_argument("--allow-overshoot", action="store_true", help="allow motion beyond its destination")
-    parser.add_argument("--blood", help="path to BLOOD 0.0.25")
+    parser.add_argument("--blood", help="path to BLOOD 0.0.26")
     args = parser.parse_args()
     w, h = (1200,800) if args.atlas else (args.width,args.height)
     demo = "atlas" if args.atlas else "gallery"
@@ -344,18 +369,22 @@ def main():
             parser.error("Supply 1 to 16 increasing sample times beginning at zero")
         if not 0 < args.max_step < float("inf"):
             parser.error("Use a finite positive --max-step")
-        for ms, x, y in args.click:
-            if ms not in args.times_ms[1:] or not (0 <= x < w and 0 <= y < h):
-                parser.error("Clicks must use a sampled time after the initial paint and a point in the viewport")
-    elif args.click or args.watch or args.reduced or args.times_ms != [0]:
+        try:
+            scene_events(args.click, args.key, args.times_ms, w, h)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.assets and (not args.assets.is_dir() or (ROOT/"build").resolve().is_relative_to(args.assets.resolve())):
+            parser.error("Supply an asset directory that does not contain the scratch build directory")
+    elif args.assets or args.key or args.click or args.watch or args.reduced or args.times_ms != [0]:
         parser.error("Scene replay options require --app")
     compiler = shutil.which(args.blood or "blood")
     if compiler:
         compiler = str(Path(compiler).resolve())
     ffmpeg = shutil.which("ffmpeg")
     if not compiler or not ffmpeg:
-        parser.error("BLOOD 0.0.25 and FFmpeg required")
-    out = ROOT/"build/offscreen"
+        parser.error("BLOOD 0.0.26 and FFmpeg required")
+    out = args.out or ROOT/"build/offscreen"
+    (ROOT/"build").mkdir(exist_ok=True)
     out.mkdir(exist_ok=True, parents=True)
     env = dict(os.environ, BLOOD_CPU="x86-64")
     env.pop("BLOOD_DB",None)

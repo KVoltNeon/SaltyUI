@@ -1,9 +1,9 @@
 # Inspection cost on a ten-node panel
 
-Run `python -B tools/bench/inspection.py` from the repository root with BLOOD 0.0.25 on PATH. On Windows with the [sibling toolchain](toolchain.md), use
+Run `python -B tools/bench/inspection.py` from the repository root with BLOOD 0.0.26 on PATH. On Windows with the [sibling toolchain](toolchain.md), use
 
 ```powershell
-python -B tools/bench/inspection.py --blood ../SaltyUI-references/blood-0.0.25/bin/blood.exe
+python -B tools/bench/inspection.py --blood ../SaltyUI-references/blood-0.0.26/bin/blood.exe
 ```
 
 The [runner](../tools/bench/inspection.py) copies the package manifest, current sources, native providers and [fixture](../tools/bench/inspection.blood.in) into a temporary folder under `build/`, then builds one release executable. Both modes rebuild a 420 by 420 DIP playback panel with a formatted caption and logical ID, switch, checkbox, slider, icon action and buttons. A frame includes `begin_at`, tree construction, mount and commit. The fixture advances the clock by 16 ms per frame with reduced motion enabled. It uses the windowless text estimates.

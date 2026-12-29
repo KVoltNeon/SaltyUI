@@ -161,20 +161,6 @@ priv fn Picker.navigate(mut p: Picker, key: u64, height: f32) {
     if height > 0.0 { p.offset = p.rows(height).origin }
 }
 
-priv fn Picker.choose(mut p: Picker, id: u64) -> PickerReply {
-    let .Some(index) = p.positions.lookup(id) else { return .Consumed }
-    if p.choices[index].disabled { return .Consumed }
-    if p.active() != id {
-        let found = for i in 0..p.matches.len() {
-            if p.matches[i] == index { p.cursor = i; break true }
-        } else { false }
-        if !found { return .Consumed }
-    }
-    p.selected = id
-    p.close()
-    .Chosen(id)
-}
-
 priv const ROW_HEIGHT: f32 = 41.0
 
 priv fn Picker.rows(p: Picker, height: f32) -> RowRange {
@@ -205,15 +191,55 @@ priv fn Picker.scroll(mut p: Picker, height: f32, delta: f32) -> bool {
     true
 }
 
-// Check both the dispatched frame and the latest data. A queued default
-// action can arrive after a query or reorder but before the next paint.
-priv fn Picker.visible_action(p: Picker, f: Frame, key: u64, height: f32) -> bool {
-    if !f.access.actionable(key) { return false }
+// Inline models can exchange a row before repaint. Retain one range per
+// painted list in the same publication as its semantic entries.
+priv struct ListSpan {
+    priv trigger: u64
+    priv first: u64
+    priv end: u64
+}
+
+priv fn list_owner(tree: AccessibilityTree, key: u64) -> u64 {
+    for list in tree.lists {
+        for i in list.first..list.end {
+            if tree.entries[i].key == key { return list.trigger }
+        }
+    }
+    0
+}
+
+// The inline list owns keys while focused. Popup search keeps Space for text.
+priv fn Picker.choice_input(mut p: Picker, e: Event, f: Frame, height: f32, inline: bool = false) -> PickerReply {
+    let key = e.data.key
+    if e.kind == .KeyDown {
+        if e.alt() || e.control() || e.shift() || (inline && f.focus != p.trigger) { return .Ignored }
+        if choice_navigation(key) {
+            p.navigate(key,height)
+            return .Changed
+        }
+        let accept = key == 13 || (key == 32 && (inline || p.field.key == 0))
+        if !accept { return .Ignored }
+        if e.key_repeat() { return .Consumed }
+        key = p.active()
+    } else if e.kind != .Activate { return .Ignored }
+
+    // Check both the painted owner and the current rows after filtering or reordering.
+    let miss: PickerReply = if e.kind == .KeyDown { .Changed } else { .Ignored }
+    if !inline && f.popup.is_none() { return miss }
+    if inline && list_owner(f.access,key) != p.trigger { return miss }
+    let .Some(node) = f.access.entry(key) else { return miss }
+    if node.role != semantic_role(.ListItem) || (node.state & 2) != 0 { return miss }
     let rows = p.rows(height)
     for i in rows.first..rows.end {
-        if p.choices[p.matches[i]].id == key { return true }
+        let choice = p.choices[p.matches[i]]
+        if choice.id != key { continue }
+        if choice.disabled { return .Consumed }
+        p.cursor = i
+        p.selected = key
+        p.close()
+        return .Chosen(key)
     }
-    false
+    miss
 }
 
 /// Route this result before page-level actions. Only Chosen commits a value.
@@ -253,29 +279,11 @@ pub fn Picker.handle(mut p: Picker, e: Event, f: Frame, mut out: Commands) -> Pi
         p.close()
         return .Changed
     }
-    if e.kind == .KeyDown && !e.alt() && !e.control() && !e.shift() {
-        if choice_navigation(key) {
-            let height: f32 = 0.0
-            if f.popup is .Some(layer) { height = layer.bounds.h-12.0-p.search_height() }
-            p.navigate(key,height)
-            return .Changed
-        }
-        if key == 13 || (p.field.key == 0 && key == 32) {
-            let .Some(layer) = f.popup else { return .Changed }
-            if !p.visible_action(f,p.active(),layer.bounds.h-12.0-p.search_height()) { return .Changed }
-            return p.choose(p.active())
-        }
-    }
-    if e.kind == .Wheel {
-        if f.popup is .Some(layer) {
-            let height = std.num.max(0.0, layer.bounds.h - 12.0 - p.search_height())
-            if p.scroll(height,e.data.delta) { return .Changed }
-        }
-        // A popup owns the wheel even at the beginning or end of its list.
-        return .Consumed
-    }
-    if e.kind == .Activate && f.popup is .Some(layer) &&
-        p.visible_action(f,key,layer.bounds.h-12.0-p.search_height()) { return p.choose(key) }
+    let height = if f.popup is .Some(layer) { layer.bounds.h-12.0-p.search_height() } else { 0.0 }
+    // A popup owns the wheel even at the beginning or end of its list.
+    if e.kind == .Wheel { return if p.scroll(height,e.data.delta) { .Changed } else { .Consumed } }
+    let reply = p.choice_input(e,f,height)
+    if reply != .Ignored { return reply }
     if p.field.key != 0 && (e.kind != .Move || f.pressed == p.field.key) {
         let old = p.query().to_owned()
         if p.field.handle(e,f,mut out) {
@@ -342,12 +350,8 @@ priv fn Frame.choice_rows(mut f: Frame, p: Picker, area: Rect, t: WidgetTheme, l
         let selected = key == p.selected
         let active = key == p.active()
         if live {
-            if !choice.disabled {
-                let _ = f.target(key,clipped)
-                if inline { f.skip_tab(key) }
-            }
-            let _ = f.access.add(key,.ListItem,choice.label,"",clipped,
-                .{ disabled: choice.disabled, selected, focused: f.has_focus(key) })
+            let added = register_control(mut f,key,clipped,.ListItem,choice.label,"",.{ disabled: choice.disabled, selected })
+            if added && inline && !choice.disabled { f.skip_tab(key) }
         }
         choice_background(mut f,key,row,t,active,live && !choice.disabled)
         let color = if choice.disabled { t.disabled } else if active { t.accent } else { t.text }
@@ -391,39 +395,36 @@ priv fn Frame.choice_rows(mut f: Frame, p: Picker, area: Rect, t: WidgetTheme, l
 /// instead of handle and retain the same picker model between frames.
 pub fn Frame.selection_list(mut f: Frame, p: Picker, bounds: Rect, label: str, theme: WidgetTheme = .{}) -> bool {
     let area = f.bounds.intersect(bounds)
-    if area.is_empty() || f.access.contains(p.trigger) || !f.target(p.trigger,area) { return false }
-    if p.positions.contains(f.focus) { f.focus = p.trigger }
+    if area.is_empty() { return false }
+    // Reject reused choice keys before they can capture another action.
+    for id in f.order { if p.positions.contains(id) { return false } }
+    for node in f.access.entries { if p.positions.contains(node.key) { return false } }
+    let old = f.focus
+    if p.positions.contains(old) { f.focus = p.trigger }
+    if !register_control(mut f,p.trigger,area,.List,label,if p.len() == 0 { "No results" } else { "" }) {
+        f.focus = old
+        return false
+    }
     let focused = f.has_focus(p.trigger)
-    let _ = f.access.add(p.trigger,.List,label,if p.len() == 0 { "No results" } else { "" },area,.{ focused })
     field_halo(mut f,p.trigger,area,theme,theme.focus,focused)
     f.scene.fill(area,theme.surface,theme.radius)
+    let first = f.access.len()
     f.choice_rows(p,area,theme,true,true)
+    if f.access.len() > first {
+        f.access.lists.push(ListSpan { trigger: p.trigger,first,end: f.access.len() })
+    }
     f.scene.stroke(area,if focused { theme.focus } else { theme.divider },theme.radius,if focused { 2.0 } else { 1.0 })
     true
 }
 
 pub fn Picker.handle_list(mut p: Picker, e: Event, f: Frame) -> PickerReply {
     let .Some(list) = f.access.entry(p.trigger) else { return .Ignored }
-    if list.role != 5 { return .Ignored }
+    if list.role != semantic_role(.List) { return .Ignored }
     if e.kind == .Wheel && Rect.new(list.x,list.y,list.width,list.height).contains(e.data.x,e.data.y) {
         // Inline lists can hand a boundary scroll to their enclosing page.
         return if p.scroll(list.height,e.data.delta) { .Changed } else { .Ignored }
     }
-    let key = e.data.key
-    if e.kind == .Activate && p.positions.contains(key) && p.visible_action(f,key,list.height) {
-        return p.choose(key)
-    }
-    if e.kind == .KeyDown && !e.alt() && !e.control() && !e.shift() && f.focus == p.trigger {
-        if choice_navigation(key) {
-            p.navigate(key,list.height)
-            return .Changed
-        }
-        if key == 13 || key == 32 {
-            if !p.visible_action(f,p.active(),list.height) { return .Changed }
-            return p.choose(p.active())
-        }
-    }
-    .Ignored
+    p.choice_input(e,f,list.height,true)
 }
 
 /// Draw a complete field-style trigger and the last overlay in a form. Read
@@ -451,7 +452,7 @@ priv fn picker_trigger(mut f: Frame, p: Picker, anchor: Rect, label: str, widget
         theme.border = theme.danger
     }
     let style = WidgetStyle { theme, intent: .Secondary, disabled: widget.disabled }
-    if !register_widget(mut f,key,anchor,.Button,accessible,"",style,false) { return false }
+    if !register_widget(mut f,key,anchor,accessible,style) { return false }
     let (ink,rect) = button_face(mut f,key,anchor,style)
     let pad = std.num.min(theme.padding,rect.w*0.15)
     let x = rect.right()-pad-7.0
@@ -468,7 +469,8 @@ priv fn picker_trigger(mut f: Frame, p: Picker, anchor: Rect, label: str, widget
     true
 }
 
-/// Paint after the trigger. Closing layers have no input or accessibility.
+/// Paint after the trigger. A closing layer blocks clicks within its painted
+/// bounds without keeping the popup's focus or accessibility scope.
 pub fn Frame.picker(mut f: Frame, p: Picker, anchor: Rect, width: f32, label: str, theme: WidgetTheme = .{}) {
     let progress = f.presence(p.trigger,500,p.open)
     picker_layer(mut f,p,anchor,width,label,theme,progress)
@@ -493,6 +495,8 @@ priv fn picker_layer(mut f: Frame, p: Picker, anchor: Rect, width: f32, label: s
         f.focus = focus
         let _ = f.access.add(p.trigger,.List,label,if p.len() == 0 { "No results" } else { "" },
             box,.{ expanded: true })
+    } else {
+        block_pointer(mut f,box)
     }
     f.shadow(box,theme.shadow,14.0,18.0,6.0)
     f.scene.fill(box,theme.surface,14.0)

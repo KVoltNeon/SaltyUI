@@ -1,5 +1,7 @@
 # Variable-height lists
 
+For a measured column of controls with built-in wheel, keyboard, anchoring and a scrollbar, see [El.scroll](element-scroll.md). Use this lower-level index when painting a subset of a large collection.
+
 Keep a `salty.RowHeights` index next to the application's scroll position.
 Use one index per stable row order. Initialize it with the row count and an
 estimated logical height. Replace estimates as the application measures rows.
@@ -46,9 +48,11 @@ frame.scene.unclip()
 
 * `RowHeights.from_heights(heights)` builds an index in O(n) time from measured
   heights. Nonpositive or nonfinite values become zero.
-* `splice(start, remove, insert)` replaces `[start..start+remove)` with `insert`
-  in O(n) time while retaining unchanged measured heights. Out-of-range slices
-  return false without modifying the index.
+* `splice(start, remove, insert)` replaces `[start..start+remove)` with `insert`.
+  Replacing k heights without changing the row count takes O(k + log n) time
+  and reuses the tree. A change in length rebuilds the index in O(n) time,
+  retaining unchanged measurements. An invalid range returns false without
+  modifying the index.
 * `reorder(source_indices)` rebuilds the index by mapping each new position `i`
   to old index `source_indices[i]` in O(n) time. Out-of-range source indices
   return false without modifying the index.

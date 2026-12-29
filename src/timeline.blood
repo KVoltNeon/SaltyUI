@@ -28,56 +28,39 @@ priv fn Timeline.backwards(clock: Timeline, cycle: u64) -> bool {
     clock.reverse != (clock.yoyo && cycle % 2 == 1)
 }
 
-// ceil(length * step / count), split before multiplying. The remainder
-// and step are both bounded by a u32 so the rounding term fits in u64.
-priv fn step_boundary(length: u64, count: u64, step: u64) -> u64 {
-    (length / count) * step + ((length % count) * step + count - 1) / count
-}
-
-priv fn step_index(offset: u64, length: u64, count: u64) -> u64 {
-    if offset <= std.u64.MAX / count { return offset * count / length }
-    // Only very long clocks need this fallback. Find the last elapsed
-    // boundary in at most 32 comparisons, including sub-nanosecond holds.
-    let low = 0u64
-    let high = count
-    while high - low > 1 {
-        let mid = (high + low) / 2
-        if step_boundary(length, count, mid) <= offset { low = mid } else { high = mid }
-    }
-    low
+// A delay past u64.MAX still has not elapsed at the last representable instant.
+priv fn timeline_delay(clock: Timeline, index: u64) -> Option<u64> {
+    try { clock.delay_ns.checked_add(clock.stagger_ns.checked_mul(index)?)? }
 }
 
 /// Sample any timestamp, including an earlier one when scrubbing. A reduced
 /// or zero-duration loop settles at the end of its first traversal.
 pub fn Timeline.at(clock: Timeline, elapsed_ns: u64, index: u64 = 0, reduced: bool = false) -> TimelineSample {
     let length = clock.duration_ns
-    let last = if clock.cycles > 0 { clock.cycles - 1 } else { 0 }
-    let end = if clock.backwards(last) { 0.0f32 } else { 1.0f32 }
-    if reduced || length == 0 {
-        return TimelineSample { progress: end, cycle: last, active: false }
+    let last = clock.cycles.saturating_sub(1)
+    let end = TimelineSample {
+        progress: if clock.backwards(last) { 0.0 } else { 1.0 }, cycle: last, active: false
     }
-    // Compare before multiplying. Even extremely long schedules cannot wrap.
-    let delay = clock.delay_ns
-    let gap = clock.stagger_ns
-    if elapsed_ns < delay || (gap > 0 && index > (elapsed_ns - delay) / gap) {
+    if reduced || length == 0 { return end }
+    let .Some(delay) = timeline_delay(clock, index).filter({ start => start <= elapsed_ns }) else {
         return TimelineSample {
             progress: if clock.reverse { 1.0 } else { 0.0 }
             cycle: 0, active: true, waiting: true
         }
     }
-    let local = elapsed_ns - delay - gap * index
+    let local = elapsed_ns - delay
     let cycle = local / length
-    if clock.cycles > 0 && cycle >= clock.cycles {
-        return TimelineSample { progress: end, cycle: last, active: false }
-    }
+    if clock.cycles > 0 && cycle >= clock.cycles { return end }
     let offset = local % length
     if clock.steps > 0 {
         let count = clock.steps.to_u64()
-        let step = step_index(offset, length, count)
+        // offset < length, so the quotient is below count even for a wide product.
+        let (step, remainder) = std.u64.div_rem_wide(offset.mul_wide(count), length) ?? { return end }
+        // Each nanosecond adds count. Round up the distance to the next boundary.
+        let step_in_ns = (length - remainder - 1) / count + 1
         let shown = if clock.backwards(cycle) { count - step } else { step }
         return TimelineSample {
-            progress: (shown.to_f64() / count.to_f64()).to_f32(), cycle, active: true
-            step_in_ns: step_boundary(length, count, step + 1) - offset
+            progress: (shown.to_f64() / count.to_f64()).to_f32(), cycle, active: true, step_in_ns
         }
     }
     let position = if clock.backwards(cycle) { length - offset } else { offset }

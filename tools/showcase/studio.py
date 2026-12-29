@@ -88,7 +88,7 @@ def main():
         parser.error("Choose from " + ", ".join(CASES))
     blood = shutil.which(args.blood)
     if os.name != "nt" or not blood or not shutil.which("llvm-objcopy"):
-        parser.error("Use Windows with BLOOD 0.0.25 and LLVM on PATH")
+        parser.error("Use Windows with BLOOD 0.0.26 and LLVM on PATH")
     if args.review and not shutil.which("ffmpeg"):
         parser.error("FFmpeg is required for --review")
     dest = args.out.resolve()

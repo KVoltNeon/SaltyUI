@@ -50,7 +50,7 @@ def run_blood(blood, tmp):
     compiler = output(tmp, blood, "--version")
     if PINS["blood"]["version"] not in compiler:
         raise SystemExit("Use the pinned BLOOD compiler")
-    (tmp / "package.blood").write_text('Package { name: "salty", toolchain: "0.0.25", entry: "salty.main" }\n', encoding="utf-8")
+    (tmp / "package.blood").write_text('Package { name: "salty", toolchain: "0.0.26", entry: "salty.main" }\n', encoding="utf-8")
     shutil.copyfile(ROOT / "src/motion.blood", tmp / "motion.blood")
     shutil.copyfile(HERE / "motion.blood.in", tmp / "main.blood")
     binary = tmp / ("actual.exe" if os.name == "nt" else "actual")

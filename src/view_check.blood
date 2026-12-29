@@ -11,6 +11,11 @@ priv fn bad_view(name: str, property: str, reason: str) -> Option<ViewIssue> {
     .Some(ViewIssue { path: name.clone(), property: property.clone(), reason: reason.clone() })
 }
 
+priv fn child_issue(parent: str, move issue: ViewIssue) -> Option<ViewIssue> {
+    if !parent.is_empty() { issue.path = "$parent/${issue.path}" }
+    .Some(move issue)
+}
+
 priv fn style_ok(s: Style) -> bool {
     s.length.is_finite() && s.grow.is_finite() && s.min_size.is_finite() && s.max_size.is_finite() &&
         s.gap.is_finite() && s.padding.is_finite() && s.border_width.is_finite() && s.radius.is_finite() &&
@@ -23,12 +28,13 @@ priv fn style_ok(s: Style) -> bool {
 // closed panels and clipped editors must agree across mount calls this pass.
 priv fn reserve_view(mut live: Map<str,u64>, move token: str) -> bool {
     if live.contains(token) { return false }
-    live.insert(move token,1)
+    // Shared numeric slots hold an element ordinal or zero for a View.
+    live.insert(move token,0)
     true
 }
 
 priv fn editor_slot(mut live: Map<str,u64>, key: u64) -> bool {
-    key > 0 && key < 0x8000000000000000 && reserve_view(mut live,"?editor/$key")
+    key > 0 && key < 0x8000000000000000 && reserve_view(mut live,"?slot/$key")
 }
 
 priv fn validate_tree(v: View, mut live: Map<str,u64>, depth: u64, interactive: bool = true) -> Option<ViewIssue> {
@@ -111,10 +117,8 @@ priv fn validate_tree(v: View, mut live: Map<str,u64>, depth: u64, interactive: 
             if !names.insert(child.name.clone()) {
                 return bad_view(v.name,"children","Duplicate child '${child.name}'. Give siblings unique names")
             }
-            let issue = validate_tree(child,mut live,depth+1,active)
-            if move issue is .Some(error) {
-                error.path = "${v.name}/${error.path}"
-                return .Some(move error)
+            if validate_tree(child,mut live,depth+1,active) is .Some(issue) {
+                return child_issue(v.name,move issue)
             }
         }
     }
@@ -133,27 +137,26 @@ pub fn View.issue(v: View) -> Option<ViewIssue> {
 pub fn View.valid(v: View) -> bool { v.issue().is_none() }
 
 /// Return the first diagnostic from this paint, including rejected mount calls.
-pub fn Frame.issue(f: Frame) -> Option<ViewIssue> {
-    if f.failure is .Some(i) { return bad_view(i.path,i.property,i.reason) }
-    .None
-}
+pub fn Frame.issue(f: Frame) -> Option<ViewIssue> { f.failure.clone() }
 
-priv fn identity_token(v: View, slot: str) -> str {
-    let role = view_role(v)
-    "!${slot.len()}:$slot/$role/${v.message}"
+priv fn identity_token(slot: str, role: str, message: str) -> str {
+    "!${slot.len()}:$slot/$role/$message"
 }
 
 /// Logical identity can move. The public path still describes current placement.
 /// Separate type and action identity prevents pointer-up from crossing a replacement.
 priv fn claim_view(mut f: Frame, parent: u64, v: View) -> Option<u64> {
-    let name = v.name
+    claim_identity(mut f,parent,v.name,view_role(v),v.message,v.logical,editor_key(v))
+}
+
+priv fn claim_identity(mut f: Frame, parent: u64, name: str, role: str, message: str,
+    logical: str = "", editor: u64 = 0) -> Option<u64> {
     let path = "$parent/$name"
     if f.ids.live.contains(path) { return .None }
-    let slot = if v.explicit_id { "@${v.logical}" } else { "#$path" }
-    if v.explicit_id && f.ids.live.contains(slot) { return .None }
-    let token = identity_token(v,slot)
+    let slot = if !logical.is_empty() { "@$logical" } else { "#$path" }
+    if !logical.is_empty() && f.ids.live.contains(slot) { return .None }
+    let token = identity_token(slot,role,message)
     let id = f.ids.keys.get(token) ?? 0
-    let editor = editor_key(v)
     if editor != 0 {
         // A field keeps its app key even on replacement. Only the published
         // declaration can transfer an active press across a corrective pass.
@@ -168,7 +171,7 @@ priv fn claim_view(mut f: Frame, parent: u64, v: View) -> Option<u64> {
         f.ids.next += 1
     }
     f.ids.live.insert(move token, id)
-    if v.explicit_id { f.ids.live.insert(move slot,id) }
+    if !logical.is_empty() { f.ids.live.insert(move slot,id) }
     f.ids.live.insert(move path,id)
     .Some(id)
 }

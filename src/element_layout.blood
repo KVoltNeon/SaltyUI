@@ -11,7 +11,150 @@ priv fn tracking_width(value: str, tracking: f32) -> f32 {
     extra
 }
 
-priv fn prepare_el(mut f: Frame, mut e: El, theme: WidgetTheme, font: TextStyle, available: f32) {
+priv fn el_role(e: El) -> str {
+    if e.viewport.is_some() { return "list" }
+    if e.has_press { return if e.check.is_some() { "checkbox" } else { "button" } }
+    if !e.caption.is_empty() { "text" } else { "group" }
+}
+
+// One sample feeds both measurement passes and paint. Retire a closed track
+// at rest. Ordinary omission also retires it, with no retained picture.
+priv fn prepare_presence(mut f: Frame, mut e: El, hidden: bool) {
+    let .Some(s) = e.presence else { return }
+    if e.local_name.is_empty() {
+        f.failure = bad_view("shown","shown","Give the disclosure a stable .named(...) address")
+        return
+    }
+    if !s.x.is_finite() || !s.y.is_finite() {
+        f.failure = bad_view(e.local_name,"shown","Use finite x and y offsets")
+        return
+    }
+    if !s.fade_after.is_finite() || s.fade_after < 0.0 || s.fade_after >= 1.0 {
+        f.failure = bad_view(e.local_name,"shown","Set fade_after to a fraction from 0 to less than 1")
+        return
+    }
+    if !s.restore.is_empty() && (!has_name(s.restore) || s.restore.contains("\u{0}")) {
+        f.failure = bad_view(e.local_name,"shown","Set restore to a nonblank trigger name without NUL")
+        return
+    }
+    if hidden { return }
+    let tempo = if e.open { s.enter } else { s.exit }
+    let resized = f.before_paint is .Some(prior) && (prior.bounds != f.bounds || prior.scale != f.scale)
+    let snap = f.revision == 0 || resized || f.bounds.is_empty() || e.timing == .Still || tempo == .Still
+    let (motion,reflowing) = sample_presence(mut f,e.id,649,e.open,tempo.curve(),snap)
+    if motion.active() { f.presence_active = true }
+    e.progress = std.num.clamp(motion.value(),0.0,1.0)
+    e.entering = e.open && motion.active()
+    e.reflowing = reflowing
+    // The list must know about a clipped return target before placing rows.
+    if !e.open && f.focus != 0 && !s.restore.is_empty() {
+        for panel in f.panels {
+            if panel.key != e.id || !panel.members.contains(f.focus) { continue }
+            let .Some(trigger) = f.ids.keys.lookup(panel.restore) else { continue }
+            if f.scrolls.any({ p => p.active && scroll_owns(p,f.focus) && scroll_owns(p,trigger) }) { f.focus = trigger }
+        }
+    }
+}
+
+// A gap requires two occupants. This telescopes to sum(progress) - max(progress)
+// even for a run of adjacent drawers, with no leading or trailing gap at rest.
+priv fn el_gap(mut prior: f32, progress: f32, spacing: f32) -> f32 {
+    let gap = std.num.min(prior,progress)*spacing
+    prior = std.num.max(prior,progress)
+    gap
+}
+
+// Declaration checks apply before measurement, even to a fully closed branch.
+priv fn check_element(mut f: Frame, e: El, scrolling: bool) {
+    let key = e.id
+    if e.viewport.is_some() && (scrolling || e.axis != .Down || e.local_name.is_empty() ||
+        e.has_press || !e.spacing.is_finite() || e.spacing < 0.0) {
+        f.failure = bad_view(e.local_name,"scroll","Use a named column with nonnegative gaps outside another scroller. Bind actions on children")
+        return
+    }
+    if !e.rounding.is_finite() || !e.alpha.is_finite() || !e.width.is_finite() || !e.height.is_finite() ||
+        (e.pin is .Some(pin) && (!pin.x.is_finite() || !pin.y.is_finite())) {
+        let path = if e.local_name.is_empty() { "element[${e.ordinal}]" } else { e.local_name.clone() }
+        f.failure = bad_view(path,"bounds","Use finite dimensions and paint values")
+        return
+    }
+    if e.conflict is .Some(other) {
+        f.failure = bad_view("element[${e.ordinal}]","key","Conflicting keys $key and $other. Use one ID for all modifiers on this layer")
+        return
+    }
+    if key == 0 && e.local_name.is_empty() && (e.explicit_id || e.window_motion) {
+        f.failure = bad_view("element[${e.ordinal}]","key","Supply a positive key for this layer")
+        return
+    }
+    if e.has_press && (!has_name(e.name) || e.name.contains("\u{0}")) {
+        let binding = if e.local_name.is_empty() { "on_press($key)" } else { "press on ${e.local_name}" }
+        let path = if e.local_name.is_empty() { "element[${e.ordinal}]" } else { e.local_name.clone() }
+        f.failure = bad_view(path,"label","Give $binding a nonblank accessible label without NUL")
+        return
+    }
+    if key != 0 {
+        let token = "?slot/$key"
+        if f.ids.live.lookup(token) is .Some(first) {
+            let owner = if first == 0 { "a field or picker" } else { "element[$first]" }
+            f.failure = bad_view("element[${e.ordinal}]","key","Key $key already belongs to $owner. Choose a distinct key")
+            return
+        }
+        f.ids.live.insert(move token,e.ordinal)
+    }
+}
+
+// Closed descendants use a temporary namespace keyed by declaration order.
+// They never claim persistent paths, measure text or schedule motion.
+priv fn prepare_el(mut f: Frame, mut e: El, font: TextStyle, available: f32, mut names: Set<str>,
+    scope: u64 = 0, root: bool = true, hidden: bool = false, scrolling: bool = false, interactive: bool = true) {
+    f.element_count += 1
+    e.ordinal = f.element_count
+    e.scope = scope
+    if e.binding_error || (e.explicit_id && !e.local_name.is_empty()) {
+        f.failure = bad_view(e.local_name,"name","Use one nonblank name without NUL, one press binding and no numeric key")
+        return
+    }
+    let child_scope = scope
+    if hidden && !e.local_name.is_empty() {
+        if !names.insert("$scope/${e.local_name}") {
+            f.failure = bad_view(e.local_name,"name","Choose a unique name within this named parent")
+            return
+        }
+        child_scope = e.ordinal
+    } else if !e.local_name.is_empty() {
+        if !names.is_empty() && names.contains("$scope/${e.local_name}") {
+            f.failure = bad_view(e.local_name,"key","Choose a name distinct from the embedded control")
+            return
+        }
+        let .Some(id) = claim_identity(mut f,scope,e.local_name,el_role(e),e.message) else {
+            f.failure = bad_view(e.local_name,"name","Choose a unique name within this named parent")
+            return
+        }
+        e.id = id
+        child_scope = id
+    } else if !e.message.is_empty() {
+        f.failure = bad_view(e.name,"name","Give this press binding a stable .named(...) address")
+        return
+    }
+    check_element(mut f,e,scrolling)
+    if f.failure.is_some() { return }
+    if e.presence.is_some() { prepare_presence(mut f,mut e,hidden) }
+    if f.failure.is_some() { return }
+    let closed = hidden || (!e.open && e.progress == 0.0)
+    // An exiting subtree still paints and reserves IDs, but yields its popup.
+    let active = interactive && e.open && !e.inactive && e.alpha > 0.0
+    if e.widget is .Some(view) {
+        // A View claims its live path at paint, which a zero-width entry may skip.
+        let path = "$child_scope/${view.name}"
+        if (!closed && f.ids.live.contains(path)) || !names.insert(move path) {
+            f.failure = bad_view(view.name,"key","Choose a unique name within this named parent")
+            return
+        }
+        if validate_tree(view,mut f.ids.live,0,active) is .Some(issue) {
+            f.failure = child_issue(e.local_name,move issue)
+            return
+        }
+    }
     if e.face.is_none() { e.face = .Some(font.family) }
     if e.weight == 0 { e.weight = font.weight }
     if e.type_size == 0.0 { e.type_size = font.size }
@@ -20,7 +163,7 @@ priv fn prepare_el(mut f: Frame, mut e: El, theme: WidgetTheme, font: TextStyle,
     let inner = std.num.max(0.0,w-2.0*e.px)
     let x = 0.0f32
     let y = 0.0f32
-    if !e.caption.is_empty() {
+    if !closed && !e.caption.is_empty() {
         let index = request_label(mut f,e.caption,e.type_size,face.weight(e.weight))
         x = f.metrics.labels[index].width
         y = std.num.max(e.leading,f.metrics.labels[index].height)
@@ -29,79 +172,161 @@ priv fn prepare_el(mut f: Frame, mut e: El, theme: WidgetTheme, font: TextStyle,
         x = std.num.max(0.0,x).ceil()
         y = y.ceil()
     }
-    if e.widget is .Some(v) {
-        x = inner
-        y = f.content_height(v,inner,theme)
-    }
-    let first = true
+    if e.widget.is_some() { x = inner }
+    let prior = 0.0f32
     for child in mut e.children {
-        prepare_el(mut f,mut child,theme,.{ size: e.type_size, weight: e.weight, family: face },inner)
-        if child.pin.is_some() { continue }
-        let gap = if first { 0.0 } else { e.spacing }
-        first = false
-        x = if e.axis == .Across { x+gap+child.natural_w } else { std.num.max(x,child.natural_w) }
-        y = if e.axis == .Down { y+gap+child.natural_h } else { std.num.max(y,child.natural_h) }
+        if e.viewport.is_some() && child.pin.is_some() {
+            f.failure = bad_view(e.local_name,"scroll","Place absolute layers outside the scrolling column")
+            return
+        }
+        prepare_el(mut f,mut child,.{ size: e.type_size, weight: e.weight, family: face },inner,
+            mut names,child_scope,false,closed,scrolling || e.viewport.is_some(),active)
+        if f.failure.take() is .Some(issue) {
+            f.failure = child_issue(e.local_name,move issue)
+            return
+        }
+        if closed || child.pin.is_some() { continue }
+        // A change inside a fixed-size group cannot move its siblings.
+        let affects_size = child.presence.is_some() || child.width < 0.0 || child.height < 0.0
+        let measured = !root && (e.width < 0.0 || e.height < 0.0)
+        if child.reflowing && affects_size && (e.axis != .Overlay || measured) { e.reflowing = true }
+        let gap = el_gap(mut prior,child.progress,e.spacing)
+        let width = child.natural_w*child.progress
+        x = if e.axis == .Across { x+gap+width } else { std.num.max(x,width) }
     }
+    if closed { return }
     e.natural_w = if e.width >= 0.0 { e.width } else { x+2.0*e.px }
-    e.natural_h = if e.height >= 0.0 { e.height } else { y+2.0*e.py }
+    e.natural_h = y
 }
 
 priv fn el_content(e: El, box: Rect) -> Rect {
     Rect.new(box.x+e.px,box.y+e.py,std.num.max(0.0,box.w-2.0*e.px),std.num.max(0.0,box.h-2.0*e.py))
 }
 
+@derive(Copy)
+priv struct ElTracks {
+    priv shares: f32 = 0.0
+    priv wide_shares: f64 = 0.0
+    priv growth: f32 = 0.0
+    priv extra: f32 = 0.0
+    priv ratio: f32 = 1.0
+}
+
 // Flexible children divide the remainder. Preserve explicit extents before
 // shrinking intrinsic labels, including when a measured toolbar gets narrower.
-priv fn el_children(mut f: Frame, e: El, box: Rect, parent: u64, theme: WidgetTheme,
-    decorative: bool, origin: Point, offset: Point) {
-    let area = el_content(e,box)
+priv fn el_tracks(e: El, total: f32) -> ElTracks {
     let row_axis = e.axis == .Across
     let overlay = e.axis == .Overlay
     let fixed = 0.0f32
     let natural = 0.0f32
     let shares = 0.0f32
-    let first = true
+    let wide_shares = 0.0f64
+    let prior = 0.0f32
+    let growth = 0.0f32
     for c in e.children {
         if c.pin.is_some() || overlay { continue }
-        if !first { fixed += e.spacing }
-        first = false
-        let length = if row_axis { c.natural_w } else { c.natural_h }
-        if c.flex > 0.0 { shares += c.flex }
-        else if (row_axis && c.width >= 0.0) || (!row_axis && c.height >= 0.0) { fixed += length }
+        fixed += el_gap(mut prior,c.progress,e.spacing)
+        let length = c.progress*(if row_axis { c.natural_w } else { c.natural_h })
+        if c.flex > 0.0 {
+            shares += c.flex*c.progress
+            wide_shares += c.flex.to_f64()*c.progress.to_f64()
+            growth = std.num.max(growth,c.progress)
+        } else if (row_axis && c.width >= 0.0) || (!row_axis && c.height >= 0.0) { fixed += length }
         else { natural += length }
     }
-    let total = if row_axis { area.w } else { area.h }
     let extra = std.num.max(0.0,total-fixed-natural)
     let ratio = if natural > 0.0 { std.num.clamp((total-fixed)/natural,0.0,1.0) } else { 1.0 }
-    let cursor = if shares > 0.0 { 0.0 } else { align_origin(0.0,extra,if row_axis { e.horizontal } else { e.vertical }) }
+    ElTracks { shares,wide_shares,growth,extra,ratio }
+}
+
+// Preserve normal layout rounding. Tiny or overflowing intermediates need
+// the full weighted sum, including during a partially open disclosure.
+priv fn el_share(t: ElTracks, flex: f32) -> f32 {
+    let amount = t.extra*flex*t.growth
+    if amount >= std.f32.MIN_POSITIVE && t.shares >= std.f32.MIN_POSITIVE && t.shares.is_finite() {
+        let size = amount/t.shares
+        if size.is_finite() { return size }
+    }
+    if t.wide_shares == 0.0 { return 0.0 }
+    (t.extra.to_f64()*flex.to_f64()*t.growth.to_f64()/t.wide_shares).to_f32()
+}
+
+priv fn el_width(c: El, row_axis: bool, stretch: bool, available: f32, tracks: ElTracks) -> f32 {
+    if c.pin.is_some() { return c.natural_w }
+    if row_axis && c.flex > 0.0 { return el_share(tracks,c.flex) }
+    if c.width >= 0.0 { return c.natural_w }
+    if row_axis { return c.natural_w*tracks.ratio }
+    if stretch { available } else { std.num.min(available,c.natural_w) }
+}
+
+// Widths flow down after intrinsic measurement. Wrapped heights flow up
+// before the column allocates its rows, including through nested containers.
+priv fn measure_el_height(mut f: Frame, mut e: El, width: f32, theme: WidgetTheme) {
+    if !e.open && e.progress == 0.0 { return }
+    let gutter = if e.viewport.is_some() { SCROLL_GUTTER } else { 0.0 }
+    let inner = std.num.max(0.0,width-2.0*e.px-gutter)
+    let y = e.natural_h
+    if e.widget is .Some(v) { y = f.content_height(v,inner,theme) }
+    let row_axis = e.axis == .Across
+    let tracks = if row_axis { el_tracks(e,inner) } else { ElTracks {} }
+    let prior = 0.0f32
+    for c in mut e.children {
+        if c.progress == 0.0 && (!c.open || (c.pin.is_none() && e.axis != .Overlay)) { continue }
+        let allocated = el_width(c,row_axis,e.stretch,inner,tracks)
+        measure_el_height(mut f,mut c,allocated,theme)
+        if c.pin.is_some() { continue }
+        let gap = el_gap(mut prior,c.progress,e.spacing)
+        let height = c.natural_h*c.progress
+        y = if e.axis == .Down { y+gap+height } else { std.num.max(y,height) }
+    }
+    e.natural_h = if e.height >= 0.0 { e.height } else { y+2.0*e.py }
+}
+
+// Keep keyboard reveal and paint on the same allocation, including a child
+// whose preceding siblings just rewrapped or changed presence.
+priv fn el_child_box(e: El, c: El, area: Rect, tracks: ElTracks, mut prior: f32, mut cursor: f32) -> Rect {
+    if c.pin is .Some(pin) { return Rect.new(area.x+pin.x,area.y+pin.y,c.natural_w,c.natural_h) }
+    let row_axis = e.axis == .Across
+    let r = Rect.new(area.x,area.y,el_width(c,row_axis,e.stretch,area.w,tracks),c.natural_h)
+    if e.axis != .Overlay { cursor += el_gap(mut prior,c.progress,e.spacing) }
+    if row_axis {
+        r.x += cursor
+        cursor += r.w*c.progress
+    } else {
+        r.x = align_origin(area.x,area.w-r.w,e.horizontal)
+    }
+    if e.axis == .Down {
+        r.y += cursor
+        if c.flex > 0.0 { r.h = el_share(tracks,c.flex) }
+        else if c.height < 0.0 { r.h *= tracks.ratio }
+        cursor += r.h*c.progress
+    } else {
+        if c.height < 0.0 { r.h = if e.stretch { area.h } else { std.num.min(area.h,r.h) } }
+        r.y = align_origin(area.y,area.h-r.h,e.vertical)
+    }
+    r
+}
+
+priv fn el_flow(e: El, area: Rect) -> (ElTracks,f32) {
+    let across = e.axis == .Across
+    let tracks = el_tracks(e,if across { area.w } else { area.h })
+    let slack = tracks.extra*(1.0-tracks.growth)
+    (tracks,align_origin(0.0,slack,if across { e.horizontal } else { e.vertical }))
+}
+
+priv fn el_children(mut f: Frame, e: El, box: Rect, parent: u64, theme: WidgetTheme,
+    decorative: bool, origin: Point, offset: Point, mut masks: Vec<ElMask>, snap_layout: bool, parent_fade: f32) {
+    let area = el_content(e,box)
+    if e.viewport.is_some() {
+        scroll_children(mut f,e,area,parent,theme,decorative,origin,offset,mut masks,parent_fade)
+        return
+    }
+    let (tracks,cursor) = el_flow(e,area)
+    let prior = 0.0f32
     for c in e.children {
-        let r = Rect.new(area.x,area.y,c.natural_w,c.natural_h)
-        if c.pin is .Some(pin) {
-            r.x += pin.x
-            r.y += pin.y
-        } else {
-            if !row_axis || overlay {
-                if c.width < 0.0 { r.w = if e.stretch { area.w } else { std.num.min(area.w,r.w) } }
-                r.x = align_origin(area.x,area.w-r.w,e.horizontal)
-            }
-            if row_axis || overlay {
-                if c.height < 0.0 { r.h = if e.stretch { area.h } else { std.num.min(area.h,r.h) } }
-                r.y = align_origin(area.y,area.h-r.h,e.vertical)
-            }
-            if !overlay {
-                if row_axis {
-                    r.x += cursor
-                    if c.flex > 0.0 { r.w = extra*c.flex/shares }
-                    else if c.width < 0.0 { r.w *= ratio }
-                    cursor += r.w+e.spacing
-                } else {
-                    r.y += cursor
-                    if c.flex > 0.0 { r.h = extra*c.flex/shares }
-                    else if c.height < 0.0 { r.h *= ratio }
-                    cursor += r.h+e.spacing
-                }
-            }
-        }
-        render_el(mut f,c,r,parent,theme,decorative,origin,offset)
+        if c.progress == 0.0 && (!c.open || (c.pin.is_none() && e.axis != .Overlay)) { continue }
+        let r = el_child_box(e,c,area,tracks,mut prior,mut cursor)
+        let slot = if c.pin.is_some() { Direction.Overlay } else { e.axis }
+        render_el(mut f,c,r,parent,theme,decorative,origin,offset,mut masks,slot,snap_layout && c.pin.is_none(),parent_fade)
     }
 }

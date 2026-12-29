@@ -303,15 +303,16 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
         }
         break;
     case WM_KEYDOWN: case WM_KEYUP:
+    case WM_SYSKEYDOWN: case WM_SYSKEYUP: {
         if (w == VK_PROCESSKEY) return 0;
-        enqueue(h, msg == WM_KEYDOWN ? KEY_DOWN : KEY_UP, w);
+        const bool sys = msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP;
+        if (sys && (w == VK_F4 || w == VK_SPACE || w == VK_TAB || w == VK_MENU)) break;
+        const bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+        const float repeat = down && (l & (1L << 30)) ? 1.0f : 0.0f;
+        enqueue(h, down ? KEY_DOWN : KEY_UP, w, 0, 0, repeat, nullptr, 0,
+                sys && (l & (1L << 29)) ? 4u : 0u);
         return 0;
-    case WM_SYSKEYDOWN: case WM_SYSKEYUP:
-        if (w == VK_PROCESSKEY) return 0;
-        if (w == VK_F4 || w == VK_SPACE || w == VK_TAB || w == VK_MENU) break;
-        enqueue(h, msg == WM_SYSKEYDOWN ? KEY_DOWN : KEY_UP, w, 0, 0, 0, nullptr, 0,
-                (l & (1L << 29)) ? 4u : 0u);
-        return 0;
+    }
     case WM_SYSCHAR:
         if (w == ' ') break;
         return 0;

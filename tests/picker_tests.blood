@@ -6,6 +6,7 @@ priv struct PickerProbe {
     priv leaks: u64 = 0
     priv dark: bool = false
     priv removed: bool = false
+    priv underlay: bool = false
 }
 
 priv fn picker_probe(searchable: bool) -> PickerProbe {
@@ -25,6 +26,7 @@ impl Application for PickerProbe {
         if !app.removed { let _ = f.button(2,anchor,"Tier") }
         let _ = f.button(3,Rect.new(260.0,10.0,40.0,32.0),"B")
         let theme = if app.dark { WidgetTheme.dark() } else { WidgetTheme.light() }
+        if app.underlay { assert f.button(32,Rect.new(48.0,50.0,110.0,32.0),"Behind") }
         f.picker(app.picker,anchor,200.0,"Tier",theme)
     }
     fn event(mut app: PickerProbe, e: Event, f: Frame, mut out: Commands) -> Update {
@@ -155,6 +157,35 @@ test "picker reveal exit and reversal preserve scope per window and retire all w
     picker_input(mut app,mut f,.Blur,0)
     draw_at(app,mut f,picker_packet(),801000000)
     assert !app.picker.open && f.pressed == 0 && f.popup_trigger() == 0 && f.animation_deadline().is_none()
+}
+
+test "closing picker shields covered actions until its last visible frame" {
+    let app = picker_probe(true)
+    app.underlay = true
+    let f = picker_frame()
+    let out = Commands.new()
+    let point = Packet { key: 1, x: 55.0, y: 57.0 }
+    draw_at(app,mut f,picker_packet(),0)
+    assert f.hit(point.x,point.y) == 32
+    app.picker.show()
+    draw_at(app,mut f,picker_packet(),1000000)
+    draw_at(app,mut f,picker_packet(),201000000)
+    assert f.hit(point.x,point.y) == 4
+    let _ = dispatch(mut app,mut f,Event { kind: .KeyDown, data: .{ key: 27 } },mut out)
+    draw_at(app,mut f,picker_packet(),201000000)
+    assert !app.picker.open && f.focus == 2 && f.access.actionable(32) && !f.access.contains(4)
+    for now in [231000000u64,310000000,311000000] {
+        draw_at(app,mut f,picker_packet(),now)
+        let _ = dispatch(mut app,mut f,Event { kind: .Down, data: point },mut out)
+        let _ = dispatch(mut app,mut f,Event { kind: .Up, data: point },mut out)
+        if now < 311000000 {
+            assert app.leaks == 0
+            assert f.hit(point.x,point.y) == 0 && f.hit(275.0,20.0) == 3
+            assert f.focus == 2 && f.pressed == 0
+        } else {
+            assert app.leaks == 1 && f.hit(point.x,point.y) == 32 && f.focus == 32
+        }
+    }
 }
 
 test "picker composition replaces a grapheme only on commit and cannot select while composing" {
@@ -708,4 +739,26 @@ test "invalid field keeps an immediate outline and underlines measured IME text 
     assert f.text_field(field,box,"Name",.{ theme: t })
     f.commit()
     assert !f.animating() && f.scene.is_balanced() && out.items.is_empty()
+}
+
+test "key repeat cannot accept a new popup or type its trigger into search" {
+    for search in [false,true] {
+        for key in [13u64,32] {
+            let app = picker_probe(search)
+            let f = picker_frame()
+            let out = Commands.new()
+            draw(app,mut f,picker_packet())
+            f.focus = 2
+            for delta in [0.0f32,1.0,1.0] {
+                let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key,delta } },mut out)
+                if key == 32 { let _ = dispatch(mut app,mut f,.{ kind: .Text,data: .{},text: " " },mut out) }
+                draw(app,mut f,picker_packet())
+                assert app.picker.open && app.actions == 0 && app.picker.query() == ""
+            }
+            let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 40,delta: 1.0 } },mut out)
+            assert app.picker.active() == 13
+            picker_input(mut app,mut f,.KeyDown,13)
+            assert app.actions == 1 && app.picker.selected == 13
+        }
+    }
 }

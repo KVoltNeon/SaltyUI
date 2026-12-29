@@ -6,6 +6,68 @@ Start with `View.toolbar(...).reflow()` to spring the immediate children into th
 
 For whole-button hover and press feedback, changing labels and animated icon pairs, see [controls](controls.md). For a shared item, keep its identity across both layouts, choose the current destination and draw it once with `f.animate_rect_since`. Use one common coordinate space outside both page fades. In the view tree, try `.identified(...)` with `animate_layout: true` for ordinary layout moves.
 
+### Open a drawer
+
+Keep the layer declared and change one boolean. In this row the cover gives up 156 DIPs for the drawer and 12 for the gap. Both follow the same spring. The [starter recipe](../tests/consumer/recipes.blood.in) adds a typed toggle and a Done button. Run `blood test -k "print inspector"` in the installed starter.
+
+~~~blood
+let trigger = cover.named("toggle").press("Inspect Cypress",PrintAction.Inspect).expanded(open).grow()
+let drawer = details.named("details").size(156.0,112.0)
+    .shown(open,.{ x: 16.0,restore: "toggle" })
+let _ = f.show_actions<PrintAction>(salty.row().gap(12.0).child(move trigger).child(move drawer))
+~~~
+
+- A row reveals width, a column reveals height. The child paints behind a clip and keeps its expanded content size. A pinned or overlaid layer slides and fades without displacing siblings. Use `salty.Presence` to set the hidden offsets `x` and `y` in DIPs, `fade` (default true), `enter` (default `.Settle`) and `exit` (default `.Snap`). A fading ancestor supplies the group fade once.
+- Opening and closing can reverse at any sample with spring velocity intact. Space and opacity stay within their endpoints. During reflow the affected layout uses the sampled allocation directly, including keyed siblings. An independent pinned child keeps its own motion. The first window paint, a window resize, reduced motion and `.motion(.Still)` settle the disclosure immediately.
+- The drawer accepts input, Tab and accessible actions once open. Closing drops them immediately. Set `restore` to the name of a trigger in the same parent scope to return focus when a drawer control held it. During motion, the drawer reserves its moving clip against earlier pointer targets. Later overlays still work. Use a modal to exclude background keyboard actions.
+- Keep the name, role, binding and parent scope stable. The closing content comes from the current declaration. Removing the layer or a parent drops it immediately. A fully closed layer keeps its own name, occupies zero space and releases its child targets and motion. Use [page replacement](#page-changes) when a revision should dissolve from a retained picture.
+
+The [controlled tests](../tests/element_presence_tests.blood) exercise interrupted entry, pointer barriers, focus restoration, adjacent drawers, resizing, rollback and large live exits. Run `blood test tests/element_presence_tests.blood --engine vm` with BLOOD 0.0.26. These tests inspect layout and display commands. Host rendering and screen readers need separate checks.
+
+For a single line under a button, delay its fade until the row has room for the text. Give the line a stable name. This example reserves 40 DIPs for a centered 20-DIP caption. The offset keeps the caption centered as the opening grows. Test the threshold against your own type and focus ring.
+
+~~~blood
+let line = salty.row().named("detail").h(40.0).center()
+    .child(salty.text(description).h(20.0))
+    .shown(open,.{ y: -20.0,exit: .Settle,fade_after: 0.75 })
+~~~
+
+`fade_after` is a fraction of the opening from zero up to, but excluding, one. At 0.75 the line stays transparent for the first three quarters of its allocation and fades in over the last quarter. Closing runs the same mapping in reverse.
+
+By default a nested drawer uses the lower of its own progress and the parent's disclosure opacity. Synchronized drawers fade once. A drawer opened later can keep fading in after its parent settles. A positive `fade_after` multiplies the local opacity by the inherited disclosure opacity. Set `fade: false` to inherit just the parent's fade. A separate `.opacity()` still applies to the result.
+
+### Move a composed action across parents
+
+An ordinary keyed child moves relative to its nearest animated parent. If the same action changes parents, put `.matched()` on the child in **both** layouts. Mount it exactly once per frame.
+
+```blood
+let source = salty.el().key(11).absolute(0.0,0.0).size(40.0,40.0)
+let destination = salty.el().key(12).absolute(100.0,0.0).size(160.0,160.0)
+let tile = salty.el().fill(0x456978ff).on_press(17,"Move tile").matched()
+if expanded { destination.push(move tile) } else { source.push(move tile) }
+let _ = f.show(salty.el().child(move source).child(move destination))
+```
+
+The key tracks one rectangle in window DIPs. Retargeting keeps the sampled position, size and spring velocity. Removing the key for a committed frame retires its motion. Reduced motion lands on the first paint. The destination still controls sibling order and clipping. If the tile starts outside a clipped destination it has no live target until it enters. Partially clipped actions use the visible rectangular intersection. For a completely visible journey, use an unclipped common surface. Group scaling and hover effects remain paint-only.
+
+For a paragraph beside a fixed-width sibling, use `salty.control(salty.View.body("copy",caption)).grow()`. Layout measures its height at the assigned width after gaps, padding and sibling widths. A 280 DIP row with a 96 DIP sibling and no gap or padding gives the paragraph 184 DIPs. An explicit height still takes precedence over the measured height.
+
+### Guard an incoming page or a rounded corner
+
+A noninteractive container with children and a solid opaque fill shields earlier controls when its painted box differs from its target or the covered hit target is moving. This includes buttons moving with their `salty.control(...)` layer or through View layout animation. The cover's children stay interactive, and wheel input can still reach the owning list. The check follows rectangular clips, the container's own corners and rounded ancestors marked `.guarded()`. Uncovered corners remain clickable. A new target has no previous hit box. A cover that moves solely through sampled layout may already equal its target. Handle these cases explicitly, along with stationary overlaps, gradients, scaled containers, translucent fills and custom drawing. For moving labels that would cross, fade the changing rows out before switching their positions.
+
+By default `salty.page(id,revision,move body)` transfers ownership immediately, even at zero incoming opacity. Add `.guarded()` on every revision to suppress page actions, accessibility entries and Tab stops throughout the dissolve. The panel consumes pointer presses and their paired releases in its clipped rectangle. Later overlays remain interactive. Background controls keep their keyboard and accessible actions. Use a modal for exclusive focus. A new destination is usable immediately when the dissolve is skipped, including reduced motion. Keep revision IDs distinct when an action changes meaning.
+
+With `.clip().radius(50.0).guarded()`, the descendant element's target must share some area with the combined rounded clips. Two circles that only touch leave no visible area, so the child loses its action, semantic entry and Tab stop. Partly visible actions keep their generous rectangular hits. This check applies to a `control(...)` layer as a whole. Keep individual actions inside an embedded View within visible bounds. The check uses layout geometry and ignores artwork transforms.
+
+The [controlled tests](../tests/element_motion_tests.blood) check display commands, bounds, dispatch, clipping, reversal, interrupted pages and wrapping. Run `blood test tests/element_motion_tests.blood` with BLOOD 0.0.26. These are window-free tests. Live renderer cadence, raster edges and assistive technology sessions need separate verification.
+
+### Keep a toggle readable
+
+When a toggle changes from dark text on a light fill to light text on a dark fill, animating both colors can make the label disappear halfway through. Hover also changes the painted background. Check the transition in both directions with the pointer over the button, then interrupt it.
+
+Prefer one ink that stays legible on both surfaces. For example, keep the accent text and animate between two light fills. If the two palettes must invert, put `.motion(.Still)` on the trigger and animate its drawer separately. This also stops the trigger's own keyed layout, border, corner and scale changes. Press and hover feedback still work.
+
 ### Page changes
 
 Call `let pose = f.page_transition(host_key, revision, changed_ns)` every paint. Change the revision when replacing the page, including back navigation. It can be any u64. Each host owns one track per window. The first mount is settled. A change retargets travel, arrival opacity and outgoing opacity from the previous motion at the event timestamp. Pass a fourth argument such as `.{ offset: .{ x: 18.0, y: 0.0 } }` for horizontal movement. The `travel`, `enter` and `exit` curves can be customized separately.
@@ -46,6 +108,8 @@ pub fn tile(mut f: Frame, id: u64, destination: Rect, selected: bool) {
 Use `f.animate_since(key, property, target, curve, changed_ns)` for an input-driven transition. Store `e.time_ns` alongside a changed value. A wheel packet arriving four milliseconds before paint can already move the first frame. The input clock is bounded by the previous committed paint and the current paint. Zero starts now. The same target never restarts. Read `animated_value` for the displayed position and `animated_target` for the destination accepted at the last commit. The [Atlas wheel handler](../examples/atlas.blood) uses both to transfer from discrete scrolling to fractional input.
 
 For a scrolling surface, call `f.scroll_offset(key, property, target, changed_ns, direct)` on each paint with a clamped target in DIPs. Use its return value for painting and hit testing. The first declaration mounts at the target. A new discrete target takes a first step of one twelfth of the remaining distance, bounded to 1 through 8 DIPs and capped at the remaining distance. The rest follows a 180 ms ease-out from the input timestamp. A reversal begins at the last displayed position. Set `direct` to true for trackpad deltas or dragging. Direct input and reduced motion both snap immediately and cancel an unfinished tween, even when its target has not changed. The [clock tests](../tests/render/animation_tests.blood) exercise both 60 and 120 Hz.
+
+For a feed with short nudges and large jumps, use `f.scroll_offset(key, property, target, changed_ns, direct, true)` to select adaptive timing. The first step and cancellation rules stay the same. A discrete step uses ease-in-out over 200 ms up to 120 device pixels, 100 ms at 480 pixels or more and a linear blend between those limits. The frame chooses that duration when the target changes. The distance policy follows the [pinned Rune wheel study](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-runtime/src/runtime/scroll/wheel.rs). Callers choose the distance per detent.
 
 For held poses, set `Timeline.steps` to the number of equal intervals in each traversal. For example, `Timeline { duration_ns: 1000000000, steps: 4 }` samples 0, 0.25, 0.5 and 0.75, then finishes at 1. `Frame.play` requests only the next boundary. A delay or stagger sleeps first. Yoyo and reverse mirror the held poses. Zero steps keeps continuous sampling. `TimelineSample.step_in_ns` is the relative time to the next step while traversing, zero otherwise. Segment-level `TimingFunction.Steps` still shapes a keyframe curve independently of wake scheduling. See the [integer clock tests](../tests/render/stepped_tests.blood).
 
@@ -160,6 +224,18 @@ Use `Easing.EaseIn.eval(t)` for progress or `Easing.EaseIn.eval_with_slope(t)` f
 | QuadIn, QuadOut, QuadInOut | Explicit quadratic forms |
 
 To preserve the earlier quadratic trajectory, change `EaseIn` to `QuadIn`, `EaseOut` to `QuadOut`, and `EaseInOut` to `QuadInOut`. The CSS variants use a bounded solver for the time coordinate of the cubic, then evaluate position and slope. Overshoot intentionally exceeds one before settling.
+
+## Replay a consumer interaction on Windows
+
+Give the [offscreen runner](../tools/premium/offscreen.py) an app entry and a factory expression that returns the same starting state as the desktop entry. The factory must also install any custom font. The runner supplies the frame, graphics context, clock and event dispatch. This example uses the default starter.
+
+```powershell
+python -B tools/premium/offscreen.py --app "$starter/desk/main.blood" --factory 'library()' --assets "$starter/assets" --scene counter --width 480 --height 458 --times-ms 0 200 300 400 800 --click 200 222 368 --key 300 27 --out ../SaltyUI-references/counter
+```
+
+The assets directory is copied under `assets/` for the run. Supply just the files needed by the app. Each input time must appear after zero in the sample list. Clicks dispatch down and up before key pairs at the same time, then the frame paints. Key 27 is Escape. This tests virtual keys, without text composition, held keys or OS focus changes. Compare the exported PNGs against the timestamped trees and try the same command with `--reduced`. A fresh run writes over the same scene name, so use a separate name for each variant.
+
+The runner paints only at the times in `--times-ms`. If a reversal starts from the last presented pose, include the frame just before the input. For example, at 60 Hz a reversal at 350 ms follows a frame at about 333 ms. Omitting that frame can change both the starting position and speed. For exact timing, replay the same presentation and input sequence with `draw_at` in nanoseconds.
 
 ## Evidence and limits
 

@@ -182,7 +182,7 @@ static NSString *plain(id value) {
 - (void)scrollWheel:(NSEvent *)e { [self pointer:e kind:WHEEL button:0]; }
 - (void)keyDown:(NSEvent *)event {
     // Candidate navigation belongs to the active input method.
-    if (!self.hasMarkedText) enqueue(self, KEY_DOWN, keyFor(event), NSZeroPoint, 0, nil);
+    if (!self.hasMarkedText) enqueue(self, KEY_DOWN, keyFor(event), NSZeroPoint, [event isARepeat] ? 1.0f : 0.0f, nil);
     if (!(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) {
         [self interpretKeyEvents:@[event]];
     }

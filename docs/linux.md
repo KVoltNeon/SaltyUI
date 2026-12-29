@@ -4,7 +4,7 @@ The [GTK 3 adapter](../native/desktop_linux.c) implements the same Desktop, Grap
 
 ## Reproduction
 
-Install BLOOD 0.0.25 and place it on PATH. The root package lists the Ubuntu GTK, GLib, Pango, ATK and Cairo headers and libraries. To check a different distribution, compare its pkg-config flags to the manifest.
+Install BLOOD 0.0.26 and place it on PATH. The root package lists the Ubuntu GTK, GLib, Pango, ATK and Cairo headers and libraries. To check a different distribution, compare its pkg-config flags to the manifest.
 
 ```sh
 sudo apt-get install clang lld libgtk-3-dev libpango1.0-dev libcairo2-dev xvfb xauth weston at-spi2-core dbus-x11

@@ -1,6 +1,13 @@
 namespace salty.gallery
 
 priv const PIN: str = "M8 3H16L15 10L19 14V15H5V14L9 10Z M12 15V22"
+priv const CARDS_TOP: f32 = 222.0
+priv const CARD_HEIGHT: f32 = 420.0
+priv const STACK_GAP: f32 = 18.0
+priv const ACTION_ROW: f32 = 312.0
+priv const PRESET_GAP: u64 = 29
+priv const SPRING_GAP: u64 = 42
+priv const INITIAL_BOUNCE: f32 = 0.35
 priv const FIND: str = "M18 10 A8 8 0 1 1 2 10 A8 8 0 1 1 18 10 M16 16 L22 22"
 
 priv struct Panel {
@@ -14,7 +21,7 @@ priv struct Panel {
     priv loaded: bool = false
     priv tab: u64 = 11
     priv scroll: f32 = 0.0
-    priv bounce: f32 = 0.35
+    priv bounce: f32 = INITIAL_BOUNCE
     priv picker: salty.Picker
     priv field: salty.Field
     priv library: salty.Picker
@@ -79,6 +86,12 @@ priv fn masthead(mut f: salty.Frame, margin: f32, top: f32) {
     f.scene.unclip()
 }
 
+// Keep a keyboard stop for each missing row. Its clipped hit area is empty
+// and none of the hidden actions are registered until the page scrolls.
+priv fn tab_gap(mut f: salty.Frame, key: u64, row: salty.Rect) {
+    if f.bounds.intersect(row).is_empty() { let _ = f.target(key,row) }
+}
+
 priv fn controls(app: Panel, mut f: salty.Frame, bounds: salty.Rect, t: salty.WidgetTheme) {
     f.card(bounds,t)
     let x = bounds.x+22.0
@@ -96,7 +109,8 @@ priv fn controls(app: Panel, mut f: salty.Frame, bounds: salty.Rect, t: salty.Wi
     text(mut f,x,y+232.0,w,"Preset name",14.0,t.muted,600)
     let _ = f.text_field(app.field,r(x,y+252.0,w,t.height+4.0),"Preset name",.{ theme: t })
     let h = t.height
-    let row = y+312.0
+    let row = y+ACTION_ROW
+    tab_gap(mut f,PRESET_GAP,r(x,row,w,h))
     let _ = f.button(30,r(x,row,78.0,h),"Save",.{ theme: t })
     let _ = f.button(31,r(x+88.0,row,82.0,h),"Delete",.{ theme: t, intent: .Destructive })
     let _ = f.icon_button(32,r(x+w-h,row,h,h),if app.liked { "Unpin" } else { "Pin" },PIN,
@@ -153,7 +167,9 @@ priv fn spring(app: Panel, mut f: salty.Frame, bounds: salty.Rect, t: salty.Widg
             if app.right { "M20 12H4M11 5L4 12L11 19" } else { "M4 12H20M13 5L20 12L13 19" }),
         salty.View.button_with_icon("reset","Reset","M3 10A9 9 0 1 1 5 18M3 4V10H9",.{ length: 96.0, intent: .Secondary })
     ],.{ gap: 12.0 })
-    let _ = f.mount_at(actions,r(x,y+312.0,w,t.height),t)
+    let row = r(x,y+ACTION_ROW,w,t.height)
+    tab_gap(mut f,SPRING_GAP,row)
+    let _ = f.mount_at(actions,row,t)
     text(mut f,x,y+384.0,w,"Reverse at any point in the slide.",13.0,t.muted)
 }
 
@@ -225,6 +241,36 @@ priv fn extent(app: Panel, bounds: salty.Rect) -> f32 {
     if bounds.w < 700.0 && app.tab == 11 { 1100.0 } else { 672.0 }
 }
 
+// Dispatch has already moved focus. At a missing row, continue from the
+// nearest visible control in the same direction, or wrap to the header.
+priv fn tab_action(app: Panel, f: salty.Frame, reverse: bool) -> u64 {
+    let order = f.tab_order()
+    if !order.is_empty() && !reverse && f.focus == order[0] && !order.contains(app.tab) {
+        return app.tab
+    }
+    if f.focus == PRESET_GAP {
+        return if reverse { 32 } else if order.contains(22) { 30 } else { 22 }
+    }
+    if f.focus == SPRING_GAP {
+        if reverse { return f.path(["actions","reset"]) }
+        return if order.contains(41) { f.path(["actions","move"]) } else { 41 }
+    }
+    f.focus
+}
+
+// Reveal the field and its actions together. Pin bridges the stacked cards.
+priv fn reveal_action(mut app: Panel, f: salty.Frame, key: u64) {
+    let second = key != 0 && (key == 41 || key == f.path(["actions","move"]) || key == f.path(["actions","reset"]))
+    let preset = key == 22 || key == 30 || key == 31 || key == 32
+    if !preset && !second { app.scroll = 0.0; return }
+    let limit = std.num.max(0.0,extent(app,f.bounds)-f.bounds.h)
+    let next = if f.bounds.w < 700.0 && (second || key == 32) { CARD_HEIGHT+STACK_GAP } else { 0.0 }
+    let row = CARDS_TOP+ACTION_ROW
+    let bottom = row+next+salty.WidgetTheme.light().height+6.0
+    let ceiling = if second { limit } else if key == 32 { row-6.0 } else { CARDS_TOP }
+    app.scroll = std.num.clamp(std.num.max(app.scroll,bottom-f.bounds.h),0.0,std.num.min(limit,ceiling))
+}
+
 impl salty.Application for Panel {
     fn view(app: Panel, mut f: salty.Frame) {
         f.reduced_motion = f.reduced_motion || app.reduced
@@ -242,12 +288,12 @@ impl salty.Application for Panel {
         let anchor = r(w-m-size,y+160.0,size,38.0)
         let _ = f.button_with_icon(20,anchor,"Find a component",FIND,.{ theme: t, intent: .Secondary })
         let span = w-2.0*m
-        let content = r(m,y+222.0,span,420.0)
+        let content = r(m,y+CARDS_TOP,span,CARD_HEIGHT)
         let _ = f.tab_panel(13,content,if app.tab == 11 { "Controls" } else if app.tab == 12 { "Motion" } else { "Lists" })
         if app.tab == 11 {
             let col = if narrow { span } else { (span-20.0)*0.5 }
-            let left = r(m,content.y,col,420.0)
-            let right = if narrow { r(m,left.bottom()+18.0,col,420.0) } else { r(left.right()+20.0,left.y,col,420.0) }
+            let left = r(m,content.y,col,CARD_HEIGHT)
+            let right = if narrow { r(m,left.bottom()+STACK_GAP,col,CARD_HEIGHT) } else { r(left.right()+20.0,left.y,col,CARD_HEIGHT) }
             controls(app,mut f,left,t)
             spring(app,mut f,right,t)
         } else if app.tab == 12 { motion(app,mut f,content,t) }
@@ -289,9 +335,9 @@ impl salty.Application for Panel {
                     return .Redraw
                 }
                 select_panel(mut app,11)
-                app.scroll = if f.bounds.w < 700.0 && (id == 503 || id == 505) { 650.0 } else { 0.0 }
                 let focus = if id == 501 { f.path(["panel","dark"]) } else if id == 502 { f.path(["panel","motion"]) }
                     else if id == 504 { 22 } else { 41 }
+                reveal_action(mut app,f,focus)
                 if focus != 0 { out.send(.Focus(focus)) }
                 return .Redraw
             }
@@ -310,6 +356,12 @@ impl salty.Application for Panel {
                 .Consumed => return .Quiet
                 .Ignored => {}
             }
+        }
+        if app.tab == 11 && e.kind == .KeyDown && key == 9 && !e.control() && !e.alt() {
+            let target = tab_action(app,f,e.shift())
+            reveal_action(mut app,f,target)
+            if target != f.focus { out.send(.Focus(target)) }
+            return .Redraw
         }
         if app.tab == 11 && app.field.handle(e,f,mut out) {
             if e.kind == .Text || e.kind == .Paste || e.kind == .KeyDown { app.saved = false }
@@ -338,13 +390,153 @@ impl salty.Application for Panel {
         if key == f.path(["panel","dark"]) { app.dark = !app.dark }
         else if key == f.path(["panel","density"]) { app.compact = !app.compact }
         else if key == f.path(["panel","motion"]) || key == 82 { app.reduced = !app.reduced }
-        else if key == f.path(["actions","reset"]) { app = panel() }
+        else if key == f.path(["actions","reset"]) { app.bounce = INITIAL_BOUNCE; app.right = false }
         else if key == f.path(["actions","move"]) || key == 81 { app.right = !app.right }
         else if key == 30 { app.saved = true }
         else if key == 31 { app.confirm = true }
         else if key == 32 { app.liked = !app.liked }
         else { return .Quiet }
         .Redraw
+    }
+}
+
+test "Gallery keyboard reset only resets the spring" {
+    let app = panel()
+    let f = salty.Frame.new(0,0,r(0.0,0.0,940.0,700.0))
+    let out = salty.Commands.new()
+    let p = salty.Packet { width: 940.0,height: 700.0 }
+    salty.draw_at(app,mut f,p,0)
+    assert f.request_focus(22)
+    let _ = salty.dispatch(mut app,mut f,salty.Event { kind: .KeyDown,data: .{ key: 35 } },mut out)
+    let _ = salty.dispatch(mut app,mut f,salty.Event { kind: .Text,data: .{},text: " test" },mut out)
+    for key in [f.path(["panel","dark"]),32u64,30u64,f.path(["actions","move"])] {
+        let _ = salty.dispatch(mut app,mut f,salty.Event { kind: .Activate,data: .{ key } },mut out)
+    }
+    app.bounce = 0.8
+    salty.draw_at(app,mut f,p,10000000)
+    assert app.right && app.saved && app.dark && app.liked && app.field.document.text() == "Coastal blue test"
+    assert f.request_focus(f.path(["actions","reset"]))
+    let _ = salty.dispatch(mut app,mut f,salty.Event { kind: .KeyDown,data: .{ key: 13 } },mut out)
+    assert !app.right && app.bounce == 0.35
+    assert app.saved && app.dark && app.liked && app.field.document.text() == "Coastal blue test"
+}
+
+priv fn check_tab(mut app: Panel, mut f: salty.Frame, target: u64, reverse: bool = false) {
+    let tab = salty.Event { kind: .KeyDown,data: .{ key: 9,modifiers: if reverse { 1 } else { 0 } } }
+    let out = salty.Commands.new()
+    let _ = salty.dispatch(mut app,mut f,tab,mut out)
+    let p = salty.Packet { width: f.bounds.w,height: f.bounds.h }
+    salty.draw_at(app,mut f,p,f.time_ns+200000000)
+    assert f.focus == target && f.issue().is_none()
+    assert f.access.entry(target) is .Some(entry) && (entry.state & 1) != 0
+    let .Some(box) = f.target_bounds(target) else { assert false; return }
+    let height = if target == 22 || target == 41 { 40.0 } else { 36.0 }
+    assert box.h == height && box.y >= 5.0 && box.bottom()+5.0 <= p.height
+}
+
+test "Gallery reveals the clipped field and Save before the next Tab" {
+    for p in [salty.Packet { width: 768.0,height: 480.0 },salty.Packet { width: 360.0,height: 480.0 }] {
+        let app = panel()
+        let f = salty.Frame.new(0,0,r(0.0,0.0,p.width,p.height))
+        let out = salty.Commands.new()
+        f.focused = true
+        salty.draw_at(app,mut f,p,0)
+        assert f.target_bounds(22) is .Some(box) && box.h == 6.0
+        assert f.target_bounds(30).is_none()
+        assert !f.access.contains(30)
+        let _ = salty.dispatch(mut app,mut f,salty.Event { kind: .Activate,data: .{ key: 30 } },mut out)
+        assert !app.saved
+        assert f.request_focus(f.path(["panel","motion"]))
+        check_tab(mut app,mut f,22)
+        assert app.scroll > 0.0 && f.access.actionable(30)
+        check_tab(mut app,mut f,30)
+    }
+}
+
+test "Gallery tabs reveal the entire action and halo in both directions" {
+    for p in [salty.Packet { width: 768.0,height: 540.0 },salty.Packet { width: 360.0,height: 800.0 },
+        salty.Packet { width: 768.0,height: 480.0 },salty.Packet { width: 360.0,height: 480.0 },
+        salty.Packet { width: 940.0,height: 700.0 }] {
+        let app = panel()
+        let f = salty.Frame.new(0,0,r(0.0,0.0,p.width,p.height))
+        let out = salty.Commands.new()
+        f.focused = true
+        salty.draw_at(app,mut f,p,0)
+        assert f.request_focus(22)
+        let go = f.path(["actions","move"])
+        let reset = f.path(["actions","reset"])
+        for target in [30u64,31,32,41,go,reset] { check_tab(mut app,mut f,target) }
+        for target in [go,41,32,31,30,22] { check_tab(mut app,mut f,target,true) }
+        if p.height >= extent(app,f.bounds) {
+            assert app.scroll == 0.0
+            continue
+        }
+        let page = salty.Event { kind: .KeyDown,data: .{ key: 34 } }
+        assert salty.dispatch(mut app,mut f,page,mut out) == .Redraw
+        assert app.scroll == extent(app,f.bounds)-p.height
+        let wheel = salty.Event { kind: .Wheel,data: .{ delta: 1.0 } }
+        assert salty.dispatch(mut app,mut f,wheel,mut out) == .Redraw
+        assert app.scroll < extent(app,f.bounds)-p.height
+    }
+}
+
+test "Gallery navigates from a clipped slider to the adjacent hidden rows" {
+    let p = salty.Packet { width: 768.0,height: 480.0 }
+    for reverse in [false,true] {
+        let app = panel()
+        let f = salty.Frame.new(0,0,r(0.0,0.0,p.width,p.height))
+        f.focused = true
+        salty.draw_at(app,mut f,p,0)
+        assert f.target_bounds(41) is .Some(slider) && slider.h == 6.0
+        assert f.request_focus(41)
+        let target = if reverse { 32 } else { f.path(["actions","move"]) }
+        check_tab(mut app,mut f,target,reverse)
+        assert f.access.actionable(target)
+    }
+}
+
+test "Gallery Find reveals the field and slider in short compact windows" {
+    for p in [salty.Packet { width: 768.0,height: 480.0 },salty.Packet { width: 360.0,height: 480.0 }] {
+        for choice in [504u64,503] {
+            let app = panel()
+            app.compact = true
+            app.reduced = true
+            let f = salty.Frame.new(0,0,r(0.0,0.0,p.width,p.height))
+            f.focused = true
+            let out = salty.Commands.new()
+            salty.draw_at(app,mut f,p,0)
+            for id in [20u64,choice] {
+                assert f.access.actionable(id)
+                let _ = salty.dispatch(mut app,mut f,salty.Event { kind: .Activate,data: .{ key: id } },mut out)
+                salty.draw_at(app,mut f,p,f.time_ns+200000000)
+            }
+            let target = if choice == 504 { 22 } else { 41 }
+            assert f.focus == target && !app.picker.open && f.issue().is_none()
+            let .Some(box) = f.target_bounds(target) else { assert false; return }
+            assert box.h >= 34.0 && box.y >= 5.0 && box.bottom()+5.0 <= p.height
+        }
+    }
+}
+
+test "Gallery tab wrap reaches the header and the last action even when offscreen" {
+    let p = salty.Packet { width: 360.0,height: 800.0 }
+    let f = salty.Frame.new(0,0,r(0.0,0.0,p.width,p.height))
+    let app = panel()
+    salty.draw_at(app,mut f,p,0)
+    assert f.request_focus(11)
+    let reset = f.path(["actions","reset"])
+    let i = 0u64
+    for target in [reset,11u64,20u64] {
+        let out = salty.Commands.new()
+        let tab = salty.Event { kind: .KeyDown,data: .{ key: 9,modifiers: if i == 0 { 1 } else { 0 } } }
+        let _ = salty.dispatch(mut app,mut f,tab,mut out)
+        if i < 2 {
+            assert out.items.len() == 1 && out.items[0] is .Focus(key) && key == target
+            assert f.focus == 0
+        } else { assert out.items.is_empty() && f.focus == target }
+        i += 1
+        salty.draw_at(app,mut f,p,i*100000000)
+        assert f.focus == target && f.access.actionable(target)
     }
 }
 

@@ -2,7 +2,7 @@ namespace salty.library
 
 // A silent playback model for exercising transport controls with local artwork.
 @derive(std.Json)
-priv enum Intent { Pick(u64), Save(u64), Play, Step(bool), Seek, Queue, Filter, Palette, Retry }
+priv enum Intent { Pick(u64), Save(u64), Play, Step(bool), Seek(u64), Queue, Filter, Palette, Retry }
 
 @derive(Copy, Eq)
 priv enum Catalog { Ready, Loading, Failed }
@@ -138,7 +138,7 @@ priv fn player(app: Library, t: salty.WidgetTheme, narrow: bool) -> salty.View {
     let titles = salty.View.row("details",move parts,.{ length: if narrow { 56.0 } else { 74.0 }, gap: 10.0 })
     let timeline = salty.View.row("timeline",[
         salty.View.caption("elapsed",clock(app.elapsed),.{ length: 36.0 }),
-        salty.View.slider("position","Position",app.elapsed.to_f32(),.{},0.0,total.to_f32(),1.0).on(Intent.Seek),
+        salty.View.slider("position","Position",app.elapsed.to_f32(),.{},0.0,total.to_f32(),1.0).on(Intent.Seek(id)),
         salty.View.caption("duration",clock(total),.{ length: 36.0,text: .{ align: .End } })
     ],.{ length: 28.0, gap: 4.0 })
     salty.View.column("player",[move cover,move titles,move timeline,controls(app,narrow)],
@@ -235,12 +235,16 @@ impl salty.Application for Library {
             return .Redraw
         }
         if e.kind == .Timeout && e.data.key == 1 && app.playing {
-            app.elapsed += 1
+            if app.elapsed < duration(app.current) { app.elapsed += 1 }
             if app.elapsed >= duration(app.current) {
                 if app.current == 4 { app.playing = false }
                 else { app.current += 1; app.elapsed = 0 }
             }
             if app.playing { out.send(.After { token: 1, ms: 1000 }) }
+            return .Redraw
+        }
+        if f.change_from(e,Intent.Seek(app.current),.Range(app.elapsed.to_f32())) is .Some(edit) && edit.change is .Range(value) {
+            app.elapsed = value.to_u64()
             return .Redraw
         }
         let was_playing = app.playing
@@ -252,8 +256,8 @@ impl salty.Application for Library {
             else if e.data.key == 115 { app.state = .Ready }
             else { return .Quiet }
         } else {
-            let .Some(item) = f.change<Intent>(e) else { return .Quiet }
-            match item.action {
+            let .Some(action) = f.action<Intent>(e) else { return .Quiet }
+            match action {
                 .Pick(id) => { app.current = id; app.elapsed = 0; app.playing = true }
                 .Step(forward) => {
                     if forward && app.current < 4 { app.current += 1 }
@@ -262,7 +266,7 @@ impl salty.Application for Library {
                 }
                 .Save(id) => app.saved[id] = !app.saved[id]
                 .Play => app.playing = !app.playing
-                .Seek => if item.change is .Range(value) { app.elapsed = value.to_u64() }
+                .Seek(_) => return .Quiet
                 .Queue => app.open = !app.open
                 .Palette => app.light = !app.light
                 .Filter => app.favorites = !app.favorites
@@ -296,6 +300,72 @@ test "Vesper hosts local transport and repeated actions at three widths" {
     }
 }
 
+
+priv fn check_position(app: Library, f: salty.Frame, key: u64, seconds: u64) {
+    assert app.elapsed == seconds && f.focus == key
+    let .Some(slider) = f.access.entry(key) else { assert false; return }
+    assert slider.role == 8 && (slider.state & 1) != 0
+    let bytes: Vec<u8> = []
+    for i in 0..f.access.strings.len() { bytes.push(f.access.strings.byte(i)) }
+    assert std.text.from_utf8_lossy(bytes).contains("Position\u{0}${seconds.to_f32()}\u{0}")
+    let x = slider.x + 8.0 + (slider.width - 16.0) * (seconds.to_f32()/duration(app.current).to_f32())
+    let y = slider.y + slider.height * 0.5
+    let thumb = false
+    let caption = false
+    for command in f.scene.commands {
+        if command is .Box { rect, .. } && rect.w == 16.0 && rect.h == 16.0 &&
+            rect.center().y == y && (rect.center().x-x).abs() < 0.001 { thumb = true }
+        if command is .Text { rect, first, last, .. } && rect.right() <= slider.x && rect.center().y == y {
+            caption = std.text.from_utf8_lossy(f.scene.bytes[first..last]) == clock(seconds)
+        }
+    }
+    assert caption && thumb
+}
+
+test "Vesper keyboard seeking updates the timeline thumb and accessible value on one track" {
+    let app = Library {}
+    let p = salty.Packet { width: 1120.0, height: 800.0 }
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,p.width,p.height))
+    let out = salty.Commands.new()
+    f.focused = true
+    salty.draw_at(app,mut f,p,0)
+    let key = f.path(["library","spread","stage","player","timeline","position"])
+    assert key != 0 && f.request_focus(key)
+    let keys = [39u64,33,36,35]
+    let seconds = [67u64,77,0,247]
+    for i in 0..keys.len() {
+        let e = salty.Event { kind: .KeyDown, data: .{ key: keys[i] } }
+        let _ = salty.dispatch(mut app,mut f,e,mut out)
+        assert app.current == 1 && app.elapsed == seconds[i]
+        salty.draw_at(app,mut f,p,(i+1)*1000000)
+        check_position(app,f,key,seconds[i])
+    }
+    assert !app.playing && out.items.is_empty()
+}
+
+test "Vesper rejects a stale seek after track advance and stops at the final second" {
+    let app = Library { current: 3, playing: true, elapsed: 310 }
+    let p = salty.Packet { width: 1120.0, height: 800.0 }
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,p.width,p.height))
+    let out = salty.Commands.new()
+    let tick = salty.Event { kind: .Timeout, data: .{ key: 1 } }
+    let end = salty.Event { kind: .KeyDown, data: .{ key: 35 } }
+    f.focused = true
+    salty.draw_at(app,mut f,p,0)
+    let before = f.path(["library","spread","stage","player","timeline","position"])
+    assert f.request_focus(before)
+    let _ = salty.dispatch(mut app,mut f,tick,mut out)
+    let _ = salty.dispatch(mut app,mut f,end,mut out)
+    assert app.current == 4 && app.elapsed == 0 && app.playing
+    salty.draw_at(app,mut f,p,1000000)
+    let key = f.path(["library","spread","stage","player","timeline","position"])
+    assert key != before && f.request_focus(key)
+    let _ = salty.dispatch(mut app,mut f,end,mut out)
+    let _ = salty.dispatch(mut app,mut f,tick,mut out)
+    assert app.current == 4 && !app.playing && out.items.len() == 1
+    salty.draw_at(app,mut f,p,2000000)
+    check_position(app,f,key,213)
+}
 
 test "Vesper playback keeps its tick on Save as the player expands into the outgoing queue" {
     let app = Library {}

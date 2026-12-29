@@ -1,0 +1,755 @@
+namespace salty
+
+@derive(Copy, std.Json)
+priv enum LogAction { Read(u64), Jump }
+
+priv struct LogDemo {
+    priv start: u64 = 1
+    priv end: u64 = 8
+    priv skip: u64 = 5000
+    priv first: f32 = 60.0
+    priv follow: bool = false
+    priv reveal: str = ""
+    priv clicked: u64 = 0
+    priv clicks: u64 = 0
+}
+
+priv fn log_list(a: LogDemo, name: str) -> El {
+    let list = col().named(name).scroll(.{ follow_end: a.follow,reveal: a.reveal.clone() })
+    for id in a.start..a.end {
+        if id == a.skip { continue }
+        let height = if id == 1 { a.first } else { 40.0 }
+        let entry = row().named("item-$id").h(height)
+            .child(text("Read $id").grow().h(height).named("read").press("Read $id",LogAction.Read(id)))
+            .child(control(View.button("open","Open").on(LogAction.Read(id))).w(64.0).h(height))
+        list.push(move entry)
+    }
+    move list
+}
+
+impl Application for LogDemo {
+    fn view(a: LogDemo, mut f: Frame) {
+        let _ = f.show_actions<LogAction>(log_list(a,"Journal"))
+    }
+
+    fn event(mut a: LogDemo, e: Event, f: Frame, mut out: Commands) -> Update {
+        if e.kind == .Timeout {
+            let first = f.path(["Journal","item-1","read"])
+            if e.data.key == 1 { out.send(.Focus(first)) }
+            out.send(.ReduceMotion(e.data.key == 1))
+            out.send(.RevealRow(f.path(["Journal","item-7"])))
+            if e.data.key == 2 { out.send(.Focus(first)) }
+            return .All
+        }
+        if e.kind == .KeyDown && e.data.key == 74 || f.action<LogAction>(e) is .Some(.Jump) {
+            out.send(.RevealRow(f.path(["Journal","item-7"])))
+        }
+        if f.action<LogAction>(e) is .Some(.Read(id)) {
+            a.clicked = id
+            a.clicks += 1
+            return .Redraw
+        }
+        .Quiet
+    }
+}
+
+priv fn log_paint(a: LogDemo, mut f: Frame, time: u64 = 0) -> ScrollInfo {
+    draw_at(a,mut f,.{ width: 240.0,height: 100.0 },time)
+    assert f.issue().is_none()
+    let .Some(info) = f.scroll_info(f.path(["Journal"])) else { assert false; return .{ viewport: f.bounds,content: 0.0 } }
+    info
+}
+
+priv fn log_event(mut a: LogDemo, mut f: Frame, e: Event) -> Update {
+    let out = Commands.new()
+    dispatch(mut a,mut f,e,mut out)
+}
+
+priv fn log_toolbar(a: LogDemo, mut f: Frame) -> f32 {
+    f.begin(.{ width: 240.0,height: 140.0 })
+    assert f.show_actions<LogAction>(col().child(text("Jump").h(40.0).named("Jump").press("Jump to last",LogAction.Jump))
+        .child(log_list(a,"Journal").grow()))
+    f.commit()
+    let .Some(info) = f.scroll_info(f.path(["Journal"])) else { assert false; return 0.0 }
+    info.offset
+}
+
+test "shortcut and wheel before one paint respect dispatch order, even with a shared outbox" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,140.0))
+    f.set_reduced_motion(true)
+    f.focused = true
+    let out = Commands.new()
+    let wheel = Event { kind: .Wheel,data: .{ y: 60.0,delta: -1.0 } }
+    let jump = Event { kind: .KeyDown,data: .{ key: 74 } }
+    assert log_toolbar(a,mut f) == 0.0
+    let toolbar = f.path(["Jump"])
+    assert f.request_focus(toolbar)
+    assert dispatch(mut a,mut f,jump,mut out) == .Redraw
+    assert dispatch(mut a,mut f,wheel,mut out) == .Redraw
+    assert log_toolbar(a,mut f) == 80.0 && f.focus == toolbar
+    assert dispatch(mut a,mut f,wheel,mut out) == .Redraw
+    assert dispatch(mut a,mut f,jump,mut out) == .Redraw
+    assert log_toolbar(a,mut f) == 200.0 && f.focus == toolbar
+    let _ = dispatch(mut a,mut f,.{ kind: .Wheel,data: .{ y: 60.0,delta: 1.0 } },mut out)
+    assert log_toolbar(a,mut f) == 120.0
+    let _ = dispatch(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 13 } },mut out)
+    assert log_toolbar(a,mut f) == 200.0 && f.focus == toolbar
+}
+
+test "row request retries after rollback, uses fresh measurements and expires on removal" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    let jump = Event { kind: .KeyDown,data: .{ key: 74 } }
+    let _ = log_paint(a,mut f)
+    let journal = f.path(["Journal"])
+    let _ = log_event(mut a,mut f,jump)
+    f.begin(.{ width: 240.0,height: 100.0 })
+    assert f.show_actions<LogAction>(log_list(a,"Journal"))
+    assert !f.show(row().named("Invalid").scroll())
+    f.commit()
+    assert f.issue().is_some() && f.scroll_info(journal) is .Some(old) && old.offset == 0.0
+    a.first = 90.0
+    assert log_paint(a,mut f).offset == 230.0
+    a.reveal = "item-1"
+    assert log_paint(a,mut f).offset == 0.0
+    let _ = log_event(mut a,mut f,jump)
+    a.skip = 7
+    assert log_paint(a,mut f).offset == 0.0
+    assert log_event(mut a,mut f,jump) == .Quiet
+    a.skip = 0
+    assert log_paint(a,mut f).offset == 0.0
+}
+
+test "a row request yields to a live grip, a wheel at the edge and later Tab" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    let jump = Event { kind: .KeyDown,data: .{ key: 74 } }
+    let start = log_paint(a,mut f)
+    let point = Packet { x: start.thumb.center().x,y: 4.0,key: 1 }
+    let _ = log_event(mut a,mut f,.{ kind: .Down,data: point })
+    let _ = log_event(mut a,mut f,jump)
+    let _ = log_event(mut a,mut f,.{ kind: .Up,data: point })
+    assert log_paint(a,mut f).offset == 0.0
+    let _ = log_event(mut a,mut f,jump)
+    let _ = log_event(mut a,mut f,.{ kind: .Wheel,data: .{ delta: 1.0 } })
+    assert log_paint(a,mut f).offset == 0.0
+    let _ = log_event(mut a,mut f,jump)
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 9 } })
+    assert log_paint(a,mut f).offset == 0.0 && f.focus == f.path(["Journal","item-1","read"])
+    let _ = log_event(mut a,mut f,jump)
+    let second = f.path(["Journal","item-2","read"])
+    assert f.request_focus(second)
+    assert log_paint(a,mut f).offset == 0.0 && f.focus == second
+}
+
+test "frame commands run once in issue order and refocus survives reveal and page fallback" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    let _ = log_paint(a,mut f)
+    let first = f.path(["Journal","item-1","read"])
+    let second = f.path(["Journal","item-2","read"])
+    let pane = f.path(["Journal"])
+    let out = Commands.new()
+    assert dispatch(mut a,mut f,.{ kind: .Timeout,data: .{ key: 1 } },mut out) == .All
+    assert f.prefers_reduced_motion() && f.focus == first && out.items.len() == 3
+    f.begin(.{ width: 240.0,height: 100.0 })
+    assert f.request_focus(second)
+    assert f.show_actions<LogAction>(log_list(a,"Journal"))
+    assert !f.show(row().named("Invalid").scroll())
+    f.commit()
+    assert f.issue().is_some() && f.focus == first && f.prefers_reduced_motion()
+    assert log_paint(a,mut f).offset == 200.0 && f.focus == pane
+    assert f.request_focus(first)
+    assert log_paint(a,mut f).offset == 0.0 && f.focus == first
+    let _ = dispatch(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 34 } },mut out)
+    assert log_paint(a,mut f).offset == 90.0 && f.focus == pane
+    assert f.request_focus(first)
+    assert log_paint(a,mut f).offset == 0.0 && f.focus == first
+    a.reveal = "item-6"
+    assert dispatch(mut a,mut f,.{ kind: .Timeout,data: .{ key: 2 } },mut out) == .All
+    assert !f.prefers_reduced_motion() && out.items.len() == 6
+    assert log_paint(a,mut f).offset == 0.0 && f.focus == first
+    assert log_paint(a,mut f).offset == 0.0
+    assert f.request_focus(f.path(["Journal","item-7","read"]))
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 36 } })
+    assert log_paint(a,mut f).offset == 0.0 && f.focus == pane
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 74 } })
+    f.begin(.{ width: 240.0,height: 100.0 })
+    assert f.request_focus(second)
+    assert f.show_actions<LogAction>(log_list(a,"Journal"))
+    f.commit()
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 13 } })
+    assert f.focus == second && a.clicked == 2
+}
+
+test "targeted focus, button press and keyboard activation each supersede an unpainted jump" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    let _ = log_paint(a,mut f)
+    let first = f.path(["Journal","item-1","read"])
+    for e in [Event { kind: .Focus,data: .{ key: first } },Event { kind: .Down,data: .{ x: 4.0,y: 4.0,key: 1 } },
+        Event { kind: .KeyDown,data: .{ key: 13 } }] {
+        let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 74 } })
+        let _ = log_event(mut a,mut f,e)
+        assert log_paint(a,mut f).offset == 0.0 && f.focus == first
+        if e.kind == .Down { assert f.pressed == first }
+    }
+    assert a.clicked == 1 && a.clicks == 1
+}
+
+test "scrolling an anchored list keeps the fractional reading position and a surviving row" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    f.set_reduced_motion(true)
+    let before = log_paint(a,mut f)
+    assert before.content == 300.0 && before.offset == 0.0 && before.limit() == 200.0
+    assert log_event(mut a,mut f,.{ kind: .Wheel,data: .{ delta: -1.03125 } }) == .Redraw
+    let info = log_paint(a,mut f)
+    let second = f.path(["Journal","item-2","read"])
+    let third = f.path(["Journal","item-3","open"])
+    assert info.offset == 82.5 && f.hit(4.0,4.0) == second
+    assert f.access.entry(second) is .Some(node) && node.y == 0.0 && node.height == 17.5
+    assert f.access.entry(third) is .Some(node) && node.y == 17.5 && node.height == 40.0
+    a.start = 0
+    a.first = 82.0
+    a.end = 9
+    assert log_paint(a,mut f).offset == 144.5
+    assert f.hit(4.0,4.0) == second && f.hit(200.0,17.5) == third
+    a.skip = 2
+    assert log_paint(a,mut f).offset == 104.5
+    assert f.hit(200.0,17.5) == third && f.target_bounds(second).is_none()
+    assert f.path(["Journal","item-2","read"]) == 0
+    assert !f.animating()
+}
+
+test "follow end yields to reading and key reveal, reattaches at bottom, and ignores stale names" {
+    let a = LogDemo { follow: true }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    f.set_reduced_motion(true)
+    assert log_paint(a,mut f).offset == 200.0
+    a.end = 10
+    assert log_paint(a,mut f).offset == 280.0
+    let _ = log_event(mut a,mut f,.{ kind: .Wheel,data: .{ delta: 1.0 } })
+    a.end = 11
+    assert log_paint(a,mut f).offset == 200.0
+    a.end = 12
+    assert log_paint(a,mut f).offset == 200.0
+    a.reveal = "item-2"
+    assert log_paint(a,mut f).offset == 60.0
+    let _ = log_event(mut a,mut f,.{ kind: .Wheel,data: .{ delta: -1.0 } })
+    assert log_paint(a,mut f).offset == 140.0 && log_paint(a,mut f).offset == 140.0
+    a.reveal = "missing"
+    assert log_paint(a,mut f).offset == 140.0
+    let _ = log_event(mut a,mut f,.{ kind: .Wheel,data: .{ delta: -10.0 } })
+    let tail = log_paint(a,mut f)
+    assert tail.offset == tail.limit()
+    a.end = 13
+    assert log_paint(a,mut f).offset == tail.limit()+40.0
+    a.end = 1
+    assert log_paint(a,mut f).limit() == 0.0
+    assert log_event(mut a,mut f,.{ kind: .Wheel,data: .{ delta: -1.0 } }) == .Quiet
+}
+
+test "Tab traverses clipped rows and embedded controls without publishing hidden actions" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    f.focused = true
+    let _ = log_paint(a,mut f)
+    let third = f.path(["Journal","item-3","read"])
+    assert third != 0 && !f.access.contains(third) && f.target_bounds(third).is_none()
+    assert f.action<LogAction>(Event { kind: .Activate,data: .{ key: third } }).is_none()
+    let _ = log_event(mut a,mut f,.{ kind: .Activate,data: .{ key: third } })
+    assert a.clicks == 0
+    for id in 1..5 {
+        for name in ["read","open"] {
+            let key = f.path(["Journal","item-$id",name.clone()])
+            assert log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 9 } }) == .Redraw
+            let _ = log_paint(a,mut f)
+            assert f.focus == key && f.access.entry(key) is .Some(node) && (node.state & 1) != 0
+            assert f.target_bounds(key) is .Some(hit) && hit.h >= 40.0 && hit.bottom() <= 100.0
+        }
+    }
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 13 } })
+    assert a.clicks == 1 && a.clicked == 4
+    let tail = f.path(["Journal","item-7","open"])
+    assert f.request_focus(tail)
+    assert log_paint(a,mut f).offset == 200.0 && f.focus == tail
+    assert f.target_bounds(tail) is .Some(box) && box.bottom() == 100.0
+}
+
+test "page navigation remains local after the focused row scrolls out and Shift Tab returns" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    f.focused = true
+    let _ = log_paint(a,mut f)
+    let key = f.path(["Journal"])
+    let first = f.path(["Journal","item-1","read"])
+    assert f.request_focus(first)
+    assert log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 34 } }) == .Redraw
+    assert log_paint(a,mut f).offset == 90.0
+    assert f.focus == key && f.access.entry(key) is .Some(node) && (node.state & 1) == 1
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 35 } })
+    assert log_paint(a,mut f).offset == 200.0
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 33 } })
+    assert log_paint(a,mut f).offset == 110.0
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 36 } })
+    assert log_paint(a,mut f).offset == 0.0
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 40 } })
+    assert log_paint(a,mut f).offset == 40.0
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 9,modifiers: 1 } })
+    let _ = log_paint(a,mut f)
+    assert f.focus == f.path(["Journal","item-3","open"])
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 32 } })
+    assert a.clicked == 3 && a.clicks == 1
+}
+
+test "wheel advances on input, cancels held actions and yields to precise input and reduced motion" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    let _ = log_paint(a,mut f)
+    let point = Packet { x: 4.0,y: 4.0,key: 1 }
+    let _ = log_event(mut a,mut f,.{ kind: .Down,data: point })
+    assert f.pressed != 0
+    let _ = log_event(mut a,mut f,.{ kind: .Wheel,data: .{ delta: -1.0 },time_ns: 10000000 })
+    assert f.pressed == 0
+    let _ = log_event(mut a,mut f,.{ kind: .Up,data: point })
+    assert a.clicks == 0
+    let start = log_paint(a,mut f,10000000)
+    assert start.offset > 0.0 && start.offset < 80.0 && f.animating()
+    let mid = log_paint(a,mut f,50000000)
+    assert mid.offset > start.offset && mid.offset < 80.0
+    let _ = log_event(mut a,mut f,.{ kind: .Wheel,data: .{ delta: 0.125 } })
+    assert log_paint(a,mut f,60000000).offset == mid.offset-10.0
+    let _ = log_event(mut a,mut f,.{ kind: .Wheel,data: .{ delta: -1.0 } })
+    let _ = log_paint(a,mut f,70000000)
+    f.set_reduced_motion(true)
+    assert log_paint(a,mut f,80000000).offset == mid.offset-10.0+80.0 && !f.animating()
+}
+
+test "scrollbar capture survives pointer exit, releases outside and cancels on Escape" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    let start = log_paint(a,mut f)
+    let x = start.thumb.center().x
+    assert log_event(mut a,mut f,.{ kind: .Down,data: .{ x,y: 8.0,key: 1 } }) == .Redraw
+    let _ = log_event(mut a,mut f,.{ kind: .Move,data: .{ x: 2.0,y: 270.0 } })
+    assert log_paint(a,mut f).offset == 200.0 && f.pressed == 0
+    let _ = log_event(mut a,mut f,.{ kind: .Up,data: .{ x: 2.0,y: 270.0,key: 1 } })
+    let _ = log_event(mut a,mut f,.{ kind: .Move,data: .{ x: 2.0,y: 0.0 } })
+    let end = log_paint(a,mut f)
+    assert end.offset == 200.0 && end.thumb.bottom() == 100.0
+    let _ = log_event(mut a,mut f,.{ kind: .Down,data: .{ x,y: 90.0,key: 1 } })
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 27 } })
+    let _ = log_event(mut a,mut f,.{ kind: .Move,data: .{ x: 2.0,y: 10.0 } })
+    let _ = log_event(mut a,mut f,.{ kind: .Up,data: .{ x: 2.0,y: 10.0,key: 1 } })
+    assert log_paint(a,mut f).offset == 200.0 && a.clicks == 0
+    let _ = log_event(mut a,mut f,.{ kind: .Down,data: .{ x,y: 8.0,key: 1 } })
+    let _ = log_event(mut a,mut f,.{ kind: .Up,data: .{ x,y: 8.0,key: 1 } })
+    assert log_paint(a,mut f).offset == 110.0
+}
+
+priv fn log_split(a: LogDemo, mut f: Frame, modal: bool = false) {
+    f.begin(.{ width: 480.0,height: 100.0 })
+    assert f.show(row().child(log_list(a,"Left").grow()).child(log_list(a,"Right").grow()))
+    if modal { f.begin_modal() }
+    f.commit()
+}
+
+test "sibling viewports route one wheel each and a modal shields both" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,480.0,100.0))
+    f.set_reduced_motion(true)
+    log_split(a,mut f)
+    let l = f.path(["Left"])
+    let r = f.path(["Right"])
+    assert l != r
+    let _ = log_event(mut a,mut f,.{ kind: .Wheel,data: .{ x: 320.0,delta: -1.0 } })
+    log_split(a,mut f)
+    assert f.scroll_info(l) is .Some(left) && left.offset == 0.0
+    assert f.scroll_info(r) is .Some(right) && right.offset == 80.0
+    let _ = log_event(mut a,mut f,.{ kind: .Wheel,data: .{ x: 100.0,delta: -2.0 } })
+    log_split(a,mut f,true)
+    assert f.scroll_info(l) is .Some(left) && left.offset == 160.0
+    assert f.hit(30.0,30.0) == 0 && f.access.len() == 0
+    let _ = log_event(mut a,mut f,.{ kind: .Wheel,data: .{ x: 320.0,delta: -1.0 } })
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 9 } })
+    log_split(a,mut f)
+    assert f.scroll_info(r) is .Some(right) && right.offset == 80.0 && f.focus == 0
+    assert f.request_focus(f.path(["Right","item-7","read"]))
+    assert f.request_focus(f.path(["Left","item-7","read"]))
+    a.start = 0
+    log_split(a,mut f)
+    assert f.scroll_info(r) is .Some(right) && right.offset == 120.0
+    assert f.scroll_info(l) is .Some(left) && left.offset == 240.0
+}
+
+test "scroll publication rolls back after late invalid layout including focus and geometry" {
+    let a = LogDemo { reveal: "item-4" }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    f.enable_inspection(true)
+    let old = log_paint(a,mut f)
+    let snapshot = f.snapshot()
+    let key = f.path(["Journal"])
+    let hit = f.hit(30.0,30.0)
+    f.begin(.{ width: 460.0,height: 160.0 })
+    a.reveal = "item-6"
+    assert !f.show(el().child(log_list(a,"Journal")).child(row().on_press(0,"Invalid")))
+    f.commit()
+    assert f.issue().is_some() && f.snapshot().json() == snapshot.json() && f.hit(30.0,30.0) == hit
+    assert f.scroll_info(key) is .Some(s) && s.offset == old.offset && s.thumb == old.thumb
+    assert log_paint(a,mut f).offset == 160.0
+    f.begin(.{ width: 240.0,height: 100.0 })
+    assert !f.show(row().named("Invalid").scroll())
+    f.commit()
+    assert f.issue() is .Some(issue) && issue.property == "scroll"
+    assert f.scroll_info(key) is .Some(s) && s.offset == 160.0
+}
+
+priv fn reading_pane(mut f: Frame, width: f32, size: f32, reveal: str, open: bool, now: u64) -> ScrollInfo {
+    f.begin_at(.{ width,height: 128.0 },now)
+    let copy = "Read the north trail map before departure.\nThe narrow upper path follows the ridge past the lake."
+    let style = Style { text: .{ size } }
+    let body = control(View.body("summary",copy,style)).named("Summary")
+    let list = col().named("Trails").grow().gap(6.0).pad(4.0).scroll(.{ reveal: reveal.clone() })
+        .child(move body)
+        .child(el().named("Reading").h(42.0).press("Trail map",LogAction.Read(2)))
+        .child(el().named("Tail").h(240.0))
+    assert f.show_actions<LogAction>(row().child(move list).child(el().named("Filter").w(60.0).h(128.0).shown(open)))
+    f.commit()
+    assert f.scene.is_balanced()
+    let .Some(info) = f.scroll_info(f.path(["Trails"])) else { assert false; return .{ viewport: f.bounds,content: 0.0 } }
+    let h = f.content_height(View.body("summary",copy,style),info.viewport.w-12.0)
+    assert info.content == h+42.0+240.0+12.0
+    info
+}
+
+test "scroll uses the measured width through wrap, text scaling and interrupted sibling presence" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,128.0))
+    let initial = reading_pane(mut f,360.0,14.0,"Reading",false,0)
+    let read = f.path(["Trails","Reading"])
+    assert read != 0 && initial.viewport.w == 352.0
+    let step = (initial.content-288.0-initial.offset)/80.0
+    let _ = log_event(mut a,mut f,.{ kind: .Wheel,data: .{ x: 80.0,y: 50.0,delta: -step } })
+    f.set_reduced_motion(true)
+    let prior = reading_pane(mut f,360.0,14.0,"",false,10000000)
+    let _ = log_event(mut a,mut f,.{ kind: .Wheel,data: .{ x: 80.0,y: 50.0,delta: -0.125 } })
+    let shifted = reading_pane(mut f,360.0,14.0,"",false,20000000)
+    assert shifted.offset == prior.offset+10.0
+    let .Some(hit) = f.target_bounds(read) else { assert false; return }
+    let narrow = reading_pane(mut f,220.0,14.0,"",false,30000000)
+    assert narrow.content > shifted.content && narrow.viewport.w == 212.0
+    let enlarged = reading_pane(mut f,220.0,20.0,"",false,40000000)
+    assert enlarged.content > narrow.content
+    f.set_reduced_motion(false)
+    for tick in [50u64,130,165,180,260,940] {
+        let next = reading_pane(mut f,220.0,20.0,"",tick < 180,tick*1000000)
+        assert next.offset-shifted.offset == next.content-shifted.content
+        assert f.target_bounds(read) is .Some(box) && box.y == hit.y && box.h == hit.h
+        assert f.hit(8.0,8.0) == read && f.access.entry(read) is .Some(node) && node.height == hit.h
+    }
+    assert !f.animating()
+}
+
+test "list step routing respects active editor and slider keys" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    f.set_reduced_motion(true)
+    let list = col().named("Fields").scroll()
+        .child(control(View.field("Search",Field.new(9,"draft"),"Search")))
+        .child(control(View.slider("Width","Width",0.5)))
+        .child(el().h(140.0))
+    assert f.show(move list)
+    f.commit()
+    let width = f.path(["Fields","Width"])
+    for key in [9u64,width] {
+        assert f.request_focus(key)
+        let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 35 } })
+        assert f.scrolls[0].input.intent == .Focus
+    }
+}
+
+priv fn reject_list(mut f: Frame, move tree: El) {
+    f.begin(.{ width: 240.0,height: 100.0 })
+    assert !f.show(move tree)
+    f.commit()
+    assert f.issue() is .Some(issue) && issue.property == "scroll"
+}
+
+test "named scroller rejects invalid roles and nested owners, clips zero extents" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    reject_list(mut f,col().scroll())
+    reject_list(mut f,row().named("Invalid").scroll())
+    reject_list(mut f,col().named("Outer").scroll().child(col().named("Inner").scroll()))
+    reject_list(mut f,col().named("Bad").scroll().press("Bad",LogAction.Read(7)))
+    f.begin(.{ width: 240.0,height: 0.0 })
+    assert f.show(log_list(LogDemo {},"Journal"))
+    f.commit()
+    assert f.access.len() == 0 && f.tab_order().is_empty() && f.hit(0.0,0.0) == 0
+}
+
+priv fn spaced_rows(mut f: Frame, first_height: f32) -> ScrollInfo {
+    f.begin(.{ width: 200.0,height: 100.0 })
+    assert f.show(col().named("Spaced").scroll(.{ reveal: "Middle" }).gap(12.0)
+        .child(el().named("First").h(first_height))
+        .child(el().named("Middle").h(40.0).child(el().on_press(7,"Read")))
+        .child(el().named("Last").h(120.0)))
+    f.commit()
+    let .Some(info) = f.scroll_info(f.path(["Spaced"])) else { assert false; return .{ viewport: f.bounds,content: 0.0 } }
+    info
+}
+
+test "a gap cannot anchor to a hidden row or push a named reveal farther" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,100.0))
+    f.set_reduced_motion(true)
+    assert spaced_rows(mut f,80.0).offset == 32.0
+    let _ = log_event(mut a,mut f,.{ kind: .Wheel,data: .{ x: 6.0,y: 5.0,delta: -0.675 } })
+    assert spaced_rows(mut f,80.0).offset == 86.0
+    assert f.target_bounds(7) is .Some(box) && box.y == 6.0
+    assert spaced_rows(mut f,130.0).offset == 136.0
+    assert f.target_bounds(7) is .Some(box) && box.y == 6.0
+}
+
+priv struct ScrollEdits {
+    priv first: Field = Field.new(31,"title")
+    priv second: Field = Field.new(32,"body")
+}
+
+impl Application for ScrollEdits {
+    fn view(a: ScrollEdits, mut f: Frame) {
+        let _ = f.show_actions<LogAction>(col().named("Fields").scroll()
+            .child(control(View.field("title",a.first,"Title").on(LogAction.Read(31))).h(40.0))
+            .child(el().h(100.0))
+            .child(control(View.field("body",a.second,"Body").on(LogAction.Read(32))).h(40.0)))
+    }
+
+    fn event(mut a: ScrollEdits, e: Event, f: Frame, mut out: Commands) -> Update {
+        if e.kind == .Timeout { out.send(.Focus(e.data.key)); return .Quiet }
+        if e.kind == .Ready { out.send(.Paste); out.send(.Focus(32)); return .Quiet }
+        if a.first.handle(e,f,mut out) || a.second.handle(e,f,mut out) { return .Redraw }
+        .Quiet
+    }
+}
+
+test "queued Tab leaves the IME commit in the composing field then traverses normally" {
+    let a = ScrollEdits {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,100.0))
+    let out = Commands.new()
+    draw(a,mut f,.{ width: 200.0,height: 100.0 })
+    assert f.request_focus(31)
+    let tab = Event { kind: .KeyDown,data: .{ key: 9 } }
+    let _ = dispatch(mut a,mut f,.{ kind: .Composition,data: .{},text: "仮" },mut out)
+    let _ = dispatch(mut a,mut f,tab,mut out)
+    let _ = dispatch(mut a,mut f,.{ kind: .Text,data: .{},text: "仮" },mut out)
+    assert f.focus == 31 && a.first.document.text() == "title仮" && a.second.document.text() == "body"
+    let _ = dispatch(mut a,mut f,tab,mut out)
+    assert f.focus == 32
+}
+
+test "repeated Focus stays quiet without arming a future scroll and cancels pending navigation" {
+    let a = ScrollEdits {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,100.0))
+    let size = Packet { width: 200.0,height: 100.0 }
+    let out = Commands.new()
+    let first = Event { kind: .Timeout,data: .{ key: 31 } }
+    let second = Event { kind: .Timeout,data: .{ key: 32 } }
+    let wheel = Event { kind: .Wheel,data: .{ delta: -0.25 } }
+    draw(a,mut f,size)
+    let list = f.path(["Fields"])
+    assert dispatch(mut a,mut f,first,mut out) == .Redraw
+    draw(a,mut f,size)
+    let _ = dispatch(mut a,mut f,wheel,mut out)
+    draw(a,mut f,size)
+    assert f.focus == 31 && f.scroll_info(list) is .Some(before) && before.offset == 20.0
+    assert dispatch(mut a,mut f,first,mut out) == .Quiet
+    draw(a,mut f,size)
+    assert f.scroll_info(list) is .Some(after) && after.offset == 20.0
+    let _ = dispatch(mut a,mut f,wheel,mut out)
+    assert dispatch(mut a,mut f,first,mut out) == .Redraw
+    draw(a,mut f,size)
+    assert f.scroll_info(list) is .Some(top) && top.offset == 0.0
+    assert dispatch(mut a,mut f,second,mut out) == .Redraw
+    assert dispatch(mut a,mut f,second,mut out) == .Quiet
+    let _ = dispatch(mut a,mut f,.{ kind: .Wheel,data: .{ delta: 1.0 } },mut out)
+    assert dispatch(mut a,mut f,second,mut out) == .Redraw
+    draw(a,mut f,size)
+    assert f.focus == 32 && f.access.contains(32)
+}
+
+test "thumb capture preserves the composing field shortcut guard before paint" {
+    let a = ScrollEdits {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,100.0))
+    let out = Commands.new()
+    draw(a,mut f,.{ width: 200.0,height: 100.0 })
+    assert f.request_focus(31)
+    let .Some(info) = f.scroll_info(f.path(["Fields"])) else { assert false; return }
+    let point = Packet { key: 1,x: info.thumb.center().x,y: info.thumb.center().y }
+    let shortcut = Event { kind: .KeyDown,data: .{ key: 73,modifiers: 3 } }
+    let _ = dispatch(mut a,mut f,.{ kind: .Composition,data: .{},text: "仮" },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind: .Down,data: point },mut out)
+    assert f.scrolls[0].input.grip.is_some()
+    let _ = dispatch(mut a,mut f,shortcut,mut out)
+    assert f.focus == 31 && a.first.composing() && !f.inspect
+    let _ = dispatch(mut a,mut f,.{ kind: .Up,data: point },mut out)
+    assert f.scrolls[0].input.grip.is_none()
+    let _ = dispatch(mut a,mut f,.{ kind: .Text,data: .{},text: "仮" },mut out)
+    let _ = dispatch(mut a,mut f,shortcut,mut out)
+    assert !a.first.composing() && a.first.document.text() == "title仮" && f.inspect
+}
+
+test "recorded paste sees the focus applied before dispatch returned" {
+    let a = ScrollEdits {}
+    let tape = Tape.new()
+    tape.record(.{ kind: .Paint,data: .{ width: 200.0,height: 180.0 } })
+    tape.record(.{ kind: .Focus,data: .{ key: 31 } })
+    tape.record(.{ kind: .Ready,data: .{} })
+    tape.record(.{ kind: .Paste,data: .{},text: "X" })
+    let replay = tape.run(mut a,0,Rect.new(0.0,0.0,200.0,180.0))
+    assert replay.effects.items.len() == 2 && replay.effects.items[0] is .Paste && replay.effects.items[1] is .Focus(32)
+    assert replay.trace[1].focus == 31 && replay.trace[2].focus == 32
+    assert a.first.document.text() == "title" && a.second.document.text() == "bodyX"
+}
+
+test "queued text, paste, composition and editing follow Tab before the clipped editor paints" {
+    let a = ScrollEdits {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,100.0))
+    let size = Packet { width: 200.0,height: 100.0 }
+    let out = Commands.new()
+    draw(a,mut f,size)
+    assert f.request_focus(31)
+    let tab = Packet { key: 9 }
+    assert dispatch(mut a,mut f,.{ kind: .KeyDown,data: tab },mut out) == .Redraw
+    assert f.focus == 32 && f.target_bounds(32).is_none() && !f.access.contains(32)
+    let _ = dispatch(mut a,mut f,.{ kind: .KeyUp,data: tab },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind: .Composition,data: .{},text: "é" },mut out)
+    assert a.second.composing() && !a.first.composing()
+    let _ = dispatch(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 73,modifiers: 3 } },mut out)
+    assert !f.inspect && a.second.composing()
+    let text_event = Event { kind: .Text,data: .{},text: "X" }
+    assert f.change<LogAction>(text_event) is .Some(edit) && edit.key == 32
+    let _ = dispatch(mut a,mut f,text_event,mut out)
+    let _ = dispatch(mut a,mut f,.{ kind: .Paste,data: .{},text: "YZ" },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 8 } },mut out)
+    assert a.first.document.text() == "title" && a.second.document.text() == "bodyXY"
+    draw(a,mut f,size)
+    assert f.focus == 32 && f.access.contains(32)
+    let _ = dispatch(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 9,modifiers: 1 } },mut out)
+    assert f.focus == 31 && !f.access.contains(31)
+    let _ = dispatch(mut a,mut f,text_event,mut out)
+    assert a.first.document.text() == "titleX" && a.second.document.text() == "bodyXY"
+    draw(a,mut f,size)
+    assert f.request_focus(32)
+    assert f.change<LogAction>(text_event) is .Some(edit) && edit.key == 32
+    assert f.request_focus(999) && f.change<LogAction>(text_event).is_none()
+    let _ = dispatch(mut a,mut f,text_event,mut out)
+    assert a.first.document.text() == "titleX" && a.second.document.text() == "bodyXY"
+}
+
+priv fn reflow_log(mut f: Frame, h: f32, open: bool) {
+    f.begin(.{ width: 200.0,height: 100.0 })
+    assert f.show(col().named("Notes").scroll()
+        .child(el().named("toggle").h(40.0).press("Toggle",LogAction.Read(1)))
+        .child(col().named("details").shown(open,.{ restore: "toggle" })
+            .child(el().h(h)).child(el().h(40.0).on_press(22,"Finish")))
+        .child(el().h(160.0)))
+    f.commit()
+}
+
+test "Tab supersedes a queued wheel, reveals the new child inset and restores the clipped trigger" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,100.0))
+    f.set_reduced_motion(true)
+    reflow_log(mut f,80.0,true)
+    let trigger = f.path(["Notes","toggle"])
+    assert f.request_focus(trigger)
+    let _ = log_event(mut a,mut f,.{ kind: .Wheel,data: .{ delta: -0.25 } })
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 9 } })
+    reflow_log(mut f,180.0,true)
+    assert f.focus == 22 && f.target_bounds(22) is .Some(box) && box.y == 60.0
+    assert !f.access.contains(trigger)
+    reflow_log(mut f,180.0,false)
+    assert f.focus == trigger && f.access.actionable(trigger) && !f.access.contains(22)
+}
+
+priv fn picker_log(mut f: Frame, picker: Picker) {
+    f.begin(.{ width: 220.0,height: 100.0 })
+    assert f.show(col().named("Tools").scroll()
+        .child(el().h(50.0).on_press(4,"Start"))
+        .child(control(View.picker("Status",picker,"Status")).h(50.0))
+        .child(control(View.segmented("Choice",[
+            View.button("locked","Locked",.{ selected: true,disabled: true }),
+            View.button("active","Active")])).h(48.0))
+        .child(el().h(40.0).on_press(5,"End")))
+    f.commit()
+}
+
+test "Tab out of a picker reveals the first enabled choice when the selected segment is disabled" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,220.0,100.0))
+    let picker = Picker.new(35,0,38)
+    assert picker.add(38,"Ready") && picker.add(39,"Done")
+    picker_log(mut f,picker)
+    let next = f.path(["Tools","Choice","active"])
+    assert f.request_focus(35) && !f.access.contains(next)
+    picker.show()
+    picker_log(mut f,picker)
+    assert f.popup_trigger() == 35
+    let tab = Event { kind: .KeyDown,data: .{ key: 9 } }
+    let _ = log_event(mut a,mut f,tab)
+    let out = Commands.new()
+    let _ = picker.handle(tab,f,mut out)
+    picker_log(mut f,picker)
+    assert f.popup_trigger() == 0 && f.focus == next && f.access.actionable(next)
+}
+
+test "guarded corners and clipped descendants cannot take a scroll target or trap Tab" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,220.0,100.0))
+    let pane = col().named("Masked").size(12.0,12.0).absolute(0.0,0.0).scroll().child(el().h(100.0))
+    assert f.show(el().clip().radius(50.0).guarded().child(move pane))
+    f.commit()
+    assert f.hit(5.0,5.0) == 0 && f.access.len() == 0 && f.tab_order().is_empty()
+    f.begin(.{ width: 220.0,height: 100.0 })
+    let list = col().named("List").size(120.0,100.0).scroll().radius(50.0).guarded()
+        .child(el().h(94.0).on_press(1,"Visible"))
+        .child(el().size(6.0,6.0).on_press(2,"Masked"))
+        .child(el().h(40.0).clip().child(el().size(10.0,10.0).absolute(0.0,48.0).on_press(3,"Outside")))
+    assert f.show(row().child(move list).child(el().size(100.0,100.0).on_press(4,"After")))
+    f.commit()
+    assert f.request_focus(1)
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 9 } })
+    assert f.focus == 4 && !f.access.contains(2) && !f.access.contains(3)
+}
+
+priv fn view_log(mut f: Frame, h: f32) {
+    f.begin(.{ width: 220.0,height: 100.0 })
+    let layout = View.column("layout",[
+        View.space("body",.{ length: h }),
+        View.button("done","Done",.{ length: 40.0 })
+    ])
+    assert f.show(col().named("Pane").scroll()
+        .child(el().h(40.0).on_press(1,"Start"))
+        .child(control(move layout).named("Post").h(h+40.0)).child(el().h(140.0)))
+    f.commit()
+}
+
+test "a new View column allocation drives reveal and later navigation overrides Tab" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,220.0,100.0))
+    view_log(mut f,80.0)
+    let done = f.path(["Pane","Post","layout","done"])
+    assert f.request_focus(1)
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 9 } })
+    view_log(mut f,180.0)
+    assert f.focus == done && f.target_bounds(done) is .Some(box) && box.y == 60.0
+    let g = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    let _ = log_paint(a,mut g)
+    let _ = log_event(mut a,mut g,.{ kind: .KeyDown,data: .{ key: 9 } })
+    let _ = log_event(mut a,mut g,.{ kind: .KeyDown,data: .{ key: 40 } })
+    assert log_paint(a,mut g).offset == 40.0
+    assert g.request_focus(g.path(["Journal","item-2","read"]))
+    let _ = log_event(mut a,mut g,.{ kind: .KeyDown,data: .{ key: 35 } })
+    assert log_paint(a,mut g).offset == 200.0
+}

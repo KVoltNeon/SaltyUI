@@ -6,7 +6,7 @@ This is an engineering preview. A successful build, an executed host test, a mod
 
 Use `python -B tools/check_changed.py --plan` and `python -B tools/check_changed.py --run` while editing. Use `--base REF` to include committed changes since a revision or `--paths FILE ...` to select specific inputs. Add `--gui` for matched desktop interactions.
 
-Run integration once on the release sources with BLOOD 0.0.25. On Windows use an unobstructed 96 DPI desktop.
+Run integration once on the release sources with BLOOD 0.0.26. On Windows use an unobstructed 96 DPI desktop.
 
 ~~~powershell
 python -B tools/check_changed.py --all --plan
@@ -18,6 +18,26 @@ The runner prints elapsed time per check and the three slowest commands. Up to t
 Windows runs each desktop command alone after headless work finishes. To split the run across desktop sessions, use `--all --no-gui --run` followed by `--all --gui-only --run` on the same sources. The desktop pass rebuilds its demos to avoid testing stale binaries. After a successful headless run you can repeat the desktop pass independently. Keep timing measurements separate from compilation and other validation work.
 
 ## Local 0.4.0 checks
+
+### BLOOD 0.0.26 study build
+
+On 2026-12-29 the local runtime TAR with SHA-256 `349b2b809133f44dc50dd4a88767508cefdf038dc0b94ad81fabba6e13e420f7` passed 17 focused checks and 25 integration checks. The first full run took 269.8 seconds. BLOOD 0.0.26 build 2be6ca2d, LLVM 22.1.8, Windows x64, 1920 by 1080 at 96 DPI. All 489 BLOOD tests passed and all 14 examples built. Desktop checks ran serially. Earlier builds below have different pins.
+
+The study uses three separately frozen sources with the newer package. Luma passed 12 native app tests, Bloom Studio eight and Harbor 15. Bloom Studio's suite also passed ten starter recipes. The 45 passes therefore include 35 app-specific checks. All 72 offscreen comparisons against their approved bb151960 builds matched the raw pixel buffers and inspection trees at 1280 by 800. Each app had 12 normal and 12 reduced-motion checkpoints. The private desktop replay matched 32, 31 and 25 actions respectively and the sampled MSAA names in order. This establishes agreement with those SaltyUI builds at the sampled states. The [Rune comparison](engineering/rune-study/iterations.md#selected-results) has separate limits.
+
+The frozen historical interaction suite and an additional IME check passed 119 of 120. The remaining assertion requires the pre-fix behavior of transferring pending composition to a different editor. Both the old assertion and the new test remain in the evidence. See [keyboard contract](engineering/rune-study/authoring-trials.md#a-changed-keyboard-contract).
+
+The first run used starter 6c49e482. After revising the guide, the new starter ZIP with SHA-256 `f397e9e1acda9be4bb3a24af4fd3bb91604ea43abeaab1942317f45637ba7626` passed the 17 focused checks in 198.4 seconds and all 25 integration checks in 251.3 seconds. Both runs printed the same runtime digest and passed the 489 BLOOD tests. Treat elapsed times as observations on this machine with different cache states.
+
+The study-evidence folder under the local sibling SaltyUI-references contains latest-focused.log, latest-full.log, final-command.log, latest-verify.log and ship-current.log. `SaltyUI current/evidence` contains the executable, pixel, tree and accessibility evidence. The first packaging wrapper held the queue while its replay tried to acquire it again and timed out before launching. The standalone replay acquired the queue once and passed. The new Windows results leave physical devices, screen readers, macOS and Linux host behavior unverified.
+
+The delivered ZIP and each of the three project folders also restored offline in separate temporary directories on a physical Windows path with spaces. The extracted starter passed 12 tests, both documented recipe filters and a counter build. The projects passed their 45 combined native tests and rebuilt from source. The separate 87-test Python run passed. See clean-delivery.log and latest-full.log.
+
+The tracked preview recorder then ran a fresh starter at 720 by 520 and 400 by 458. Both private desktop traces had six actions, one targeted close, no forced termination and an executable hash matching the instrumented client. Tab showed a complete focus ring around Count 0. Enter changed the caption to Count 1. This is a software-rendered observer check. See recorder-starter.log and the [comparison with two earlier recorder failures](engineering/rune-study/authoring-trials.md#checking-the-two-preview-exceptions).
+
+### Rune study candidate
+
+The [candidate regression record](engineering/rune-study/changes.md) covers 25 integration checks on Windows x64 at 96 DPI with BLOOD 0.0.25. The combined run passed 396 BLOOD and 84 Python tests. The earlier Gallery behavior described below changed. Reset now preserves the dark theme, and the native smoke check uses the appearance switch to restore light mode.
 
 ### Reading preferences and starter
 
@@ -76,7 +96,7 @@ For runtime measurements, see [windowless performance checks](quick-perf.md) and
 
 ## Replay a packaged application on Windows
 
-Use [offscreen.py](../tools/premium/offscreen.py) with BLOOD 0.0.25, LLVM and FFmpeg on PATH. The scratch workspace links this checkout's Direct2D software renderer to a 96 DPI WIC bitmap. It uses the [consumer manifest](../tests/consumer/package.blood.in) for downstream applications. Supply the entry source, its sibling BLOOD files and an expression that constructs the initial application. The [motion fixture](../tools/premium/reveal.blood.in) supplies the default `scene()` factory.
+Use [offscreen.py](../tools/premium/offscreen.py) with BLOOD 0.0.26, LLVM and FFmpeg on PATH. The scratch workspace links this checkout's Direct2D software renderer to a 96 DPI WIC bitmap. It uses the [consumer manifest](../tests/consumer/package.blood.in) for downstream applications. Supply the entry source, its sibling BLOOD files and an expression that constructs the initial application. The [motion fixture](../tools/premium/reveal.blood.in) supplies the default `scene()` factory.
 
 ~~~powershell
 python -B tools/premium/offscreen.py --app tests/consumer/main.blood.in --factory 'Counter {}' --width 220 --height 96 --scene count --times-ms 0 16 80 316 --click 16 35 32
@@ -216,7 +236,7 @@ python tools/inventory/rune.py "$refs/rune" --check
 python tools/inventory/gpui.py $refs --check
 python tools/inventory/report.py --check
 python tools/comparison/gpui/geometry.py --check
-python tools/comparison/rune/compare.py --blood (Join-Path $refs 'blood-0.0.25/bin/blood.exe')
+python tools/comparison/rune/compare.py --blood (Join-Path $refs 'blood-0.0.26/bin/blood.exe')
 ~~~
 
 The [GPUI fixture](../tools/comparison/gpui/README.md) measures eight operations on 100 ordered pairs of Bounds in Pixels. [The BLOOD test](../tests/gpui_geometry_tests.blood) checks all 800 observations from [the pinned release build](../benchmarks/gpui-geometry.json). This covers negative positions, touching edges, empty rectangles, negative extents and half-pixel centers. Generic arithmetic types, NaNs and infinities are outside this corpus. We also ran all three GPUI geometry unit tests in the external checkout with `cargo test --locked --release -j 3 -p gpui --lib geometry::tests::` on Windows x64. All three passed. Their BLOOD counterparts exercise saturation including NaN and infinities, empty-region joins and strict intersection.

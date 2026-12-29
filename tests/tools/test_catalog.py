@@ -39,6 +39,64 @@ def _shipped_inputs() -> tuple[str, dict[str, bytes], bytes, dict[str, bytes], b
 
 
 class CatalogGenerationTests(unittest.TestCase):
+    def test_workspace_and_generated_clients_use_the_locked_compiler(self) -> None:
+        blood = json.loads((REPO_ROOT / "upstream.lock.json").read_text(encoding="utf-8"))["blood"]
+        for path in ("workspace.blood", "tests/consumer/workspace.blood.in",
+                     "tests/toolchain/package.blood.in", "web/package.blood.in", "mobile/build.mjs"):
+            with self.subTest(path=path):
+                source = (REPO_ROOT / path).read_text(encoding="utf-8")
+                self.assertEqual(re.findall(r'toolchain:\s*"([^"]+)"', source), [blood["version"]])
+        installer = (REPO_ROOT / "tools/toolchain/install.ps1").read_text(encoding="utf-8")
+        self.assertIn(f"$version = '{blood['version']}'", installer)
+        self.assertIn(f"$archiveDigest = '{blood['windows_sha256']}'", installer)
+
+    def test_element_contracts_and_preview_are_bound_to_packaged_sources(self) -> None:
+        version, files, tar, recipes, workspace = _shipped_inputs()
+        doc = catalog.build(version, tar, recipes, workspace=workspace)
+        elements = doc["elements"]
+        for group in ("roots", "constructors", "modifiers"):
+            for name, item in elements[group].items():
+                with self.subTest(group=group, name=name):
+                    self.assertTrue(item["doc"].strip())
+                    self.assertIn(item["source"], files)
+        self.assertIn("nonblank", elements["modifiers"]["on_press"]["doc"])
+        self.assertIn("reduced motion", elements["modifiers"]["motion"]["doc"])
+        self.assertIn("matched", elements["modifiers"])
+        self.assertIn("guarded", elements["modifiers"])
+        self.assertEqual([p["name"] for p in elements["modifiers"]["expanded"]["params"]], ["open"])
+        scroll = elements["modifiers"]["scroll"]
+        self.assertIn(".RevealRow(", scroll["doc"])
+        self.assertEqual([p["name"] for p in scroll["params"]], ["options"])
+        self.assertEqual(scroll["queries"]["Frame.scroll_info"]["returns"], "Option<ScrollInfo>")
+        self.assertEqual(scroll["queries"]["ScrollInfo.limit"]["returns"], "f32")
+        self.assertEqual(doc["defaults"]["scroll"], {"anchor": True, "follow_end": False, "reveal": ""})
+        shown = elements["modifiers"]["shown"]
+        self.assertEqual([p["name"] for p in shown["params"]], ["open", "style"])
+        self.assertEqual(doc["defaults"]["presence"], {
+            "x": 0.0, "y": 0.0, "enter": "Settle", "exit": "Snap", "fade": True,
+            "fade_after": 0.0, "restore": ""
+        })
+        drawer = shown["recipe"]
+        self.assertIn(drawer, doc["recipes"])
+        self.assertEqual(drawer["symbol"], "print_row")
+        self.assertIn(".shown(open,", recipes[drawer["file"]].decode())
+        self.assertIn(".expanded(open)", recipes[drawer["file"]].decode())
+        self.assertIn(elements["recipe"], recipes)
+        preview = elements["preview"]
+        self.assertIn(preview, doc["recipes"])
+        self.assertIn("visual_button", preview["controls"])
+        self.assertEqual(preview["command"], "blood test")
+        source = recipes[preview["file"]].decode()
+        self.assertIn(f'test "{preview["test"]}"', source)
+        self.assertIn(f'impl salty.Application for {preview["symbol"].split(".")[0]}', source)
+
+        for target in (b"el", b"El.on_press"):
+            mutated = dict(files)
+            path = "src/element.blood"
+            mutated[path] = mutated[path].replace(b"pub fn " + target + b"(", b"\npub fn " + target + b"(", 1)
+            with self.assertRaisesRegex(ValueError, "Missing element documentation"):
+                catalog.build(version, package.runtime(mutated), recipes, workspace=workspace)
+
     def test_catalog_covers_all_shipped_view_constructors_and_builtin_icons_without_exclusions(self) -> None:
         version, _files, tar, recipes, workspace = _shipped_inputs()
         doc = catalog.build(version, tar, recipes, workspace=workspace)
@@ -65,7 +123,7 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertEqual(doc["schema"], catalog.SCHEMA_VERSION)
         self.assertEqual(doc["package"], "salty")
         self.assertEqual(doc["version"], version)
-        self.assertEqual(doc["toolchain"], "0.0.25")
+        self.assertEqual(doc["toolchain"], "0.0.26")
         self.assertEqual(doc["runtime_sha256"], sha256(tar).hexdigest())
 
         control_names = [item["name"] for item in doc["controls"]]
@@ -74,7 +132,15 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertIn("segmented", control_names)
         self.assertIn("form_field", control_names)
         self.assertEqual(doc["icons"]["builtins"], sorted(expected_builtins))
-        self.assertEqual(set(doc["elements"]["roots"]), {"Frame.show", "Frame.place", "Frame.transition_from"})
+        self.assertEqual(set(doc["elements"]["roots"]),
+                         {"Frame.show", "Frame.show_actions", "Frame.place", "Frame.transition_from"})
+        action_root = doc["elements"]["roots"]["Frame.show_actions"]
+        self.assertEqual(action_root["returns"], "bool")
+        self.assertEqual([p["name"] for p in action_root["params"]], ["root", "theme"])
+        for name, params in (("named", ["name"]), ("press", ["label", "message"])):
+            modifier = doc["elements"]["modifiers"][name]
+            self.assertEqual(modifier["returns"], "El")
+            self.assertEqual([p["name"] for p in modifier["params"]], params)
         for name in ("col", "row", "control", "symbol", "image", "text", "page"):
             self.assertEqual(doc["elements"]["constructors"][name]["returns"], "El")
         self.assertEqual([p["name"] for p in doc["elements"]["modifiers"]["on_press"]["params"]], ["id", "label"])
@@ -126,6 +192,10 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertEqual(doc["defaults"]["style"]["press_scale"], 0.965)
         self.assertFalse(doc["motion"]["button_scale"]["affects_hit_bounds"])
         helpers = doc["motion"]["helpers"]
+        target = helpers["Frame.control_target"]
+        self.assertEqual([p["name"] for p in target["params"] if p["required"]], ["key", "bounds", "label"])
+        self.assertEqual(target["params"][3]["default"], "Button")
+        self.assertEqual(target["returns"], "bool")
         self.assertEqual(helpers["Frame.page_transition"]["returns"], "PagePose")
         self.assertEqual(helpers["Frame.animated_label_width"]["params"][0]["name"], "key")
         self.assertIn("Scene.clip_rounded_from", helpers)
@@ -535,10 +605,10 @@ class StaleRecipeAndFixtureTests(unittest.TestCase):
         # Adding a new shipped builtin Icon without a runnable recipe fails.
         with self.subTest(case="uncovered_new_builtin_icon"):
             mutated = dict(files)
-            mutated["src/icons.blood"] += b'\npub fn Icon.star() -> Icon { Icon.filled("M12 2 L15 22 L9 22 Z") }\n'
+            mutated["src/icons.blood"] += b'\npub fn Icon.test_wedge() -> Icon { Icon.filled("M12 2 L15 22 L9 22 Z") }\n'
             with self.assertRaises(ValueError) as ctx:
                 catalog.build(version, package.runtime(mutated), recipes, workspace=workspace)
-            self.assertIn("star", str(ctx.exception))
+            self.assertIn("test_wedge", str(ctx.exception))
 
         # Adding a required parameter to an existing View constructor invalidates the existing recipe.
         with self.subTest(case="shipped_signature_drift"):

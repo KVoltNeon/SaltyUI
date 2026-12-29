@@ -59,7 +59,7 @@ pub fn main() -> u8 {
 | Cancelled | Cancellation suppresses any unread result. |
 | Finished | The mailbox closed and contains no result. |
 
-Applications that need typed failure details can use a portable result enum as the payload. Implicit desktop wakeups, persistent worker queues, progress streams, task priorities and replacement of in-flight requests are pending. The explicit timer pattern keeps these choices in the consumer. The inline annotation on with_work allows BLOOD 0.0.25 to distinguish the worker's service permissions from the caller's native services.
+Applications that need typed failure details can use a portable result enum as the payload. Implicit desktop wakeups, persistent worker queues, progress streams, task priorities and replacement of in-flight requests are pending. The explicit timer pattern keeps these choices in the consumer. The inline annotation on with_work allows BLOOD 0.0.26 to distinguish the worker's service permissions from the caller's native services.
 
 ## Reproduction
 

@@ -3,8 +3,11 @@ import { readFileSync } from "node:fs";
 import { createHost, paintPremium } from "./canvas.mjs";
 
 const bytes = readFileSync(new URL("./out/lights.wasm", import.meta.url));
-assert.ok(WebAssembly.Module.imports(new WebAssembly.Module(bytes)).some(
-    item => item.module === "env" && item.name === "sui_render_premium"));
+const imports = WebAssembly.Module.imports(new WebAssembly.Module(bytes));
+for (const name of ["sui_render_begin", "sui_render_box", "sui_render_label", "sui_render_end",
+                    "sui_accessibility_publish"]) {
+    assert.ok(imports.some(item => item.module === "env" && item.name === name), name);
+}
 const labels = [];
 const shapes = [];
 let depth = 0;
@@ -90,6 +93,38 @@ const paint = {
     fill(rule) { trace.push(rule ? ["fill", rule, this.fillStyle] : ["fill"]); },
     stroke() { trace.push(["stroke", this.strokeStyle, this.lineWidth, this.lineJoin, this.lineCap]); }
 };
+
+// The release compiler can omit commands Lights never constructs. Require the
+// premium import in a real BLOOD scene and check the calls it makes on Canvas.
+const probeBytes = readFileSync(new URL("./out/paint_probe.wasm", import.meta.url));
+assert.ok(WebAssembly.Module.imports(new WebAssembly.Module(probeBytes)).some(
+    item => item.module === "env" && item.name === "sui_render_premium" && item.kind === "function"));
+const probe = await createHost(probeBytes, {
+    ...canvas, ...paint,
+    rect(...coords) { trace.push(["rect", ...coords]); },
+    clip() { trace.push(["clip", depth]); },
+    measureText(text) { trace.push(["measure", text]); return { width: text.length * 7 }; },
+    fillRect(...coords) { trace.push(["fillRect", this.fillStyle, ...coords]); },
+    fill(rule) {
+        assert.equal(typeof this.fillStyle.addColorStop, "function");
+        trace.push(["fill", rule, depth]);
+    },
+    stroke() { trace.push(["stroke", this.strokeStyle, this.lineWidth, depth]); }
+});
+probe.resize(100, 64);
+assert.deepEqual(trace, [
+    ["fillRect", "#151928ff", 0, 0, 100, 64],
+    ["rect", 0, 0, 100, 64], ["clip", 1],
+    ["rect", 4, 40, 60, 20], ["clip", 2],
+    ["measure", "A"], ["measure", "Aé"], ["fillRect", "#112233ff", 11, 44, 7, 12],
+    ["gradient", 5, 7, 95, 37], ["stop", 0, "#ff0000ff"],
+    ["stop", 0.5, "#00ff0080"], ["stop", 1, "#0000ffff"],
+    ["round", 5, 7, 90, 30, 8], ["fill", "evenodd", 2],
+    ["M", 4, 61], ["L", 64, 61], ["stroke", "#445566ff", 1.5, 1]
+]);
+assert.equal(depth, 0);
+console.log("WASM clip, selection, gradient and line replay passed.");
+
 function draw(kind, data = new Uint8Array(), a = 0xff1234ff, b = 0x44556680) {
     trace.length = 0;
     paintPremium(paint, kind, 5, 7, 90, 30, data, a | 0, b | 0, 8, 1.5);

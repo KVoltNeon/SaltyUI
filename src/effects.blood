@@ -17,6 +17,9 @@ pub enum Command {
     Focus { key: u64 }
     ReduceMotion { reduced: bool }
     After { token: u64, ms: u32 }
+    /// Bring a mounted, keyed row into view without taking focus.
+    /// Use out.send(.RevealRow(f.path(["Notes","note-4"]))) in event.
+    RevealRow { key: u64 }
 }
 
 pub struct Commands {
@@ -27,6 +30,22 @@ pub fn Commands.new() -> Commands { Commands { items: [] } }
 
 pub fn Commands.send(mut out: Commands, move command: Command) {
     out.items.push(move command)
+}
+
+// Native and headless dispatch use the same frame effects. In the host
+// these run at their queue position, including between clipboard replies.
+priv fn frame_command(mut f: Frame, command: Command, update: Update) -> Update {
+    let changed = match command {
+        .Focus(key) => focus_input(mut f,key)
+        .RevealRow(key) => request_row(mut f,key)
+        .ReduceMotion(reduced) => {
+            if f.force_reduced == reduced { return update }
+            f.set_reduced_motion(reduced)
+            true
+        }
+        _ => false
+    }
+    if changed && update == .Quiet { .Redraw } else { update }
 }
 
 @derive(Copy)
@@ -104,7 +123,7 @@ priv fn perform(mut timers: Timers, mut windows: WindowSet, data: Packet, comman
     match command {
         .Minimize => Desktop.window_action(h, 1)
         .ToggleMaximize => Desktop.window_action(h, 2)
-        .Focus(_) | .ReduceMotion(_) => {}
+        .Focus(_) | .ReduceMotion(_) | .RevealRow(_) => {}
         .After { token, ms } => timers.set(h, token, std.perf.now_ns() + ms.to_u64() * 1000000)
         .Ime { x, y } => Desktop.ime(h, x, y)
         .Copy(value) => {
@@ -162,28 +181,14 @@ priv fn perform(mut timers: Timers, mut windows: WindowSet, data: Packet, comman
 priv fn handle<A: Application>(mut app: A, mut windows: WindowSet, i: u64, e: Event, mut timers: Timers) -> Update
     needs { Graphics, Desktop, Services, std.sys.Fs } {
     let out = Commands.new()
-    let update = dispatch(mut app, mut windows.frames[i], e, mut out)
+    let update = route_input(mut app, mut windows.frames[i], e, mut out)
     let cursor: u64 = 0
     while cursor < out.items.len() && update != .Close {
-        if out.items[cursor] is .ReduceMotion(reduced) {
-            if windows.frames[i].force_reduced != reduced {
-                windows.frames[i].force_reduced = reduced
-                if update == .Quiet { update = .Redraw }
-            }
-            cursor += 1
-            continue
-        }
-        if out.items[cursor] is .Focus(key) {
-            if Frame.request_focus(mut windows.frames[i], key) && update == .Quiet {
-                update = .Redraw
-            }
-            cursor += 1
-            continue
-        }
+        update = frame_command(mut windows.frames[i],out.items[cursor],update)
         let reply = perform(mut timers, mut windows, e.data, out.items[cursor])
         cursor += 1
         if move reply is .Some(result) {
-            let next = dispatch(mut app, mut windows.frames[i], result, mut out)
+            let next = route_input(mut app, mut windows.frames[i], result, mut out)
             if next != .Quiet && (update != .All || next == .Close) { update = next }
         }
     }

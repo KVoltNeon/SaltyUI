@@ -43,11 +43,13 @@ Use `f.fit_text` with the same arguments to measure without painting. Both retur
 - Put `text: .{ align: .End, vertical: .Start, overflow: .Ellipsis }` inside the view style. The same `TextStyle` works directly with `f.label`. Both axes accept `.Start`, `.Center` and `.End`. Horizontal alignment uses physical edges.
 - `.Ellipsis` keeps complete grapheme clusters before the mark. If the mark itself cannot fit, the visible line is empty. `.Wrap` honors explicit line endings and prefers spaces, then whole graphemes. The final line uses an ellipsis when more text remains. `.Clip` cuts at the rectangle. A keyed label retains the full accessible name in all three modes.
 
-The desktop host queues candidate lines for native measurement and retries the layout up to eight times. Frame replay starts with estimates unless the test supplies text metrics. Use `f.set_label_metrics` for deterministic width, line height and baseline, including the ellipsis and shortened candidates when those matter. `f.set_label_width` leaves vertical metrics estimated. Changing scale clears the cache. This implementation fits shaped strings in logical order. It covers simple line breaking and alignment, with language-specific hyphenation and bidirectional paragraph layout still open.
+The desktop host queues candidate lines for native measurement and retries the layout up to eight times. For the same layout in a windowless test, call `salty.draw_measured(app,mut f,packet,time_ns)` inside `provide { salty.Graphics }`. It commits the frame without presenting it. Use the same fonts and provider when comparing measurements. Unsupported labels and new candidates after the last retry can still use estimates.
+
+Pure `draw_at` and `Tape.run` rely on cached metrics, explicit inputs or estimates. Use `f.set_label_metrics` for deterministic width, line height and baseline, including the ellipsis and shortened candidates when those matter. `f.set_label_width` leaves vertical metrics estimated. Changing scale clears the cache. This implementation fits shaped strings in logical order. It covers simple line breaking and alignment, with language-specific hyphenation and bidirectional paragraph layout still open.
 
 ## Reproduce
 
-Use BLOOD 0.0.25 in this checkout. The tests cover headless metrics, clipped captions, combining characters, emoji, mixed scripts, two densities and palettes, 360, 768 and 1280 DIP widths, doubled button measurements, popup focus and keyboard order.
+Use BLOOD 0.0.26 in this checkout. The tests cover headless metrics, clipped captions, combining characters, emoji, mixed scripts, two densities and palettes, 360, 768 and 1280 DIP widths, doubled button measurements, popup focus and keyboard order.
 
 ```powershell
 blood test tests/flow_tests.blood tests/picker_tests.blood examples/console.blood --engine native --release

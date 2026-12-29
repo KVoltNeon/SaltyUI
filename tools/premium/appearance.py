@@ -111,7 +111,7 @@ def main():
     args = parser.parse_args()
     compiler, ffmpeg = shutil.which("blood"), shutil.which("ffmpeg")
     if os.name != "nt" or not compiler or not ffmpeg:
-        parser.error("Requires Windows, BLOOD 0.0.25 and FFmpeg")
+        parser.error("Requires Windows, BLOOD 0.0.26 and FFmpeg")
     env = dict(os.environ, BLOOD_CPU="x86-64")
     env.pop("BLOOD_DB", None)
     OUT.mkdir(exist_ok=True, parents=True)

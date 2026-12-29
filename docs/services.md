@@ -46,6 +46,21 @@ The [command executor](../src/effects.blood) runs effects after event handling. 
 
 Native dialogs and menu tracking are synchronous. Text clipboard reads are capped at 64 MiB of UTF-8. A clipboard change between sizing and retry can yield empty text. Embedded NUL characters are rejected on clipboard writes and in menu labels. Dialog failure and cancellation both return an empty path. Rich clipboard formats, drag transfer between arbitrary applications, nested menus, custom dialog filters and asynchronous file selection remain open.
 
+## Check control semantics
+
+After drawing, `f.access.find` matches a key, role and exact state. Omitted flags must be false, including focus. Missing keys never match. Use `f.access.entry(key)` when other flags may vary.
+
+To check an inspected label, call `f.enable_inspection(true)` before drawing. After commit, check the entry and label with the same key.
+
+~~~blood
+assert f.access.find(25,.CheckBox,.{ checked: true }).is_some()
+assert f.access.find(26,.CheckBox,.{ disabled: true }).is_some()
+assert f.snapshot().nodes.any({ n => n.key == 26 && n.label == "Locked" })
+assert !f.access.actionable(26)
+~~~
+
+`locate` uses a logical name, which may differ from the label. A disabled control keeps its semantic entry. A clipped row can keep an inspection label after losing its entry. Editors redact their labels. These checks cover the frame and inspection data. Native name queries require a platform accessibility probe.
+
 ## Native boundary
 
 The [BLOOD declarations](../src/services.blood) lower byte slices to pointer and size_t. Windows accepts borrowed HWND tokens on the owning UI thread. String input remains valid only during the call. Output functions report the required UTF-8 byte count. Never consume more bytes than capacity. The [Windows bridge](../native/services_win.cpp) converts to UTF-16 only at Win32 calls. It relinquishes a successful clipboard allocation to the OS, destroys temporary menus after selection and releases dialog buffers before returning.

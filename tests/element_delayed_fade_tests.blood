@@ -1,0 +1,123 @@
+namespace salty
+
+test "a delayed disclosure fades on the last quarter of its slot through reversal" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,120.0))
+    let early = false
+    let late = false
+    let before = 0.0f32
+    for ms in [0u64,10,60,150,151,180,230,500,1100] {
+        let open = ms >= 10 && ms <= 150
+        let line = row().named("line").h(40.0).fill(0xaabbccff)
+            .shown(open,.{ y: -20.0,fade_after: 0.75 })
+            .child(text("In transit").h(20.0))
+        f.begin_at(.{ width: 240.0,height: 120.0 },ms*1000000)
+        assert f.show(col().child(move line).child(el().on_press(42,"Next").h(40.0)))
+        f.commit()
+        let .Some(box) = f.target_bounds(42) else { assert false; return }
+        assert f.scene.is_balanced() && f.hit(10.0,box.y+1.0) == 42
+        if box.y <= 0.0 { continue }
+        let alpha = 1.0f32
+        for cmd in f.scene.commands {
+            if cmd is .Premium { kind,width,.. } && kind == 9 { alpha *= width }
+        }
+        let expected = std.num.clamp((box.y-30.0)/10.0,0.0,1.0)
+        assert (alpha-expected).abs() < 0.0001
+        if ms == 150 { before = alpha }
+        if ms == 151 { assert before > 0.0 && (alpha-before).abs() < 0.05 }
+        if alpha == 0.0 { early = true }
+        if alpha > 0.0 && alpha < 1.0 { late = true }
+    }
+    assert early && late && !f.animating() && f.animation_deadline().is_none()
+}
+
+test "invalid delayed fades reject hidden declarations and restore the last frame" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,120.0))
+    f.begin_at(.{ width: 240.0,height: 120.0 },0)
+    assert f.show(el().on_press(41,"Main"))
+    f.commit()
+    let revision = f.revision()
+    for delay in [-0.1f32,1.0,1.1,std.f32.NAN] {
+        f.begin_at(.{ width: 240.0,height: 120.0 },10000000)
+        let detail = el().named("line").shown(false,.{ fade_after: delay })
+        assert !f.show(col().named("card").shown(false).child(move detail))
+        f.commit()
+        assert f.issue() is .Some(issue) && issue.property == "shown" && issue.path == "card/line"
+        assert f.revision() == revision && f.hit(5.0,5.0) == 41 && !f.animating()
+    }
+}
+
+test "a positive delay adds a nested fade unless disabled" {
+    for enabled in [true,false] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,120.0))
+        for ms in [0u64,10,70] {
+            let open = ms > 0
+            let child = el().named("label").fill(0xaabbccff).h(40.0)
+                .shown(open,.{ fade: enabled,fade_after: 0.75 })
+            f.begin_at(.{ width: 240.0,height: 120.0 },ms*1000000)
+            assert f.show(el().named("tray").shown(open).child(move child))
+            f.commit()
+        }
+        let fades = 0u64
+        let alpha = 1.0f32
+        for cmd in f.scene.commands {
+            if cmd is .Premium { kind,width,.. } && kind == 9 { alpha *= width; fades += 1 }
+        }
+        if enabled { assert fades == 2 && alpha == 0.0 }
+        else { assert fades == 1 && alpha > 0.0 }
+    }
+}
+
+test "a late disclosure keeps fading as its parent settles" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,120.0))
+    let motion = Motion.new(0.0)
+    motion.to(1.0,Tempo.Settle.curve(),550000000,false)
+    for ms in [0u64,10,550,560,620,1300] {
+        f.begin_at(.{ width: 240.0,height: 120.0 },ms*1000000)
+        let child = el().named("late").w(140.0).shown(ms >= 550)
+            .fill(0x335577ff).child(el().on_press(2,"Edit"))
+        let parent = el().named("panel").size(120.0,80.0).clip().shown(ms > 0)
+            .child(el().child(move child))
+        assert f.show(el().child(el().on_press(1,"Behind")).child(move parent))
+        f.commit()
+        if ms <= 550 { continue }
+        let _ = motion.tick(ms*1000000)
+        let alpha = 1.0f32
+        for cmd in f.scene.commands {
+            if cmd is .Premium { kind,width,.. } && kind == 9 { alpha *= width }
+        }
+        assert f.scene.is_balanced() && f.hit(130.0,50.0) == 1
+        assert f.hit(50.0,50.0) == (if motion.active() { 0 } else { 2 })
+        assert f.access.actionable(2) == !motion.active() && f.tab_order().contains(2) == !motion.active()
+        assert (alpha-motion.value()).abs() < 0.0001
+    }
+    assert !f.animating() && f.animation_deadline().is_none()
+}
+
+test "nested delays multiply through a reversal and settle immediately with reduced motion" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,120.0))
+    let motion = Motion.new(0.0)
+    for ms in [0u64,10,30,110,170,220,360,361] {
+        let open = ms > 0 && (ms < 170 || ms >= 220)
+        let now = ms*1000000
+        f.set_reduced_motion(ms == 361)
+        f.begin_at(.{ width: 240.0,height: 120.0 },now)
+        let child = el().named("label").fill(0x335577ff).shown(open,.{ fade_after: 0.75 })
+            .child(el().on_press(2,"Edit"))
+        assert f.show(el().named("panel").shown(open,.{ fade_after: 0.25 }).child(move child))
+        f.commit()
+        if ms == 10 || ms == 220 { motion.to(1.0,Tempo.Settle.curve(),now,false) }
+        if ms == 170 { motion.to(0.0,Tempo.Snap.curve(),now,false) }
+        if ms <= 10 { continue }
+        if ms == 361 { motion.finish() }
+        let _ = motion.tick(now)
+        let alpha = 1.0f32
+        for cmd in f.scene.commands {
+            if cmd is .Premium { kind,width,.. } && kind == 9 { alpha *= width }
+        }
+        let p = motion.value()
+        let expected = std.num.max(0.0,(p-0.25)/0.75)*std.num.max(0.0,(p-0.75)/0.25)
+        assert (alpha-expected).abs() < 0.0001 && f.scene.is_balanced()
+        assert f.access.actionable(2) == !motion.active()
+    }
+    assert f.hit(10.0,10.0) == 2 && f.barriers.is_empty() && !f.animating()
+}

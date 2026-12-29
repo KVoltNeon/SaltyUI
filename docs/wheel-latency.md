@@ -72,7 +72,7 @@ The offscreen Direct2D check of the matched client sampled pixel (580,656) as RG
 
 ## Reproduce without windows
 
-Use Python 3.11 or later, BLOOD 0.0.25 and LLVM on PATH. Keep a clean checkout of tag v0.2.0 at `../SaltyUI-references/salty-020`. Run these from the repository root.
+Use Python 3.11 or later, BLOOD 0.0.26 and LLVM on PATH. Keep a clean checkout of tag v0.2.0 at `../SaltyUI-references/salty-020`. Run these from the repository root.
 
 ~~~powershell
 python -B tools/premium/wheel_report.py

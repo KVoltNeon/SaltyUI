@@ -2,6 +2,8 @@
 
 Store a `Picker` in your application, one per independently interactive window. Give its trigger, field and each item a different, nonzero key. A key must keep identifying the same action across filtering, reordering and pointer presses. Use zero as the field key for a plain menu. The key of the currently committed item is `selected`. Zero means no selection.
 
+If you transfer an item to another inline list, redraw before accepting input there. A row must belong to the same list in the published frame and the current model. A press in the old list cannot complete in its new home.
+
 ## A searchable choice
 
 The [independent starter](../tests/consumer/starter.blood.in) includes the complete application. In its constructor, the first argument identifies the button and the second identifies the search editor.
@@ -55,7 +57,9 @@ The field uses a measured prefix for horizontal reveal, full-line shaping for th
 
 `Frame.begin_popup(trigger, bounds, initial, modal)` clears earlier hit regions, tab stops, IME placement and semantic nodes while leaving paint in the scene. Use `f.dialog(trigger, initial, width, height, theme)` for a centered modal surface, draw its controls in the returned rectangle and check `f.dismiss_popup(trigger, e)` first in its handler. On dismissal close only the layer named by `f.popup_trigger()`. The application still owns its model and routes its commands. A custom keymap should receive blur and cancellation or call `Keymap.cancel` before routing the popup.
 
-The framework consumes the matching release of an outside press even if a paint exposed new controls between the two events. A trigger normally regains focus. An explicit focus command can choose the next visible control. If the trigger disappears, focus falls forward to its previous successor, then the first enabled stop or the window. Picker entry moves six DIPs over 160 ms, exit over 110 ms. The exit is paint-only from the first closing frame. A reopen reverses the motion from the displayed pose. Reduced motion settles immediately.
+The framework consumes the matching release of an outside press even if a paint exposed new controls between the two events. A trigger normally regains focus. An explicit focus command can choose the next visible control. If the trigger disappears, focus falls forward to its previous successor, then the first enabled stop or the window.
+
+Picker entry moves six DIPs over 160 ms, exit over 110 ms. The first closing frame restores the background Tab order and accessibility tree. While the panel remains visible, its moving rectangle blocks pointer presses on the controls underneath and consumes the matching release. Controls outside it stay reachable. A reopen reverses the motion from the displayed pose. Reduced motion settles immediately.
 
 ## Reproduction and scope
 

@@ -4,7 +4,27 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 [Source evidence](inventory/README.md) · [API](docs/api.md) · [Native captures](docs/screens/README.md) · [Platform checks](docs/validation.md) · [Measurements](docs/benchmarks.md) · [Pinned inputs](upstream.lock.json)
 
-## Active design work · Desktop demo refresh
+## Active study · Photo workspace, messaging and finance
+
+The [three-pass investigation](docs/engineering/rune-study/README.md) and [independent review](docs/engineering/rune-study/review.md) cover local c7ead93 and the separate Rune study pin 4db55851. The control package starts with `e8cd2cc6`. The local candidate starts with `a21223da`. Keep both in the sibling study-evidence folder. The six earlier release blockers have targeted fixes in the candidate. See [regression scope](docs/engineering/rune-study/changes.md). The release remains on hold.
+
+Use the [design workflow](docs/design-workflow.md) for the new products. Preserve the previous desktop trials, the frozen Sona work and the original Rune inventory pin. No approval for these three experiences carries over from Sona.
+
+Gate A approved by the user on 2026-12-29 for all three frozen builds in `../SaltyUI-references/Rune review/Review.html`. Luma (`9ce9c78d`), Bloom Studio (`2b22a812`) and Harbor (`4a97a4d0`) are identified by executable SHA-256 prefix. Each matches the native tours and resize captures. The user wrapped reference review before independent scoring. The three SaltyUI attempts were frozen before reproduction. See [iteration evidence](docs/engineering/rune-study/iterations.md).
+
+For this study only, the user explicitly delegated remaining design approval to independent blind reviewers on 2026-12-29. Keep these decisions distinct from personal approvals. Preserve the .25 packages and evidence. Development now uses BLOOD 0.0.26 at the user's request.
+
+The delegated judge approved the three revised reproductions for the recorded paths on 2026-12-29. See [the second review and its limitations](docs/engineering/rune-study/iterations.md#second-blind-review). The local comparison page is `../SaltyUI-references/SaltyUI review 26/Review.html`. Keep the first attempts and previous review unchanged. These approvals cover design on the demonstrated paths. Release validation is separate.
+
+### Latest local builds
+
+Use [the compact review record](docs/engineering/rune-study/iterations.md#compact-applications-and-renewed-blind-review) for the subsequent independent hold and correction of Luma's photo transition. The comparison at `../SaltyUI-references/SaltyUI compact/Review.html` uses the approved light, lean and lean app revisions on runtime `bb151960`. It includes paired states, tours and controls. Retain the neighboring review folders.
+
+Open `../SaltyUI-references/SaltyUI current/README.md` for the Windows executables and app sources rebuilt against local runtime `349b2b80` on BLOOD 0.0.26. The 35 app tests, ten retained recipe tests, 72 offscreen comparisons and 88 desktop actions passed. See [verification scope](docs/validation.md#blood-0026-study-build). The reviewed designs and the rebuilt binaries have separate evidence.
+
+Start with the [authoring trials](docs/engineering/rune-study/authoring-trials.md) when choosing the next improvement. Check both application and SDK size. Test new authoring guidance on fresh work and keep user approvals separate from delegated decisions. No public release.
+
+## Previous design work · Desktop demo refresh
 
 **Paused on 2026-12-29 at the user's request.** The [element authoring model](docs/authoring.md#compose-a-screen) and panel transitions are in the checkout. Three fresh authors used local runtime `2ce7ef47` in `../SaltyUI-references/composition-study/`. Preserve their submissions and the existing Rune recordings. That runtime passed 25/25 integration checks. The follow-up `e8cd2cc6` fixes pointer focus halos on composed buttons and letter spacing during caption animation. The 372 BLOOD tests passed. The full follow-up validation was stopped before completion.
 
@@ -53,7 +73,7 @@ Proposed follow-ups after music include a photo gallery, messaging, settings, a 
 
 ## Local 0.4.0 · Build and revise a responsive UI
 
-**Release on hold.** All 24/24 integration checks and 11/11 demos passed. Before releasing, fix the six reproduced defects and add regression tests for click-through while a picker closes, the missing focus ring with reduced motion, low contrast during the Save transition, data loss on Gallery Reset, clipped Tab targets in Gallery and keyboard seeking in Vesper. [Visual review and reproduction steps](docs/visual-review-0.4.md)
+**Historical release hold.** The earlier candidate passed 24 integration checks and 11 demo checks. The [visual review](docs/visual-review-0.4.md) found six defects despite those passes. The [subsequent fixes and tests](docs/engineering/rune-study/changes.md) cover all six. The release remains on hold.
 
 [Authoring guide](docs/authoring.md) · [Implementation checklist and tests](docs/ai-ui.md#implementation-checklist) · [Seven historical probes](docs/ai-ui-probes.md) · [Local validation](docs/validation.md#local-040-checks) · [Quick performance checks](docs/quick-perf.md)
 

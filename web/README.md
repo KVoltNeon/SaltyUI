@@ -1,6 +1,6 @@
 # Lights on the web
 
-From the repository root, put BLOOD 0.0.25 and LLVM's `wasm-ld` on PATH.
+From the repository root, put BLOOD 0.0.26 and LLVM's `wasm-ld` on PATH.
 Use Node.js 22 or newer. No packages need installing.
 
 ```sh
@@ -22,17 +22,23 @@ The build copies the framework and [native example](../examples/hello.blood) int
 a temporary package. It appends [a BLOOD export](bridge.blood.in) to the example file
 so the private `Lights` type remains private. The freestanding target uses
 `--target wasm32-unknown-unknown --emit cdylib` and produces `out/lights.wasm`.
-The [BLOOD FFI guide](https://github.com/anomalyco/blood/blob/427981f4d5a53da52eaa1f70b75170bd23c2de46/docs/guide/ffi.md#L53)
+The [BLOOD FFI guide](https://github.com/anomalyco/blood/blob/5e39bf1df33b6f948a10ad29dc8060682bf0233d/docs/guide/ffi.md#L57)
 documents this ABI.
 
 The browser supplies pointer, keyboard, focus and activation packets. The returned
 state word is opaque to JavaScript. BLOOD owns the switch state, frame, hit testing,
-dispatch, accessibility snapshot and display list. [Canvas](canvas.mjs) implements
-ten imports for drawing and snapshot publication. Slices are decoded synchronously
+dispatch, accessibility snapshot and display list. [Canvas](canvas.mjs) supplies
+the drawing and snapshot callbacks. Slices are decoded synchronously
 and discarded before returning to BLOOD. The DOM exposes the switch label and checked
 state and supports keyboard focus. Size changes update the backing pixels and scale.
 
-The shared renderer imports `sui_render_premium` even for Lights. Canvas accepts
+The 0.0.26 release build of Lights imports only frame begin/end, box, label and
+accessibility publication. The build also generates a separate test module,
+`out/paint_probe.wasm`. The browser app needs only `out/lights.wasm`.
+The [paint probe](paint_probe.blood.in) constructs a gradient in BLOOD so that
+the test can require and exercise `sui_render_premium` through the same Canvas host.
+
+Canvas accepts
 rounded two-stop gradients, custom multi-stop linear and elliptical gradients
 with offset highlights and centered borders, gradient vector fills and strokes, plus the [BLOOD path
 stream](../docs/premium-api.md) with even-odd fill and rounded stroke caps and joins.
@@ -42,6 +48,15 @@ image requests. There is no browser image loader. Radial path strokes require
 `OffscreenCanvas` and reuse one backing-store-sized paint surface per drawing context.
 
 ## Verification scope
+
+On Windows 11 x86-64 build 26200 with BLOOD 0.0.26, LLVM 22.1.8 and Node 26.13.0,
+`node web/build.mjs` and `node web/test.mjs` passed. Lights used 1,114,112 bytes of
+linear memory before and after 10,000 activations. The probe traced nested clipping,
+a UTF-8 selection, an unaligned three-stop gradient and a line through a recording
+Canvas context. The tests check the imported function and the resulting drawing
+commands. This run did not exercise a browser.
+
+### Previous 0.0.25 run
 
 On Windows x86-64 with BLOOD 0.0.25, LLVM 23, Node 26.12.1 and Edge 159,
 the build, Node trace and headless browser test passed. The trace includes pointer

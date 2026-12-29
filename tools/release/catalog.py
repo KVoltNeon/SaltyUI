@@ -1259,7 +1259,7 @@ def build(
     if expected_version != version:
         raise ValueError(f"Catalog version {version} does not match package.blood ({expected_version})")
 
-    toolchain = "0.0.25"
+    toolchain = "0.0.26"
     if workspace is not None:
         m_tc = re.search(r'toolchain:\s*"([^"]+)"', _normalize_text(workspace))
         if m_tc:
@@ -1273,27 +1273,18 @@ def build(
     if not src_texts:
         raise ValueError("Runtime archive contains no src/*.blood files")
 
-    all_fns: list[_FnDef] = []
-    for path, text in src_texts.items():
-        all_fns.extend(_parse_functions(text, path))
+    all_fns = [fn for path, text in src_texts.items() for fn in _parse_functions(text, path)]
+    fns_by_key = {(fn.owner, fn.name): fn for fn in all_fns}
 
-    fns_by_key: dict[tuple[str | None, str], _FnDef] = {}
-    for fn in all_fns:
-        fns_by_key[(fn.owner, fn.name)] = fn
+    def defaults(source: str, name: str) -> dict[str, Any]:
+        fields = _parse_struct(src_texts[f"src/{source}.blood"], name)
+        return {key: value for key, (_, value) in fields.items()}
 
-    # Parse structs, enums, and theme presets directly from shipped BLOOD source.
-    style_struct = _parse_struct(src_texts["src/view.blood"], "Style")
-    text_style_struct = _parse_struct(src_texts["src/typography.blood"], "TextStyle")
-    icon_style_struct = _parse_struct(src_texts["src/icons.blood"], "IconStyle")
+    style_defaults = defaults("view", "Style")
+    text_style_defaults = defaults("typography", "TextStyle")
+    motion_defaults = defaults("widgets", "WidgetMotion")
     form_field_struct = _parse_struct(src_texts["src/form_field.blood"], "FormField")
-    motion_struct = _parse_struct(src_texts["src/widgets.blood"], "WidgetMotion")
     theme_struct = _parse_struct(src_texts["src/widgets.blood"], "WidgetTheme")
-
-    style_defaults = {k: v for k, (_t, v) in style_struct.items()}
-    text_style_defaults = {k: v for k, (_t, v) in text_style_struct.items()}
-    icon_style_defaults = {k: v for k, (_t, v) in icon_style_struct.items()}
-    form_field_defaults = {k: v for k, (_t, v) in form_field_struct.items()}
-    motion_defaults = {k: v for k, (_t, v) in motion_struct.items()}
 
     comfortable_metrics = {k: v for k, (t, v) in theme_struct.items() if t == "f32"}
     color_roles = [k for k, (t, _v) in theme_struct.items() if t == "u32"]
@@ -1388,10 +1379,10 @@ def build(
         icon_fns,
         builtin_icons,
         validators,
-        set(style_struct.keys()),
-        set(text_style_struct.keys()),
+        set(style_defaults),
+        set(text_style_defaults),
         set(_variant_names(enums["ButtonIntent"])),
-        set(form_field_struct.keys()),
+        set(form_field_struct),
     )
 
     controls: list[dict[str, Any]] = []
@@ -1411,30 +1402,26 @@ def build(
             mod_entry["doc"] = fn.doc
         modifiers[name] = mod_entry
 
+    def describe(owner, name, *, static=False):
+        fn = fns_by_key[(owner, name)]
+        if fn.vis != "pub":
+            symbol = f"{owner}.{name}" if owner else name
+            raise ValueError(f"Helper {symbol} must be public")
+        return {
+            "source": fn.source, "params": fn.params[1:] if owner and not static else fn.params,
+            "returns": fn.return_type, "doc": fn.doc,
+        }
+
     motion_helpers = {}
     for owner, names in {
-        "Frame": ("begin_button", "hover_progress", "press_progress", "changing_label", "animated_label_width", "animate_rect_since",
-                  "page_transition", "begin_passive", "end_passive", "request_animation_frame",
+        "Frame": ("begin_button", "control_target", "hover_progress", "press_progress", "changing_label", "animated_label_width",
+                  "animate_rect_since", "page_transition", "begin_passive", "end_passive", "request_animation_frame",
                   "playback_glyph", "symbol", "morph"),
         "ButtonFeedback": ("finish",),
         "Scene": ("fade_from", "clip_rounded_from", "cache_background"),
     }.items():
         for name in names:
-            fn = fns_by_key[(owner, name)]
-            if fn.vis != "pub":
-                raise ValueError(f"Motion helper {owner}.{name} must be public")
-            motion_helpers[f"{owner}.{name}"] = {
-                "source": fn.source, "params": fn.params[1:], "returns": fn.return_type, "doc": fn.doc,
-            }
-
-    def describe(owner, name, *, static=False):
-        fn = fns_by_key[(owner, name)]
-        if fn.vis != "pub":
-            raise ValueError(f"Helper {name} must be public")
-        return {
-            "source": fn.source, "params": fn.params[1:] if owner and not static else fn.params,
-            "returns": fn.return_type, "doc": fn.doc,
-        }
+            motion_helpers[f"{owner}.{name}"] = describe(owner, name)
 
     type_helpers = {"FontFamily.weight": describe("FontFamily", "weight"),
                     "Frame.label": describe("Frame", "label"), "contrast_ink": describe(None, "contrast_ink")}
@@ -1442,28 +1429,45 @@ def build(
            ("artwork", "image", "rotated_image", "pixels", "linear_gradient", "radial_gradient")}
     art["Raster.new"] = describe("Raster", "new", static=True)
     art["Raster.push"] = describe("Raster", "push")
+    elements = {
+        "roots": {f"Frame.{name}": describe("Frame", name) for name in
+                  ("show", "show_actions", "place", "transition_from")},
+        "constructors": {fn.name: describe(None, fn.name) for fn in all_fns
+                         if fn.vis == "pub" and fn.owner is None and fn.return_type == "El"},
+        "modifiers": {fn.name: describe("El", fn.name) for fn in all_fns
+                      if fn.vis == "pub" and fn.owner == "El"},
+    }
+    for group, entries in elements.items():
+        for name, entry in entries.items():
+            if not entry["doc"].strip():
+                raise ValueError(f"Missing element documentation for {group}.{name} in {entry['source']}")
+    preview = next((entry for entry in recipe_entries if entry.get("symbol") == "CardPreview.view"), None)
+    if not preview or "visual_button" not in preview["controls"]:
+        raise ValueError("Missing typed element preview recipe for CardPreview.view")
+    drawer = next((entry for entry in recipe_entries if entry.get("symbol") == "print_row"), None)
+    if not drawer:
+        raise ValueError("Missing named disclosure recipe for print_row")
+    elements["modifiers"]["shown"]["recipe"] = drawer
+    elements["modifiers"]["scroll"]["queries"] = {
+        "Frame.scroll_info": describe("Frame", "scroll_info"), "ScrollInfo.limit": describe("ScrollInfo", "limit")
+    }
     return {
         "schema": SCHEMA_VERSION,
         "artwork": {"helpers": art, "assets": "assets/atlas/README.md",
-                    "crop": {k: v for k, (_, v) in _parse_struct(src_texts["src/premium.blood"], "Crop").items()}},
-        "elements": {
-            "roots": {f"Frame.{name}": describe("Frame", name) for name in ("show", "place", "transition_from")},
-            "constructors": {fn.name: describe(None, fn.name) for fn in all_fns
-                             if fn.vis == "pub" and fn.owner is None and fn.return_type == "El"},
-            "modifiers": {fn.name: describe("El", fn.name) for fn in all_fns
-                          if fn.vis == "pub" and fn.owner == "El"},
-            "recipe": "desk/main.blood",
-        },
+                    "crop": defaults("premium", "Crop")},
+        "elements": {**elements, "recipe": "desk/main.blood", "preview": preview},
         "typography": {"helpers": type_helpers},
         "package": pkg_name,
         "version": version,
         "toolchain": toolchain,
         "runtime_sha256": digest,
         "defaults": {
+            "presence": defaults("element", "Presence"),
+            "scroll": defaults("element_scroll", "Scroll"),
             "style": style_defaults,
             "text_style": text_style_defaults,
-            "icon_style": icon_style_defaults,
-            "form_field": form_field_defaults,
+            "icon_style": defaults("icons", "IconStyle"),
+            "form_field": {k: v for k, (_, v) in form_field_struct.items()},
             "theme": {
                 "palettes": palettes,
                 "comfortable": comfortable_metrics,

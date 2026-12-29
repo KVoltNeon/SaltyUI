@@ -32,8 +32,7 @@ test "one Space activates the button without typing in the newly focused editor"
     let space = Event { kind: .KeyDown, data: Packet { key: 32 } }
     let text = Event { kind: .Text, data: Packet {}, text: " " }
     assert dispatch(mut app, mut f, space, mut out) == .Redraw
-    assert app.actions == 1 && out.items.len() == 1
-    f.focus = 2
+    assert app.actions == 1 && out.items.len() == 1 && f.focus == 2
     let _ = dispatch(mut app, mut f, text, mut out)
     assert app.commits == 0
     let _ = dispatch(mut app, mut f, space, mut out)
@@ -42,7 +41,7 @@ test "one Space activates the button without typing in the newly focused editor"
     // A composition starts a fresh input path, even if its result is Space.
     f.focus = 1
     let _ = dispatch(mut app, mut f, space, mut out)
-    f.focus = 2
+    assert f.focus == 2
     let _ = dispatch(mut app, mut f, Event { kind: .Composition, data: Packet {}, text: "a" }, mut out)
     let _ = dispatch(mut app, mut f, text, mut out)
     assert app.commits == 2 && app.actions == 2
@@ -128,6 +127,24 @@ test "deferred request_focus applies before view so focus and accessibility sync
     assert f.focus == 0
 }
 
+test "an entering panel can renew focus until its first button is visible" {
+    let p = Packet { width: 200.0, height: 120.0 }
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 200.0, 120.0))
+    f.focused = true
+    assert f.request_focus(20)
+    for _ in 0..2 {
+        f.begin(p)
+        assert f.focus == 20 && !f.access.contains(20)
+        assert f.request_focus(20)
+        assert !f.request_focus(20)
+        f.commit()
+        assert f.focus == 0
+    }
+    draw(ModalProbe { open: true }, mut f, p)
+    assert f.focus == 20 && f.access.contains(20)
+    assert !f.request_focus(20)
+}
+
 test "queued Enter and Space cannot activate stale focus while pending_focus awaits paint" {
     let app = ModalProbe {}
     let p = Packet { width: 200.0, height: 120.0 }
@@ -169,4 +186,86 @@ test "default actions follow enabled semantic controls even without tab or point
     assert f.access.add(1,.CheckBox,"Run","",box,.{disabled:true})
     assert !f.access.actionable(1)
     assert dispatch(mut app,mut f,activate,mut commands) == .Quiet && app.actions == 4
+}
+
+@derive(Copy)
+priv struct RepeatProbe { priv downs: u64 = 0, priv repeats: u64 = 0, priv actions: u64 = 0 }
+
+impl Application for RepeatProbe {
+    fn view(_app: RepeatProbe, mut f: Frame) {
+        let _ = f.button(1,Rect.new(0.0,0.0,120.0,32.0),"Run")
+    }
+    fn event(mut app: RepeatProbe, e: Event, _f: Frame, mut _out: Commands) -> Update {
+        if e.kind == .KeyDown {
+            app.downs += 1
+            if e.key_repeat() { app.repeats += 1 }
+        }
+        if e.kind == .Activate { app.actions += 1 }
+        .Quiet
+    }
+}
+
+test "key repeat reaches the app without another button action and fresh presses need no prior release" {
+    for key in [13u64,32] {
+        let tape = Tape.new()
+        let down = Event { kind: .KeyDown,data: .{ key } }
+        tape.record(.{ kind: .Paint,data: .{ width: 120.0,height: 32.0 } })
+        tape.record(.{ kind: .Focus,data: .{ key: 1 } })
+        tape.record(down)
+        tape.record(.{ kind: .KeyDown,data: .{ key,delta: 1.0 } })
+        tape.record(down)
+        tape.record(.{ kind: .KeyUp,data: .{ key } })
+        tape.record(down)
+        tape.record(.{ kind: .Activate,data: .{ key: 1 } })
+        let app = RepeatProbe {}
+        let _ = tape.run(mut app,0,Rect.new(0.0,0.0,120.0,32.0))
+        assert app.downs == 4 && app.repeats == 1 && app.actions == 4
+    }
+}
+
+test "key repeat preserves Space ownership across focus transfer but yields to typing and IME" {
+    let app = TextProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,140.0,100.0))
+    let out = Commands.new()
+    let space = Event { kind: .KeyDown,data: .{ key: 32 } }
+    let held = Event { kind: .KeyDown,data: .{ key: 32,delta: 1.0 } }
+    let echo = Event { kind: .Text,data: .{},text: " " }
+    app.view(mut f)
+    f.commit()
+    f.focus = 1
+    for delta in [0.0f32,1.0,1.0] {
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 32,delta } },mut out)
+        let _ = dispatch(mut app,mut f,.{ kind: .Paste,data: .{},text: "copied" },mut out)
+        let _ = dispatch(mut app,mut f,echo,mut out)
+        assert f.focus == 2 && app.actions == 1 && app.commits == 0
+    }
+    for delta in [0.0f32,1.0] {
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 32,delta } },mut out)
+        let _ = dispatch(mut app,mut f,echo,mut out)
+    }
+    assert app.commits == 2
+    f.focus = 1
+    let _ = dispatch(mut app,mut f,space,mut out)
+    let _ = dispatch(mut app,mut f,held,mut out)
+    let _ = dispatch(mut app,mut f,.{ kind: .Composition,data: .{},text: "a" },mut out)
+    let _ = dispatch(mut app,mut f,echo,mut out)
+    assert app.commits == 3 && app.actions == 2
+}
+
+test "queued button repeats can precede all their text echoes" {
+    let app = TextProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,140.0,100.0))
+    let out = Commands.new()
+    app.view(mut f)
+    f.commit()
+    assert f.request_focus(1)
+    for delta in [0.0f32,1.0,1.0] {
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 32,delta } },mut out)
+    }
+    let _ = dispatch(mut app,mut f,.{ kind: .KeyUp,data: .{ key: 32 } },mut out)
+    let echo = Event { kind: .Text,data: .{},text: " " }
+    for _ in 0..3 { let _ = dispatch(mut app,mut f,echo,mut out) }
+    assert f.focus == 2 && app.actions == 1 && app.commits == 0
+    let _ = dispatch(mut app,mut f,echo,mut out)
+    assert app.commits == 1
 }

@@ -7,6 +7,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]/"tools"))
 from premium import offscreen
 
 
+class SceneInputTests(unittest.TestCase):
+    def test_escape_follows_click_before_next_paint(self):
+        body = offscreen.scene_events([(50, 8, 9)], [(50, 27)], [0, 50], 10, 10)
+        self.assertLess(body.index("frame.hit"), body.index("salty.Kind.KeyDown"))
+        self.assertIn("salty.Kind.KeyUp", body)
+        self.assertIn("key: 27", body)
+
+    def test_reject_unobservable_events(self):
+        for clicks, keys in (([], [(0, 27)]), ([], [(30, 27)]), ([], [(50, 255)]),
+                             ([(50, 10, 9)], []), ([(0, 8, 9)], [])):
+            with self.assertRaises(ValueError):
+                offscreen.scene_events(clicks, keys, [0, 50], 10, 10)
+
+
 def sample(ms, x, target, key="42", width=80):
     node = {"name": "card", "key": key, "bounds": [x, 0, 16, 16], "target": [target, 0, 16, 16],
             "visible": True, "clip": [0, 0, width, 40], "moving": x != target}

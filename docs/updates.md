@@ -2,7 +2,7 @@
 
 The [photo counter](../tests/consumer/starter.blood.in) demonstrates a wrapping toolbar, reversible appearance switch and searchable selection. Keep its generated lock and cache together.
 
-Download the [v0.3.0 starter](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.3.0/SaltyUI-Starter-v0.3.0.zip). Extract it to an empty directory. Keep the framework repository separate. Install BLOOD 0.0.25 and the native development tools for [Windows](toolchain.md), [macOS](macos.md) or [Linux](linux.md). The updater runs in BLOOD and uses the system `curl` for downloads.
+Download the [v0.3.0 starter](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.3.0/SaltyUI-Starter-v0.3.0.zip). Extract it to an empty directory. Keep the framework repository separate. Use [BLOOD 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) with this published starter or [raise its workspace pin](toolchain.md#upgrading-a-workspace) to use 0.0.26. Install the native development tools for [Windows](toolchain.md), [macOS](macos.md) or [Linux](linux.md). The updater runs in BLOOD and uses the system `curl` for downloads.
 
 ## First build
 
@@ -45,6 +45,8 @@ blood build desk.main --release -o counter.exe
 `sync` restores the locked files after local development. The compiler's `--release` flag alone still builds whatever is staged. Reserve `update` for deliberate version changes.
 
 ## Switch between releases and local development
+
+The published v0.3.0 starter pins BLOOD 0.0.25. To try this checkout with BLOOD 0.0.26, first [update the app's workspace pin](toolchain.md#upgrading-a-workspace). Keep the committed `salty.lock` intact for local testing. Returning to the original workspace also requires restoring its compiler pin and selecting BLOOD 0.0.25.
 
 | Goal | Run at the app workspace root |
 | --- | --- |

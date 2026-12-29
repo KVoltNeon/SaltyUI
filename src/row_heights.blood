@@ -8,86 +8,81 @@ pub struct RowHeights {
     priv sums: Vec<f64>
 }
 
-priv fn tree_base(count: u64) -> u64 {
+@inline(always)
+priv fn collapsed_rows(count: u64) -> RowHeights {
     let base: u64 = 1
     while base < count { base *= 2 }
-    base
+    RowHeights { count, base, sums: Vec.filled<f64>(base * 2, 0.0) }
 }
 
-priv fn sum_parents(mut sums: Vec<f64>, base: u64) {
-    let i = base
-    while i > 1 {
-        i -= 1
-        sums[i] = sums[i * 2] + sums[i * 2 + 1]
+// Only expose actual leaves to the writer. Padding stays zero.
+priv fn build_rows(count: u64, write: |mut [f64]| -> ()) -> RowHeights {
+    let rows = collapsed_rows(count)
+    write(mut rows.sums[rows.base..rows.base + count])
+    sibling_sums(mut rows.sums, 2)
+    rows
+}
+
+// Descend so children are ready before their parent in a full rebuild.
+@inline(always)
+priv fn sibling_sums(mut sums: [f64], first: u64) {
+    let child = sums.len()
+    while child > first {
+        child -= 2
+        sums[child / 2] = sums[child] + sums[child + 1]
     }
 }
 
 pub fn RowHeights.new(count: u64, estimate: f32) -> RowHeights {
-    let base = tree_base(count)
-    let sums = Vec.filled<f64>(base * 2, 0.0)
     let h = positive_size(estimate).to_f64()
-    if h > 0.0 {
-        for i in 0..count { sums[base + i] = h }
-        sum_parents(mut sums, base)
-    }
-    RowHeights { count, base, sums }
+    if h == 0.0 { return collapsed_rows(count) }
+    build_rows(count) { mut leaves => leaves.fill(h) }
+}
+
+priv fn write_heights(mut leaves: [f64], heights: [f32]) {
+    for i in 0..heights.len() { leaves[i] = positive_size(heights[i]).to_f64() }
 }
 
 /// Build an index in O(n) time from measured row heights. Nonpositive or
 /// nonfinite entries become collapsed (zero-height) rows.
 pub fn RowHeights.from_heights(heights: [f32]) -> RowHeights {
-    let count = heights.len()
-    let base = tree_base(count)
-    let sums = Vec.filled<f64>(base * 2, 0.0)
-    for i in 0..count {
-        sums[base + i] = positive_size(heights[i]).to_f64()
-    }
-    sum_parents(mut sums, base)
-    RowHeights { count, base, sums }
+    build_rows(heights.len()) { mut leaves => write_heights(mut leaves, heights) }
 }
 
 /// Replace [start..start+remove) with insert in O(n) time while retaining all
 /// remaining measured heights. Rejects out-of-range slices without mutating.
 pub fn RowHeights.splice(mut rows: RowHeights, start: u64, remove: u64, insert: [f32]) -> bool {
     if start > rows.count || remove > rows.count - start { return false }
-    let tail = rows.count - start - remove
-    let next_count = start + insert.len() + tail
-    let next_base = tree_base(next_count)
-    let sums = Vec.filled<f64>(next_base * 2, 0.0)
-    for i in 0..start {
-        sums[next_base + i] = rows.sums[rows.base + i]
+    if remove == insert.len() {
+        if remove == 0 { return true }
+        let first = rows.base + start
+        let end = first + remove
+        write_heights(mut rows.sums[first..end], insert)
+        // Each level halves the start and rounds the exclusive end up.
+        while first > 1 {
+            first /= 2
+            end = (end + 1) / 2
+            sibling_sums(mut rows.sums[..end * 2], first * 2)
+        }
+        return true
     }
-    for i in 0..insert.len() {
-        sums[next_base + start + i] = positive_size(insert[i]).to_f64()
+    let original = rows.sums[rows.base..rows.base + rows.count]
+    rows = build_rows(rows.count - remove + insert.len()) { mut leaves =>
+        let _ = std.slice.copy_from(mut leaves[..start], original[..start])
+        let after = start + insert.len()
+        write_heights(mut leaves[start..after], insert)
+        let _ = std.slice.copy_from(mut leaves[after..], original[start + remove..])
     }
-    let old_tail = rows.base + start + remove
-    let new_tail = next_base + start + insert.len()
-    for i in 0..tail {
-        sums[new_tail + i] = rows.sums[old_tail + i]
-    }
-    sum_parents(mut sums, next_base)
-    rows.count = next_count
-    rows.base = next_base
-    rows.sums = move sums
     true
 }
 
 /// Rebuild row heights by mapping each new position i to old row source_indices[i].
 /// Rejects out-of-range indices without mutating.
 pub fn RowHeights.reorder(mut rows: RowHeights, source_indices: [u64]) -> bool {
-    let next_count = source_indices.len()
-    for i in 0..next_count {
-        if source_indices[i] >= rows.count { return false }
+    if source_indices.any({ index => index >= rows.count }) { return false }
+    rows = build_rows(source_indices.len()) { mut leaves =>
+        for i in 0..leaves.len() { leaves[i] = rows.sums[rows.base + source_indices[i]] }
     }
-    let next_base = tree_base(next_count)
-    let sums = Vec.filled<f64>(next_base * 2, 0.0)
-    for i in 0..next_count {
-        sums[next_base + i] = rows.sums[rows.base + source_indices[i]]
-    }
-    sum_parents(mut sums, next_base)
-    rows.count = next_count
-    rows.base = next_base
-    rows.sums = move sums
     true
 }
 
@@ -183,12 +178,7 @@ pub struct RowAnchor {
 /// Clears tail-follow state by default so reordering an end-anchored item stays
 /// on that item; pass preserve_end = true to keep tail-following across appends.
 pub fn RowAnchor.remap(anchor: RowAnchor, index: u64, preserve_end: bool = false) -> RowAnchor {
-    RowAnchor {
-        index,
-        within: anchor.within,
-        fraction: anchor.fraction,
-        at_end: if preserve_end { anchor.at_end } else { false },
-    }
+    RowAnchor { index, at_end: preserve_end && anchor.at_end, ..anchor }
 }
 
 @derive(Copy)

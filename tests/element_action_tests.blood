@@ -1,0 +1,272 @@
+namespace salty
+
+@derive(Copy, std.Json)
+priv enum ShelfAction { Pin(u64), Read(u64) }
+
+priv fn shelf_item(id: u64, name: str, pinned: bool = false) -> El {
+    row().named("item-$id").h(40.0)
+        .child(text(name).grow().h(40.0).named("pin").press("Pin",ShelfAction.Pin(id)).checked(pinned))
+        .child(control(View.button("open","Open").on(ShelfAction.Read(id))).w(80.0))
+}
+
+priv struct Shelf {
+    priv second: u64 = 2
+    priv swap: bool = false
+    priv clicks: u64 = 0
+    priv last: u64 = 0
+}
+
+impl Application for Shelf {
+    fn view(a: Shelf, mut f: Frame) {
+        let first = shelf_item(1,"One")
+        let second = shelf_item(a.second,"Two")
+        let tree = if a.swap { col().child(move second).child(move first) }
+            else { col().child(move first).child(move second) }
+        let _ = f.show_actions<ShelfAction>(move tree)
+    }
+    fn event(mut a: Shelf, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if f.action<ShelfAction>(e) is .Some(.Pin(id)) {
+            a.clicks += 1
+            a.last = id
+            return .Redraw
+        }
+        .Quiet
+    }
+}
+
+test "disclosure reports both states without selecting or checking the button" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    for open in [false,true,false] {
+        f.begin(.{ width: 240.0,height: 100.0 })
+        assert f.show(col()
+            .child(text("Details").h(40.0).on_press(10,"Details").expanded(open))
+            .child(text("Route").h(20.0).named("route").shown(open))
+            .child(el().h(40.0).on_press(11,"Help")))
+        f.commit()
+        assert f.access.find(10,.Button,.{ expanded: open,collapsed: !open }).is_some()
+        assert f.access.find(11,.Button).is_some()
+        assert f.access.actionable(10)
+    }
+}
+
+test "local names address moving rows and nested Views through one committed action table" {
+    let a = Shelf {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,80.0))
+    let out = Commands.new()
+    let packet = Packet { width: 240.0,height: 80.0 }
+    f.enable_inspection(true)
+    draw_at(a,mut f,packet,0)
+    let before = f.snapshot()
+    let key = f.path(["item-2","pin"])
+    let open = f.path(["item-2","open"])
+    assert f.issue().is_none() && key != 0 && open != 0
+    assert f.hit(10.0,60.0) == key && f.hit(200.0,60.0) == open
+    assert f.access.len() == 4 && f.access.entry(key) is .Some(node) && node.role == 4
+    assert f.locate("pin").is_none() && f.locate("pin","item-2") == .Some(key)
+    assert f.locate("open","item-2") == .Some(open) && f.path(["open"]) == 0
+    assert f.action<ShelfAction>(Event { kind: .Activate,data: .{ key: open } }) is .Some(.Read(2))
+    assert interact(mut a,mut f,mut out,before,"pin",.Click) == .Ambiguous
+    assert interact(mut a,mut f,mut out,before,"pin",.Click,"item-2") is .Delivered(_)
+    assert a.clicks == 1 && a.last == 2 && f.focus == key
+    for code in [13u64,32] {
+        let _ = dispatch(mut a,mut f,.{ kind: .KeyDown,data: .{ key: code } },mut out)
+        let _ = dispatch(mut a,mut f,.{ kind: .KeyDown,data: .{ key: code,delta: 1.0 } },mut out)
+        let _ = dispatch(mut a,mut f,.{ kind: .KeyUp,data: .{ key: code } },mut out)
+    }
+    assert a.clicks == 3
+    let _ = dispatch(mut a,mut f,.{ kind: .Activate,data: .{ key } },mut out)
+    assert a.clicks == 4 && a.last == 2
+    a.swap = true
+    draw_at(a,mut f,packet,10000000)
+    assert f.hit(10.0,60.0) == key && f.focus == key
+    assert interact(mut a,mut f,mut out,before,"pin",.Click,"item-2") == .Stale
+    draw_at(a,mut f,packet,90000000)
+    let .Some(pose) = f.target_bounds(key) else { assert false; return }
+    assert pose.y > 0.0 && pose.y < 40.0 && f.path(["item-2","pin"]) == key
+    f.set_reduced_motion(true)
+    draw_at(a,mut f,packet,100000000)
+    assert f.hit(10.0,10.0) == key && f.hit(200.0,10.0) == open && !f.animating()
+}
+
+test "typed replacement cancels an active press while a relabel keeps identity" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,80.0))
+    let a = Shelf {}
+    let out = Commands.new()
+    let packet = Packet { width: 240.0,height: 80.0 }
+    let data = Packet { key: 1,x: 10.0,y: 20.0 }
+    assert f.show_actions<ShelfAction>(row().named("save").press("Pin",ShelfAction.Pin(1)))
+    f.commit()
+    let old = f.path(["save"])
+    let _ = dispatch(mut a,mut f,.{ kind: .Down,data },mut out)
+    f.begin(packet)
+    assert f.show_actions<ShelfAction>(row().press("Keep",ShelfAction.Pin(1)).named("save"))
+    f.commit()
+    assert old != 0 && f.pressed == old && f.path(["save"]) == old
+    f.begin(packet)
+    assert f.show_actions<ShelfAction>(row().named("save").press("Keep",ShelfAction.Pin(8)))
+    f.commit()
+    let replacement = f.path(["save"])
+    assert replacement != old && f.pressed == 0 && f.focus == 0
+    let _ = dispatch(mut a,mut f,.{ kind: .Up,data },mut out)
+    assert a.clicks == 0 && f.action<ShelfAction>(Event { kind: .Activate,data: .{ key: old } }).is_none()
+    let _ = dispatch(mut a,mut f,.{ kind: .Down,data },mut out)
+    f.begin(packet)
+    assert f.show_actions<ShelfAction>(row().named("save").press("Keep",ShelfAction.Pin(8)).checked(false))
+    f.commit()
+    assert f.path(["save"]) != replacement && f.pressed == 0
+    let _ = dispatch(mut a,mut f,.{ kind: .Up,data },mut out)
+    assert a.clicks == 0
+}
+
+priv fn invalid_shelf(move item: El, field: str, path: str = "") {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,80.0))
+    assert f.show_actions<ShelfAction>(shelf_item(1,"One"))
+    f.commit()
+    let old = f.path(["item-1","pin"])
+    let revision = f.revision()
+    f.focus = old
+    f.pressed = old
+    f.begin(.{ width: 240.0,height: 80.0 })
+    assert !f.show_actions<ShelfAction>(col().named("bad").child(shelf_item(2,"Two")).child(move item))
+    f.commit()
+    assert f.issue() is .Some(i) && i.property == field && (path.is_empty() || path == i.path)
+    assert f.revision() == revision && f.path(["bad"]) == 0 && f.path(["item-1","pin"]) == old
+    assert f.hit(10.0,40.0) == old && f.pressed == old && f.focus == old
+    assert f.action<ShelfAction>(Event { kind: .Activate,data: .{ key: old } }) is .Some(.Pin(1))
+}
+
+test "strict composed mounts check hidden payloads and reject conflicting or missing identity" {
+    invalid_shelf(row().named("item-2"),"name","bad/item-2")
+    invalid_shelf(control(View.button("item-2","Open").on(ShelfAction.Read(2))),"key")
+    invalid_shelf(row().named("x").press("Pin",42u64).disabled(),"action","bad/x")
+    invalid_shelf(control(View.button("save","Save").on(42u64)).named("pane").opacity(0.0),"action","bad/pane/save")
+    invalid_shelf(control(View.button("save","Save")),"action","bad/save")
+    invalid_shelf(row().on_press(5,"Open"),"action")
+    invalid_shelf(row().press("Pin",ShelfAction.Pin(1)),"name")
+    invalid_shelf(row().named("slot").press("",ShelfAction.Pin(1)),"label")
+    invalid_shelf(row().named("slot").press("Pin",ShelfAction.Pin(1)).press("Open",ShelfAction.Read(1)),"name")
+    invalid_shelf(row().named("slot").key(5),"name")
+    invalid_shelf(row().key(5).named("slot"),"name")
+    invalid_shelf(row().named("x").named("y"),"name")
+    invalid_shelf(row().named(" "),"name")
+    invalid_shelf(row().named("a\u{0}b"),"name")
+}
+
+test "composed checkbox handles current state before repaint and drops disabled and passive routes" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,80.0))
+    assert f.show(shelf_item(42,"Item"))
+    f.commit()
+    let key = f.path(["item-42","pin"])
+    let e = Event { kind: .Activate,data: .{ key } }
+    assert f.change<ShelfAction>(e) is .Some(c) && c.change is .Checked(true)
+    let on = false
+    for _ in 0..2 {
+        let .Some(edit) = f.change_from<ShelfAction>(e,ShelfAction.Pin(42),.Checked(on)) else { assert false; return }
+        let .Checked(value) = edit.change else { assert false; return }
+        assert on != value
+        on = value
+    }
+    assert !on
+    for disabled in [true,false] {
+        f.begin(.{ width: 240.0,height: 80.0 })
+        assert f.show_actions<ShelfAction>(shelf_item(42,"Item").disabled(disabled).opacity(if disabled { 1.0 } else { 0.0 }))
+        f.commit()
+        assert f.path(["item-42","pin"]) == key && f.target_bounds(key).is_none()
+        assert f.action<ShelfAction>(e).is_none() && f.change<ShelfAction>(e).is_none()
+    }
+}
+
+test "a failed hover retry keeps scoped names, action and decoration without an extra target" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,80.0))
+    f.enable_inspection(true)
+    let app = Shelf {}
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,.{ kind: .Move,data: .{ x: 10.0,y: 40.0 } },mut out)
+    assert f.show_actions<ShelfAction>(row().named("pin").press("Pin",ShelfAction.Pin(1))
+        .child(text("Draft").named("title")))
+    f.commit()
+    let key = f.path(["pin"])
+    let before = f.snapshot()
+    assert f.access.len() == 1 && before.locate("title","pin") == .Some(f.path(["pin","title"]))
+    assert f.target_bounds(f.path(["pin","title"])).is_none()
+    f.begin(.{ width: 240.0,height: 80.0 })
+    assert f.show_actions<ShelfAction>(row().named("pin").press("Pin",ShelfAction.Pin(9)))
+    assert f.recheck_hover()
+    assert !f.show_actions<ShelfAction>(row().named("pin").press("Pin",99u64))
+    f.commit()
+    assert f.snapshot().json() == before.json() && f.path(["pin"]) == key
+    assert f.action<ShelfAction>(Event { kind: .Activate,data: .{ key } }) is .Some(.Pin(1))
+}
+
+test "named paths distinguish punctuation and anonymous labels from real names" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,80.0))
+    let nested = row().named("one").h(32.0).child(text("Two").named("two"))
+    assert f.show(col().child(text("Anonymous")).child(text("Reserved?").named("#text-2"))
+        .child(move nested).child(text("Joined").named("one/two")))
+    f.commit()
+    assert f.path(["#text-2"]) != 0 && f.access.len() == 4
+    assert f.path(["one","two"]) != 0 && f.path(["one/two"]) != 0
+    assert f.path(["one","two"]) != f.path(["one/two"])
+}
+
+test "hidden layers validate declarations without publishing or reviving descendants" {
+    let read = ShelfAction.Read(2)
+    for open in [false,true] {
+        invalid_shelf(col().named("tray").shown(open).child(el().press("Read",read)),"name","bad/tray/Read")
+        invalid_shelf(col().named("tray").shown(open).child(el().named("read").press(" ",read)),"label","bad/tray/read")
+        invalid_shelf(col().named("tray").shown(open).press(" ",read),"label")
+        invalid_shelf(col().named("tray").shown(open).child(el().named("x"))
+            .child(el().child(el().named("x"))),"name","bad/tray/x")
+        invalid_shelf(col().named("tray").shown(open).child(el().named("x"))
+            .child(control(View.button("x","Read").on(read))),"key")
+        invalid_shelf(col().named("tray").shown(open).child(control(View.button("x"," ").on(read))),"label","bad/tray/x")
+        invalid_shelf(col().named("tray").shown(open).child(el().named("x").opacity(std.f32.NAN)),"bounds","bad/tray/x")
+        invalid_shelf(col().named("tray").shown(open).child(control(View.field("a",Field.new(51),"A")))
+            .child(control(View.field("b",Field.new(51),"B"))),"key","bad/tray/b")
+        invalid_shelf(col().named("tray").shown(open).child(control(View.button("a","A").identified("id").on(read)))
+            .child(control(View.button("b","B").identified("id").on(read))),"identity","bad/tray/b")
+        invalid_shelf(col().named("tray").shown(open).child(row().named("bad").scroll()),"scroll")
+        invalid_shelf(col().named("tray").shown(open).scroll().child(col().named("nested").scroll()),"scroll")
+        invalid_shelf(col().named("tray").shown(open).scroll().child(el().absolute(0.0,2.0)),"scroll")
+        invalid_shelf(col().named("tray").shown(open).child(el().named("bad").shown(false,.{ x: std.f32.NAN })),"shown")
+        invalid_shelf(col().named("tray").shown(open).child(el().key(15)).child(el().key(15)),"key")
+    }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    f.enable_inspection(true)
+    let tray = col().named("tray").shown(false)
+        .child(shelf_item(1,"First")).child(shelf_item(2,"Second"))
+        .child(el().named("nested").shown(true).child(control(View.button("x","Read").identified("edit").on(read))))
+    assert f.show_actions<ShelfAction>(move tray)
+    f.commit()
+    assert f.path(["tray"]) != 0 && f.path(["tray","item-1"]) == 0 && f.path(["tray","nested"]) == 0
+    assert f.identified("edit") == 0 && f.tab_order().is_empty() && f.snapshot().nodes.is_empty()
+    assert f.access.len() == 0 && !f.animating() && f.animation_count() == 0 && f.scene.len() == 0
+}
+
+test "embedded descriptions share button semantics while nested controls keep typed activation" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,120.0))
+    f.enable_inspection(true)
+    for direct in [true,false] {
+        f.begin(.{ width: 240.0,height: 120.0 })
+        let copy = control(View.body("copy","Wrapped description"))
+        let card = if direct { move copy } else { el().child(move copy) }
+        assert f.show_actions<ShelfAction>(card.named("card").press("Read",ShelfAction.Read(1)))
+        f.commit()
+        let label = f.path(["card","copy"])
+        assert label != 0 && f.locate("copy","card") == .Some(label)
+        assert f.access.len() == 1 && !f.access.contains(label) && f.access.actionable(f.path(["card"]))
+    }
+    f.begin(.{ width: 240.0,height: 120.0 })
+    let details = View.column("details",[
+        View.reveal("reveal",true,View.body("title","Choose a story"),.{ length: 48.0 }),
+        View.button("pin","Pin").on(ShelfAction.Pin(1))
+    ])
+    f.set_reduced_motion(true)
+    assert f.show_actions<ShelfAction>(el().named("card").press("Read",ShelfAction.Read(1)).child(control(move details)))
+    f.commit()
+    let card = f.path(["card"])
+    let child = f.path(["card","details","pin"])
+    assert f.access.len() == 2 && f.tab_order().len() == 2 && f.hit(20.0,20.0) == card && f.hit(20.0,90.0) == child
+    assert f.action<ShelfAction>(Event { kind: .Activate,data: .{ key: card } }) is .Some(.Read(1))
+    assert f.action<ShelfAction>(Event { kind: .Activate,data: .{ key: child } }) is .Some(.Pin(1))
+}

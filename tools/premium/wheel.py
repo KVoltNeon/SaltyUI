@@ -69,7 +69,7 @@ def build(source, stage, compiler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--blood", type=Path, default=REF/"blood-0.0.25/bin/blood.exe")
+    parser.add_argument("--blood", type=Path, default=REF/"blood-0.0.26/bin/blood.exe")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--pairs", type=int, default=10)
     parser.add_argument("--idle", type=float, default=2.0)

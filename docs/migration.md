@@ -6,7 +6,7 @@ For the **local upcoming 0.4.0 package (not yet released)** in this checkout, st
 
 ## Upgrading from v0.3.0 to upcoming 0.4.0 (local, unreleased)
 
-Work in this order when moving an app from published v0.3.0 to this local checkout:
+First [upgrade the workspace to BLOOD 0.0.26](toolchain.md#upgrading-a-workspace) and test the existing app. Then try the new library with `blood run salty.blood -- local ../SaltyUI`. The steps below cover the application changes.
 
 1. **Managed motion and reveals first** ([motion.md](motion.md), [authoring.md](authoring.md#motion-reduced-motion-and-reveal-management))
    - Move routine control and layout motion off standalone `Motion.to`/`Motion.tick` plus `Commands.After` timers and onto per-window managed `Frame` motion. Stock controls (`button`, `checkbox`, `switch_control`, `slider`, `tabs`, `picker`, `icon_toggle`) schedule transitions from `WidgetTheme.motion` and stop waking at rest.
@@ -14,6 +14,7 @@ Work in this order when moving an app from published v0.3.0 to this local checko
    - Replace hand-wired enter/exit wrappers with `View.reveal(name, open, move child, style, restore)` or `Frame.reveal(key, open, bounds, theme)` (`RevealPose`). Keep the wrapper declared while closing: input and semantics turn off immediately, focus restores to the named `.identified(...)` trigger, reopening reverses from the current pose, and wakes stop once exit finishes.
    - In custom `begin_at`/`view`/`commit` loops, call `Frame.recheck_hover()` before `commit()` so hover follows targets moving under a stationary pointer. Keep standalone `Motion` only when an independent simulation owns its own playback rules.
 2. **Typed local actions** ([authoring.md](authoring.md#typed-actions))
+   - Add `RevealRow(key)` to exhaustive matches on `Command`. Headless `dispatch` now applies newly appended `Focus`, `ReduceMotion` and `RevealRow` commands. Stop applying those entries a second time. Calling `app.event` directly leaves command execution to the caller. Check [host reply timing](api.md#inspection-and-tests) when replaying paste or file operations.
    - Replace `e.data.key == f.path([...])` branches with an app enum deriving `std.Json`, `.on(Intent.Variant)` on interactive `View` nodes, and `f.action<Intent>(e)` or `f.change<Intent>(e)` (`ActionEvent<T>`, `Change`) in `Application.event`. Keep `Picker.handle` and `Field.handle` before action resolution. Existing `Frame.path` handling remains supported.
 3. **Composable controls, validated icons, flow layout and contrast** ([controls.md](controls.md), [flow.md](flow.md))
    - Replace raw stroked path strings (`View.icon_button`, `Frame.icon_button`) with `Icon.new`/`Icon.outline`/`Icon.filled` or built-in `Icon.*` values paired with `View.icon_action`, `View.icon_label`, and `View.icon_toggle` (or the `Frame.*` equivalents).
