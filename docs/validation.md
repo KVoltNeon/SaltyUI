@@ -17,6 +17,38 @@ The runner prints elapsed time per check and the three slowest commands. Up to t
 
 Windows runs each desktop command alone after headless work finishes. To split the run across desktop sessions, use `--all --no-gui --run` followed by `--all --gui-only --run` on the same sources. The desktop pass rebuilds its demos to avoid testing stale binaries. After a successful headless run you can repeat the desktop pass independently. Keep timing measurements separate from compilation and other validation work.
 
+## Published v0.4.0
+
+[Release](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.4.0) · [Desktop validation](https://github.com/KVoltNeon/SaltyUI/actions/runs/52593353936) · [Retrospective](engineering/release-0.4.0.md)
+
+The release commit is `e63c26fa74bf858551b63367bb15ed945164a903`. The 37,076,496-byte ZIP has SHA-256 `a1a3f1d3a23e2f94526ae05f06ffdb0bcd09d9fdd71af3e4e6dfd92f85c7efa8`. It includes 516 source files, 19 app files and 49 Windows files. The updater TAR is `349b2b809133f44dc50dd4a88767508cefdf038dc0b94ad81fabba6e13e420f7`. Its full library is already cached in the ZIP.
+
+Windows 11 x64 build 26200, 1920 by 1080 at 96 DPI, BLOOD 0.0.26 build 2be6ca2d, LLVM 22.1.8 and Python 3.12.10. The focused pass ran 5/5 checks in 20.1 seconds. The complete pass ran 25/25 in 230.8 seconds. All 489 BLOOD tests and 89 Python tests passed. The build produced 12 desktop apps and two probes. The separate Studio replay ran 13 tests and sampled 12 examples. All 12 extracted public apps passed interaction tests, including opening and closing Sona's queue. A second verify, smoke and package pass matched the ZIP and TAR.
+
+Run [the integration commands](#running-checks-after-an-edit), then the [distribution checks](../tools/release/README.md) on the tagged checkout. The extracted app passed 12 tests with both the cached library and the included Framework sources on a path containing spaces. The external [MSAA test](../tests/services/picker.ps1) incremented the count and confirmed its value after selecting Coastal path. The extracted framework passed all 489 tests. The IME probe could not exercise nonempty preedit or nonempty GCS_RESULTSTR. Live IME input, screen-reader sessions and mixed-DPI transfers remain unverified.
+
+The earlier Windows run on 398704f timed out sampling a new inspector and a paint probe. The release check places the paint probe on screen and confirms the new inspector's first paint before resizing it. The expected pixels are unchanged. The full hosted Windows and Ubuntu jobs both passed 489 BLOOD and 89 Python tests. macOS 26 passed the same suites, native AppKit picker checks and the iOS 26.5 simulator run. All three hosts produced matching library and app fixture hashes. The portable manifest SHA-256 is `74077da92af5eb94272b3305006432b721934b17bc54d1e17929e9867ea3749e`.
+
+The local study builds in `../SaltyUI-references/SaltyUI 0.4.0/` use the same runtime and catalog. Luma, Bloom Studio and Harbor passed 35 application tests and ten retained recipes. All 88 actions and ordered MSAA names matched the compact scenarios on a private desktop. This run covers labels and actions. See the earlier [pixel comparison](#blood-0026-study-build) for its separate scope.
+
+### Distribution size and evidence
+
+The tracked tree fell from 155,406,123 bytes at 398704f to 29,915,287 bytes at the tag. The 39 generated tables compressed from 103,549,148 to 10,670,552 bytes. The [inventory check](../tools/inventory/report.py) still processes 496,278 entries. The [Rune](../inventory/rune/README.md) and [GPUI](../inventory/gpui/README.md) generators reproduced every table using the pinned revisions. Rune's first check found CRLF differences in the license when Git auto-conversion was enabled. The generator now requests the original line endings from Git for that command only.
+
+Historical media links use the exact v0.3.0 source revision. The 69 relocated files matched that revision byte for byte. The historical [review tool](../tools/review_bundle.py) rebuilt all 52 selected captures without a difference. The downloadable ZIP shrank from 71,105,093 to 37,076,496 bytes. Git history still contains the earlier uncompressed inputs.
+
+### Public downloads
+
+The public ZIP, library and SHA256SUMS matched the local bytes on 2026-12-29. The downloaded app passed all 12 tests and the Windows MSAA check. The unchanged public updaters fetched v0.4.0 after the workspace compiler migration, built the updated application and restored all 47 v0.3.0 and 39 v0.2.0 files including the managed manifest.
+
+~~~powershell
+python -B tools/release/verify.py --published
+python -B tools/release/upgrade.py --published
+python -B tools/release/upgrade.py --published --from-version v0.2.0
+~~~
+
+**Open Windows observation.** The exact ZIP passed all 12 visible checks before publication. A separate hosted build also passed. Later, three visible attempts with the downloaded ZIP timed out at the first Atlas artwork check. The sampled pixels were white across adaptive, software and default modes. The same samples were white in a verified v0.3.0 Atlas control. Local Lights and Gallery clients also returned white. The cause is unknown. On a private desktop, the 12 public executables passed launch, target creation and clean close. Lights and Gallery passed MSAA checks. This private run cannot establish visible rendering. Repeat the [ZIP check](../tools/release/README.md) on a fresh visible desktop with both Atlas versions. Logs are under `../SaltyUI-references/release-040/`, including compact-zip.log, published-zip.log and public-isolated.log.
+
 ## Local 0.4.0 checks
 
 ### BLOOD 0.0.26 study build

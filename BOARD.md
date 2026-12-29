@@ -4,9 +4,15 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 [Source evidence](inventory/README.md) · [API](docs/api.md) · [Native captures](docs/screens/README.md) · [Platform checks](docs/validation.md) · [Measurements](docs/benchmarks.md) · [Pinned inputs](upstream.lock.json)
 
-## v0.4.0 release
+## v0.4.0 published
 
-The user's 2026-12-29 release request supersedes the earlier holds below. [Release notes](docs/notes-0.4.0.md) · [App and updates](docs/updates.md) · [Windows distribution checks](tools/release/README.md). Use the release branch for validation. Keep the design studies, their approval scopes and the legacy v0.1.0 restore test separate.
+[Download SaltyUI 0.4.0](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0/SaltyUI-v0.4.0.zip) · [Release notes](docs/notes-0.4.0.md) · [Upgrade](docs/updates.md) · [Verification and remaining limits](docs/validation.md#published-v040)
+
+Published 2026-12-29 from `e63c26f` with the user's release authorization. Earlier holds below are historical. The [Desktop workflow](https://github.com/KVoltNeon/SaltyUI/actions/runs/52593353936) passed on all three hosts. All public files matched. Keep the historical v0.1.0 restore test and both public rollback routes.
+
+**Next Windows check.** Repeat the visible ZIP replay on a fresh 96 DPI desktop. The exact ZIP passed before publication. A later download replay returned white pixels on Atlas, including the v0.3.0 control. Keep this open separately from the successful private desktop and hosted checks. See [public downloads](docs/validation.md#public-downloads).
+
+The local study apps rebuilt with the release are in `../SaltyUI-references/SaltyUI 0.4.0/`. Their 45 tests and 88 actions passed. The 12 Studio examples are in `../SaltyUI-references/release-040/studio/`. Older ignored build outputs moved to `../SaltyUI-references/release-040/prior-builds/`. Preserve the original review packs and approvals.
 
 [Independent retrospective](docs/engineering/release-0.4.0.md) · Next cycle, check for equal-sized substitutions in a held-out test selection. Keep the existing Studio checks.
 
