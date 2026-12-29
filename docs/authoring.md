@@ -18,7 +18,7 @@ priv fn note_row(id: u64, title: str, pinned: bool) -> salty.El {
 }
 ~~~
 
-In `Application.view`, pass the composed tree to `f.show_actions<NoteAction>(move notes)`. In `event`, handle any open picker and active editor first. Read `f.action<NoteAction>(e)` once. Match `.Pin(id)` or `.Open(id)`, update the model and return `.Redraw`. Return `.Quiet` for unhandled input so dispatch can turn a click, Enter or Space into a single activation. In the extracted starter, restore with `blood run salty.blood -- offline` and run `blood test -k "named rows"` for the recipe.
+In `Application.view`, pass the composed tree to `f.show_actions<NoteAction>(move notes)`. In `event`, handle any open picker and active editor first. Read `f.action<NoteAction>(e)` once. Match `.Pin(id)` or `.Open(id)`, update the model and return `.Redraw`. Return `.Quiet` for unhandled input so dispatch can turn a click, Enter or Space into a single activation. In the extracted `App` directory, restore with `blood run salty.blood -- offline` and run `blood test -k "named rows"` for the recipe.
 
 - A name scopes layers and embedded View roots to their nearest named ancestor. After commit, `f.path(["note-42","pin"])` returns that pin's key. With inspection enabled, `f.locate("pin","note-42")` also finds it. Sorting or relabeling preserves identity. Rebinding the message or role cancels an unfinished press. Moving to another named parent creates a new identity.
 - `show_actions<T>` checks each binding by decoding its JSON as `T` before paint, including hidden and disabled controls. Two enums with identical encodings cannot be distinguished. Give every button a binding, including `.on(...)` on an embedded View button. Field and picker bindings are optional.
@@ -38,7 +38,7 @@ In `Application.view`, pass the composed tree to `f.show_actions<NoteAction>(mov
 
 Use direct drawing for custom artwork, plots or dense surfaces. All layers share the frame clock and reduced motion preference.
 
-This guide targets the **SaltyUI 0.4.0** and BLOOD 0.0.26. For a published v0.3.0 starter, [update the workspace pin](toolchain.md#upgrading-a-workspace) before running `blood run salty.blood -- update v0.4.0` in the app workspace. [Workspace setup](updates.md#switch-between-releases-and-local-development) · [Migration](migration.md) · [Release notes](notes-0.4.0.md)
+This guide targets **SaltyUI 0.4.0** and BLOOD 0.0.26. For a published v0.3.0 starter, [update the workspace pin](toolchain.md#upgrading-a-workspace) before running `blood run salty.blood -- update v0.4.0` in the app workspace. [Workspace setup](updates.md#switch-between-releases-and-local-development) · [Migration](migration.md) · [Release notes](notes-0.4.0.md)
 
 Start with the [transport recipe](../tests/consumer/recipes.blood.in) for a single working screen. The [photo counter](../tests/consumer/starter.blood.in) shows a complete desktop app with events, themes, a searchable picker and a headless test.
 
@@ -46,7 +46,7 @@ For a drawer, use `.expanded(open)` on its button and keep `details.named("detai
 
 ## Look up a control offline
 
-Extract the [0.4.0 starter ZIP](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0/SaltyUI-Starter-v0.4.0.zip). Match the SHA-256 in `salty.lock` to `runtime_sha256` in `components.json`. Run `blood run salty.blood -- offline`, then `blood test`. Look in `elements` for constructor and modifier contracts, or `controls` for the 31 View constructors, child rules and action payloads. Follow a recipe to its test and open its `source` path under `salty/` for the implementation. Use the matching starter after changing versions. [Starter guide](../tools/release/starter.md) · [Package checks](validation.md#local-040-checks)
+Open `App` in the [SaltyUI 0.4.0 ZIP](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0/SaltyUI-v0.4.0.zip). Match the SHA-256 in `salty.lock` to `runtime_sha256` in `components.json`. Run `blood run salty.blood -- offline`, then `blood test`. Look in `elements` for constructor and modifier contracts, or `controls` for the 31 View constructors, child rules and action payloads. Follow a recipe to its test and open its `source` path under `salty/` for the implementation. Use the matching app files after changing versions. [App guide](../tools/release/starter.md) · [Package checks](validation.md#local-040-checks)
 
 Run `blood test -k "preview a typed card"` for the `elements.preview` example. [CardPreview](../tests/consumer/recipes.blood.in) wraps a `View.visual_button(...).on(...).identified(...)` in `salty.control`. The layer key drives motion and the button owns the single action. Its test clicks by logical name, compares snapshots at 0 and 80 ms, edits the title, rejects the stale click and reverses in flight. `f.show` validates embedded View structure. Use `show_actions<T>` on an El root or `mount_actions<T>` on a View root to precheck the bindings.
 

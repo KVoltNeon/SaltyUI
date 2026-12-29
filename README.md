@@ -7,7 +7,7 @@
 
 [App authoring](docs/authoring.md) · [Migration](docs/migration.md) · [Buttons and icons](docs/controls.md) · [Flow and typography](docs/flow.md) · [Bounded edits](docs/edits.md)
 
-For the current desktop work see [motion and artwork findings](docs/engineering/motion-review.md), [drawing and image APIs](docs/premium-api.md) and the [offline starter recipes](tests/consumer/recipes.blood.in).
+For the current desktop work see [motion and artwork findings](docs/engineering/motion-review.md), [drawing and image APIs](docs/premium-api.md) and the [offline app recipes](tests/consumer/recipes.blood.in).
 
 <p align="center">
   <a href="examples/gallery.blood"><img src="docs/screens/030/release/gallery-1280-light.png" width="900" alt="Gallery with appearance controls, a preset editor, adjustable spring preview and component search"></a>
@@ -21,8 +21,7 @@ Build this branch with BLOOD 0.0.26. Run Gallery to reverse a spring, try the co
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0/SaltyUI-Demos-v0.4.0-windows-x64.zip">Try the Windows demos</a></strong> &nbsp; · &nbsp;
-  <a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0/SaltyUI-Starter-v0.4.0.zip">Download the starter</a> &nbsp; · &nbsp;
+  <strong><a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0/SaltyUI-v0.4.0.zip">Download SaltyUI 0.4.0</a></strong> &nbsp; · &nbsp;
   <a href="docs/api.md">API guide</a> &nbsp; · &nbsp;
   <a href="https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.4.0">v0.4.0</a>
 </p>
@@ -59,7 +58,9 @@ Both recordings show real Windows clients. Motion plays one nine-second cycle at
 
 ## Try it
 
-**Windows x64** · Extract the [demo ZIP](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0/SaltyUI-Demos-v0.4.0-windows-x64.zip) and open `gallery.exe`, `prism.exe`, `motion.exe` or `atlas.exe`. Keep the assets folder beside the executables. These builds are unsigned and may need the [Visual C++ runtime](docs/toolchain.md). Press Ctrl+Shift+I to inspect controls, hit targets and drawing counts.
+The [complete ZIP](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0/SaltyUI-v0.4.0.zip) includes the full framework, drawing and image APIs, editable app, tests, documentation and 12 Windows demos.
+
+**Windows x64** · Extract the ZIP, open `Windows` and run `gallery.exe`, `prism.exe`, `motion.exe` or `atlas.exe`. Keep the assets folder beside the executables. These builds are unsigned and may need the [Visual C++ runtime](docs/toolchain.md). Press Ctrl+Shift+I to inspect controls, hit targets and drawing counts.
 
 | [Workspace](examples/workspace.blood) | [Data](examples/data.blood) | [Editor](examples/editor.blood) |
 | --- | --- | --- |
@@ -77,7 +78,7 @@ The ZIP includes these four apps. Build them from source with `.\build.ps1 -Demo
 
 ## Start an app
 
-Extract the [starter](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0/SaltyUI-Starter-v0.4.0.zip) into an empty folder. With BLOOD 0.0.26 and your [platform tools](#build-from-source) installed, run these commands there.
+Open `App` in the [extracted download](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0/SaltyUI-v0.4.0.zip). With BLOOD 0.0.26 and your [platform tools](#build-from-source) installed, run these commands there.
 
 ~~~sh
 blood run salty.blood -- offline
@@ -85,7 +86,7 @@ blood test
 blood build desk.main -o counter.exe
 ~~~
 
-Open `counter.exe` on Windows. On macOS or Linux use `-o counter` and run `./counter`. The starter includes its pinned framework archive. Edit `desk/main.blood` to change the button or how it responds to activation.
+Open `counter.exe` on Windows. On macOS or Linux use `-o counter` and run `./counter`. The app includes its pinned framework archive. Edit `desk/main.blood` to change the button or how it responds to activation.
 
 ~~~blood
 @derive(Copy, std.Json)
@@ -99,13 +100,13 @@ priv fn counter(count: u64) -> salty.El {
 }
 ~~~
 
-The [starter](tests/consumer/starter.blood.in) exposes the icon and changing caption as one button. Its tests activate the counter, reverse the theme switch, filter the photo picker and check that the animation clock settles.
+The [photo counter](tests/consumer/starter.blood.in) exposes the icon and changing caption as one button. Its tests activate the counter, reverse the theme switch, filter the photo picker and check that the animation clock settles.
 
 [Local development, updates and rollback](docs/updates.md) · [Application walkthrough](docs/api.md) · [App authoring](docs/authoring.md) · [Migration](docs/migration.md) · [Consumer recipes](tests/consumer/recipes.blood.in)
 
 ## Build from source
 
-Use BLOOD 0.0.26 and the native toolchain for your platform. GitHub's language breakdown currently omits `.blood` files.
+Open `Framework` in the ZIP or use a Git checkout. Use BLOOD 0.0.26 and the native toolchain for your platform. GitHub's language breakdown currently omits `.blood` files.
 
 | Source | What runs there |
 | --- | --- |

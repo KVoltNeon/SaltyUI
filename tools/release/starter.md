@@ -1,4 +1,4 @@
-# SaltyUI desktop starter
+# Build a SaltyUI app
 
 Open a terminal in this folder. You need BLOOD 0.0.26 on PATH and the [native tools for your platform](https://github.com/KVoltNeon/SaltyUI#build-from-source). The photo counter uses a measured toolbar, an animated appearance switch and a searchable picker. Resize to see wrapping, reverse the switch mid-slide or type "coast" and press Enter. Its headless test uses a controlled clock.
 
@@ -72,7 +72,7 @@ let line = salty.row().named("detail").h(40.0).center()
 
 Inspect [the seven bundled scenes](assets/atlas/README.md) and the image transition in `desk/main.blood`. Choose a subject and position the crop at compact and wide sizes. For an original illustration, `tidal_print` in `desk/recipes.blood` builds a two-ink print from scratch. Keep it in app state and reuse it with `f.pixels`. Large static assets are cheaper as local PNGs or JPEGs. Inspect `artwork.helpers` for the available methods.
 
-1. Match the runtime SHA-256 in `salty.lock` to `runtime_sha256` in `components.json`. Use the matching starter when you change versions.
+1. Match the runtime SHA-256 in `salty.lock` to `runtime_sha256` in `components.json`. Use the matching app files when you change versions.
 2. Look up `elements.constructors` or `elements.modifiers` for behavior and defaults. For `View` controls, read `controls` for properties, child rules, validation and named recipe tests. After offline restore, open each `source` path under `salty/` for implementation details.
 3. Follow `elements.preview` to `CardPreview` in `desk/recipes.blood`. Run `blood test -k "preview a typed card"` to click the named card, sample its motion at 80 ms, edit its title and reverse it. Inspect `before.json()` and `during.json()` for the two trees. The test checks that an old snapshot cannot click the edited card.
 
@@ -135,8 +135,8 @@ Mark repeated `.KeyDown` events with `delta: 1.0`. Default activation ignores re
 
 For a local checkout, use `blood run salty.blood -- local ../SaltyUI` before rebuilding. Run it again after editing the checkout. `blood run salty.blood -- sync` restores the locked version. Edit framework code in the checkout. The helper protects the generated salty folder against accidental replacement if you edit it directly.
 
-Commit `salty.lock` and `salty.blood`. Git ignores `.salty-cache`. For unpublished pins, keep the matching starter archive to restore the cache. For published pins, `blood run salty.blood -- sync` can fetch the release via curl.
+Commit `salty.lock` and `salty.blood`. Git ignores `.salty-cache`. For unpublished pins, keep the matching SaltyUI ZIP to restore the cache. For published pins, `blood run salty.blood -- sync` can fetch the release via curl.
 
 To change versions, choose a [published tag](https://github.com/KVoltNeon/SaltyUI/releases) and replace `TAG` in `blood run salty.blood -- update TAG`. Review the lock change and retest your app. See [updates and rollback](https://github.com/KVoltNeon/SaltyUI/blob/main/docs/updates.md). Native FFI runs trusted code. Review the source and lock before use.
 
-The starter is licensed under MIT. Keep relevant licenses and runtime notices when distributing your app. See [attribution](https://github.com/KVoltNeon/SaltyUI/blob/main/NOTICE.md).
+The example is licensed under MIT. Keep relevant licenses and runtime notices when distributing your app. See [attribution](https://github.com/KVoltNeon/SaltyUI/blob/main/NOTICE.md).

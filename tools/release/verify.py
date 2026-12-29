@@ -32,7 +32,7 @@ def synthetic_files(tar, version, fake, marker):
 def exercise(root, compiler, published, pinned=False):
     version, assets = package.make(root / "release")
     work = root / "starter"
-    with zipfile.ZipFile(root / "release" / f"SaltyUI-Starter-{version}.zip") as bundle:
+    with zipfile.ZipFile(root / "release" / "App.zip") as bundle:
         bundle.extractall(work)
     script, lock = work / "salty.blood", work / "salty.lock"
     library = work / "salty"

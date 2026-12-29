@@ -18,7 +18,7 @@ Pass `--blood PATH` to select a compiler. A temporary workspace tests an offline
 
 For the 0.4.0 candidate use `--output build/rc-0.4.0` with the package command and run the ZIP check from that directory. Run `python -B tools/release/upgrade.py` with BLOOD 0.0.26 on PATH and the v0.3.0 Git tag available. It reconstructs the historical starter from the tag, checks the old library against its published digest and uses a local file mirror for upgrade and rollback. Repeat with `--from-version v0.2.0` for the older Counter. All three modes raise the compiler pin in a temporary copy of the client to 0.0.26 before the first build. Rollback checks the original lock, application and library files and keeps the new compiler pin.
 
-The Desktop workflow compares SHA-256 of the two-file portable manifest across its Windows, Ubuntu and macOS jobs. The Windows demo archive is intentionally outside that comparison. Inspect the individual printed SHA-256 values if the manifests differ. After publishing, run both `python -B tools/release/verify.py --published` and `python -B tools/release/upgrade.py --published` from the release checkout. The latter uses the original v0.3.0 starter and unchanged updater with the public download routes in both directions.
+The Desktop workflow compares SHA-256 of the two-file portable manifest across its Windows, Ubuntu and macOS jobs. The internal App.zip fixture and library are compared before adding the source tree and Windows binaries. Inspect the individual printed SHA-256 values if the manifests differ. After publishing, run both `python -B tools/release/verify.py --published` and `python -B tools/release/upgrade.py --published` from the release checkout. The latter uses the original v0.3.0 starter and unchanged updater with the public download routes in both directions.
 
 For a packaged candidate, supply `python -B tools/release/upgrade.py --candidate build/rc-0.4.0 --sha256 DIGEST` with the approved library SHA-256. This checks the downloaded v0.3.0 starter against its pinned checksum, stages the new TAR from a local mirror in a temporary workspace, runs the existing app test offline and builds the updated client. It then restores the original updater, fetches v0.3.0 over HTTPS from a cold cache and compares the restored lock and each managed file. Verify the v0.4.0 downloads after publication.
 
@@ -31,9 +31,9 @@ $compiler = & ./tools/toolchain/install.ps1
 ./tools/windows_gui.ps1 -Smoke
 $distribution = Split-Path -Parent (Split-Path -Parent $compiler)
 python -B tools/release/package.py --windows $distribution
-python -B tools/release/check_demos.py build/release/SaltyUI-Demos-v0.4.0-windows-x64.zip
+python -B tools/release/check_demos.py build/release/SaltyUI-v0.4.0.zip
 ~~~
 
-The package command writes a deterministic uncompressed USTAR library and a starter ZIP to `build/release`. With `--windows` it also includes the GUI executables in a separate ZIP alongside artwork and runtime notices. The demo binaries are unsigned. The checker starts only the named demos from a trusted archive, with System32 as the child PATH. It exercises real input, artwork loading, motion and teardown.
+With `--windows`, packaging writes one ZIP and the updater TAR to `build/release`. The ZIP includes `App` with its offline cache, `Framework` from the committed Git tree and `Windows` with all GUI executables, artwork and runtime notices. Without `--windows` the command only prepares internal comparison fixtures in `build/portable`. The demo binaries are unsigned. The checker starts only the named demos from a trusted archive, with System32 as the child PATH. It exercises real input, artwork loading, motion and teardown.
 
-Review the files named in SHA256SUMS. Attach exactly those artifacts and SHA256SUMS to the matching GitHub release. Test the published starter in a fresh directory. Never replace an existing release archive to fix a bug. Publish a new patch version so committed digests remain usable.
+Review the files named in SHA256SUMS. Attach exactly those artifacts and SHA256SUMS to the matching GitHub release. Extract the published ZIP in a fresh directory and run the commands in `App`. Never replace an existing release archive to fix a bug. Publish a new patch version so committed digests remain usable.

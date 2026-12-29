@@ -381,6 +381,20 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertEqual(doc["runtime_sha256"], sha256(mutated_tar).hexdigest())
         self.assertNotEqual(doc["runtime_sha256"], sha256(orig_tar).hexdigest())
 
+    def test_one_download_contains_the_complete_app_source_and_windows_demos(self):
+        version, files, tar, _, _ = _shipped_inputs()
+        app = package.app_files(version, tar)
+        demo = {"gallery.exe": b"demo", "assets/atlas/0.jpg": b"image"}
+        data = package.distribution(app, files, demo)
+        with zipfile.ZipFile(io.BytesIO(data)) as bundle:
+            for prefix, entries in (("App", app), ("Framework", files), ("Windows", demo)):
+                for name, content in entries.items():
+                    self.assertEqual(bundle.read(f"{prefix}/{name}"), content)
+            self.assertIn("README.md", bundle.namelist())
+            self.assertIn("Framework/src/premium.blood", bundle.namelist())
+            self.assertIn("Framework/native/premium_win.inc", bundle.namelist())
+            self.assertFalse(any(path.endswith(".zip") for path in bundle.namelist()))
+
     def test_starter_zip_is_deterministic_bound_and_verified(self) -> None:
         version, _files, tar, _recipes, _workspace = _shipped_inputs()
         first = package.starter(version, tar)

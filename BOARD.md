@@ -6,7 +6,7 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 ## v0.4.0 release
 
-The user's 2026-12-29 release request supersedes the earlier holds below. [Release notes](docs/notes-0.4.0.md) · [Starter and updates](docs/updates.md) · [Windows distribution checks](tools/release/README.md). Use the release branch for validation. Keep the design studies, their approval scopes and the legacy v0.1.0 restore test separate.
+The user's 2026-12-29 release request supersedes the earlier holds below. [Release notes](docs/notes-0.4.0.md) · [App and updates](docs/updates.md) · [Windows distribution checks](tools/release/README.md). Use the release branch for validation. Keep the design studies, their approval scopes and the legacy v0.1.0 restore test separate.
 
 ## Active study · Photo workspace, messaging and finance
 

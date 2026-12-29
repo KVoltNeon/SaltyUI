@@ -2,11 +2,11 @@
 
 The [photo counter](../tests/consumer/starter.blood.in) demonstrates a wrapping toolbar, reversible appearance switch and searchable selection. Keep its generated lock and cache together.
 
-Download the [v0.4.0 starter](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0/SaltyUI-Starter-v0.4.0.zip). Extract it to an empty directory. Keep the framework repository separate. Use [BLOOD 0.0.26](toolchain.md). Install the native development tools for [Windows](toolchain.md), [macOS](macos.md) or [Linux](linux.md). The updater runs in BLOOD and uses the system `curl` for downloads.
+Download [SaltyUI v0.4.0](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0/SaltyUI-v0.4.0.zip). Extract it to an empty directory. Open `App` to develop a project. The full source and tests are in `Framework`. Windows executables are in `Windows`. Use [BLOOD 0.0.26](toolchain.md). Install the native development tools for [Windows](toolchain.md), [macOS](macos.md) or [Linux](linux.md). The updater runs in BLOOD and uses the system `curl` for downloads.
 
 ## First build
 
-Run from the directory containing `workspace.blood`. The starter includes a cached copy of the exact framework archive, so this step works offline with the toolchain installed.
+Run from the directory containing `workspace.blood`. The app includes a cached copy of the exact framework archive, so this step works offline with the toolchain installed.
 
 ~~~sh
 blood run salty.blood -- offline
@@ -33,7 +33,7 @@ For an existing workspace, add the `salty` member and reproduce the path depende
 
 ## Pin a release
 
-Commit the starter's `salty.blood` and `salty.lock` in the app workspace root. The v0.4.0 starter pins v0.4.0 and the SHA-256 of its library TAR. Existing apps keep their committed version until you run `update`. The framework's [test lock](../tools/release/salty.lock) stays on v0.1.0 to check that older pins still work.
+Commit the app's `salty.blood` and `salty.lock` in the app workspace root. The sample app pins v0.4.0 and the SHA-256 of its library TAR. Existing apps keep their committed version until you run `update`. The framework's [test lock](../tools/release/salty.lock) stays on v0.1.0 to check that older pins still work.
 
 Run these steps in order and **stop if any command fails**. Substitute your app's entry point and output name for the counter.
 
@@ -53,7 +53,7 @@ If you started with v0.3.0 on BLOOD 0.0.25, first [update the app's workspace pi
 | --- | --- |
 | Prepare a fresh clone or CI build | `blood run salty.blood -- sync` |
 | Require a cached release | `blood run salty.blood -- offline` |
-| Try changes from a sibling checkout | `blood run salty.blood -- local ../SaltyUI` |
+| Try the included framework sources | `blood run salty.blood -- local ../Framework` |
 | Pin v0.4.0 | `blood run salty.blood -- update v0.4.0` |
 | Return to the committed version after a local experiment | `blood run salty.blood -- sync` |
 
@@ -68,13 +68,13 @@ The updater refuses to replace an unmanaged or locally edited `salty/` directory
 3. Run `blood check`, `blood test`, rebuild the app and exercise the changed UI. Commit the lock with any necessary app changes.
 4. To discard **only an uncommitted pin change**, restore the previous `salty.lock` from version control and run sync. For a committed upgrade, revert the upgrade commit, sync and rebuild. Use offline if the previous archive is cached.
 
-Updating the lock replaces the library only. Get the matching recipes, photos and component catalog from a fresh starter. Preserve your own application edits.
+Updating the lock replaces the library only. Get the matching recipes, photos and component catalog from the new ZIP's `App` directory. Preserve your own application edits.
 
 An installed application changes when its developer rebuilds and redistributes it. No update agent runs inside the application.
 
 ## What the download contains
 
-`SaltyUI-v0.4.0.tar` contains only the BLOOD library, platform bindings, member manifest and attribution files. The starter includes this archive, its digest and the updater. The updater accepts regular files in the release layout and rejects unexpected names, duplicate paths and invalid checksums. New versions are trusted through the GitHub release you select. The checksums are unsigned. Treat the framework and native sources as trusted code.
+`SaltyUI-v0.4.0.tar` contains only the BLOOD library, platform bindings, member manifest and attribution files. The app includes this archive, its digest and the updater. The updater accepts regular files in the release layout and rejects unexpected names, duplicate paths and invalid checksums. New versions are trusted through the GitHub release you select. The checksums are unsigned. Treat the framework and native sources as trusted code.
 
 The package layout works around two observed BLOOD 0.0.25 limitations. Fetching the original repository root as a Git package checked the example and benchmark host providers as dependencies. The Windows linker then refused the external C++ sources because external packages only accepted lowercase `.c` or `.m`. The [workspace dependency](../tests/consumer/README.md) links those bindings directly.
 

@@ -9,6 +9,7 @@ import time
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import package
 import windows_smoke as smoke
 import prism
 from windows_smoke import click, visible_pixel as pixel, post, wait_for, windows
@@ -147,19 +148,33 @@ def check(archive, folder, *, isolated=False):
                "BLOOD-UNICODE-LICENSE.txt": ("Unicode", "Copyright")}
     expected = set(copies) | set(notices) | {name + ".exe" for name in DEMOS}
     with zipfile.ZipFile(archive) as bundle:
-        if sorted(bundle.namelist()) != sorted(expected) or any(not i.file_size for i in bundle.infolist()):
-            raise ValueError(f"Expected {len(DEMOS)} demos, {len(assets)} assets, 7 notices and a readme, all nonempty")
+        files = package.local_files(smoke.ROOT)
+        app = package.app_files(package.release_version(files), package.runtime(files))
+        sources = package.framework_files()
+        required = {"README.md": package.source_bytes(smoke.ROOT / "tools/release/download.md")}
+        required.update({f"App/{path}": data for path, data in app.items()})
+        required.update({f"Framework/{path}": data for path, data in sources.items()})
+        programs = {"Windows/" + path for path in expected}
+        if sorted(bundle.namelist()) != sorted(programs | required.keys()):
+            raise ValueError("Unexpected distribution layout, missing files or duplicates")
+        for name, data in required.items():
+            if bundle.read(name) != data:
+                raise ValueError(f"Release copy differs from source: {name}")
+        if any(not bundle.getinfo(path).file_size for path in programs):
+            raise ValueError("Empty demo, artwork or notice")
         for name, path in copies.items():
             expected_bytes = (smoke.ROOT / path).read_bytes()
             if name not in assets:
                 expected_bytes = expected_bytes.replace(b"\r\n", b"\n")
-            if bundle.read(name) != expected_bytes:
+            if bundle.read("Windows/" + name) != expected_bytes:
                 raise ValueError(f"Archive copy differs from this checkout: {name}")
         for name, terms in notices.items():
-            text = bundle.read(name).decode("utf-8")
+            text = bundle.read("Windows/" + name).decode("utf-8")
             if not all(term in text for term in terms):
                 raise ValueError(f"Incomplete notice: {name}")
-        bundle.extractall(folder)
+        bundle.extractall(folder, members=programs)
+        print(f"PASS {len(sources)} source files, {len(app)} app files and {len(programs)} Windows files")
+    folder = folder / "Windows"
 
     env = {key: os.environ[key] for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE",
                                             "LOCALAPPDATA", "APPDATA") if key in os.environ}

@@ -1,9 +1,10 @@
-"""Produce a runtime archive, standalone starter and optional Windows gallery."""
+"""Build the complete SaltyUI ZIP and updater TAR, or portable test fixtures."""
 import argparse
 from hashlib import sha256
 import io
 from pathlib import Path
 import re
+import subprocess
 import tarfile
 import zipfile
 
@@ -70,7 +71,7 @@ def archive(files, compressed=False):
     return data.getvalue()
 
 
-def starter(version, data):
+def app_files(version, data):
     digest = sha256(data).hexdigest()
     workspace = source_bytes(TEMPLATES / "workspace.blood.in")
     main = source_bytes(TEMPLATES / "starter.blood.in")
@@ -81,7 +82,7 @@ def starter(version, data):
         {"desk/main.blood": main, "desk/recipes.blood": recipes},
         workspace=workspace,
     )
-    return archive({
+    return {
         **{f"assets/atlas/{i}.jpg": (ROOT / f"assets/atlas/{i}.jpg").read_bytes() for i in range(7)},
         "assets/atlas/README.md": source_bytes(ROOT / "tools/release/artwork.md"),
         "workspace.blood": workspace,
@@ -95,7 +96,11 @@ def starter(version, data):
         ".gitignore": b"/salty/\n/.salty-cache/\n/.blood/\n/build/\n/counter\n/counter.exe\n",
         "LICENSE": source_bytes(ROOT / "LICENSE"),
         "README.md": source_bytes(ROOT / "tools/release/starter.md"),
-    })
+    }
+
+
+def starter(version, data):
+    return archive(app_files(version, data))
 
 
 def windows(blood, source):
@@ -113,16 +118,39 @@ def windows(blood, source):
     for name in ("LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt"):
         files["BLOOD-" + name] = (blood / name).read_bytes()
     files["Read me.txt"] = source_bytes(ROOT / "tools/release/demos.txt")
+    return files
+
+
+def framework_files():
+    # Only committed source belongs in a distribution. Ignore local builds and caches.
+    subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=ROOT, check=True)
+    source = subprocess.check_output(["git", "archive", "--format=zip", "-0", "HEAD"], cwd=ROOT)
+    with zipfile.ZipFile(io.BytesIO(source)) as tree:
+        return {item.filename: tree.read(item) for item in tree.infolist() if not item.is_dir()}
+
+
+def distribution(app, framework, demos):
+    files = {"README.md": source_bytes(ROOT / "tools/release/download.md")}
+    for folder, contents in (("App", app), ("Framework", framework), ("Windows", demos)):
+        files.update({f"{folder}/{name}": data for name, data in contents.items()})
     return archive(files, compressed=True)
+
+
+def release_version(files):
+    return "v" + re.search(r'version: "([^"]+)"', files["package.blood"].decode())[1]
 
 
 def make(output, blood=None):
     files = local_files(ROOT)
-    version = "v" + re.search(r'version: "([^"]+)"', files["package.blood"].decode())[1]
+    version = release_version(files)
     data = runtime(files)
-    assets = {f"SaltyUI-{version}.tar": data, f"SaltyUI-Starter-{version}.zip": starter(version, data)}
+    assets = {f"SaltyUI-{version}.tar": data}
     if blood:
-        assets[f"SaltyUI-Demos-{version}-windows-x64.zip"] = windows(blood, files)
+        assets[f"SaltyUI-{version}.zip"] = distribution(
+            app_files(version, data), framework_files(), windows(blood, files))
+    else:
+        # Cross-host fixture for byte comparisons and isolated consumer checks only.
+        assets["App.zip"] = starter(version, data)
     output.mkdir(exist_ok=True, parents=True)
     for name, blob in assets.items():
         (output / name).write_bytes(blob)
@@ -134,8 +162,8 @@ def make(output, blood=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "build/release")
+    parser.add_argument("--output", type=Path, help="Defaults to build/release with --windows or build/portable for tests")
     parser.add_argument("--windows", type=Path, metavar="BLOOD_DIST",
                         help="Bundle the build/gui demos and this BLOOD distribution's notices")
     args = parser.parse_args()
-    make(args.output, args.windows)
+    make(args.output or ROOT / ("build/release" if args.windows else "build/portable"), args.windows)
