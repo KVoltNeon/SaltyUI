@@ -2,11 +2,11 @@
 
 Start with one model and one deterministic event trace. Port the model and interaction tests first. Confirm identity across reorder and removal, then compare rendering, accessibility and platform behavior. Use the [source matrix](../inventory/README.md) to track omitted contracts. The pinned frameworks are comparison inputs only.
 
-For the **local upcoming 0.4.0 package (not yet released)** in this checkout, start with the [app authoring guide](authoring.md). For published v0.3.0 releases and upgrades, see [SaltyUI v0.3.0](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.3.0) and [starter and upgrades](updates.md).
+See the [app authoring guide](authoring.md) and [starter and upgrades](updates.md).
 
-## Upgrading from v0.3.0 to upcoming 0.4.0 (local, unreleased)
+## Upgrading from v0.3.0 to v0.4.0
 
-First [upgrade the workspace to BLOOD 0.0.26](toolchain.md#upgrading-a-workspace) and test the existing app. Then try the new library with `blood run salty.blood -- local ../SaltyUI`. The steps below cover the application changes.
+First [upgrade the workspace to BLOOD 0.0.26](toolchain.md#upgrading-a-workspace) and test the existing app. Then run `blood run salty.blood -- update v0.4.0`, review `salty.lock`, run `blood test` and rebuild. The steps below cover the application changes.
 
 1. **Managed motion and reveals first** ([motion.md](motion.md), [authoring.md](authoring.md#motion-reduced-motion-and-reveal-management))
    - Move routine control and layout motion off standalone `Motion.to`/`Motion.tick` plus `Commands.After` timers and onto per-window managed `Frame` motion. Stock controls (`button`, `checkbox`, `switch_control`, `slider`, `tabs`, `picker`, `icon_toggle`) schedule transitions from `WidgetTheme.motion` and stop waking at rest.

@@ -31,7 +31,7 @@ git grep -n "<pattern>" -- ':!inventory/' ':!benchmarks/' ':!tools/premium/rune/
 
 ## Task-to-source routing table
 
-For the local upcoming 0.4.0 authoring APIs see [authoring.md](authoring.md), [migration.md](migration.md), [controls.md](controls.md), [flow.md](flow.md), [edits.md](edits.md), [ai-ui.md](ai-ui.md), and [ai-ui-probes.md](ai-ui-probes.md). For earlier 0.3.0 control and motion evidence see [refinement evidence](refinement-0.3.md). The [window-free wheel replay](../tools/premium/headless_wheel.py) and [offscreen Windows renderer](../tools/premium/offscreen.py) are separate from the live desktop harnesses. Consult [wheel latency](wheel-latency.md) before comparing builds.
+For the 0.4.0 authoring APIs see [authoring.md](authoring.md), [migration.md](migration.md), [controls.md](controls.md), [flow.md](flow.md), [edits.md](edits.md), [ai-ui.md](ai-ui.md), and [ai-ui-probes.md](ai-ui-probes.md). For earlier 0.3.0 control and motion evidence see [refinement evidence](refinement-0.3.md). The [window-free wheel replay](../tools/premium/headless_wheel.py) and [offscreen Windows renderer](../tools/premium/offscreen.py) are separate from the live desktop harnesses. Consult [wheel latency](wheel-latency.md) before comparing builds.
 
 | Task or subsystem | BLOOD source | Native binding | Public contract | Tests and probes | Demos | Focused check |
 | --- | --- | --- | --- | --- | --- | --- |

@@ -14,6 +14,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "tools/premium"))
 from offscreen import stage_renderer
+sys.path.insert(0, str(ROOT / "tools"))
+from check_changed import parse_blood_test_summary
 
 # Display name, wide and compact dimensions, action key, interaction.
 CASES = {
@@ -37,7 +39,15 @@ def run(args, cwd, **kwargs):
     return subprocess.run(args, cwd=cwd, check=True, timeout=180, **kwargs)
 
 
-def capture(blood, app, source, dest, work):
+def check_tests(output, expected):
+    valid, counts, error = parse_blood_test_summary(output)
+    if not valid:
+        raise ValueError(error)
+    if counts["picked"] != expected or counts.get("skipped") != 0:
+        raise ValueError(f"Expected all {expected} studio tests, got {counts['summary']}")
+
+
+def capture(blood, app, source, tests, dest, work):
     name, w, h, cw, ch, key, interaction = CASES[app]
     stage_renderer(work, w, h)
     shutil.copytree(ROOT / "assets/atlas", work / "assets/atlas")
@@ -67,9 +77,6 @@ def capture(blood, app, source, dest, work):
          "-map", "[narrow]", "-frames:v", "1", "-update", "1", "-pix_fmt", "rgb24", dest / f"{app}-7.png"], work)
     if len({(dest / s["image"]).read_bytes() for s in samples[:-1]}) < 2:
         raise ValueError(f"{app} replay had no visible change")
-    tests = re.findall(r'^test "([^"]+)"', source, re.MULTILINE)
-    if not tests:
-        raise ValueError(f"{app} has no behavioral test")
     report = dict(id=app, name=name, interaction=interaction, tests=tests, samples=samples,
                   sha256=hashlib.sha256(source.encode()).hexdigest())
     (dest / f"{app}.json").write_text(json.dumps(report, ensure_ascii=False), encoding="utf8")
@@ -96,9 +103,18 @@ def main():
     shutil.copytree(ROOT / "assets/atlas", dest / "assets/atlas", dirs_exist_ok=True)
     sources = {app: ROOT / "examples/studio" / (app + ".blood") for app in apps}
     if args.review:
-        run([blood, "test", *sources.values()], ROOT)
+        texts = {app: path.read_text(encoding="utf8") for app, path in sources.items()}
+        tests = {app: re.findall(r'^test "([^"]+)"', text, re.MULTILINE) for app, text in texts.items()}
+        for app, names in tests.items():
+            if not names:
+                raise ValueError(f"{app} has no behavioral test")
+        result = subprocess.run([blood, "test", *sources.values()], cwd=ROOT, timeout=180,
+                                stdout=subprocess.PIPE, encoding="utf8", errors="replace")
+        print(result.stdout, end="", flush=True)
+        result.check_returncode()
+        check_tests(result.stdout, sum(map(len, tests.values())))
     reports = []
-    for app, path in sources.items():
+    for app in sources:
         print("Building", app, flush=True)
         with tempfile.TemporaryDirectory(dir=dest, ignore_cleanup_errors=True) as folder:
             work = Path(folder)
@@ -106,7 +122,7 @@ def main():
             run([blood, "build", f"salty.studio.{app}.main", "-o", binary], ROOT)
             run(["llvm-objcopy", "--subsystem=windows", binary, dest / (app + ".exe")], ROOT)
             if args.review:
-                reports.append(capture(blood, app, path.read_text(encoding="utf8"), dest, work))
+                reports.append(capture(blood, app, texts[app], tests[app], dest, work))
     if args.review:
         template = (HERE / "studio.html").read_text(encoding="utf8")
         payload = json.dumps(reports, ensure_ascii=False).replace("<", r"\u003c")

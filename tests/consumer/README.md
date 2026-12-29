@@ -1,6 +1,6 @@
 # Independent BLOOD consumer
 
-The 0.3.0 [photo counter](starter.blood.in) is compiled from the packaged starter by `python -B tools/release/verify.py`. Its test reverses a switch, filters photos, commits a choice and checks focus and the final wake deadline. The separate `--pinned` verification still uses [the original Counter](main.blood.in) against the v0.1.0 library. The check below continues to verify the minimal Counter and the API guide as local consumers.
+The 0.4.0 [photo counter](starter.blood.in) is compiled from the packaged starter by `python -B tools/release/verify.py`. Its tests activate the counter as one accessible target, reverse a switch, filter photos, commit a choice and check focus and the final wake deadline. The separate `--pinned` verification still uses [the original Counter](main.blood.in) against the v0.1.0 library. The check below continues to verify the minimal Counter and the API guide as local consumers.
 
 This test creates a temporary two-package workspace. The `desk` application uses a local path dependency on `salty`. The only framework inputs are the library declaration, `src/` and `native/`. No example code, test sources, upstream checkouts or Rust tools are required.
 
@@ -38,4 +38,4 @@ The [consumer manifest](package.blood.in) explicitly grants `.Fs` to the applica
 5. A build links `desk.main` as a native Windows executable, using the library's platform bindings through the package dependency.
 6. The script then replaces the staged application with the [API guide](../../docs/api.md) example and builds it as `documented.exe`.
 
-The integration test passed on Windows 11 x86-64 with BLOOD 0.0.25 in Windows PowerShell 5.1 and PowerShell 7.7. It covers local workspace consumption. For a cached archive, an explicit GitHub release, a local checkout or an upgrade, see the [BLOOD updater](../../docs/updates.md) and [distribution tests](../../tools/release/README.md).
+The integration test covers local workspace consumption. For a built starter, run `./tests/services/picker.ps1 -Starter -Executable PATH` on Windows to check count activation and photo selection with MSAA. For a cached archive, an explicit GitHub release, a local checkout or an upgrade, see the [BLOOD updater](../../docs/updates.md) and [distribution tests](../../tools/release/README.md).

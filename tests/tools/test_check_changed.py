@@ -129,7 +129,7 @@ class CheckChangedMappingTests(unittest.TestCase):
         self.assertIn("atlas-lifetime", gui_names)
         # windows_gui.ps1 copies every interactive demo.
         self.assertIn(
-            "@('hello','editor','data','workspace','gallery','atlas','motion','prism','console','library','preferences','probe')",
+            "@('hello','editor','data','workspace','gallery','atlas','motion','prism','console','library','preferences','sona','probe')",
             gui_by_name["build-demos"].argv[-1],
         )
         self.assertLess(gui_names.index("build-demos"), gui_names.index("build-gui-copies"))

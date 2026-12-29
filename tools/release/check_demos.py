@@ -97,6 +97,17 @@ def library(proc, hwnd):
     wait_canvas(proc, hwnd, 8, 8, 0xeef4f7, "Vesper")
 
 
+def sona(proc, hwnd):
+    wait_canvas(proc, hwnd, 8, 8, 0x100d0d, "Sona sidebar")
+    width, _ = smoke.rect(hwnd)
+    x = width - 300
+    wait_for(proc, lambda: pixel(hwnd, x, 10) != 0x1e1919)
+    smoke.send_key(hwnd, ord("Q"))
+    wait_canvas(proc, hwnd, x, 10, 0x1e1919, "Sona queue")
+    smoke.send_key(hwnd, ord("Q"))
+    wait_for(proc, lambda: pixel(hwnd, x, 10) != 0x1e1919)
+
+
 def preferences(proc, hwnd):
     wait_canvas(proc, hwnd, 8, 8, 0xe1edf3, "Reading preferences")
     smoke.send_key(hwnd, 9)  # Tab to Dark mode.
@@ -117,12 +128,16 @@ DEMOS = {
     "gallery": ("SaltyUI Gallery", smoke.gallery),
     "console": ("Archive log", console),
     "library": ("Vesper | Music Library", library),
+    "sona": ("Sona", sona),
     "preferences": ("Reading preferences", preferences),
 }
 
 
 def check(archive, folder, *, isolated=False):
     assets = {f"assets/atlas/{i}.jpg" for i in range(7)}
+    assets.update(f"assets/sona/{i}.png" for i in range(16))
+    assets.update(f"assets/sona/{file}" for file in (
+        "hero.png", "vinyl.png", "InterVariable.ttf", "Inter-LICENSE.txt", "Rune-LICENSE.txt", "README.md"))
     copies = {name: name for name in assets | {"LICENSE"}}
     copies.update({"RUNE-LICENSE": "inventory/rune/LICENSE", "Read me.txt": "tools/release/demos.txt",
                    "GPUI-LICENSE": "inventory/gpui/notices/LICENSE-APACHE",
@@ -133,7 +148,7 @@ def check(archive, folder, *, isolated=False):
     expected = set(copies) | set(notices) | {name + ".exe" for name in DEMOS}
     with zipfile.ZipFile(archive) as bundle:
         if sorted(bundle.namelist()) != sorted(expected) or any(not i.file_size for i in bundle.infolist()):
-            raise ValueError(f"Expected {len(DEMOS)} demos, 7 photos, 7 notices and a readme, all nonempty")
+            raise ValueError(f"Expected {len(DEMOS)} demos, {len(assets)} assets, 7 notices and a readme, all nonempty")
         for name, path in copies.items():
             expected_bytes = (smoke.ROOT / path).read_bytes()
             if name not in assets:

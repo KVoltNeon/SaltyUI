@@ -56,15 +56,15 @@ public static class SaltyPickerProbe {
         var client = (IAccessible)obj;
         int id = 0;
         switch (step) {
-            case 0: id = Child(client, 43, "Count: 0", 0); break;
+            case 0: id = Child(client, 43, "Count 0, add one", 0); break;
             case 1:
-                if (Child(client,43,"Count: 1",0)==0) return false;
+                if (Child(client,43,"Count 1, add one",0)==0) return false;
                 id = Child(client,43,"Photo: Alpine lake",0x400); break;
             case 2:
                 if (Child(client,42,"Find a photo",0)==0) return false;
                 id = Child(client,34,"Coastal path",0); break;
             case 3: return Child(client,43,"Photo: Coastal path",0x400)>0 &&
-                                 Child(client,43,"Count: 1",0)>0;
+                                 Child(client,43,"Count 1, add one",0)>0;
         }
         if (id == 0) return false;
         client.accDoDefaultAction(id);

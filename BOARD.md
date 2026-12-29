@@ -4,9 +4,13 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 [Source evidence](inventory/README.md) · [API](docs/api.md) · [Native captures](docs/screens/README.md) · [Platform checks](docs/validation.md) · [Measurements](docs/benchmarks.md) · [Pinned inputs](upstream.lock.json)
 
+## v0.4.0 release
+
+The user's 2026-12-29 release request supersedes the earlier holds below. [Release notes](docs/notes-0.4.0.md) · [Starter and updates](docs/updates.md) · [Windows distribution checks](tools/release/README.md). Use the release branch for validation. Keep the design studies, their approval scopes and the legacy v0.1.0 restore test separate.
+
 ## Active study · Photo workspace, messaging and finance
 
-The [three-pass investigation](docs/engineering/rune-study/README.md) and [independent review](docs/engineering/rune-study/review.md) cover local c7ead93 and the separate Rune study pin 4db55851. The control package starts with `e8cd2cc6`. The local candidate starts with `a21223da`. Keep both in the sibling study-evidence folder. The six earlier release blockers have targeted fixes in the candidate. See [regression scope](docs/engineering/rune-study/changes.md). The release remains on hold.
+The [three-pass investigation](docs/engineering/rune-study/README.md) and [independent review](docs/engineering/rune-study/review.md) cover local c7ead93 and the separate Rune study pin 4db55851. The control package starts with `e8cd2cc6`. The local candidate starts with `a21223da`. Keep both in the sibling study-evidence folder. The six earlier release blockers have targeted fixes in the candidate. See [regression scope](docs/engineering/rune-study/changes.md). That candidate was held for review.
 
 Use the [design workflow](docs/design-workflow.md) for the new products. Preserve the previous desktop trials, the frozen Sona work and the original Rune inventory pin. No approval for these three experiences carries over from Sona.
 
@@ -22,13 +26,13 @@ Use [the compact review record](docs/engineering/rune-study/iterations.md#compac
 
 Open `../SaltyUI-references/SaltyUI current/README.md` for the Windows executables and app sources rebuilt against local runtime `349b2b80` on BLOOD 0.0.26. The 35 app tests, ten retained recipe tests, 72 offscreen comparisons and 88 desktop actions passed. See [verification scope](docs/validation.md#blood-0026-study-build). The reviewed designs and the rebuilt binaries have separate evidence.
 
-Start with the [authoring trials](docs/engineering/rune-study/authoring-trials.md) when choosing the next improvement. Check both application and SDK size. Test new authoring guidance on fresh work and keep user approvals separate from delegated decisions. No public release.
+Start with the [authoring trials](docs/engineering/rune-study/authoring-trials.md) when choosing the next improvement. Check both application and SDK size. Test new authoring guidance on fresh work and keep user approvals separate from delegated decisions. The study packs remain local.
 
 ## Previous design work · Desktop demo refresh
 
 **Paused on 2026-12-29 at the user's request.** The [element authoring model](docs/authoring.md#compose-a-screen) and panel transitions are in the checkout. Three fresh authors used local runtime `2ce7ef47` in `../SaltyUI-references/composition-study/`. Preserve their submissions and the existing Rune recordings. That runtime passed 25/25 integration checks. The follow-up `e8cd2cc6` fixes pointer focus halos on composed buttons and letter spacing during caption animation. The 372 BLOOD tests passed. The full follow-up validation was stopped before completion.
 
-Eight of twelve paired replays finished. Check the editor and preferences submissions, then check where data and gallery stopped before resuming. The editor offers Open instead of New. Disclose any changed action. Verify both pins, complete the comparison and rerun integration before claiming a milestone. The release hold remains in place.
+Eight of twelve paired replays finished. Check the editor and preferences submissions, then check where data and gallery stopped before resuming. The editor offers Open instead of New. Disclose any changed action. Verify both pins, complete the comparison and rerun integration before claiming a milestone. This study remains paused.
 
 The user first requested independent SaltyUI designs, then reviewed the twelve Rune counterparts and preferred their motion and artwork. On 2026-12-29 they requested another blind SaltyUI pass on the updated local package against the same Rune outputs. Preserve the first drafts and Rune builds. Sona stays locked. This is an authoring experiment. The classic demos remain available.
 
@@ -38,7 +42,7 @@ The updated local runtime starts with SHA-256 `de204906efef82d7`. The earlier tr
 
 ## Desktop music player
 
-**Gates A and B passed on 2026-12-28.** The user approved Rune Sona v2, SHA-256 `EE0CEF26306E8FCD5D44BDB3D0510597C829282D4E871DFE713B6D22C7227C55`, reviewed Rove and approved the [SaltyUI reproduction](docs/sona.md) after the button and dial refinements. Runtime optimization is authorized. The 0.4.0 release hold is unchanged.
+**Gates A and B passed on 2026-12-28.** The user approved Rune Sona v2, SHA-256 `EE0CEF26306E8FCD5D44BDB3D0510597C829282D4E871DFE713B6D22C7227C55`, reviewed Rove and approved the [SaltyUI reproduction](docs/sona.md) after the button and dial refinements. Runtime optimization is authorized. This approval covers the reproduction.
 
 The frozen target is `../SaltyUI-references/music-studio/approved-EE0CEF26.zip`. Use a writable copy to replay the app. The archive includes the source, assets, pin, original brief, visual specification, checksums, native recording and scripted samples. Preserve the first review and the live session separately. [Build identity, replay steps and limitations](docs/engineering/music-reference.md#second-review).
 
@@ -73,11 +77,11 @@ Proposed follow-ups after music include a photo gallery, messaging, settings, a 
 
 ## Local 0.4.0 · Build and revise a responsive UI
 
-**Historical release hold.** The earlier candidate passed 24 integration checks and 11 demo checks. The [visual review](docs/visual-review-0.4.md) found six defects despite those passes. The [subsequent fixes and tests](docs/engineering/rune-study/changes.md) cover all six. The release remains on hold.
+**Historical release hold.** The earlier candidate passed 24 integration checks and 11 demo checks. The [visual review](docs/visual-review-0.4.md) found six defects despite those passes. The [subsequent fixes and tests](docs/engineering/rune-study/changes.md) cover all six. That candidate was held for review.
 
 [Authoring guide](docs/authoring.md) · [Implementation checklist and tests](docs/ai-ui.md#implementation-checklist) · [Seven historical probes](docs/ai-ui-probes.md) · [Local validation](docs/validation.md#local-040-checks) · [Quick performance checks](docs/quick-perf.md)
 
-The checkout targets 0.4.0. The latest published version is [v0.3.0](#v030-published). Start with the [transport recipe](tests/consumer/recipes.blood.in). It binds Save to item 42, changes the playback glyph and closes a queue under a controlled clock. Follow the same heart into an [Atlas card](examples/atlas.blood#L264) or move Save between layouts in [Vesper](examples/library.blood).
+The previous release was [v0.3.0](#v030-published). Start with the [transport recipe](tests/consumer/recipes.blood.in). It binds Save to item 42, changes the playback glyph and closes a queue under a controlled clock. Follow the same heart into an [Atlas card](examples/atlas.blood#L264) or move Save between layouts in [Vesper](examples/library.blood).
 
 - [x] **P0** Direct and keyed buttons share visual content, interaction and one accessible target. Typed bindings and stable IDs keep repeated Save actions local. [Controls](docs/controls.md) · [Binding tests](tests/binding_tests.blood)
 - [x] **P0** Filled and outlined icons use validated geometry, theme colors and independent hit bounds. Atlas keeps a 38 DIP heart target during selection. [Icon implementation](src/icons.blood) · [Geometry tests](tests/services/button_content_tests.blood)

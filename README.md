@@ -3,9 +3,9 @@
   SaltyUI
 </h1>
 
-**SaltyUI 0.3.0** · [Release checks](docs/release-candidate-0.3.0.md) · [Screens and recordings](docs/appearance-0.3.md) · [Managed motion](docs/motion.md) · [Controls](docs/view.md) · [Searchable picker](docs/pickers.md)
+**SaltyUI 0.4.0** · [Release notes](docs/notes-0.4.0.md) · [Earlier screenshots](docs/appearance-0.3.md) · [Managed motion](docs/motion.md) · [Controls](docs/view.md) · [Searchable picker](docs/pickers.md)
 
-**Local 0.4.0 (not yet released)** · [App authoring](docs/authoring.md) · [Migration](docs/migration.md) · [Buttons and icons](docs/controls.md) · [Flow and typography](docs/flow.md) · [Bounded edits](docs/edits.md)
+[App authoring](docs/authoring.md) · [Migration](docs/migration.md) · [Buttons and icons](docs/controls.md) · [Flow and typography](docs/flow.md) · [Bounded edits](docs/edits.md)
 
 For the current desktop work see [motion and artwork findings](docs/engineering/motion-review.md), [drawing and image APIs](docs/premium-api.md) and the [offline starter recipes](tests/consumer/recipes.blood.in).
 
@@ -21,10 +21,10 @@ Build this branch with BLOOD 0.0.26. Run Gallery to reverse a spring, try the co
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.3.0/SaltyUI-Demos-v0.3.0-windows-x64.zip">Try the Windows demos</a></strong> &nbsp; · &nbsp;
-  <a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.3.0/SaltyUI-Starter-v0.3.0.zip">Download the starter</a> &nbsp; · &nbsp;
+  <strong><a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0/SaltyUI-Demos-v0.4.0-windows-x64.zip">Try the Windows demos</a></strong> &nbsp; · &nbsp;
+  <a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0/SaltyUI-Starter-v0.4.0.zip">Download the starter</a> &nbsp; · &nbsp;
   <a href="docs/api.md">API guide</a> &nbsp; · &nbsp;
-  <a href="https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.3.0">v0.3.0</a>
+  <a href="https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.4.0">v0.4.0</a>
 </p>
 
 <p align="center">
@@ -59,7 +59,7 @@ Both recordings show real Windows clients. Motion plays one nine-second cycle at
 
 ## Try it
 
-**Windows x64** · Extract the [demo ZIP](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.3.0/SaltyUI-Demos-v0.3.0-windows-x64.zip) and open `gallery.exe`, `prism.exe`, `motion.exe` or `atlas.exe`. Keep the assets folder beside Atlas. These builds are unsigned and may need the [Visual C++ runtime](docs/toolchain.md). Press Ctrl+Shift+I to inspect controls, hit targets and drawing counts.
+**Windows x64** · Extract the [demo ZIP](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0/SaltyUI-Demos-v0.4.0-windows-x64.zip) and open `gallery.exe`, `prism.exe`, `motion.exe` or `atlas.exe`. Keep the assets folder beside the executables. These builds are unsigned and may need the [Visual C++ runtime](docs/toolchain.md). Press Ctrl+Shift+I to inspect controls, hit targets and drawing counts.
 
 | [Workspace](examples/workspace.blood) | [Data](examples/data.blood) | [Editor](examples/editor.blood) |
 | --- | --- | --- |
@@ -68,15 +68,16 @@ Both recordings show real Windows clients. Motion plays one nine-second cycle at
 
 [Gallery](examples/gallery.blood) demonstrates interruptible springs and theming. [Lights](examples/hello.blood) shows a small custom switch. [All screenshots](docs/screens/README.md)
 
-Build these examples from the **unreleased 0.4.0 checkout** with `.\build.ps1 -Demos preferences,library,console` on Windows. To build just the preferences app with BLOOD, run `blood build salty.preferences.main`.
+The ZIP includes these four apps. Build them from source with `.\build.ps1 -Demos preferences,library,console,sona` on Windows. To build just the preferences app with BLOOD, run `blood build salty.preferences.main`.
 
+- [Sona](docs/sona.md) simulates playback. Press Q to open the queue or N to expand Now Playing. Use a writable folder for its session file.
 - [Reading preferences](examples/preferences.blood) updates a chapter preview as you change text size, search editions or edit the heading. Try the [segmented buttons](docs/segmented.md) with the arrow keys, clear the [required field](docs/form-field.md) and open the [reading details](docs/reflow.md).
 - [Vesper](examples/library.blood) combines transport controls, composable rows and an animated queue. Keep `assets/atlas` beside the executable.
 - [Archive log](examples/console.blood) uses a responsive grid, a searchable region picker and visual rows to inspect incidents.
 
 ## Start an app
 
-Extract the [starter](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.3.0/SaltyUI-Starter-v0.3.0.zip) into an empty folder. With BLOOD 0.0.25 and your [platform tools](#build-from-source) installed, run these commands there.
+Extract the [starter](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0/SaltyUI-Starter-v0.4.0.zip) into an empty folder. With BLOOD 0.0.26 and your [platform tools](#build-from-source) installed, run these commands there.
 
 ~~~sh
 blood run salty.blood -- offline
@@ -87,18 +88,20 @@ blood build desk.main -o counter.exe
 Open `counter.exe` on Windows. On macOS or Linux use `-o counter` and run `./counter`. The starter includes its pinned framework archive. Edit `desk/main.blood` to change the button or how it responds to activation.
 
 ~~~blood
-let bar = salty.View.toolbar("tools",[
-    salty.View.button("count","Count: ${app.count}"),
-    salty.View.switch_control("theme","Dark appearance",app.dark),
-    salty.View.button("clear","Reset",.{ intent: .Secondary })
-],.{ gap: 12.0 })
-let h = f.toolbar_height(bar,width,t)
-let _ = f.mount_at(bar,salty.Rect.new(20.0,20.0,width,h),t)
+@derive(Copy, std.Json)
+priv enum Intent { Add, Theme, Clear }
+
+priv fn counter(count: u64) -> salty.El {
+    salty.row().center().gap(9.0).radius(21.0).fill(0x17634aff).color(0xffffffff)
+        .named("add").press("Count $count, add one",Intent.Add).hover_fill(0x20795cff).press_scale(0.94)
+        .child(salty.icon(salty.Icon.plus(),17.0))
+        .child(salty.text("Count $count").named("count").center().font(15.0,600))
+}
 ~~~
 
-The [starter](tests/consumer/starter.blood.in) keeps the same control keys when the toolbar wraps. Its headless test reverses the theme switch, filters the photo picker and checks that the animation clock settles.
+The [starter](tests/consumer/starter.blood.in) exposes the icon and changing caption as one button. Its tests activate the counter, reverse the theme switch, filter the photo picker and check that the animation clock settles.
 
-[Local development, updates and rollback](docs/updates.md) · [Application walkthrough](docs/api.md) · [App authoring (local 0.4.0, unreleased)](docs/authoring.md) · [Migration](docs/migration.md) · [Consumer recipes](tests/consumer/recipes.blood.in)
+[Local development, updates and rollback](docs/updates.md) · [Application walkthrough](docs/api.md) · [App authoring](docs/authoring.md) · [Migration](docs/migration.md) · [Consumer recipes](tests/consumer/recipes.blood.in)
 
 ## Build from source
 
@@ -131,7 +134,7 @@ blood build salty.motion.main -o motion
 
 | Area | Guides |
 | --- | --- |
-| Author (local 0.4.0, unreleased) | [App authoring](docs/authoring.md) · [Migration](docs/migration.md) · [Buttons and icons](docs/controls.md) · [Flow and typography](docs/flow.md) · [Bounded edits](docs/edits.md) |
+| Author | [App authoring](docs/authoring.md) · [Migration](docs/migration.md) · [Buttons and icons](docs/controls.md) · [Flow and typography](docs/flow.md) · [Bounded edits](docs/edits.md) |
 | Compose | [Views and styles](docs/view.md) · [Layout and events](docs/layout.md) · [Variable-height lists](docs/row_heights.md) |
 | Draw | [Rendering](docs/render.md) · [Images and paths](docs/premium-api.md) · [Motion](docs/motion.md) |
 | Interact | [Controls and system services](docs/services.md) · [Keyboard shortcuts](docs/keymap.md) · [Async work](docs/work.md) |

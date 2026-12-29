@@ -2,7 +2,7 @@
 
 [Handoff board](../BOARD.md) · [App authoring guide](authoring.md) · [Implementation checklist](#implementation-checklist) · [First-pass evaluation](#first-pass-evaluation)
 
-The local 0.4.0 checkout is unreleased. The design goal is a first working screen with clear hierarchy, correct actions, responsive layout and purposeful motion. A follow-up such as “move Save into the header on narrow windows” should preserve the item and its behavior. The library runs offline. The app owns its state and supplies the identity and intent of each control.
+The design goal is a first working screen with clear hierarchy, correct actions, responsive layout and purposeful motion. A follow-up such as “move Save into the header on narrow windows” should preserve the item and its behavior. The library runs offline. The app owns its state and supplies the identity and intent of each control.
 
 ## Choose motion by behavior
 

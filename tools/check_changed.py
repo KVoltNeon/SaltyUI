@@ -31,8 +31,8 @@ ISOLATED_CHECKS = {
 }
 
 CORE_SMOKE_DEMOS = ("hello", "editor", "data", "workspace", "gallery")
-GUI_COPY_DEMOS = (*CORE_SMOKE_DEMOS, "atlas", "motion", "prism", "console", "library", "preferences")
-ALL_BUILD_PS1_DEMOS = (*GUI_COPY_DEMOS, "probe", "fairness", "sona")
+GUI_COPY_DEMOS = (*CORE_SMOKE_DEMOS, "atlas", "motion", "prism", "console", "library", "preferences", "sona")
+ALL_BUILD_PS1_DEMOS = (*GUI_COPY_DEMOS, "probe", "fairness")
 GUI_COPY_CHECKS = ("atlas-interaction", "atlas-lifetime", "prism-interaction")
 INLINE_TEST_EXAMPLES = {
     "examples/atlas.blood",

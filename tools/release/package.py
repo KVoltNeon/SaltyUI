@@ -100,10 +100,15 @@ def starter(version, data):
 
 def windows(blood, source):
     files = {name: source[name] for name in NOTICES}
-    for demo in ("atlas", "motion", "prism", "data", "editor", "workspace", "hello", "gallery", "console", "library", "preferences"):
+    for demo in ("atlas", "motion", "prism", "data", "editor", "workspace", "hello", "gallery", "console", "library", "preferences", "sona"):
         files[demo + ".exe"] = (ROOT / "build/gui" / (demo + ".exe")).read_bytes()
     for i in range(7):
         name = f"assets/atlas/{i}.jpg"
+        files[name] = (ROOT / name).read_bytes()
+    covers = [f"{i}.png" for i in range(16)]
+    for asset in [*covers, "hero.png", "vinyl.png", "InterVariable.ttf",
+                  "Inter-LICENSE.txt", "Rune-LICENSE.txt", "README.md"]:
+        name = f"assets/sona/{asset}"
         files[name] = (ROOT / name).read_bytes()
     for name in ("LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt"):
         files["BLOOD-" + name] = (blood / name).read_bytes()
