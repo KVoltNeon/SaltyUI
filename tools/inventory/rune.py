@@ -6,6 +6,7 @@ Reads committed bytes through git archive, independent of worktree and CRLF.
 import argparse
 from collections import Counter
 import csv
+import lzma
 from hashlib import blake2b
 from pathlib import Path
 import re
@@ -54,7 +55,7 @@ def row(group, kind, name, path, line, gap="Port and test"):
         return
     ids.add(idx)
     if group not in writers:
-        f = (OUT / (group + ".tsv")).open("w", newline="", encoding="utf-8")
+        f = lzma.open(OUT / (group + ".tsv.xz"), "wt", encoding="utf-8", newline="", preset=4)
         handles.append(f)
         writers[group] = csv.writer(f, delimiter="\t", lineterminator="\n")
         writers[group].writerow(columns)
@@ -248,11 +249,11 @@ def collect(path, src):
 def check_builder_evidence():
     """The same method in docs/api-index.md and the Rust AST must share evidence."""
     aliases = {}
-    with (OUT / "builders.tsv").open(encoding="utf-8", newline="") as f:
+    with lzma.open(OUT / "builders.tsv.xz", "rt", encoding="utf-8", newline="") as f:
         for item in csv.DictReader(f, delimiter="\t"):
             method = item["name"].partition("(")[0].split("::")[-1].partition("<")[0]
             aliases[item["source"], method] = item
-    with (OUT / "public.tsv").open(encoding="utf-8", newline="") as f:
+    with lzma.open(OUT / "public.tsv.xz", "rt", encoding="utf-8", newline="") as f:
         for item in csv.DictReader(f, delimiter="\t"):
             if item["kind"] != "fn":
                 continue
@@ -268,7 +269,7 @@ def generate(ref):
             assert r["status"] in ("partial", "implemented", "verified")
             assert r["id"] not in overrides
             overrides[r["id"]] = tuple(r[c] for c in columns[4:])
-    cmd = ["git", "-C", str(ref), "archive", "--format=tar", REV]
+    cmd = ["git", "-c", "core.autocrlf=false", "-C", str(ref), "archive", "--format=tar", REV]
     with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
         with tarfile.open(mode="r|", fileobj=proc.stdout, bufsize=2**20) as tf:
             for member in tf:
@@ -299,7 +300,12 @@ def main():
         OUT = Path(temp)
         generate(options.checkout.resolve())
         for file in sorted(OUT.iterdir()):
-            if file.read_bytes() != (expected / file.name).read_bytes():
+            original = expected / file.name
+            if file.suffix == ".xz":
+                same = lzma.decompress(file.read_bytes()) == lzma.decompress(original.read_bytes())
+            else:
+                same = file.read_bytes() == original.read_bytes()
+            if not same:
                 raise SystemExit(f"Stale matrix file: {file.name}")
 
 

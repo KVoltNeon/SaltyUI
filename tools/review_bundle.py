@@ -1,6 +1,7 @@
 """Assemble the local Windows review ZIP from verified captures and recorded data."""
 import argparse
 import json
+import subprocess
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 
@@ -140,15 +141,21 @@ def main():
     candidate = "rc-0.3.0-final" if release else "rc-0.3.0"
     ART.clear()
     page = "\n".join(render(release))
-    for name in ART:
-        if (source/name).stat().st_size < 256:
-            raise ValueError(name)
+    def capture(name):
+        path = source / name
+        if release and not path.exists():
+            pin = "44a17bd4a5e10aa1254263fa40157a950a14751d"
+            return subprocess.check_output(["git", "show", f"{pin}:{name}"], cwd=ROOT)
+        return path.read_bytes()
     if not release:
         (REVIEW/"index.html").write_text(page, encoding="utf-8")
     with ZipFile(package, "w", compression=ZIP_DEFLATED, compresslevel=5) as bundle:
         bundle.writestr("index.html", page)
         for name in sorted(ART):
-            bundle.write(source/name, name)
+            data = capture(name)
+            if len(data) < 256:
+                raise ValueError(name)
+            bundle.writestr(name, data)
         if release:
             for name in ("release-candidate-0.3.0", "wheel-latency", "appearance-0.3", "refinement-0.3",
                          "notes-0.3.0", "release-0.3.0"):

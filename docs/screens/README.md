@@ -2,24 +2,26 @@
 
 These are client-area captures from the BLOOD executables on Windows 11 x64, using Direct2D and DirectWrite at 96 DPI. Each view uses the same [desktop API](../api.md). The examples ship with generated or embedded data.
 
+The older captures and two GIF recordings are served from the [frozen v0.3.0 tree](https://github.com/KVoltNeon/SaltyUI/tree/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/). The historical review tool can read those bytes from Git history. For a shallow checkout, fetch the v0.3.0 tag before rebuilding that review.
+
 ## 0.3.0 candidate
 
 See the [release review](../appearance-0.3.md) for all 36 stills and four silent recordings of Gallery and Atlas. These use the Windows renderer offscreen with a scripted clock. [Separate native timing results](../release-candidate-0.3.0.md) cover real window paints.
 
-The [subsequent review](../refinement-0.3.md) uses a separate [set of offscreen renders](030/refined/gallery-940x700-1.png) from Windows Direct2D and DirectWrite. The table below preserves the first candidate's desktop captures.
+The [subsequent review](../refinement-0.3.md) uses a separate [set of offscreen renders](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/refined/gallery-940x700-1.png) from Windows Direct2D and DirectWrite. The table below preserves the first candidate's desktop captures.
 
 Use the [capture commands](../candidate-0.3.md#reproduce) on a 96 DPI desktop. The before images come from the v0.2.0 tag built on the same computer. The full local review includes 360, 768 and 1280 DIP clients plus four six-second recordings. These stills preserve the original client sizes.
 
 | Example | v0.2.0 | Candidate | Interaction |
 | --- | --- | --- | --- |
-| Gallery | [Motion preview](030/gallery-before.png) | [Controls](030/gallery.png) | [Dark](030/gallery-dark.png) · [No results](030/gallery-360-empty.png) · [Curves](030/gallery-motion.png) · [10,000 items](030/gallery-list.png) |
-| Atlas | [Original](030/atlas-before.png) | [Search and sort](030/atlas.png) | [Picker](030/atlas-picker.png) · [Preview](030/atlas-preview.png) |
-| Workspace | [Buttons](030/workspace-before.png) | [Tabs and chart](030/workspace.png) | Switch sections or open a second inspector. |
-| Editor | [Toolbar](030/editor-before.png) | [Measured actions](030/editor.png) | [360 DIP client](030/editor-360.png) |
+| Gallery | [Motion preview](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/gallery-before.png) | [Controls](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/gallery.png) | [Dark](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/gallery-dark.png) · [No results](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/gallery-360-empty.png) · [Curves](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/gallery-motion.png) · [10,000 items](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/gallery-list.png) |
+| Atlas | [Original](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/atlas-before.png) | [Search and sort](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/atlas.png) | [Picker](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/atlas-picker.png) · [Preview](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/atlas-preview.png) |
+| Workspace | [Buttons](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/workspace-before.png) | [Tabs and chart](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/workspace.png) | Switch sections or open a second inspector. |
+| Editor | [Toolbar](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/editor-before.png) | [Measured actions](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/editor.png) | [360 DIP client](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/editor-360.png) |
 
-[Independent starter search](030/starter-search.png) · [Committed at 300 DIPs](030/starter-narrow.png) · [Prism](030/prism.png) · [Motion](030/motion.png) · [Data](030/data.png) · [Lights](030/hello.png)
+[Independent starter search](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/starter-search.png) · [Committed at 300 DIPs](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/starter-narrow.png) · [Prism](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/prism.png) · [Motion](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/motion.png) · [Data](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/data.png) · [Lights](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/hello.png)
 
-![Searchable component gallery with a spring preview and editable preset](030/gallery.png)
+![Searchable component gallery with a spring preview and editable preset](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/030/gallery.png)
 
 ## Earlier releases
 
@@ -33,7 +35,7 @@ The following images remain available as historical references for the original 
 
 ## Motion
 
-[Motion](../motion.md) uses the same spring API as the controls. [Watch the nine-second cycle](motion.gif) or [reproduce both recordings](../../tools/showcase/README.md).
+[Motion](../motion.md) uses the same spring API as the controls. [Watch the nine-second cycle](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/motion.gif) or [reproduce both recordings](../../tools/showcase/README.md).
 
 ![Ribbon pose, with pause, replay, scrubbing and reduced motion](motion.png)
 

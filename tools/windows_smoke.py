@@ -207,6 +207,10 @@ def workspace(proc, hwnd):
         width = rect(hwnd)[0]
         click(hwnd, width - round(75*s), round(45*s))
         added = wait_for(proc, lambda: windows(proc.pid).get(f"SaltyUI Inspector {n}"))
+        # A visible HWND may still be inside ShowWindow. Confirm the new
+        # client's own first paint before resizing, away from the first inspector.
+        place_client(proc, added)
+        wait_for(proc, lambda: visible_pixel(added, int(35*s), int(260*s)) in (0xbc5826, 0xa44919))
         place_workspace_window(added, 130 + int(620*s), int(370*s), int(365*s))
         wait_for(proc, lambda: visible_pixel(added, int(35*s), int(260*s)) in (0xbc5826, 0xa44919))
         return added

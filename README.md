@@ -35,7 +35,7 @@ Build this branch with BLOOD 0.0.26. Run Gallery to reverse a spring, try the co
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/screens/motion.png">
-    <img src="docs/screens/motion.gif" width="840" alt="A row of colored strokes moves in a wave, curls into an orbit, then opens like a fan.">
+    <img src="https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/motion.gif" width="840" alt="A row of colored strokes moves in a wave, curls into an orbit, then opens like a fan.">
   </picture>
 </p>
 
@@ -48,7 +48,7 @@ Build this branch with BLOOD 0.0.26. Run Gallery to reverse a spring, try the co
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/screens/atlas.png">
-    <img src="docs/screens/atlas.gif" width="900" alt="Atlas scrolls through a photo collection, saves a favorite, opens three previews and switches to dark mode.">
+    <img src="https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/atlas.gif" width="900" alt="Atlas scrolls through a photo collection, saves a favorite, opens three previews and switches to dark mode.">
   </picture>
 </p>
 

@@ -6,17 +6,17 @@
 
 | Table | Source and meaning |
 | --- | --- |
-| [Packages](packages.tsv), [features](features.tsv) | Cargo package names and feature flags. There are 96 crate directories, 46 example packages, themes and auxiliary packages. |
-| [Platforms](platforms.tsv) | Window systems, mobile hosts, browser and graphics backends. |
-| [Builders](builders.tsv) | All 2,111 entries in Rune's published builder index, including generated methods for El, Cx, Tx, App and AppSpec. |
-| [Widgets](widgets.tsv) | Syntactically public rune-kit and rune-kit-core components, configuration, methods and helper types. |
-| [Public](public.tsv), [members](members.tsv), [exports](exports.tsv) | Other public declarations including methods on public traits, visible fields, enum variants, variant payloads and individual re-export paths. Some method declarations also occur in the builder index. |
-| [Implementations](implementations.tsv), [trait members](trait-members.tsv) | Trait and inherent implementation blocks. The separate trait member table collects methods, constants and types defined by trait implementations, including implementations involving private types. Visibility depends on the trait and type. |
-| [Macros](macros.tsv) | Item-level macro calls requiring expansion review. An entry records the call site even when a separate table covers some generated declarations. |
-| [Internal](internal.tsv), [internal fields](internal-fields.tsv) | Private and restricted declarations and member data. Includes tests' helper functions and source mirrored between crates. |
-| [Behaviors](behaviors.tsv) | 35,233 named test or benchmark declarations. Source links point to upstream cases, including example tests. |
-| [Bindings](bindings.tsv) | Non-Rust host files, shader files and recognizable declaration lines. |
-| [Changes](changes.tsv) | Unreleased change file names as review leads. Entries can describe historical fixes, reversions or proposals. Confirm in code before assigning a requirement. |
+| [Packages](packages.tsv.xz), [features](features.tsv.xz) | Cargo package names and feature flags. There are 96 crate directories, 46 example packages, themes and auxiliary packages. |
+| [Platforms](platforms.tsv.xz) | Window systems, mobile hosts, browser and graphics backends. |
+| [Builders](builders.tsv.xz) | All 2,111 entries in Rune's published builder index, including generated methods for El, Cx, Tx, App and AppSpec. |
+| [Widgets](widgets.tsv.xz) | Syntactically public rune-kit and rune-kit-core components, configuration, methods and helper types. |
+| [Public](public.tsv.xz), [members](members.tsv.xz), [exports](exports.tsv.xz) | Other public declarations including methods on public traits, visible fields, enum variants, variant payloads and individual re-export paths. Some method declarations also occur in the builder index. |
+| [Implementations](implementations.tsv.xz), [trait members](trait-members.tsv.xz) | Trait and inherent implementation blocks. The separate trait member table collects methods, constants and types defined by trait implementations, including implementations involving private types. Visibility depends on the trait and type. |
+| [Macros](macros.tsv.xz) | Item-level macro calls requiring expansion review. An entry records the call site even when a separate table covers some generated declarations. |
+| [Internal](internal.tsv.xz), [internal fields](internal-fields.tsv.xz) | Private and restricted declarations and member data. Includes tests' helper functions and source mirrored between crates. |
+| [Behaviors](behaviors.tsv.xz) | 35,233 named test or benchmark declarations. Source links point to upstream cases, including example tests. |
+| [Bindings](bindings.tsv.xz) | Non-Rust host files, shader files and recognizable declaration lines. |
+| [Changes](changes.tsv.xz) | Unreleased change file names as review leads. Entries can describe historical fixes, reversions or proposals. Confirm in code before assigning a requirement. |
 
 Each row has a deterministic ID derived from the kind, path, line and name. The source column links directly to a pinned file and line. The remaining columns record the current state, SaltyUI replacement, test or reproduction entry point, and outstanding work. A dash means no mapping. Missing is the default for unaudited items. Partial means a real subset exists. Implemented requires a complete mapped contract. Verified additionally requires reproducible evidence with scope and environment. A partial package does not confer any status on its individual members. Proposed SaltyUI improvements belong outside these upstream tables.
 

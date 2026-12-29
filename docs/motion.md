@@ -210,7 +210,7 @@ Build `salty.motion.main` or open Motion in the [Windows examples](https://githu
 - Drag the timeline to scrub. Left and Right select adjacent poses. Home and End select Ribbon and Fan.
 - **Reduce motion** stops the timer and steps directly between poses.
 
-[Five tests](../tests/motion_showcase_tests.blood) cover stagger, overshoot, the loop boundary, delayed timers, pause, seek, reduced motion and focus targets. [Native recording](screens/motion.gif) · [Still frame](screens/motion.png)
+[Five tests](../tests/motion_showcase_tests.blood) cover stagger, overshoot, the loop boundary, delayed timers, pause, seek, reduced motion and focus targets. [Native recording](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/motion.gif) · [Still frame](screens/motion.png)
 
 ## Easing
 

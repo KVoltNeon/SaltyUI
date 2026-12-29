@@ -7,12 +7,12 @@ for reference builds.
 
 ## Reading the matrix
 
-The `gpui-*.tsv` tables cover all Rust files in GPUI's 21 workspace crates, including
+The `gpui-*.tsv.xz` tables cover all Rust files in GPUI's 21 workspace crates, including
 internal declarations, test cases, benchmarks, examples, shader entry points, Cargo feature
 flags and explicit targets. The web gallery and website counter have independent manifests.
 The index also includes guide headings, visual scenes and native event dispatch.
 
-The `zed-*.tsv` tables cover 19 consumer-side crates. They include the Tokio bridge,
+The `zed-*.tsv.xz` tables cover 19 consumer-side crates. They include the Tokio bridge,
 UI primitives and widgets, component previews, themes, menus, input, prompts, inspector,
 latency displays, markdown, picker and workspace. They include application-specific details
 for traceability. They do not define a new dependency or a requirement to reproduce the

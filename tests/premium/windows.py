@@ -14,7 +14,7 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-from windows_smoke import pixel, post, send_key, user, wait_for, windows
+from windows_smoke import pixel, place_client, post, send_key, user, wait_for, windows
 
 user.ShowWindow.argtypes = [w.HWND, c.c_int]
 user.ShowWindow.restype = w.BOOL
@@ -54,6 +54,7 @@ def probe(exe, folder, target):
     proc = subprocess.Popen([str(exe)], cwd=folder, env=dict(os.environ, SALTY_D2D=target))
     try:
         hwnd = wait_for(proc, lambda: windows(proc.pid).get("SaltyUI paint probe"))
+        place_client(proc, hwnd)
         scale = user.GetDpiForWindow(hwnd) / 96
 
         def rgb(x, y):

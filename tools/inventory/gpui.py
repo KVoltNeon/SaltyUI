@@ -2,6 +2,7 @@
 import argparse
 import csv
 import io
+import lzma
 import re
 import subprocess
 import tomllib
@@ -280,12 +281,12 @@ def main():
         writer.writerow(FIELDS)
         writer.writerows(rows)
         result = stream.getvalue().encode()
-        path = OUT / (name + ".tsv")
+        path = OUT / (name + ".tsv.xz")
         if args.check:
-            if path.read_bytes().replace(b"\r\n", b"\n") != result:
+            if lzma.decompress(path.read_bytes()).replace(b"\r\n", b"\n") != result:
                 raise SystemExit(f"Stale {path}")
         else:
-            path.write_bytes(result)
+            path.write_bytes(lzma.compress(result, preset=4))
         print(name, len(rows))
     print(Counter(row[1] for rows in groups.values() for row in rows))
 

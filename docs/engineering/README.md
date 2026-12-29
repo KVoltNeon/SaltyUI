@@ -6,6 +6,7 @@ Keep a short, versioned record per release. Link small reproducible cases and po
 
 | Cycle | Decision record | Follow-up |
 | --- | --- | --- |
+| 0.4.0 | [Release verification and retrospective](release-0.4.0.md) | Compare test identity with counts on a held-out suite. |
 | Three-product study | [Audit](rune-study/README.md), [review](rune-study/review.md), [reproductions](rune-study/iterations.md) and [authoring trials](rune-study/authoring-trials.md) | Keep c7ead93 as the control. Track initial builds, accessible actions and retargeting through interruptions. See the [retrospective](rune-study/authoring-trials.md#retrospective). |
 | Music reference, exploratory | [Setup and first observations](music-reference.md) | Check the cost of preparing an isolated designer workspace. |
 | Sona v2 reproduction | [Native replay and framework changes](music-reference.md#saltyui-reproduction) | Test whether stock play and pause controls transfer to a fresh brief without custom animation code. |

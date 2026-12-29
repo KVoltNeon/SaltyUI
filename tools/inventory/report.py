@@ -3,6 +3,7 @@ import argparse
 import csv
 from collections import Counter
 import json
+import lzma
 from pathlib import Path
 import re
 
@@ -37,9 +38,9 @@ def run(args):
                 if row[0] in expected:
                     raise ValueError("Duplicate evidence " + row[0])
                 expected[row[0]] = row[1:]
-        for table in sorted((BASE / project).glob("*.tsv")):
+        for table in sorted((BASE / project).glob("*.tsv.xz")):
             group = Counter()
-            with table.open(encoding="utf8", newline="") as source:
+            with lzma.open(table, "rt", encoding="utf8", newline="") as source:
                 rows = csv.reader(source, delimiter="\t")
                 if next(rows)[:8] != "id kind name source status replacement tests gaps".split():
                     raise ValueError(str(table))
@@ -64,7 +65,7 @@ def run(args):
                         matches += 1
             counts.update(group)
             path = table.relative_to(BASE).as_posix()
-            detail.append(f"| [{path}]({path}) | {group.total():,} | " + " | ".join(f"{group[s]:,}" for s in STATUS) + " |")
+            detail.append(f"| [{path[:-3]}]({path}) | {group.total():,} | " + " | ".join(f"{group[s]:,}" for s in STATUS) + " |")
         if expected:
             raise ValueError(f"Unmapped evidence {expected.keys()}")
         totals.update(counts)
@@ -76,7 +77,7 @@ These tables are a review queue. A package, its declarations and tests overlap. 
 
 See [Rune](rune/README.md) and [GPUI with Zed companions](gpui/README.md) for provenance, limitations, notices and regeneration. Each TSV entry names its source revision and line, status, replacement, test and gap. Missing includes items awaiting manual review. Partial has an identified subset. Implemented requires the full mapped contract. Verified requires a reproducible equivalence check on the relevant platforms.
 
-Use Python 3.11 or newer to search the tables without installing parser packages. For example, run \x60python tools/inventory/report.py --find uniform_list --limit 10\x60. Check the derived report with \x60python tools/inventory/report.py --check\x60. Change the evidence TSV first, regenerate its project, then run the report without arguments. Proposed improvements belong on [the board](../BOARD.md).
+The generated tables use lossless XZ compression. Python 3.11 or newer reads them directly without installing parser packages. For example, run \x60python tools/inventory/report.py --find uniform_list --limit 10\x60. Check the derived report with \x60python tools/inventory/report.py --check\x60. Change the evidence TSV first, regenerate its project, then run the report without arguments. Proposed improvements belong on [the board](../BOARD.md).
 
 ## Source index
 
