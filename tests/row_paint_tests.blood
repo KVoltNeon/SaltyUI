@@ -1,0 +1,328 @@
+namespace salty
+
+priv struct RowPaintProbe {
+    priv table: Table
+}
+
+priv fn row_paint_probe() -> RowPaintProbe {
+    let columns: Vec<TableColumn> = [.{ id:1,title:"Name",track:Track.minmax(30.0,400.0) }]
+    RowPaintProbe { table:Table.new("Files",move columns,true) }
+}
+
+impl Application for RowPaintProbe {
+    fn view(a: RowPaintProbe, mut f: Frame) {
+        let t = WidgetTheme.dark()
+        let w = f.bounds.w
+        let rows = f.table(a.table,30,w,1u64,t,{ i => i+1 }) { id,c => "$id/$c" }
+        assert f.show_actions<u64>(col().child(rows.grow()),t)
+    }
+    fn event(mut _a: RowPaintProbe, _e: Event, _f: Frame, mut _out: Commands) -> Update { .Quiet }
+}
+
+priv fn row_alpha(f: Frame, y: f32) -> u32 {
+    for cmd in f.scene.commands {
+        if cmd is .Box { rect,color,stroke,.. } && stroke == 0.0 && rect == Rect.new(0.0,y,264.0,28.0) {
+            return color & 255
+        }
+    }
+    0
+}
+
+test "reduced selection moves the cursor immediately and crossfades only the row color" {
+    let a = row_paint_probe()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,264.0,142.0))
+    let p = Packet { width:264.0,height:142.0 }
+    f.set_reduced_motion(true)
+    assert a.table.selection.selected.insert(1)
+    a.table.selection.cursor = 1
+    draw_at(a,mut f,p,1000000000)
+    assert row_alpha(f,30.0) == 61 && row_alpha(f,58.0) == 0 && !f.animating()
+    assert a.table.selection.selected.remove(1) && a.table.selection.selected.insert(2)
+    a.table.selection.cursor = 2
+    // Rune 4db55851, 60 Hz. The 180 ms opacity tween includes the input frame.
+    for (ms,alpha) in [(100u64,1u32),(150,17),(200,45),(250,60),(300,61)] {
+        draw_at(a,mut f,p,(1000+ms)*1000000)
+        let second = f.find_key(f.identified("Files"),"2") ?? 0
+        assert f.access.find(second,.TableRow,.{ selected:true }).is_some() && f.hit(10.0,66.0) == second
+        assert f.scene.commands.any({ cmd => cmd is .Box { rect,stroke,.. } &&
+            stroke == 1.0 && rect == Rect.new(0.5,58.5,263.0,27.0) })
+        assert row_alpha(f,58.0) == alpha && row_alpha(f,30.0) == 61-alpha
+        assert f.animating() == (ms < 300)
+    }
+    a.table.selection.selected.clear()
+    draw_at(a,mut f,p,1400000000)
+    assert f.animating()
+    f.set_reduced_motion(false)
+    draw_at(a,mut f,p,1410000000)
+    assert row_alpha(f,58.0) == 0 && !f.animating()
+    assert a.table.selection.selected.insert(2)
+    draw_at(a,mut f,p,1500000000)
+    assert f.animating()
+    f.set_reduced_motion(true)
+    draw_at(a,mut f,p,1510000000)
+    assert row_alpha(f,58.0) == 61 && !f.animating()
+}
+
+test "reduced table hover enters immediately and exits on the shorter 100 ms fade" {
+    let a = row_paint_probe()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,264.0,142.0))
+    let p = Packet { width:264.0,height:142.0 }
+    f.set_reduced_motion(true)
+    draw_at(a,mut f,p,1000000000)
+    let first = f.hit(24.0,45.0)
+    assert first != 0
+    for (ms,alpha) in [(100u64,35u32),(150,33),(200,8),(250,0)] {
+        f.hover = if ms == 100 { first } else { 0 }
+        draw_at(a,mut f,p,(1000+ms)*1000000)
+        assert row_alpha(f,30.0) == alpha && f.hit(24.0,45.0) == first
+    }
+    assert !f.animating() && f.animation_deadline().is_none()
+}
+
+test "an overscan row mounts its current color on PageDown and never restores stale selection" {
+    for reduced in [false,true] {
+        let a = row_paint_probe()
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,264.0,142.0))
+        let p = Packet { width:264.0,height:142.0 }
+        let out = Commands.new()
+        f.focused = true
+        f.set_reduced_motion(reduced)
+        a.table.selection.cursor = 2
+        assert a.table.selection.selected.insert(2)
+        draw_at(a,mut f,p,1000000000)
+        let owner = f.identified("Files")
+        assert f.request_focus(owner)
+        let key = Event { kind:.KeyDown,time_ns:1100000000,data:.{ key:34 } }
+        let reply = a.table.handle(key,f,mut out,30) { i => i+1 }
+        assert reply == .Changed && a.table.selection.cursor == 5
+        draw_at(a,mut f,p,1100000000)
+        let fifth = f.find_key(owner,"5") ?? 0
+        assert fifth != 0 && f.hit(24.0,130.0) == fifth
+        assert row_alpha(f,114.0) == (if reduced { 1 } else { 61 })
+        for (time,delta) in [(1200000000u64,0.35f32),(1250000000,-0.35)] {
+            let _ = dispatch(mut a,mut f,.{ kind:.Wheel,time_ns:time,data:.{ key:1,x:24.0,y:75.0,delta } },mut out)
+            draw_at(a,mut f,p,time)
+            if delta > 0.0 {
+                assert !f.access.actionable(fifth)
+                a.table.selection.selected.clear()
+            } else {
+                assert f.access.actionable(fifth) && f.hit(24.0,130.0) == fifth && row_alpha(f,114.0) == 0
+            }
+        }
+    }
+}
+
+test "a stationary pointer skips passing rows and recovers hover on a single wheel deadline" {
+    let a = row_paint_probe()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,264.0,142.0))
+    let p = Packet { width:264.0,height:142.0 }
+    let out = Commands.new()
+    f.set_reduced_motion(true)
+    draw_at(a,mut f,p,1000000000)
+    let first = f.hit(24.0,45.0)
+    let second = f.hit(24.0,73.0)
+    assert first != 0 && second != 0 && first != second
+    let _ = dispatch(mut a,mut f,.{ kind:.Move,time_ns:1010000000,data:.{ x:24.0,y:45.0 } },mut out)
+    draw_at(a,mut f,p,1010000000)
+    assert f.hover == first
+    for (ms,delta) in [(50u64,-0.05f32),(80,-0.35),(240,-0.35)] {
+        let time = (1000+ms)*1000000
+        let _ = dispatch(mut a,mut f,.{ kind:.Wheel,time_ns:time,data:.{ key:1,x:24.0,y:45.0,delta } },mut out)
+        draw_at(a,mut f,p,time)
+        if ms == 50 { assert f.hover == first; continue }
+        assert f.hover == 0 && f.animation_deadline() == .Some(time+100000000)
+        if ms == 80 {
+            assert f.hit(24.0,45.0) == second
+            assert !f.take_animation_wake(time+99999999) && f.take_animation_wake(time+100000000)
+            draw_at(a,mut f,p,time+100000000)
+            assert f.hover == second && !f.animating()
+        } else {
+            let hit = f.hit(25.0,45.0)
+            assert hit != 0 && hit != second
+            let _ = dispatch(mut a,mut f,.{ kind:.Move,time_ns:time+1,data:.{ x:25.0,y:45.0 } },mut out)
+            draw_at(a,mut f,p,time+1)
+            assert f.hover == hit && f.animation_deadline().is_none()
+        }
+    }
+}
+
+test "reduced tree arrival reverses across a retained exit without moving the live target" {
+    let tree = Tree.new("Folders")
+    assert tree.add(1,"Parent") && tree.add(2,"Child",1) && tree.add(3,"After")
+    assert tree.reveal(1)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,264.0,142.0))
+    let out = Commands.new()
+    f.focused = true
+    f.set_reduced_motion(true)
+    let child = 0u64
+    // Rune 4db55851, reduced alpha under open, close and reopen 50 ms apart.
+    for (ms,key,opacity) in [(0u64,0u64,1.0f32),(100,39,0.017),(150,37,0.269),
+        (200,39,0.473),(250,0,0.533),(300,0,0.753),(350,0,0.989),(400,0,1.0)] {
+        let now = (1000+ms)*1000000
+        if key != 0 {
+            assert tree.handle(.{ kind:.KeyDown,time_ns:now,data:.{ key } },f,mut out) == .Changed
+        }
+        f.begin_at(.{ width:264.0,height:142.0 },now)
+        let rows = f.tree(tree,1u64)
+        assert f.show_actions<u64>(col().child(rows.grow()))
+        f.commit()
+        assert f.scene.is_balanced()
+        let owner = f.identified("Folders")
+        if ms == 0 { assert f.request_focus(owner) }
+        else if ms == 150 {
+            assert !f.access.actionable(child) && f.target_bounds(child).is_none()
+            assert f.hit(30.0,33.0) != child
+        } else {
+            child = f.find_key(owner,"2") ?? 0
+            assert child != 0 && f.access.actionable(child) && f.hit(30.0,33.0) == child
+            assert f.target_bounds(child) == .Some(Rect.new(0.0,24.0,264.0,24.0))
+        }
+        if opacity < 1.0 {
+            assert f.scene.commands.any({ cmd => cmd is .Premium { kind,width,.. } &&
+                kind == 9 && (width-opacity).abs() < 0.003 })
+        } else {
+            assert !f.scene.commands.any({ cmd => cmd is .Premium { kind,width,.. } && kind == 9 && width < 1.0 })
+            assert !f.animating() && f.scrolls[0].fades.is_empty()
+        }
+    }
+    assert tree.set_expanded(1,false)
+    for at in [1500000000u64,1550000000] {
+        if at == 1550000000 { assert tree.set_expanded(1,true) }
+        f.begin_at(.{ width:264.0,height:142.0 },at)
+        let rows = f.tree(tree,1u64)
+        assert f.show_actions<u64>(col().child(rows.grow()))
+        f.commit()
+        assert !f.animating() && f.scrolls[0].fades.is_empty()
+    }
+}
+
+// Rune 4db55851, tree/item.rs and containers/table/render.rs. The pane
+// shows keyboard focus separately from the multi-selection cursor.
+test "tree guides use the device grid and disabled labels retain their ink without an action" {
+    let tree = Tree.new("Folders",true)
+    assert tree.add(1,"Parent") && tree.add(2,"Child",1) && tree.add(3,"Archive",0,true)
+    assert tree.reveal(2) && !tree.reveal(3)
+    let custom = WidgetTheme.light()
+    custom.focus = 0x8458deff
+    custom.divider = 0x815eb843
+    for (t,ring,guide) in [(WidgetTheme.light(),0x007aff7fu32,0x00000021u32),
+        (WidgetTheme.dark(),0x0a84ff7f,0xffffff0e),(custom,mix_color(0,custom.focus,0.45),custom.divider)] {
+        for (scale,x) in [(1.0f32,26.0f32),(2.0,25.5)] {
+            let f = Frame.new(0,0,Rect.new(0.0,0.0,288.0,212.0))
+            f.focused = true
+            f.set_reduced_motion(true)
+            for at in [1u64,2u64] {
+                f.begin_at(.{ width:288.0,height:212.0,scale },at)
+                let rows = f.tree(tree,1u64,t)
+                assert f.show_actions<u64>(col().pad(12.0).child(rows.grow()),t)
+                f.commit()
+                assert f.scene.is_balanced()
+                if at == 1 { assert f.request_focus(f.identified("Folders")) }
+            }
+            let owner = f.identified("Folders")
+            let child = f.find_key(owner,"2") ?? 0
+            let archive = f.find_key(owner,"3") ?? 0
+            assert f.access.find(child,.TreeItem,.{ selected:true }).is_some()
+            assert f.access.find(archive,.TreeItem,.{ disabled:true }).is_some()
+            assert !f.access.actionable(archive) && !f.animating()
+            assert !f.scene.commands.any({ cmd => cmd is .Premium { kind,width,.. } && kind == 9 && width < 1.0 })
+            assert f.scene.commands.any({ cmd => cmd is .Box { rect,color,.. } &&
+                color == guide && rect == Rect.new(x,36.0,1.0,24.0) })
+            assert f.scene.commands.any({ cmd => cmd is .Box { rect,color,stroke,radius } &&
+                rect == Rect.new(12.5,36.5,263.0,23.0) && stroke == 1.0 && radius == 3.5 && color == t.focus })
+            assert f.scene.commands.any({ cmd => cmd is .Box { rect,color,stroke,.. } &&
+                rect == Rect.new(10.5,10.5,267.0,191.0) && stroke == 3.0 && color == ring })
+            let fill = mix_color(0,t.focus,if t.focus == WidgetTheme.dark().focus { 0.24 } else { 0.20 })
+            assert f.scene.commands.any({ cmd => cmd is .Box { rect,color,.. } &&
+                rect == Rect.new(12.0,36.0,264.0,24.0) && color == fill })
+        }
+    }
+}
+
+test "table wash enters immediately, fades on exit and leaves selected rows alone" {
+    let table = Table.new("Files",[TableColumn { id:1,title:"Name",track:Track.minmax(30.0,400.0) }],true)
+    assert table.selection.selected.insert(1)
+    for (t,opacity) in [(WidgetTheme.light(),0.115f32),(WidgetTheme.dark(),0.1375)] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,288.0,212.0))
+        let hover = mix_color(0,mix_color(t.text,t.focus,0.5),opacity)
+        let first = 0u64
+        let second = 0u64
+        for (ms,amount) in [(0u64,0.0f32),(100,1.0),(150,0.74),(250,0.0),(300,1.0),(350,0.0)] {
+            f.set_reduced_motion(ms == 350)
+            f.begin_at(.{ width:288.0,height:212.0 },(1000+ms)*1000000)
+            f.hover = if ms == 100 || ms == 300 { second } else { first }
+            let rows = f.table(table,2,264.0,1u64,t,{ i => i+1 }) { id,column => "$id/$column" }
+            assert f.show_actions<u64>(col().pad(12.0).child(rows.grow()),t)
+            f.commit()
+            let owner = f.identified("Files")
+            first = f.find_key(owner,"1") ?? 0
+            second = f.find_key(owner,"2") ?? 0
+            assert first != 0 && second != 0 && f.scene.is_balanced()
+            assert f.access.find(first,.TableRow,.{ selected:true }).is_some()
+            let seen = 0u32
+            for cmd in f.scene.commands {
+                if cmd is .Box { rect,color,stroke,.. } && stroke == 0.0 && rect.w == 264.0 && rect.h == 28.0 {
+                    if rect.y == 42.0 { assert color != hover }
+                    if rect.y == 70.0 { seen = color }
+                }
+            }
+            if amount == 1.0 { assert seen == hover }
+            assert ((seen & 255).to_f32()-(hover & 255).to_f32()*amount).abs() < 1.0
+        }
+    }
+}
+
+test "row selection keeps each control tempo and ordinary disabled targets still fade" {
+    let t = WidgetTheme.light()
+    let s = row_selection(true)
+    assert data_row(1,"Tree",s,.TreeItem,1u64,t).timing == .Snap
+    assert data_row(2,"Table",s,.TableRow,1u64,t).timing == .Settle
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,28.0))
+    assert f.show_actions<u64>(el().named("plain").press("Plain",1u64).fill(t.surface).disabled(),t)
+    f.commit()
+    assert !f.access.actionable(f.identified("plain"))
+    assert f.scene.commands.any({ cmd => cmd is .Premium { kind,width,.. } && kind == 9 && width == 0.48 })
+}
+
+test "table divider keeps its inset focus and lights only its sortable column" {
+    let columns: Vec<TableColumn> = [
+        .{ id:1,title:"ID",width:.Some(70.0),track:Track.minmax(54.0,154.0),sortable:true },
+        .{ id:2,title:"Name",track:Track.minmax(88.0,630.0) },
+        .{ id:3,title:"Group",width:.Some(96.0),track:Track.minmax(72.0,164.0),resizable:false }
+    ]
+    let table = Table.new("Files",move columns)
+    table.keyboard_resize = true
+    for (t,rule) in [(WidgetTheme.light(),0x00000021u32),(WidgetTheme.dark(),0xffffff0e)] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,288.0,212.0))
+        f.focused = true
+        let id = 0u64
+        let grip = 0u64
+        for ms in [0u64,100,150,200,250] {
+            f.begin_at(.{ width:288.0,height:212.0 },(1000+ms)*1000000)
+            f.hover = if ms == 100 || ms == 250 { id } else { grip }
+            f.pressed = if ms >= 200 { grip } else { 0 }
+            let rows = f.table(table,2,264.0,1u64,t,{ i => i+1 }) { r,c => "$r/$c" }
+            assert f.show_actions<u64>(col().pad(12.0).child(rows.grow()),t)
+            f.commit()
+            let head = f.identified("Files/header")
+            id = f.find_key(head,"1") ?? 0
+            grip = f.find_key(head,"resize-1") ?? 0
+            assert id != 0 && grip != 0 && f.scene.is_balanced()
+            assert f.hit(60.0,25.0) == id && f.hit(82.0,25.0) == grip
+            if ms == 0 {
+                assert f.request_focus(grip)
+                continue
+            }
+            assert f.access.find(grip,.Slider,.{ focused:true }).is_some()
+            assert f.scene.commands.any({ cmd => cmd is .Box { rect,color,stroke,radius } &&
+                rect == Rect.new(78.0,19.0,7.0,16.0) && radius == 0.0 && stroke == 2.0 && color == t.focus })
+            assert f.scene.commands.any({ cmd => cmd is .Box { rect,color,.. } &&
+                rect == Rect.new(12.0,12.0,70.0,30.0) && color == control_hover(t) })
+            assert !f.scene.commands.any({ cmd => cmd is .Box { rect,stroke,.. } &&
+                rect == Rect.new(77.0,18.0,9.0,18.0) && stroke == 0.0 })
+            for line in [Rect.new(12.0,41.0,264.0,1.0),Rect.new(81.0,18.0,1.0,18.0),Rect.new(179.0,20.0,1.0,14.0)] {
+                assert f.scene.commands.any({ cmd => cmd is .Box { rect,color,.. } && rect == line && color == rule })
+            }
+        }
+    }
+}

@@ -1,0 +1,428 @@
+namespace salty
+
+// Committed geometry survives transfer of keyboard ownership to a child.
+// The trail is for mouse intent, including across a bar's visible menus.
+@derive(Copy)
+priv struct MenuLayer {
+    priv trigger: u64
+    priv owner: u64
+    priv box: Rect
+    priv pitch: f32
+    priv top: f32
+}
+
+@derive(Copy)
+priv struct MenuAim {
+    priv layer: u64 = 0
+    priv key: u64 = 0
+    priv pressed: bool = false
+    priv point: Point = .{ x:0.0,y:0.0 }
+    priv due: u64 = 0
+    priv lock: u64 = 0
+    priv grace: u64 = 0
+}
+
+@derive(Copy)
+priv struct MenuPoint {
+    priv owner: u64
+    priv point: Point
+    priv pointer: bool
+    priv revision: u64
+}
+
+/// A checked command reports its current value. The app applies the change.
+/// Shortcut text is a hint for a binding owned by the application.
+pub struct MenuItem {
+    pub shortcut: str = ""
+    pub checked: Option<bool> = .None
+    /// Render a mutually exclusive choice. Supply checked and update the group in the app.
+    pub radio: bool = false
+    pub disabled: bool = false
+}
+
+/// A command menu. Reuse picker focus, dismissal and navigation without
+/// retaining a selection or copying application messages into the paint tree.
+pub struct Menu<T> {
+    priv rows: Picker
+    priv actions: Vec<(u64,T)>
+    priv aim: MenuAim = .{}
+    priv secondary: u64 = 0
+    priv anchor: Option<MenuPoint> = .None
+}
+
+pub enum MenuReply<T> { Ignored, Consumed, Changed, Run { action: T } }
+
+/// Use one unique trigger key and reserve the popup width in DIPs.
+pub fn Menu.new<T>(trigger: u64, width: f32 = 160.0) -> Menu<T> {
+    let rows = Picker.new(trigger,0)
+    rows.command_width = if positive_size(width) > 0.0 { width } else { 160.0 }
+    rows.anchor_left = true
+    Menu { rows: move rows, actions: [] }
+}
+
+/// Add a named command with a stable, nonzero key.
+pub fn Menu.add<T>(mut m: Menu<T>, id: u64, label: str, move action: T, options: MenuItem = .{}) -> bool {
+    if !has_name(label) || !valid_command(options) || !m.rows.add(id,label,options.disabled) { return false }
+    m.rows.commands.push(options.clone())
+    m.actions.push((id,move action))
+    true
+}
+
+/// The child's trigger key becomes the parent row. All item keys must be
+/// unique across the tree, including commands in closed branches.
+pub fn Menu.submenu<T>(mut m: Menu<T>, label: str, move child: Menu<T>) -> bool {
+    if !has_name(label) || child.rows.len() == 0 || !m.rows.add(child.rows.trigger,label) { return false }
+    close_menu(mut child.rows)
+    m.rows.commands.push(.{})
+    m.rows.branches.push(move child.rows)
+    m.actions.append_move(move child.actions)
+    true
+}
+
+priv fn update_command(mut p: Picker, id: u64, options: MenuItem) -> bool {
+    if p.positions.lookup(id) is .Some(i) {
+        if p.branches.any({ child => child.trigger == id }) { return false }
+        p.commands[i] = options.clone()
+        p.choices[i].disabled = options.disabled
+        if p.open && p.active() == 0 { p.show() }
+        return true
+    }
+    for child in mut p.branches {
+        if update_command(mut child,id,options) { return true }
+    }
+    false
+}
+
+priv fn valid_command(options: MenuItem) -> bool {
+    !options.shortcut.contains("\u{0}") && (!options.radio || options.checked.is_some())
+}
+
+/// Refresh a command without changing its key, order or action.
+pub fn Menu.update<T>(mut m: Menu<T>, id: u64, options: MenuItem) -> bool {
+    valid_command(options) && update_command(mut m.rows,id,options)
+}
+
+priv fn close_menu(mut p: Picker) {
+    for child in mut p.branches { if child.open { close_menu(mut child) } }
+    p.close()
+}
+
+priv fn invoke_row(mut p: Picker, id: u64, pointer: bool) -> PickerReply {
+    close_menu(mut p)
+    p.selected = 0
+    for child in mut p.branches {
+        if child.trigger == id {
+            p.open = true
+            p.reveal = true
+            child.show()
+            child.preview = pointer
+            return .Changed
+        }
+    }
+    .Chosen(id)
+}
+
+// Project onto the facing edge of the real submenu. A left-opening layer
+// uses the same test after reversing x. Repeated samples cannot renew grace.
+// Rune 4db55851, rune-headless menu aim defaults (MIT, see NOTICE.md).
+priv fn menu_aim(mut a: MenuAim, now: u64, point: Point, parent: Rect, child: Rect) {
+    let direction: f32 = if child.center().x >= parent.center().x { 1.0 } else { -1.0 }
+    let edge = if direction > 0.0 { child.x } else { child.right() }
+    let gap = direction*(edge-a.point.x)
+    let dx = direction*(point.x-a.point.x)
+    let u = 1.0-direction*(edge-point.x)/std.num.max(1.0,gap+4.0)
+    if gap < -2.0 || dx < 0.0 || u < 0.0 || u > 1.0 ||
+        point.y < a.point.y+(child.y-8.0-a.point.y)*u ||
+        point.y > a.point.y+(child.bottom()+8.0-a.point.y)*u {
+        a.grace = 0
+    } else if dx > 0.0 {
+        if a.lock == 0 { a.lock = now.saturating_add(1000000000) }
+        a.grace = std.num.min(a.lock,now.saturating_add(100000000))
+    }
+}
+
+priv fn hover_row(mut p: Picker, mut a: MenuAim, f: Frame, layer: MenuLayer, point: Point,
+    now: u64, kind: Kind, token: u64, mut out: Commands) -> PickerReply {
+    if layer.trigger != p.trigger {
+        for child in mut p.branches {
+            if child.open {
+                let reply = hover_row(mut child,mut a,f,layer,point,now,kind,token,mut out)
+                if reply is .Chosen(_) { p.close() }
+                return reply
+            }
+        }
+        return .Ignored
+    }
+    if !inset(layer.box,2.0).contains(point.x,point.y) || point.y < layer.top {
+        a = .{}
+        return .Consumed
+    }
+    let index = ((point.y-layer.top)/layer.pitch).to_u64()
+    if index >= p.matches.len() { a = .{}; return .Consumed }
+    let row = p.choices[p.matches[index]]
+    if kind == .Up {
+        let accepted = a.layer == p.trigger && a.key == row.id && !row.disabled
+        a = .{}
+        if accepted { return invoke_row(mut p,row.id,true) }
+        return .Consumed
+    }
+    if kind == .Timeout {
+        if a.layer != p.trigger || a.key != row.id { a = .{}; return .Consumed }
+        if now < a.due { return .Consumed }
+        if now < a.grace {
+            let delay = std.num.max(10u64,(a.grace-now+999999)/1000000)
+            a.due = now.saturating_add(delay*1000000)
+            out.send(.After { token,ms:delay.to_u32() })
+            return .Consumed
+        }
+        a.due = 0
+        a.grace = 0
+        a.lock = 0
+        for child in mut p.branches {
+            if child.open { close_menu(mut child) }
+            if child.trigger == row.id && !row.disabled {
+                child.show()
+                child.preview = true
+            }
+        }
+        return .Changed
+    }
+    if a.layer != p.trigger { a = MenuAim { layer:p.trigger,point } }
+    let changed = p.preview
+    p.preview = false
+    if !row.disabled && p.cursor != index {
+        p.cursor = index
+        p.reveal = false
+        changed = true
+    }
+    let branch = false
+    let other = false
+    for child in mut p.branches {
+        if child.open {
+            changed = changed || !child.preview
+            child.preview = true
+            other = child.trigger != row.id
+            for target in f.menu_layers {
+                if target.trigger == child.trigger { menu_aim(mut a,now,point,layer.box,target.box) }
+            }
+        } else if row.id == child.trigger && !row.disabled { branch = true }
+    }
+    if kind == .Down {
+        a = MenuAim { layer:p.trigger,key:row.id,pressed:!row.disabled,point }
+        return .Changed
+    }
+    if row.id != a.key {
+        a.key = row.id
+        a.due = 0
+        if branch || other {
+            let ms: u32 = if other { 100 } else { 200 }
+            a.due = now.saturating_add(ms.to_u64()*1000000)
+            out.send(.After { token,ms })
+        }
+    }
+    a.point = point
+    if changed { .Changed } else { .Consumed }
+}
+
+priv fn command_hover(mut p: Picker, mut a: MenuAim, e: Event, f: Frame, mut out: Commands) -> PickerReply {
+    let timer = e.kind == .Timeout && e.data.key == p.trigger && a.due != 0
+    let down = e.kind == .Down && e.data.key == 1
+    let up = e.kind == .Up && e.data.key == 1 && a.pressed
+    if down { a = .{} }
+    if !timer && e.kind != .Move && !down && !up {
+        if e.kind is .Down | .KeyDown | .Activate | .Cancel | .Blur | .Text | .Leave | .Wheel { a = .{} }
+        return .Ignored
+    }
+    if a.pressed && e.kind == .Move { return .Consumed }
+    if !p.open || !(f.popup is .Some(scope) && scope.restore == p.trigger) {
+        a = .{}
+        return .Ignored
+    }
+    let point = if timer { a.point } else { Point { x:e.data.x,y:e.data.y } }
+    let now = if e.time_ns == 0 { f.time_ns } else { e.time_ns }
+    for i in 0..f.menu_layers.len() {
+        let layer = f.menu_layers[f.menu_layers.len()-1-i]
+        if layer.box.contains(point.x,point.y) {
+            // The active layer keeps normal pointer capture. Ancestors
+            // also need to support direct presses without prior motion.
+            if down && layer.owner == f.popup_trigger() { return .Ignored }
+            let token = p.trigger
+            return hover_row(mut p,mut a,f,layer,point,now,e.kind,token,mut out)
+        }
+    }
+    a = .{}
+    if down { .Ignored } else { .Consumed }
+}
+
+// A bar or context menu keeps its ancestors mounted throughout the chain.
+priv fn shared_commands(p: Picker, f: Frame) -> bool {
+    p.bar || f.popup is .Some(layer) && layer.context_target != 0
+}
+
+priv fn command_input(mut p: Picker, e: Event, f: Frame, mut out: Commands, nested: bool) -> PickerReply {
+    let arrow = e.kind == .KeyDown && !e.alt() && !e.control() && !e.shift() && !e.key_repeat()
+    // A dismissal may arrive before the newly requested layer is painted.
+    let dismiss = e.kind == .Blur || e.kind == .Cancel ||
+        (e.kind == .KeyDown && e.data.key == 9 && !e.control() && !e.alt())
+    if p.open && dismiss { close_menu(mut p); return .Changed }
+    let ancestor = e.kind == .Activate && shared_commands(p,f) && p.positions.contains(e.data.key)
+    for child in mut p.branches {
+        if ancestor { break }
+        if child.preview && (e.kind == .Text || e.kind == .Wheel || (arrow && choice_navigation(e.data.key))) {
+            close_menu(mut child)
+        }
+        if child.open && (!child.preview || (e.kind == .Activate && child.positions.contains(e.data.key))) {
+            let reply = command_input(mut child,e,f,mut out,true)
+            if reply is .Chosen(_) { p.close() }
+            return reply
+        }
+    }
+    if p.open && arrow && (e.data.key == 27 || (nested && e.data.key == 37)) {
+        close_menu(mut p)
+        return .Changed
+    }
+    if e.kind == .Down && e.data.key == 1 && p.open && f.popup_trigger() == p.trigger &&
+        p.positions.lookup(f.pressed) is .Some(i) && !p.choices[i].disabled {
+        p.cursor = i
+        p.reveal = false
+        return .Changed
+    }
+    if p.open && f.popup_trigger() == p.trigger && arrow {
+        // Disabling a focused row must not redirect queued keyboard activation.
+        if (e.data.key == 13 || e.data.key == 32) && p.positions.lookup(f.focus) is .Some(i) &&
+            p.choices[i].disabled { return .Consumed }
+        if e.data.key == 39 {
+            let key = p.active()
+            if !f.access.actionable(key) { return .Consumed }
+            for child in mut p.branches {
+                if child.trigger == key { child.show(); return .Changed }
+            }
+        }
+    }
+    let reply = p.handle(e,f,mut out)
+    if reply is .Chosen(id) { return invoke_row(mut p,id,e.kind == .Activate && f.pointer_focus == id) }
+    if !p.open && reply == .Changed { close_menu(mut p) }
+    reply
+}
+
+priv fn pending_repost(f: Frame, e: Event) -> bool {
+    // The host can deliver release before the dismissal has been painted.
+    e.kind == .Up && e.data.key == 2 && f.repost is .Some(held) && held.0 != f.popup_trigger()
+}
+
+// The owner is an existing action. Its ordinary click, role and Tab position
+// remain untouched. A secondary release must still belong to that same action.
+priv fn context_input<T>(mut m: Menu<T>, e: Event, f: Frame) -> MenuReply<T> {
+    let held = m.secondary
+    if e.kind is .Down | .Up | .Blur | .Cancel { m.secondary = 0 }
+    if !f.focused || f.pressed != 0 { return .Ignored }
+    let pointer = (e.kind is .Down | .Up) && e.data.key == 2
+    let shortcut = e.kind == .KeyDown && !e.alt() && !e.control() && !e.key_repeat() &&
+        (e.data.key == 93 || e.data.key == 121 && e.shift())
+    if !pointer && !shortcut { return .Ignored }
+    let .Some(target) = f.ids.keys.lookup("?context/${m.rows.trigger}") else { return .Ignored }
+    let .Some(bounds) = f.target_bounds(target) else { return .Ignored }
+    if bounds.is_empty() { return .Ignored }
+    let point = Point { x:bounds.x,y:bounds.bottom() }
+    if pointer {
+        if f.hit(e.data.x,e.data.y) != target { return .Ignored }
+        let .Some(binding) = f.ids.keys.lookup("?secondary/$target") else { return .Ignored }
+        if e.kind == .Down { m.secondary = binding; return .Consumed }
+        if held != binding && f.repost.is_none() { return .Ignored }
+        point = .{ x:e.data.x,y:e.data.y }
+    } else if !f.has_focus(target) || f.pending_focus.is_some() || f.composing_field == target {
+        return .Ignored
+    }
+    m.secondary = 0
+    m.aim = .{}
+    m.anchor = .Some(.{ owner:target,point,pointer,revision:f.revision })
+    m.rows.show()
+    .Changed
+}
+
+/// Handle before page shortcuts, including while closed. A context menu
+/// receives both secondary press events and unhandled Menu or Shift+F10.
+pub fn Menu.handle<T: std.Clone>(mut m: Menu<T>, e: Event, f: Frame, mut out: Commands) -> MenuReply<T> {
+    if m.rows.open && m.anchor is .Some(at) {
+        if at.revision != f.revision && !(f.popup is .Some(layer) && layer.restore == m.rows.trigger &&
+            layer.context_target == at.owner) {
+            close_menu(mut m.rows)
+            m.anchor = .None
+        } else if at.revision == f.revision {
+            // The previous frame still exposes the invoking button. Do not
+            // synthesize a primary action before the menu owns focus.
+            if e.kind == .KeyDown && e.data.key != 27 { return .Changed }
+            if e.kind is .Activate | .Text | .Wheel { return .Consumed }
+        } else if e.kind == .KeyDown && e.data.key == 9 && !e.control() && !e.alt() { return .Consumed }
+    }
+    if !m.rows.open {
+        let input = context_input(mut m,e,f)
+        if !(input is .Ignored) { return input }
+    }
+    let opened = !m.rows.open && e.kind == .Activate && f.pointer_focus == m.rows.trigger
+    let reply = command_hover(mut m.rows,mut m.aim,e,f,mut out)
+    if reply == .Ignored { reply = command_input(mut m.rows,e,f,mut out,false) }
+    if opened && m.rows.open {
+        for i in 0..m.rows.commands.len() {
+            if m.rows.commands[i].checked == .Some(true) && !m.rows.choices[i].disabled {
+                m.rows.cursor = i
+                break
+            }
+        }
+    }
+    match reply {
+        .Ignored => .Ignored
+        .Consumed => .Consumed
+        .Changed => .Changed
+        .Chosen(id) => {
+            for pair in m.actions {
+                if pair.0 == id { return .Run(pair.1.clone()) }
+            }
+            .Consumed
+        }
+    }
+}
+
+/// Attach a secondary menu to an existing focusable target after painting
+/// its tree. Call on every paint, including when closed. Reserve a unique
+/// Menu trigger and item keys, separate from the target's primary action.
+pub fn Frame.context_menu<T>(mut f: Frame, trigger: [str], model: Menu<T>, label: str,
+    theme: WidgetTheme = .{}) -> bool {
+    if f.failure.is_some() { return false }
+    let key = model.rows.trigger
+    if !has_name(label) || model.rows.len() == 0 || !editor_slot(mut f.ids.live,key) ||
+        !choice_slots(mut f.ids.live,model.rows,1) {
+        f.failure = bad_view(label,"context","Supply a named menu with commands and unique positive keys")
+        return false
+    }
+    let target = overlay_trigger(f,trigger)
+    if target == 0 || f.paint_only || !(f.target_bounds(target) is .Some(hit) && !hit.is_empty()) { return true }
+    let binding = "?secondary/$target"
+    if f.ids.live.contains(binding) {
+        f.failure = bad_view(label,"context","Attach only one context menu to this target")
+        return false
+    }
+    // A disabled or covered control can retain its key. A secondary press
+    // requires the same menu to have remained attached and reachable.
+    let token = "?context/$key"
+    let same = f.staging && f.saved[0].order.contains(target) && f.ids.keys.lookup(token) == .Some(target)
+    let since = if same { f.ids.keys.get(binding) ?? f.revision+1 } else { f.revision+1 }
+    f.ids.live.insert(move binding,since)
+    f.ids.live.insert(move token,target)
+    let .Some(at) = model.anchor else { return true }
+    if at.owner != target || model.rows.open && at.revision != f.revision &&
+        !(f.last_popup is .Some(old) && old.restore == key && old.context_target == target) { return true }
+    let progress = picker_presence(mut f,model.rows,theme)
+    let point = Rect.new(at.point.x,at.point.y,0.0,0.0)
+    picker_layer(mut f,model.rows,point,model.rows.command_width,label,theme,progress,false,[],0.0,.Some(at))
+    true
+}
+
+/// The trigger keeps its caption when a command runs.
+pub fn menu<T>(name: str, model: Menu<T>, label: str, style: Style = .{ intent: .Secondary }) -> El {
+    measured(View.picker(name,model.rows,label,"",style))
+}
+
+priv fn command_menu(v: View) -> bool {
+    v.picker_data is .Some(p) && p.command_width > 0.0
+}

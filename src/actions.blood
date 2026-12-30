@@ -7,6 +7,15 @@ pub fn View.on<T: std.Json>(move v: View, message: T) -> View {
     move v
 }
 
+// Editors can route input to their model without an action.
+priv fn requires_action(v: View) -> bool {
+    v.kind is .Button | .VisualButton | .Icon | .Checkbox(_) | .Switch(_) | .Slider { .. } | .Radio
+}
+
+priv fn accepts_action(v: View) -> bool {
+    requires_action(v) || v.kind is .Field | .Picker
+}
+
 priv fn check_message<T: std.Json>(name: str, message: str) -> Option<ViewIssue> {
     let action: Option<T> = try std.json.decode<T>(message)
     if action.is_none() { return bad_view(name,"action","Bind a message that decodes to the app action type") }
@@ -16,7 +25,7 @@ priv fn check_message<T: std.Json>(name: str, message: str) -> Option<ViewIssue>
 priv fn check_bindings<T: std.Json>(v: View, depth: u64) -> Option<ViewIssue> {
     if depth > 96 { return bad_view(v.name,"children","Reduce nesting to 96 levels") }
     if v.message.is_empty() {
-        if v.kind is .Button | .VisualButton | .Icon | .Checkbox(_) | .Switch(_) | .Slider { .. } {
+        if requires_action(v) {
             return bad_view(v.name,"action","Attach the app action with .on(...)")
         }
     } else if check_message<T>(v.name,v.message) is .Some(issue) {
@@ -70,7 +79,8 @@ priv struct Route {
     priv message: str
     priv range: Option<f32> = .None
     priv boolean: bool = false
-    priv editor: bool = false
+    // A writable editor carries its line mode into a deferred scroll target.
+    priv multiline: Option<bool> = .None
 }
 
 pub enum Change {
@@ -86,9 +96,13 @@ pub struct ActionEvent<T> {
     pub change: Change
 }
 
+priv fn accepted_press(f: Frame, e: Event) -> bool {
+    e.kind == .Activate && e.data.key != 0 && (f.stepping == e.data.key || f.access.actionable(e.data.key))
+}
+
 /// Match only semantic activation. Raw pointer and key events cannot trigger it twice.
 pub fn Frame.action<T: std.Json>(f: Frame, e: Event) -> Option<T> {
-    if e.kind != .Activate || !f.access.actionable(e.data.key) { return .None }
+    if !accepted_press(f,e) { return .None }
     for route in f.routes {
         if route.key == e.data.key { return try std.json.decode<T>(route.message) }
     }
@@ -97,7 +111,7 @@ pub fn Frame.action<T: std.Json>(f: Frame, e: Event) -> Option<T> {
 
 /// Resolve changes using the committed geometry and values. Use change_from
 /// when several edits can arrive before repainting. Text contains the
-/// single-line insertion from committed text or paste, excluding IME preedit.
+/// normalized insertion from committed text or paste, excluding IME preedit.
 /// Keep document selection, composition and text editing with Field.handle.
 pub fn Frame.change<T: std.Json>(f: Frame, e: Event) -> Option<ActionEvent<T>> {
     resolve_change<T>(f,e,"",.Press)
@@ -121,14 +135,14 @@ priv fn resolve_change<T: std.Json>(f: Frame, e: Event, message: str, current: C
             let base = if current is .Range(level) { level } else { value }
             let .Some(next) = f.slider_change(key, e, base) else { continue }
             change = .Range(next)
-        } else if route.editor {
-            if key != f.focus || !(e.kind is .Text | .Paste) ||
+        } else if route.multiline is .Some(multiline) {
+            if !(e.kind is .Text | .Paste) || !editor_focus(f,key) ||
                 (field_hit(f,key).is_none() && !pending_editor(f,key)) { continue }
-            let text = single_line(e.text)
+            let text = field_text(e.text,multiline)
             if text.is_empty() { continue }
             change = .Text(move text)
         } else {
-            if key != e.data.key || e.kind != .Activate || !f.access.actionable(key) { continue }
+            if key != e.data.key || !accepted_press(f,e) { continue }
             if route.boolean && f.access.entry(key) is .Some(entry) {
                 let checked = if current is .Checked(state) { state } else { (entry.state & 4) != 0 }
                 change = .Checked(!checked)
@@ -143,8 +157,8 @@ priv fn resolve_change<T: std.Json>(f: Frame, e: Event, message: str, current: C
 
 priv fn bind_action(mut f: Frame, v: View, key: u64) {
     if v.message.is_empty() { return }
-    let route = Route { key, message: v.message.clone(), boolean: v.kind is .Checkbox(_) | .Switch(_),
-        editor: v.kind is .Field }
+    let route = Route { key, message: v.message.clone(), boolean: v.kind is .Checkbox(_) | .Switch(_) }
+    if v.field_data is .Some(field) && !field.read_only { route.multiline = .Some(field.rows > 0) }
     if v.kind is .Slider { value, .. } { route.range = .Some(value) }
     f.routes.push(move route)
 }

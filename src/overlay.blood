@@ -1,0 +1,365 @@
+namespace salty
+
+// Rune 4db55851, rune-kit-core overlays and rune-headless floating.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+/// Attachment and spacing for a modeless popover. A zero width fits its
+/// contents between 200 and 320 DIP, or the available width on small screens.
+@derive(Copy)
+pub struct PopoverStyle {
+    pub width: f32 = 0.0
+    pub padding: f32 = 12.0
+    pub gap: f32 = 4.0
+    pub side: PopoverSide = .Below
+    pub align: Alignment = .Center
+    /// Deliver an outside press to the control beneath the popover.
+    pub pass_through: bool = false
+}
+
+// Frame.path intentionally reads the committed tree. Placement needs the
+// current one, including a newly mounted trigger on the very first paint.
+priv fn overlay_trigger(f: Frame, names: [str]) -> u64 {
+    let parent = 0u64
+    for name in names {
+        parent = f.ids.live.get("$parent/$name") ?? 0
+        if parent == 0 { return 0 }
+    }
+    parent
+}
+
+// The desktop timer takes whole milliseconds. Round up and leave the
+// all-ones timeout reserved for an indefinite wait.
+priv fn overlay_wake(mut out: Commands, token: u64, now: u64, due: u64) {
+    let ms = std.num.min(due.saturating_sub(now).saturating_add(999999)/1000000,4294967294).to_u32()
+    out.send(.After { token,ms })
+}
+
+priv fn overlay_progress(mut f: Frame, key: u64, open: bool, timed: bool = false) -> f32 {
+    let curve = if open { Tempo.Settle.curve() } else { Curve.Spring { seconds: 0.24,bounce: 0.0 } }
+    let start = control_start(f)
+    let snap = timed || open && f.revision == 0
+    let (motion,_) = sample_presence(mut f,key,555,open,curve,snap,start,false,true)
+    motion.value()
+}
+
+priv fn attach_panel(area: Rect, anchor: Rect, width: f32, height: f32, style: PopoverStyle) -> (Rect,Point) {
+    let horizontal = style.side is .Left | .Right
+    let near = style.side is .Above | .Left
+    let delta = if near { -style.gap } else { style.gap }
+    let offset = if horizontal { Point { x:delta,y:0.0 } } else { Point { x:0.0,y:delta } }
+    let align = style.align
+    let low = if horizontal { area.y } else { area.x }
+    let high = if horizontal { area.bottom() } else { area.right() }
+    let start = if horizontal { anchor.y } else { anchor.x }
+    let end = if horizontal { anchor.bottom() } else { anchor.right() }
+    let size = if horizontal { height } else { width }
+    if align == .Start && start+size > high && end-size >= low { align = .End }
+    else if align == .End && end-size < low && start+size <= high { align = .Start }
+    let box = attached_popover(area,anchor,width,height,style.side,offset,align).rect
+    // The requested origin stays fixed even when placement flips.
+    let main = if near { 1.0f32 } else { 0.0f32 }
+    let cross = if style.align == .Center { 0.5f32 } else if style.align == .End { 1.0f32 } else { 0.0f32 }
+    let pivot = Point { x:box.x+box.w*(if horizontal { main } else { cross }),
+        y:box.y+box.h*(if horizontal { cross } else { main }) }
+    (box,pivot)
+}
+
+priv fn overlay_face(mut f: Frame, box: Rect, theme: WidgetTheme) {
+    let dark = luminance(theme.surface) < 0.18
+    f.shadow(box,mix_color(0,theme.shadow,if dark { 0.67 } else { 0.44 }),theme.radius,8.0,4.0)
+    f.scene.fill(box,theme.surface,theme.radius)
+    f.scene.stroke(inset(box,0.5),if dark { 0xffffff80 } else { 0x00000080 },theme.radius,1.0)
+}
+
+priv fn begin_modeless(mut f: Frame, trigger: u64, box: Rect, pass_through: bool, hover_card: bool) {
+    let layer = PopupScope { trigger,parent:f.popup_trigger(),bounds:box,modal:false,restore:trigger,
+        modeless:true,pass_through,first:f.order.len(),before:0,after:0 }
+    if hover_card {
+        for key in f.order { if !f.tab_exclusions.contains(key) { layer.restore = key } }
+    }
+    if f.last_popup is .Some(old) && old.modeless && old.trigger == trigger {
+        if old.pass_through == pass_through { layer.outside = old.outside }
+    }
+    f.popup = .Some(layer)
+    block_pointer(mut f,if pass_through { box } else { f.bounds })
+}
+
+priv fn overlay_role(mut f: Frame, parent: u64, role: AccessibleRole, label: str, box: Rect) -> bool {
+    let key = f.key(parent,"\u{0}surface") ?? 0
+    if !f.paint_only && !f.access.add(key,role,label,"",box) {
+        f.failure = bad_view(label,"name","Declare one named surface per trigger")
+        return false
+    }
+    if f.recording {
+        f.details.push(ControlInfo { key,parent,name:"",role:role_name(semantic_role(role)),label:label.clone(),
+            bounds:box,target:box,hit:box,clip:f.bounds,exiting:f.paint_only })
+    }
+    true
+}
+
+priv fn around(box: Rect, pivot: Point, zoom: f32) -> Rect {
+    Rect.new(pivot.x+(box.x-pivot.x)*zoom,pivot.y+(box.y-pivot.y)*zoom,box.w*zoom,box.h*zoom)
+}
+
+// Only a plain composed face can zoom as a group. Editor carets, nested
+// popups and scroll offsets retain their own coordinates during the fade.
+priv fn zoomable(root: El) -> bool {
+    if root.viewport.is_some() { return false }
+    if root.widget is .Some(v) && v.kind is .Field | .Picker | .Slider { .. } | .RangeSlider(_) { return false }
+    for child in root.children { if !zoomable(child) { return false } }
+    true
+}
+
+priv fn zoom_popover(mut f: Frame, root: El, box: Rect, pivot: Point, zoom: f32, theme: WidgetTheme, key: u64) {
+    let target = f.boxes.len()
+    let entry = f.access.entries.len()
+    let detail = f.details.len()
+    let hint = f.hints.len()
+    render_root(mut f,root,box,theme,key)
+    if zoom == 1.0 || f.failure.is_some() { return }
+    mark_moving(mut f,target)
+    for i in target..f.boxes.len() { f.boxes[i].rect = around(f.boxes[i].rect,pivot,zoom) }
+    for i in entry..f.access.entries.len() {
+        let node = f.access.entries[i]
+        let moved = around(Rect.new(node.x,node.y,node.width,node.height),pivot,zoom)
+        node.x = moved.x
+        node.y = moved.y
+        node.width = moved.w
+        node.height = moved.h
+        f.access.entries[i] = node
+    }
+    for i in detail..f.details.len() {
+        f.details[i].bounds = around(f.details[i].bounds,pivot,zoom)
+        f.details[i].hit = around(f.details[i].hit,pivot,zoom)
+        f.details[i].moving = true
+    }
+    for i in hint..f.hints.len() { f.hints[i].anchor = around(f.hints[i].anchor,pivot,zoom) }
+}
+
+/// Place a modeless popover after its trigger tree, including while closed.
+/// Handle dismiss_popup before actions. Child names are scoped to the trigger.
+/// Tab crosses the popover boundary. Escape restores a focus held inside.
+pub fn Frame.popover_actions<T: std.Json>(mut f: Frame, trigger: [str], open: bool, label: str,
+    move body: El, theme: WidgetTheme = .{}, style: PopoverStyle = .{}) -> bool {
+    present_popover<T>(mut f,trigger,open,label,move body,theme,style,false,false)
+}
+
+priv fn present_popover<T: std.Json>(mut f: Frame, trigger: [str], open: bool, label: str,
+    move body: El, theme: WidgetTheme, style: PopoverStyle, hover_card: bool, timed: bool) -> bool {
+    if f.failure.is_some() { return false }
+    let key = overlay_trigger(f,trigger)
+    let .Some(anchor) = f.target_bounds(key) else { return true }
+    let area = inset(f.bounds,8.0)
+    let live = open && !anchor.is_empty() && !area.is_empty() && (!hover_card || f.access.actionable(key))
+    disclosure(mut f.access,key,live)
+    let progress = overlay_progress(mut f,key,live,timed)
+    if !live && progress <= 0.0 { return true }
+    if !has_name(label) || !style.width.is_finite() || style.width < 0.0 || !style.padding.is_finite() ||
+        style.padding < 0.0 || !style.gap.is_finite() || style.gap < 0.0 {
+        f.failure = bad_view(label,"popover","Supply a name and finite nonnegative size, padding and gap")
+        return false
+    }
+    f.failure = check_el_bindings<T>(body,0)
+    if f.failure.is_some() { return false }
+    let quiet = f.paint_only
+    f.paint_only = quiet || !live
+    let root = col().pad(style.padding).clip().child(move body)
+    let width = std.num.min(area.w,if style.width > 0.0 { style.width } else { 320.0 })
+    // A closing disclosure restores its header during preparation. Give
+    // it the focus from this layer while leaving page editors alone.
+    if !f.paint_only && f.last_popup is .Some(old) && old.modeless && old.trigger == key && f.focus == old.restore {
+        f.focus = f.last_popup_focus
+    }
+    prepare_root(mut f,mut root,width,theme,key)
+    if f.failure.is_none() {
+        if style.width == 0.0 { width = std.num.min(width,std.num.max(200.0,root.natural_w)) }
+        measure_el_height(mut f,mut root,width,theme)
+        let (box,pivot) = attach_panel(area,anchor,width,std.num.min(area.h,root.natural_h),style)
+        let zoom = if progress < 1.0 && zoomable(root) { 0.96+0.04*progress } else { 1.0f32 }
+        let moved = around(box,pivot,zoom)
+        if !f.paint_only { begin_modeless(mut f,key,moved,style.pass_through,hover_card) }
+        if overlay_role(mut f,key,.Dialog,label,moved) {
+            let first = f.scene.len()
+            overlay_face(mut f,box,theme)
+            zoom_popover(mut f,root,box,pivot,zoom,theme,key)
+            f.scene.fade_from(first,progress,zoom,pivot)
+        }
+    }
+    f.paint_only = quiet
+    f.failure.is_none()
+}
+
+/// Centered dialogs and full-height drawers share a modal focus scope.
+@derive(Copy, Eq)
+pub enum DialogPlacement { Center, Left, Right }
+
+/// A zero width uses 480 DIP for a dialog or 300 for a drawer. The viewport
+/// limits the final size. Alert dialogs ignore presses on the scrim.
+@derive(Copy)
+pub struct DialogStyle {
+    pub placement: DialogPlacement = .Center
+    pub width: f32 = 0.0
+    pub height: f32 = 368.0
+    pub padding: f32 = 16.0
+    pub alert: bool = false
+    /// Defaults to visible in a dialog, hidden in a drawer.
+    pub close_button: Option<bool> = .None
+    /// Let a horizontal drag from the outer 24 DIP activate a drawer trigger.
+    /// A drag back toward the edge dismisses the open drawer.
+    pub edge_drag: bool = false
+    /// A center-relative offset enables header dragging in a centered dialog.
+    pub offset: Option<Point> = .None
+    /// Enable a trailing bottom corner grip. Route changes through handle.
+    pub resizable: bool = false
+}
+
+priv fn close_glyph() -> Icon {
+    Icon.new("M4.25 11.75 L11.75 4.25 M11.75 11.75 L4.25 4.25",
+        .{ view_box:Rect.new(0.0,0.0,16.0,16.0),size:16.0,stroke:1.0 })
+}
+
+// Keep the accessible name when the panel opens on its close button.
+// Its own tooltip would cover the first body action during keyboard entry.
+priv fn overlay_close<T: std.Json>(close: T, side: f32, radius: f32) -> El {
+    visual_button("close","Close",close,icon(close_glyph(),16.0),.Quiet)
+        .size(side,side).align(.Center,.Center).radius(radius).press_scale(1.0).motion(.Still)
+}
+
+priv fn modal_content<T: std.Json>(title: str, move body: El, close: T, theme: WidgetTheme, style: DialogStyle) -> El {
+    let drawer = style.placement != .Center
+    let pad = style.padding
+    let heading = paragraph("title",title,.{ size:theme.size,weight:500,
+        text:.{ line_height:if drawer { 20.0 } else { 16.0 } } }).motion(.Still)
+    let trim = if drawer { 0.0f32 } else { std.num.min(2.0,pad) }
+    let header = row().named("header").pad(if drawer { 0.0 } else { pad-trim })
+        .align(.Start,.Start).child(col().pad(trim).grow().child(move heading))
+    if style.close_button ?? !drawer {
+        header.push(overlay_close<T>(close,20.0,4.0))
+    }
+    // The drawer already translates its entire panel on one spring.
+    if drawer { return col().clip().pad(pad).gap(12.0).child(header.motion(.Still)).child(move body) }
+    col().clip().gap(trim).child(header.motion(.Still)).child(move body)
+}
+
+priv fn modal_face(mut f: Frame, box: Rect, theme: WidgetTheme, placement: DialogPlacement) {
+    let drawer = placement != .Center
+    let radius = if drawer { 0.0f32 } else { theme.radius }
+    f.shadow(box,theme.shadow,radius,16.0,8.0)
+    f.scene.fill(box,theme.subtle,radius)
+    let edge = control_color(0,theme.text,if luminance(theme.subtle) < 0.18 { 0.055 } else { 0.11 })
+    if drawer {
+        let x = if placement == .Left { box.right()-1.0 } else { box.x }
+        f.scene.fill(Rect.new(x,box.y,1.0,box.h),edge)
+    } else { hairline(mut f,box,edge,radius) }
+}
+
+priv fn modal_position(bounds: Rect, style: DialogStyle, progress: f32) -> Rect {
+    if style.placement == .Center {
+        return dialog_box(inset(bounds,16.0),if style.width > 0.0 { style.width } else { 480.0 },style.height)
+    }
+    let width = std.num.min(bounds.w*0.85,if style.width > 0.0 { style.width } else { 300.0 })
+    let x = if style.placement == .Left { bounds.x-width*(1.0-progress) } else { bounds.right()-width*progress }
+    Rect.new(x,bounds.y,width,bounds.h)
+}
+
+/// Mount a named dialog after its trigger tree and keep declaring it while
+/// closed. The app owns open and handles dismiss_popup before typed actions.
+/// The optional header close button routes close. Escape returns focus to the
+/// trigger. Left and right drawers use the same body and keyboard behavior.
+pub fn Frame.dialog_actions<T: std.Json>(mut f: Frame, trigger: [str], open: bool, title: str,
+    move body: El, close: T, theme: WidgetTheme = .{}, style: DialogStyle = .{}) -> bool {
+    present_modal<T>(mut f,trigger,open,title,move body,close,theme,style,.None,false)
+}
+
+priv fn present_modal<T: std.Json>(mut f: Frame, trigger: [str], open: bool, title: str,
+    move body: El, close: T, theme: WidgetTheme, style: DialogStyle, sheet: Option<Sheet>, fit: bool) -> bool {
+    if f.failure.is_some() { return false }
+    let key = overlay_trigger(f,trigger)
+    let .Some(anchor) = f.target_bounds(key) else { return true }
+    let drawer = style.placement != .Center
+    let edge = drawer && style.edge_drag && !style.alert && !anchor.is_empty() && !f.paint_only &&
+        f.access.entry(key) is .Some(node) && node.role == semantic_role(.Button) && f.access.actionable(key)
+    let drag = edge && f.drawer_grab.key == key && f.drawer_grab.open == open && f.drawer_grab.active
+    let progress = overlay_progress(mut f,key,open || drag)
+    let zone = DrawerZone { key,open,width:modal_position(f.bounds,style,1.0).w,
+        sign:if style.placement == .Left { 1.0 } else { -1.0 } }
+    let (position,scrim) = if drawer { drawer_position(mut f,zone,progress) }
+        else if sheet.is_some() { slide_progress(mut f,key,open,progress) } else { (progress,progress) }
+    if edge && !open { f.drawers.push(zone) }
+    if !open && !drag && progress <= 0.0 { return true }
+    if !has_name(title) || !style.width.is_finite() || style.width < 0.0 || !style.height.is_finite() ||
+        style.height <= 0.0 || !style.padding.is_finite() || style.padding < 0.0 {
+        f.failure = bad_view(title,"dialog","Supply a name, positive height and finite nonnegative width and padding")
+        return false
+    }
+    let box = modal_position(f.bounds,style,position)
+    let adjustable = !drawer && !fit && sheet.is_none() && (style.offset.is_some() || style.resizable)
+    if adjustable && style.offset is .Some(p) {
+        let shift = dialog_offset(inset(f.bounds,16.0),box.w,box.h,p.x,p.y)
+        box.x += shift.x
+        box.y += shift.y
+    }
+    if sheet is .Some(panel) {
+        let (bounds,opacity) = sheet_position(mut f,key,panel,position,style.alert)
+        box = bounds
+        scrim *= opacity
+    }
+    if box.is_empty() && sheet.is_none() { return true }
+    let root = if sheet is .Some(panel) { sheet_content<T>(panel,title,move body,close,theme,style) }
+        else { modal_content<T>(title,move body,close,theme,style) }
+    f.failure = check_el_bindings<T>(root,0)
+    if f.failure.is_some() { return false }
+    if sheet is .Some(panel) { root = sheet_panel(panel,move root,theme) }
+    let quiet = f.paint_only
+    f.paint_only = quiet || !open
+    // Enter the modal scope before measuring. Presence preparation reads
+    // the focused child and records moving hit regions for this layer.
+    let restore = f.focus
+    if !f.paint_only { f.begin_popup(key,box,0,true) }
+    prepare_root(mut f,mut root,box.w,theme,key)
+    if f.failure.is_none() {
+        measure_el_height(mut f,mut root,box.w,theme)
+        if fit { box = dialog_box(inset(f.bounds,16.0),box.w,root.natural_h) }
+        if !f.paint_only {
+            if edge { f.drawers.push(zone) }
+            if f.popup is .Some(layer) {
+                let modal = layer
+                modal.bounds = f.bounds.intersect(box)
+                modal.alert = style.alert
+                modal.auto_focus = true
+                if drawer {
+                    modal.restore = if f.last_popup is .Some(old) && old.trigger == key { old.restore } else { restore }
+                }
+                block_pointer(mut f,box,.None,[],false,if sheet.is_some() { key } else { 0 })
+                if adjustable {
+                    modal.grip = .Some(mount_dialog_grip(mut f,key,box,root.children[0].natural_h+root.spacing,style))
+                }
+                f.popup = .Some(modal)
+            }
+        }
+        if overlay_role(mut f,key,if style.alert { .AlertDialog } else { .Dialog },title,box) {
+            let viewport = f.bounds
+            f.scene.fill(viewport,control_color(0,0x0000004d,scrim))
+            // A software keyboard can consume all sheet space. Preserve the
+            // modal shield and Escape route without publishing hidden controls.
+            if box.is_empty() { f.paint_only = quiet; return true }
+            let first = f.scene.len()
+            if sheet.is_some() { sheet_face(mut f,box,theme) }
+            else { modal_face(mut f,box,theme,style.placement) }
+            // Keep the drawer's initial Tab stop during the slide, even when
+            // it starts offscreen. Only clipped pointer hits are published.
+            f.bounds = viewport.join(box)
+            let at = f.boxes.len()
+            render_root(mut f,root,box,theme,key)
+            f.bounds = viewport
+            if adjustable && style.resizable { paint_dialog_grip(mut f,key,box,theme.muted) }
+            if drawer && position != 1.0 || sheet.is_some() {
+                mark_moving(mut f,at)
+                for i in at..f.boxes.len() { f.boxes[i].rect = viewport.intersect(f.boxes[i].rect) }
+            }
+            f.scene.fade_from(first,progress)
+        }
+    }
+    f.paint_only = quiet
+    f.failure.is_none()
+}

@@ -1,0 +1,491 @@
+namespace salty
+
+@derive(Copy,std.Json)
+priv enum BatchAction { Table }
+
+priv struct Batches {
+    priv table: Table
+    priv count: u64 = 10000
+    priv height: f32 = 142.0
+    priv disabled: bool = false
+    priv opened: u64 = 0
+    priv sorts: u64 = 0
+}
+
+priv fn batches() -> Batches {
+    let columns: Vec<TableColumn> = [
+        .{ id:1,title:"ID",width:.Some(70.0),track:Track.minmax(54.0,154.0),sortable:true },
+        .{ id:2,title:"Name",track:Track.minmax(88.0,630.0) },
+        .{ id:3,title:"Group",width:.Some(96.0),track:Track.minmax(72.0,164.0),sortable:true }
+    ]
+    Batches { table:Table.new("Batches",move columns,true) }
+}
+
+impl Application for Batches {
+    fn view(a: Batches, mut f: Frame) {
+        let width = f.bounds.w
+        let built = 0u64
+        let table = f.table(a.table,a.count,width,BatchAction.Table,.{},
+            { i => if a.table.descending { a.count-i } else { i+1 } }) { id,column =>
+            if column == 1 { built += 1 }
+            "$column/$id"
+        }
+        assert built <= (f.bounds.h/28.0).ceil().to_u64()+3
+        let _ = f.show_actions<BatchAction>(col().child(table.h(a.height).disabled(a.disabled)))
+    }
+
+    fn event(mut a: Batches, e: Event, f: Frame, mut out: Commands) -> Update {
+        let n = a.count
+        let descending = a.table.descending
+        let reply = a.table.handle(e,f,mut out,n) { i => if descending { n-i } else { i+1 } }
+        match reply {
+            .Ignored => return .Quiet
+            .Sort { column,descending } => { assert a.table.sorted == column && a.table.descending == descending; a.sorts += 1 }
+            .Open(id) => a.opened += id
+            .Changed => {}
+        }
+        .Redraw
+    }
+}
+
+priv fn batch_frame() -> Frame {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,456.0,356.0))
+    f.focused = true
+    move f
+}
+
+priv fn batch_paint(a: Batches, mut f: Frame, time: u64 = 1, width: f32 = 456.0) -> u64 {
+    draw_at(a,mut f,.{ width,height:356.0 },time)
+    assert f.issue().is_none()
+    f.identified("Batches")
+}
+
+priv fn batch_event(mut a: Batches, mut f: Frame, kind: Kind, key: u64, modifiers: u32 = 0,
+    x: f32 = 0.0, y: f32 = 0.0, time: u64 = 0, delta: f32 = 0.0) {
+    let out = Commands.new()
+    let _ = dispatch(mut a,mut f,.{ kind,time_ns:time,data:.{key,modifiers,x,y,delta} },mut out)
+}
+
+test "fixed header and cells share bounded tracks, focus, and clipped semantic bounds" {
+    let a = batches()
+    let f = batch_frame()
+    for width in [264.0f32,456.0,756.0] {
+        let owner = batch_paint(a,mut f,1,width)
+        let head = f.identified("Batches/header")
+        let first = f.find_key(owner,"1") ?? 0
+        let name = f.find_key(head,"2") ?? 0
+        let id = f.find_key(head,"1") ?? 0
+        assert f.access.find(owner,.Table,.{multiselectable:true}) is .Some(n) && n.height == 142.0 && n.y == 0.0
+        assert f.access.find(first,.TableRow).is_some() && f.hit(20.0,31.0) == first
+        assert f.access.find(id,.ColumnHeader).is_some() && f.access.actionable(id)
+        assert f.access.find(name,.ColumnHeader,.{read_only:true}).is_some() && !f.access.actionable(name)
+        let cell = f.find_key(first,"2") ?? 0
+        assert f.access.find(cell,.TableCell) is .Some(n) && n.x == 70.0 && n.width == width-166.0 && n.y == 30.0
+        assert f.target_bounds(cell).is_none() && !f.access.actionable(cell)
+        assert f.hit(width-2.0,30.0) == first && f.hit(width-2.0,142.0) == 0
+        assert f.tab_order().len() == 1 && f.tab_order()[0] == owner
+    }
+}
+
+test "page selection survives repeated navigation before paint and End reveals a ten thousandth row in a short pane" {
+    let a = batches()
+    let f = batch_frame()
+    let owner = batch_paint(a,mut f)
+    batch_event(mut a,mut f,.KeyDown,9)
+    assert f.focus == owner
+    batch_event(mut a,mut f,.KeyDown,40)
+    batch_event(mut a,mut f,.KeyDown,40,1)
+    batch_event(mut a,mut f,.KeyDown,40,1,0.0,0.0,0,1.0)
+    assert a.table.selection.cursor == 3 && a.table.selection.selected.len() == 3
+    batch_event(mut a,mut f,.KeyDown,27)
+    assert a.table.selection.selected.len() == 1 && a.table.selection.selected.contains(3)
+    batch_event(mut a,mut f,.KeyDown,13)
+    batch_event(mut a,mut f,.KeyDown,13,0,0.0,0.0,0,1.0)
+    assert a.opened == 3
+    batch_event(mut a,mut f,.KeyDown,34)
+    assert a.table.selection.cursor == 6
+    let _ = batch_paint(a,mut f,16666667)
+    assert f.scroll_info(owner) is .Some(p) && p.offset == 56.0
+    let former = f.find_key(owner,"6") ?? 0
+    batch_event(mut a,mut f,.KeyDown,35)
+    let _ = batch_paint(a,mut f,33333334)
+    let last = f.find_key(owner,"10000") ?? 0
+    assert last != 0 && f.access.find(last,.TableRow,.{selected:true}).is_some()
+    assert f.hit(4.0,141.0) == last && f.focus == owner && !f.access.contains(former)
+    assert f.scroll_info(owner) is .Some(p) && p.offset == p.limit()
+    batch_event(mut a,mut f,.Activate,former)
+    assert a.table.selection.cursor == 10000
+    batch_event(mut a,mut f,.KeyDown,36)
+    let _ = batch_paint(a,mut f,50000001)
+    assert f.scroll_info(owner) is .Some(p) && p.offset == 0.0
+}
+
+test "header activation sorts by stable id and refuses stale rows before repaint" {
+    let a = batches()
+    let f = batch_frame()
+    let owner = batch_paint(a,mut f)
+    let first = f.find_key(owner,"1") ?? 0
+    let second = f.find_key(owner,"2") ?? 0
+    batch_event(mut a,mut f,.Activate,first)
+    batch_event(mut a,mut f,.Activate,second,2)
+    assert a.table.selection.selected.len() == 2
+    batch_event(mut a,mut f,.Activate,second,2)
+    assert a.table.selection.selected.len() == 1 && a.table.selection.cursor == 2
+    for _ in 0..2 {
+        batch_event(mut a,mut f,.Down,1,0,30.0,15.0)
+        batch_event(mut a,mut f,.Up,1,0,30.0,15.0)
+    }
+    assert a.sorts == 2 && a.table.descending && f.focus == owner
+    batch_event(mut a,mut f,.Activate,first)
+    assert a.table.selection.cursor == 2
+    batch_event(mut a,mut f,.KeyDown,38)
+    assert a.table.selection.cursor == 3
+    let _ = batch_paint(a,mut f,16666667)
+    assert f.hit(5.0,141.0) == (f.find_key(owner,"3") ?? 0)
+    a.count = 3
+    let _ = batch_paint(a,mut f,33333334)
+    assert f.scroll_info(owner) is .Some(info) && info.offset == 0.0
+    assert f.hit(2.0,32.0) == (f.find_key(owner,"3") ?? 0)
+}
+
+test "table cannot consume another scope's shortcuts or retain hits after disable" {
+    let a = batches()
+    a.count = 8
+    let f = batch_frame()
+    let owner = batch_paint(a,mut f)
+    let first = f.find_key(owner,"1") ?? 0
+    batch_event(mut a,mut f,.KeyDown,40)
+    assert a.table.selection.cursor == 0
+    assert f.request_focus(owner)
+    batch_event(mut a,mut f,.KeyDown,65,2)
+    assert a.table.selection.selected.len() == 8
+    a.disabled = true
+    let _ = batch_paint(a,mut f,16666667)
+    assert f.target_bounds(owner).is_none() && f.tab_order().is_empty() && !f.access.actionable(first)
+    batch_event(mut a,mut f,.Activate,first)
+    batch_event(mut a,mut f,.KeyDown,40)
+    assert a.table.selection.cursor == 0
+}
+
+test "divider supports bounded keyboard steps, escape and reset in reduced motion" {
+    let a = batches()
+    a.table.keyboard_resize = true
+    let f = batch_frame()
+    f.set_reduced_motion(true)
+    let owner = batch_paint(a,mut f,1,264.0)
+    batch_event(mut a,mut f,.KeyDown,9)
+    assert f.focus == owner
+    batch_event(mut a,mut f,.KeyDown,9)
+    let grip = f.find_key(f.identified("Batches/header"),"resize-1") ?? 0
+    assert grip != 0 && f.focus == grip
+    batch_event(mut a,mut f,.KeyDown,39)
+    assert (a.table.widths.get(1) ?? 0.0) == 80.0 && (a.table.widths.get(2) ?? 0.0) == 88.0
+    batch_event(mut a,mut f,.KeyDown,37,1)
+    assert (a.table.widths.get(1) ?? 0.0) == 54.0 && (a.table.widths.get(2) ?? 0.0) == 114.0
+    let _ = batch_paint(a,mut f,16666667,264.0)
+    assert f.hit(54.0,14.0) == grip
+    batch_event(mut a,mut f,.KeyDown,27)
+    assert !a.table.widths.contains(1) && !a.table.widths.contains(2)
+    batch_event(mut a,mut f,.KeyDown,35)
+    assert (a.table.widths.get(1) ?? 0.0) == 80.0
+    batch_event(mut a,mut f,.KeyDown,13)
+    assert !a.table.widths.contains(1) && !a.table.widths.contains(2)
+}
+
+test "pointer divider capture restores on cancel, nonfinite move, branch change and blur" {
+    for kind in [Kind.Cancel,.Blur,.Move,.KeyDown] {
+        let a = batches()
+        let f = batch_frame()
+        let _ = batch_paint(a,mut f)
+        batch_event(mut a,mut f,.Down,1,0,70.0,15.0)
+        batch_event(mut a,mut f,.Move,0,0,256.0,47.0)
+        assert (a.table.widths.get(1) ?? 0.0) == 154.0 && (a.table.widths.get(2) ?? 0.0) == 206.0
+        batch_event(mut a,mut f,kind,27,0,std.f32.NAN)
+        batch_event(mut a,mut f,.Move,0,0,120.0,15.0)
+        batch_event(mut a,mut f,.Up,1,0,120.0,15.0)
+        assert !a.table.widths.contains(1) && !a.table.widths.contains(2) && a.sorts == 0
+    }
+}
+
+test "duplicate columns and nonfinite dimensions reject the complete frame" {
+    for test_case in 0..3 {
+        let a = batches()
+        if test_case == 0 { a.table.columns[0].id = 2 }
+        else if test_case == 1 { a.table.columns[0].width = .Some(std.f32.NAN) }
+        else { a.table.columns[1].title = " " }
+        let f = batch_frame()
+        draw_at(a,mut f,.{ width:456.0,height:356.0 },1)
+        assert f.issue().is_some() && f.access.len() == 0 && f.tab_order().is_empty()
+    }
+}
+
+test "divider heading motion keeps the resized cell widths committed on each key and reverses on Escape" {
+    let a = batches()
+    a.table.keyboard_resize = true
+    let f = batch_frame()
+    let owner = batch_paint(a,mut f)
+    let _ = batch_paint(a,mut f,16666667)
+    let header = f.identified("Batches/header")
+    let first = f.find_key(owner,"1") ?? 0
+    let id = f.find_key(header,"1") ?? 0
+    let cell = f.find_key(first,"1") ?? 0
+    assert f.request_focus(f.find_key(header,"resize-1") ?? 0)
+    batch_event(mut a,mut f,.KeyDown,39)
+    let _ = batch_paint(a,mut f,33333334)
+    assert f.access.entry(id) is .Some(n) && n.width > 70.0 && n.width < 86.0
+    assert f.access.entry(cell) is .Some(n) && n.width == 86.0
+    batch_event(mut a,mut f,.KeyDown,27)
+    let _ = batch_paint(a,mut f,50000001)
+    assert f.access.entry(cell) is .Some(n) && n.width == 70.0
+    let _ = batch_paint(a,mut f,800000000)
+    assert f.access.entry(id) is .Some(n) && n.width == 70.0
+}
+
+test "column order and visibility stay app-owned and cancel an invalidated divider pair" {
+    let a = batches()
+    let f = batch_frame()
+    let _ = batch_paint(a,mut f)
+    batch_event(mut a,mut f,.Down,1,0,70.0,15.0)
+    batch_event(mut a,mut f,.Move,0,0,120.0,15.0)
+    assert a.table.widths.contains(2)
+    a.table.columns[1].hidden = true
+    batch_event(mut a,mut f,.Up,1,0,120.0,15.0)
+    assert !a.table.widths.contains(1) && !a.table.widths.contains(2)
+    a.table.columns.swap(0,2)
+    f.set_reduced_motion(true)
+    let _ = batch_paint(a,mut f,16666667)
+    let header = f.identified("Batches/header")
+    assert f.hit(12.0,16.0) == (f.find_key(header,"3") ?? 0)
+    assert f.hit(116.0,16.0) == (f.find_key(header,"1") ?? 0)
+    assert f.find_key(header,"2").is_none()
+    assert f.access.find(f.find_key(header,"3") ?? 0,.ColumnHeader) is .Some(n) && n.width == 96.0
+}
+
+test "a stale divider cannot transfer capture or held arrows to the next column" {
+    let a = batches()
+    a.table.keyboard_resize = true
+    let f = batch_frame()
+    let owner = batch_paint(a,mut f)
+    batch_event(mut a,mut f,.Down,1,0,70.0,15.0)
+    batch_event(mut a,mut f,.Move,0,0,120.0,15.0)
+    assert a.table.widths.contains(2)
+    batch_event(mut a,mut f,.Focus,owner)
+    batch_event(mut a,mut f,.Up,1,0,90.0,15.0)
+    assert f.focus == owner && !a.table.widths.contains(1) && !a.table.widths.contains(2)
+    let grip = f.find_key(f.identified("Batches/header"),"resize-1") ?? 0
+    assert f.request_focus(grip)
+    batch_event(mut a,mut f,.KeyDown,39)
+    assert a.table.widths.contains(2)
+    a.table.columns[1].hidden = true
+    for _ in 0..2 { batch_event(mut a,mut f,.KeyDown,39,0,0.0,0.0,20,1.0) }
+    assert !a.table.widths.contains(1) && !a.table.widths.contains(2) && !a.table.widths.contains(3)
+    let _ = batch_paint(a,mut f,16666667)
+    batch_event(mut a,mut f,.KeyDown,39,0,0.0,0.0,30,1.0)
+    assert !a.table.widths.contains(3)
+    batch_event(mut a,mut f,.KeyDown,39)
+    assert a.table.widths.contains(3)
+}
+
+test "native row focus transfers the cursor to the table without selecting it" {
+    let a = batches()
+    let f = batch_frame()
+    let owner = batch_paint(a,mut f)
+    let second = f.find_key(owner,"2") ?? 0
+    assert second != 0
+    batch_event(mut a,mut f,.Focus,second)
+    assert f.has_focus(owner) && a.table.selection.cursor == 2 && a.table.selection.selected.is_empty()
+    batch_event(mut a,mut f,.KeyDown,40)
+    assert a.table.selection.cursor == 3 && a.table.selection.selected.contains(3)
+}
+
+test "reduced sort holds the top visible row and inset independently of selection" {
+    for reduced in [true,false] {
+        let a = batches()
+        a.height = 188.0
+        let f = batch_frame()
+        f.set_reduced_motion(reduced)
+        let owner = batch_paint(a,mut f)
+        assert f.request_focus(owner)
+        batch_event(mut a,mut f,.KeyDown,40)
+        for _ in 0..12 { batch_event(mut a,mut f,.KeyDown,34) }
+        let _ = batch_paint(a,mut f,16666667)
+        assert f.scroll_info(owner) is .Some(info) && info.offset == 1214.0
+        let id = f.find_key(f.identified("Batches/header"),"1") ?? 0
+        batch_event(mut a,mut f,.Activate,id)
+        let _ = batch_paint(a,mut f,33333334)
+        batch_event(mut a,mut f,.Activate,id)
+        let _ = batch_paint(a,mut f,50000001)
+        let y = if reduced { 278778.0f32 } else { 1214.0f32 }
+        assert f.scroll_info(owner) is .Some(info) && info.offset == y
+        assert a.table.selection.cursor == 49 && a.table.selection.selected.contains(49)
+        batch_event(mut a,mut f,.KeyDown,36)
+        let _ = batch_paint(a,mut f,66666668)
+        assert f.scroll_info(owner) is .Some(info) && info.offset == 0.0
+        assert a.table.selection.cursor == 10000
+    }
+}
+
+test "an empty sortable table keeps its header live with and without body height" {
+    for height in [142.0f32,30.0] {
+        let a = batches()
+        a.count = 0
+        a.height = height
+        let f = batch_frame()
+        let owner = batch_paint(a,mut f)
+        let header = f.identified("Batches/header")
+        let id = f.find_key(header,"1") ?? 0
+        assert id != 0 && f.hit(15.0,15.0) == id
+        batch_event(mut a,mut f,.Down,1,0,15.0,15.0)
+        batch_event(mut a,mut f,.Up,1,0,15.0,15.0)
+        assert a.sorts == 1 && a.table.sorted == 1 && f.focus == owner
+        batch_event(mut a,mut f,.KeyDown,35)
+        assert a.table.selection.cursor == 0
+        assert f.access.entry(owner) is .Some(n) && n.height == height
+    }
+}
+
+priv fn anchored_paint(a: Batches, mut f: Frame, time: u64, start: u64 = 1) -> u64 {
+    f.begin_at(.{ width:456.0,height:356.0 },time)
+    let reads = 0u64
+    let built = 0u64
+    let table = f.table(a.table,a.count,456.0,BatchAction.Table,.{}, { i =>
+        reads += 1
+        assert i < a.count
+        start + (if a.table.descending { a.count-1-i } else { i })
+    }) { id,column =>
+        if column == 1 { built += 1 }
+        "$column/$id"
+    }
+    assert f.show_actions<BatchAction>(col().child(table.h(a.height)))
+    f.commit()
+    assert f.issue().is_none() && built > 0 && built <= 16
+    reads
+}
+
+test "a missing sort anchor resolves once while reversed million-row sorts keep bounded ID reads" {
+    let a = batches()
+    let f = batch_frame()
+    f.set_reduced_motion(true)
+    a.count = 1000003
+    assert anchored_paint(a,mut f,1) <= 16
+    let owner = f.identified("Batches")
+    let id = f.find_key(f.identified("Batches/header"),"1") ?? 0
+    batch_event(mut a,mut f,.Activate,id)
+    assert anchored_paint(a,mut f,16666667) <= 18
+    batch_event(mut a,mut f,.Activate,id)
+    assert anchored_paint(a,mut f,33333334) <= 18
+    assert f.scroll_info(owner) is .Some(p) && p.offset == p.limit()
+    assert f.hit(5.0,141.0) == (f.find_key(owner,"1") ?? 0)
+    batch_event(mut a,mut f,.Activate,id)
+    a.count = 27
+    assert anchored_paint(a,mut f,50000001,100) <= 45
+    assert f.scroll_info(owner) is .Some(p) && p.offset == p.limit()
+    assert anchored_paint(a,mut f,66666668,100) <= 16
+    assert f.hit(5.0,141.0) == (f.find_key(owner,"126") ?? 0)
+}
+
+test "a modal restoring a held divider cannot resize either column on stale release" {
+    for kind in [Kind.Up,.Down] {
+        let a = batches()
+        let f = batch_frame()
+        f.set_reduced_motion(true)
+        let _ = batch_paint(a,mut f)
+        let grip = f.find_key(f.identified("Batches/header"),"resize-1") ?? 0
+        batch_event(mut a,mut f,.Down,1,0,70.0,15.0)
+        batch_event(mut a,mut f,.Move,0,0,94.0,15.0)
+        assert f.has_focus(grip) && a.table.widths.contains(1)
+        f.begin_at(.{width:456.0,height:356.0},50000000)
+        a.view(mut f)
+        let box = f.dialog(grip,999,100.0,48.0)
+        assert f.button(999,box,"Close")
+        f.commit()
+        assert f.has_focus(999) && !f.access.contains(grip)
+        assert f.dismiss_popup(grip,.{kind:.KeyDown,data:.{key:27}})
+        let _ = batch_paint(a,mut f,100000000)
+        assert f.has_focus(grip) && f.pressed == 0
+        batch_event(mut a,mut f,kind,1,0,94.0,15.0)
+        assert !a.table.widths.contains(1) && !a.table.widths.contains(2)
+    }
+}
+
+test "a drag release uses its final position on the first paint even outside the header" {
+    for x in [116.0f32,610.0] {
+        let a = batches()
+        let f = batch_frame()
+        let owner = batch_paint(a,mut f)
+        let header = f.identified("Batches/header")
+        let first = f.find_key(owner,"1") ?? 0
+        let id = f.find_key(header,"1") ?? 0
+        let cell = f.find_key(first,"1") ?? 0
+        batch_event(mut a,mut f,.Down,1,0,70.0,15.0)
+        batch_event(mut a,mut f,.Move,0,0,94.0,15.0)
+        let _ = batch_paint(a,mut f,16666667)
+        assert f.access.entry(id) is .Some(n) && n.width == 94.0
+        batch_event(mut a,mut f,.Up,1,0,x,155.0)
+        let width = std.num.min(x,154.0)
+        let _ = batch_paint(a,mut f,33333334)
+        assert f.access.entry(cell) is .Some(n) && n.width == width
+        assert f.access.entry(id) is .Some(n) && n.width == width
+    }
+}
+
+test "canceling a divider uses elapsed input time when the first paint is delayed" {
+    let a = batches()
+    let f = batch_frame()
+    let _ = batch_paint(a,mut f)
+    batch_event(mut a,mut f,.Down,1,0,70.0,15.0)
+    batch_event(mut a,mut f,.Move,0,0,94.0,15.0)
+    let _ = batch_paint(a,mut f,100000000)
+    let id = f.find_key(f.identified("Batches/header"),"1") ?? 0
+    batch_event(mut a,mut f,.KeyDown,27,0,0.0,0.0,100000001)
+    let _ = batch_paint(a,mut f,150000001)
+    assert f.access.entry(id) is .Some(n) && (n.width-87.2344).abs() < 0.02
+    let _ = batch_paint(a,mut f,1100000001)
+    assert f.access.entry(id) is .Some(n) && n.width == 70.0
+}
+
+test "huge table tails retain whole row identity and a fractional viewport under precise input" {
+    for count in [1000003u64,16777219,100000007,4294967291] {
+        let a = batches()
+        a.count = count
+        a.height = 151.5
+        let f = batch_frame()
+        let owner = batch_paint(a,mut f)
+        assert f.request_focus(owner)
+        batch_event(mut a,mut f,.KeyDown,35)
+        let _ = batch_paint(a,mut f,50000000)
+        let last = f.find_key(owner,"$count") ?? 0
+        assert last != 0 && a.table.selection.cursor == count
+        assert f.target_bounds(last) is .Some(r) && r.y == 123.5 && r.h == 28.0
+        assert f.hit(12.0,151.0) == last
+        let near = f.hit(12.0,122.0)
+        assert near != 0 && near != last
+        batch_event(mut a,mut f,.Activate,near)
+        assert a.table.selection.cursor == count-1
+        for i in 0..2 { batch_event(mut a,mut f,.Wheel,1,0,24.0,72.0,54000000+i,0.025) }
+        let _ = batch_paint(a,mut f,66000000)
+        assert f.target_bounds(last) is .Some(r) && r.y == 127.5 && r.h == 24.0
+        assert f.hit(12.0,126.0) == near
+        batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,68000000,1.0)
+        let _ = batch_paint(a,mut f,84000000)
+        assert f.target_bounds(last) is .Some(r) && r.y > 127.5 && r.y < 151.5
+        let _ = batch_paint(a,mut f,800000000)
+        assert !f.access.contains(last)
+        batch_event(mut a,mut f,.KeyDown,36)
+        let _ = batch_paint(a,mut f,850000000)
+        assert a.table.selection.cursor == 1 && f.hit(12.0,31.0) == (f.find_key(owner,"1") ?? 0)
+    }
+}
+
+test "changing column constraints during a divider drag cancels both captured widths" {
+    let a = batches()
+    let f = batch_frame()
+    let _ = batch_paint(a,mut f)
+    batch_event(mut a,mut f,.Down,1,0,70.0,15.0)
+    batch_event(mut a,mut f,.Move,0,0,112.0,15.0)
+    assert (a.table.widths.get(1) ?? 0.0) == 112.0
+    a.table.columns[0].track = Track.minmax(54.0,85.0)
+    let _ = batch_paint(a,mut f,50000000)
+    batch_event(mut a,mut f,.Up,1,0,120.0,15.0)
+    assert a.table.resize.is_none() && !a.table.widths.contains(1) && !a.table.widths.contains(2)
+}

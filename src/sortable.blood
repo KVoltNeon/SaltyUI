@@ -1,0 +1,288 @@
+namespace salty
+
+// Interaction rules and edge defaults studied in Rune 4db55851, rune-headless
+// sortable. MIT copyright 2026 Anomaly, see NOTICE.md.
+
+/// The handle is the frame key of an identified El button. Supply complete
+/// groups in reading order and row bounds in window coordinates, before clipping.
+/// Use unique group ids and stable, window-unique handle keys.
+@derive(Copy)
+pub struct SortRow {
+    pub handle: u64
+    pub bounds: Rect
+}
+
+pub struct SortGroup {
+    pub id: u64
+    pub bounds: Rect
+    pub rows: Vec<SortRow>
+    pub locked: bool = false
+}
+
+/// Remove the handle from its original group before inserting at index.
+@derive(Copy, Eq)
+pub struct SortMove {
+    pub handle: u64
+    pub group: u64
+    pub index: u64
+}
+
+@derive(Copy, Eq)
+pub enum SortReply { Ignored, Changed, Move(SortMove) }
+
+@derive(Copy)
+priv struct SortGrab {
+    priv origin: SortMove
+    priv down: Point
+    priv top: f32
+    priv travel: f32 = 0.0
+    priv keyboard: bool
+    priv lifted: bool
+}
+
+/// Keep one state per set of connected vertical lists. No data moves until Move.
+pub struct Sortable {
+    priv grab: Option<SortGrab> = .None
+    priv gap: Option<SortMove> = .None
+    priv cancelled: u64 = 0
+}
+
+/// Start with no row picked up and no pending move.
+pub fn Sortable.new() -> Sortable { Sortable {} }
+
+priv fn sort_count(g: SortGroup, origin: SortMove) -> u64 {
+    if origin.group == g.id && !g.rows.is_empty() { g.rows.len()-1 } else { g.rows.len() }
+}
+
+priv fn sort_ready(g: SortGroup) -> bool {
+    !g.locked && finite_rect(g.bounds) && !g.bounds.is_empty() &&
+        !g.rows.any({ r => !finite_rect(r.bounds) || r.bounds.is_empty() })
+}
+
+priv fn sort_origin(groups: [SortGroup], key: u64) -> Option<SortMove> {
+    if key == 0 { return .None }
+    for g in groups {
+        if sort_ready(g) && g.rows.find_index({ r => r.handle == key }) is .Some(i) {
+            return .Some(.{ handle:key,group:g.id,index:i })
+        }
+    }
+    .None
+}
+
+priv fn sort_gap(groups: [SortGroup], key: u64, x: f32, y: f32) -> Option<SortMove> {
+    for g in groups {
+        if !g.bounds.contains(x,y) || !sort_ready(g) { continue }
+        let index = 0u64
+        for r in g.rows {
+            if r.handle == key { continue }
+            if y < r.bounds.center().y { break }
+            index += 1
+        }
+        return .Some(.{ handle:key,group:g.id,index })
+    }
+    .None
+}
+
+// The action stays with the item. Its motion belongs to one group and slot.
+priv fn sort_slot(group: u64, index: u64) -> str { "?sort/$group/$index" }
+
+/// Sample once per row against its original, undisplaced bounds. Translate a
+/// .Still row by the returned y offset and draw the lifted row last. Changing
+/// slots resets the preview on commit. Escape springs back in the same slots.
+pub fn Sortable.displacement(s: Sortable, mut f: Frame, group: SortGroup, index: u64) -> (f32,bool) {
+    if index >= group.rows.len() { return (0.0,false) }
+    let row = group.rows[index]
+    if row.handle == 0 || !finite_rect(row.bounds) { return (0.0,false) }
+    let .Some(track) = f.key(row.handle,sort_slot(group.id,index)) else { return (0.0,false) }
+    let delta = 0.0f32
+    if s.grab is .Some(d) && !d.keyboard && !group.locked && d.origin.group == group.id &&
+        d.origin.index < group.rows.len() && group.rows[d.origin.index].handle == d.origin.handle {
+        let from = d.origin.index
+        let origin = group.rows[from].bounds
+        if index == from {
+            let offset = d.top+d.travel-origin.y
+            if offset.is_finite() { return (f.scroll_offset(track,4733,offset,0,true),d.lifted) }
+        }
+        if d.lifted && s.gap is .Some(m) && m.group == group.id {
+            // The source consumes its own height and the adjacent gap, even
+            // when the rows it passes are taller or shorter.
+            if from < index && index <= m.index { delta = origin.y-group.rows[from+1].bounds.y }
+            if from > index && index >= m.index { delta = origin.bottom()-group.rows[from-1].bounds.bottom() }
+        }
+    }
+    if !delta.is_finite() { return (0.0,false) }
+    let start = control_start(f)
+    // The first press and move can both arrive before identified handles
+    // are available to an intervening paint. Neighbors still start at rest.
+    if delta != 0.0 && f.animated_value(track,4733).is_none() {
+        let motion = Motion.new(0.0)
+        motion.to(delta,Tempo.Snap.curve(),start,f.reduced_motion)
+        let _ = motion.tick(f.time_ns)
+        return (publish_scroll(mut f,track,4733,motion),false)
+    }
+    (f.animate_since(track,4733,delta,Tempo.Snap.curve(),start),false)
+}
+
+/// Paint the insertion line above the destination row or below the last row.
+/// Intersect with the scroll viewport when painting over clipped content.
+pub fn Sortable.indicator(s: Sortable, groups: [SortGroup]) -> Option<Rect> {
+    let .Some(m) = s.gap else { return .None }
+    let .Some(d) = s.grab else { return .None }
+    if d.keyboard && m == d.origin || sort_origin(groups,m.handle) != .Some(d.origin) { return .None }
+    for g in groups {
+        if g.id != m.group || !sort_ready(g) { continue }
+        let y = g.bounds.y
+        let index = 0u64
+        for r in g.rows {
+            if r.handle == m.handle { continue }
+            if index == m.index { y = r.bounds.y; break }
+            y = r.bounds.bottom()
+            index += 1
+        }
+        if index != m.index { return .None }
+        // A tight keyboard destination must retain both pixels at the
+        // visible outer edge. Empty groups have no row to inset into.
+        let top = y-1.0
+        if d.keyboard && !g.rows.is_empty() && g.bounds.h >= 2.0 {
+            if index == 0 && y == g.bounds.y { top = y }
+            if index == sort_count(g,d.origin) && y == g.bounds.bottom() { top = y-2.0 }
+        }
+        return .Some(Rect.new(g.bounds.x,top,g.bounds.w,2.0))
+    }
+    .None
+}
+
+priv fn sort_end(mut s: Sortable, commit: bool) -> SortReply {
+    let .Some(d) = s.grab.take() else { return .Ignored }
+    let gap = s.gap.take()
+    if commit && gap is .Some(m) && m != d.origin { return .Move(m) }
+    .Changed
+}
+
+priv fn sort_key(mut s: Sortable, groups: [SortGroup], key: u64, origin: SortMove) -> SortReply {
+    let .Some(m) = s.gap else { return .Ignored }
+    let .Some(i) = groups.find_index({ g => g.id == m.group && sort_ready(g) }) else { return sort_end(mut s,false) }
+    let last = sort_count(groups[i],origin)
+    if m.index > last { return sort_end(mut s,false) }
+    match key {
+        13 | 32 => return sort_end(mut s,true)
+        35 | 36 => {
+            for g in groups {
+                if !sort_ready(g) { continue }
+                m.group = g.id
+                m.index = if key == 36 { 0 } else { sort_count(g,origin) }
+                if key == 36 { break }
+            }
+        }
+        37 | 38 | 39 | 40 => {
+            if key == 38 && m.index > 0 { m.index -= 1 }
+            else if key == 40 && m.index < last { m.index += 1 }
+            else {
+                let back = key == 37 || key == 38
+                while (back && i > 0) || (!back && i+1 < groups.len()) {
+                    if back { i -= 1 } else { i += 1 }
+                    if !sort_ready(groups[i]) { continue }
+                    m.group = groups[i].id
+                    let end = sort_count(groups[i],origin)
+                    m.index = if key == 38 { end } else if key == 40 { 0 } else { std.num.min(m.index,end) }
+                    break
+                }
+            }
+        }
+        _ => return .Ignored
+    }
+    s.gap = .Some(m)
+    .Changed
+}
+
+// A pointer on a reorder handle or swipe foreground owns that button's
+// activation. Tab can still move keyboard focus to a different control.
+priv fn pressed_activation(e: Event, f: Frame) -> bool {
+    if f.pressed == 0 { return false }
+    if e.kind == .Activate { return e.data.key == f.pressed }
+    e.kind == .KeyDown && f.focus == f.pressed && (e.data.key == 13 || e.data.key == 32) &&
+        !e.alt() && !e.control() && !e.shift()
+}
+
+/// Give this handler events before shortcuts. Return Redraw on Changed or Move
+/// to consume the synthesized click. Space or Enter lifts and drops. Left and
+/// Right skip locked groups. Alt with Up or Down moves immediately.
+/// Stable button identities retain focus after a move.
+pub fn Sortable.handle(mut s: Sortable, e: Event, f: Frame, groups: [SortGroup]) -> SortReply {
+    let key = e.data.key
+    let down = e.kind == .Down && key == 1
+    let up = e.kind == .Up && key == 1
+    let typing = e.kind == .KeyDown
+    let direct = typing && e.alt() && !e.control() && !e.shift() && (key == 38 || key == 40)
+    let lift = typing && (key == 13 || key == 32) && !e.shift() && !e.control() && !e.alt()
+    if down || e.kind is .Blur | .Cancel { s.cancelled = 0 }
+    if up && s.cancelled != 0 && f.releasing == s.cancelled { s.cancelled = 0; return .Changed }
+    if pressed_activation(e,f) && (s.cancelled == f.pressed ||
+        s.grab is .Some(grab) && grab.origin.handle == f.pressed) { return .Changed }
+    if s.grab is .Some(active) {
+        let d = active
+        let id = d.origin.handle
+        if e.kind is .Blur | .Cancel || down || (typing && key == 27) ||
+            !f.access.actionable(id) || sort_origin(groups,id) != .Some(d.origin) ||
+            (if d.keyboard { !f.has_focus(id) } else { !captured_press(f,id) }) {
+            if down && sort_origin(groups,f.pressed).is_some() { s.cancelled = f.pressed }
+            if !d.keyboard && !down && f.pressed == id { s.cancelled = id }
+            return sort_end(mut s,false)
+        }
+        if d.keyboard {
+            if !typing || e.shift() || e.control() || e.alt() { return .Ignored }
+            if lift && e.key_repeat() { return .Changed }
+            return sort_key(mut s,groups,key,d.origin)
+        }
+        if !up && e.kind != .Move { return .Ignored }
+        if !e.data.x.is_finite() || !e.data.y.is_finite() {
+            if !up { s.cancelled = id }
+            return sort_end(mut s,false)
+        }
+        let dx = e.data.x-d.down.x
+        let dy = e.data.y-d.down.y
+        if !d.lifted && !up && dx*dx+dy*dy >= 16.0 { d.lifted = true }
+        if d.lifted {
+            d.travel = dy
+            s.grab = .Some(d)
+            s.gap = sort_gap(groups,id,e.data.x,e.data.y)
+        }
+        if up { return sort_end(mut s,true) }
+        return .Changed
+    }
+    if down && (!e.data.x.is_finite() || !e.data.y.is_finite()) { return .Ignored }
+    if !down && !((direct || (lift && !e.key_repeat())) && f.pressed == 0 && f.has_focus(f.focus)) { return .Ignored }
+    let id = if down { f.pressed } else { f.focus }
+    let .Some(m) = sort_origin(groups,id) else { return .Ignored }
+    if !f.access.actionable(id) { return .Ignored }
+    let .Some(i) = groups.find_index({ g => g.id == m.group && m.index < g.rows.len() && g.rows[m.index].handle == id }) else { return .Ignored }
+    let track = f.find_key(id,sort_slot(m.group,m.index)) ?? 0
+    let top = groups[i].rows[m.index].bounds.y+(f.animated_value(track,4733) ?? 0.0)
+    s.grab = .Some(.{ origin:m,down:.{ x:e.data.x,y:e.data.y },top,keyboard:lift,lifted:lift })
+    if lift || direct { s.gap = .Some(m) }
+    if direct {
+        let _ = sort_key(mut s,groups,key,m)
+        return sort_end(mut s,true)
+    }
+    .Changed
+}
+
+/// Call on drag frames with elapsed seconds and the pointer's window y.
+/// Apply the proposed offset to app state and resend Move with updated bounds.
+pub fn Sortable.auto_scroll(s: Sortable, viewport: Rect, y: f32, offset: f32, limit: f32, dt: f32) -> Option<f32> {
+    if s.gap.is_none() || !(s.grab is .Some(d) && d.lifted && !d.keyboard) || !y.is_finite() || !viewport.y.is_finite() ||
+        !viewport.bottom().is_finite() ||
+        !viewport.h.is_finite() || viewport.h <= 0.0 || !offset.is_finite() || !limit.is_finite() ||
+        limit <= 0.0 || !dt.is_finite() || dt <= 0.0 { return .None }
+    let band = std.num.min(48.0f32,viewport.h*0.4)
+    if band <= 0.0 { return .None }
+    let top = y-viewport.y
+    let bottom = viewport.bottom()-y
+    let distance = std.num.min(top,bottom)
+    if distance >= band { return .None }
+    let t = std.num.min(1.0f32,(band-distance)/band)
+    let speed = 60.0+540.0*t*t
+    let delta = speed*std.num.min(dt,0.05)
+    let next = std.num.clamp(offset+(if top < bottom { -delta } else { delta }),0.0,limit)
+    if next == offset { .None } else { .Some(next) }
+}

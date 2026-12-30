@@ -17,7 +17,7 @@ pub fn View.grid(name: str, minimum: f32, move children: Vec<View>, style: Style
     View { name: name.clone(), kind: .Grid { minimum }, children: move children, style }
 }
 
-/// End-aligned wrapping buttons. Give exactly one child primary intent.
+/// End-aligned wrapping buttons. A pending action may replace the primary button.
 pub fn View.actions(name: str, move children: Vec<View>, style: Style = .{}) -> View {
     View { name: name.clone(), kind: .Actions, children: move children, style }
 }
@@ -92,7 +92,7 @@ priv fn flex_tracks(mut f: Frame, v: View, key: Option<u64>, bounds: Rect, widge
             FlexItem.fixed(0.0)
         } else if s.length >= 0.0 {
             FlexItem.fixed(s.length * progress)
-        } else if !row && (child.segmented || child.kind is .Toolbar | .Stack | .Grid { .. } | .Actions | .Reveal { .. }) {
+        } else if !row && child.kind is .Segments | .RadioGroup(_) | .Toolbar | .Stack | .Grid { .. } | .Actions | .Reveal { .. } {
             let size = child_height(mut f, child, bounds.w, widget, weight, measure_key(f,key,child))
             FlexItem.fixed(size * progress)
         } else { s.item() }
@@ -115,17 +115,20 @@ priv fn flex_tracks(mut f: Frame, v: View, key: Option<u64>, bounds: Rect, widge
     move boxes
 }
 
+priv fn grid_columns(area: Rect, count: u64, minimum: f32, gap: f32) -> (u64,f32) {
+    let grid = ResponsiveGrid.new(Rect.new(area.x,area.y,area.w,1.0),count,minimum,gap)
+    let n = std.num.max(1,grid.columns)
+    (n,std.num.max(0.0,(area.w+gap)/n.to_f32()-gap))
+}
+
 priv fn content_rows(mut f: Frame, v: View, area: Rect, widget: WidgetStyle, weight: u32, key: Option<u64>) -> WrappedRows {
     let gap = if v.style.gap > 0.0 { v.style.gap } else { widget.theme.gap }
     let items: Vec<Rect> = []
     let height: f32 = 0.0
     let rows: u64 = 0
-    let columns: u64 = 1
-    if v.kind is .Grid { minimum } {
-        let grid = ResponsiveGrid.new(Rect.new(area.x, area.y, area.w, 1.0), v.children.len(), minimum, gap)
-        columns = std.num.max(1, grid.columns)
-    }
-    let cell_width = std.num.max(0.0, (area.w + gap) / columns.to_f32() - gap)
+    let (columns,cell_width) = if v.kind is .Grid { minimum } {
+        grid_columns(area,v.children.len(),minimum,gap)
+    } else { (1u64,area.w) }
     let start: u64 = 0
     let occupied: f32 = 0.0
     while start < v.children.len() {
@@ -153,14 +156,27 @@ priv fn content_rows(mut f: Frame, v: View, area: Rect, widget: WidgetStyle, wei
     WrappedRows { items: move items, rows, height }
 }
 
+priv fn control_height(v: View, t: WidgetTheme) -> f32 {
+    if v.kind is .Badge { return badge_font(v,t).line_height }
+    let height = t.height
+    if height <= 28.0 && (v.kind is .Button | .Icon | .Checkbox(_) | .Slider { .. } | .RangeSlider(_) || command_menu(v)) {
+        height = std.num.min(height,24.0)
+    }
+    std.num.max(height,t.size*1.5)
+}
+
 priv fn child_height(mut f: Frame, v: View, width: f32, inherited: WidgetStyle, weight: u32, key: Option<u64> = .None) -> f32 {
     let s = v.style
     let widget = s.resolve(inherited)
     let t = widget.theme
     let font = if s.weight > 0 { s.weight } else { weight }
     let area = Rect.new(0.0, 0.0, std.num.max(0.0, width - 2.0 * s.padding), s.max_size)
-    let h = std.num.max(t.height, t.size * 1.5)
-    if v.segmented {
+    let h = control_height(v,t)
+    if v.field_data is .Some(field) && field.rows > 0 {
+        h = area_height(mut f,field,area.w,t.size)
+    } else if v.kind is .RadioGroup(horizontal) {
+        h = radio_rows(mut f,v,area,t,horizontal).height
+    } else if v.kind is .Segments {
         let (_,height) = segment_size(mut f,v,widget,false)
         h = height
     } else if v.kind is .Stack | .Grid { .. } {
@@ -194,12 +210,12 @@ priv fn child_height(mut f: Frame, v: View, width: f32, inherited: WidgetStyle, 
         let text = view_font(v, widget, font)
         text.vertical = .Start
         h = layout_label(mut f, area, v.caption, text, false).bounds.h.ceil()
+    } else if v.picker_data is .Some(picker) && picker.multiple {
+        h = std.num.max(h,picker_chip_height(mut f,picker,area.w,t))
     } else if v.kind is .VisualButton && !v.children.is_empty() {
         h = std.num.max(h, child_height(mut f, v.children[0], area.w, widget, font) + t.gap * 2.0)
     } else if v.kind is .Glyph {
         h = v.icon.diameter(t)
-    } else if v.kind is .Badge {
-        h = t.caption * 1.7
     } else if v.kind is .Space {
         h = t.gap
     } else if v.kind is .Reveal { open } {
@@ -230,76 +246,119 @@ priv struct PickerOverlay {
     priv label: str
     priv theme: WidgetTheme
     priv progress: f32
+    priv height: f32
+    priv chips: Vec<ChipTarget>
+    priv bar: Vec<BarPart> = []
 }
 
-priv fn paint_editor(mut f: Frame, v: View, bounds: Rect, widget: WidgetStyle) -> bool {
+priv fn paint_editor(mut f: Frame, v: View, bounds: Rect, widget: WidgetStyle, mut fit: Option<TextFit>, height: f32) -> bool {
     if v.field_data is .Some(field) { return draw_field(mut f, field, bounds, v.caption, widget, false, !f.paint_only, v.hint) }
     let .Some(picker) = v.picker_data else { return false }
-    if !picker_trigger(mut f, picker, bounds, v.caption, widget, v.hint) { return false }
+    let chips: Vec<ChipTarget> = []
+    if picker.bar {
+        if !bar_button(mut f,picker,bounds,v.caption,widget) { return false }
+    } else if picker.command_width > 0.0 {
+        if !f.button(picker.trigger,bounds,v.caption,widget) { return false }
+    } else {
+        fit = picker_trigger(mut f,picker,bounds,v.caption,widget,mut chips,v.hint,height)
+        if fit.is_none() { return false }
+    }
     if f.paint_only || widget.disabled { return true }
-    let progress = f.presence(picker.trigger, 500, picker.open)
+    let progress = picker_presence(mut f,picker,widget.theme)
     if !picker.open {
         disclosure(mut f.access, picker.trigger, false)
-        if progress <= 0.0 || f.popup_request.is_some() { return true }
+        if progress <= 0.0 { return true }
     }
-    if picker.open && f.popup_request is .Some(previous) && previous.picker.open { return false }
+    if picker.open && f.popup_requests.any({ layer => layer.picker.open }) { return false }
     let label = if has_name(v.placeholder) { v.placeholder.clone() }
         else if has_name(v.caption) { v.caption.clone() } else { v.hint.clone() }
-    f.popup_request = .Some(PickerOverlay { picker: picker.clone(), anchor: bounds, label: move label,
-        theme: widget.theme, progress })
+    f.popup_requests.push(PickerOverlay { picker: picker.clone(), anchor: bounds, label: move label,
+        theme: widget.theme, progress, height, chips: move chips })
     true
 }
 
 priv fn finish_picker(mut f: Frame) {
-    if f.popup_request.take() is .Some(overlay) {
-        picker_layer(mut f, overlay.picker, overlay.anchor, overlay.anchor.w, overlay.label, overlay.theme, overlay.progress)
+    if f.popup_requests.is_empty() { return }
+    let requests: Vec<PickerOverlay> = []
+    std.mem.swap(mut requests,mut f.popup_requests)
+    // A bar switch keeps the outgoing menu above its replacement while
+    // fading. Only the live layer owns focus and input during the overlap.
+    let switching = requests.len() > 1 && requests.any({ layer => !layer.bar.is_empty() })
+    for live in [switching,!switching] {
+        for overlay in requests {
+            if overlay.picker.open != live { continue }
+            let quiet = f.paint_only
+            if switching && !live { f.paint_only = true }
+            picker_layer(mut f,overlay.picker,overlay.anchor,overlay.anchor.w,overlay.label,overlay.theme,
+                overlay.progress,false,overlay.chips,overlay.height)
+            f.paint_only = quiet
+            if !overlay.bar.is_empty() { restore_bar(mut f,overlay.bar,overlay.picker.trigger) }
+        }
     }
+    requests.clear()
+    std.mem.swap(mut requests,mut f.popup_requests)
 }
 
 priv fn valid_actions(v: View) -> bool {
     let count: u64 = 0
+    let pending = 0u64
     for child in v.children {
         if !(child.kind is .Button | .VisualButton | .Icon) { return false }
         if child.style.intent == .Primary { count += 1 }
+        if child.style.intent == .Loading { pending += 1 }
     }
-    count == 1
+    count == 1 || count == 0 && pending == 1
+}
+
+priv fn control_size(mut f: Frame, child: View, style: WidgetStyle, weight: u32) -> WrapItem {
+    let s = child.style
+    let resolved = s.resolve(style)
+    let t = resolved.theme
+    let h = control_height(child,t)
+    let w = s.length
+    if child.field_data is .Some(field) && field.rows > 0 {
+        if w < 0.0 { w = 280.0 }
+        h = area_height(mut f,field,w,t.size)
+    } else if child.kind is .RadioGroup(horizontal) {
+        if w < 0.0 { w = radio_width(mut f,child,t,horizontal) }
+        h = radio_rows(mut f,child,Rect.new(0.0,0.0,w,s.max_size),t,horizontal).height
+    } else if child.kind is .Segments {
+        let (width,height) = segment_size(mut f,child,resolved,w < 0.0)
+        h = height
+        if w < 0.0 { w = width }
+    } else if w < 0.0 {
+        let bold = if s.weight > 0 { s.weight } else { weight }
+        w = match child.kind {
+            .Button => f.label_width(child.caption, t.size, t.button_weight) + t.padding * 2.0 +
+                (if !child.icon.present() { 0.0 } else { child.icon.diameter(t) + t.gap })
+            .Icon => h
+            .Text => {
+                let font = view_font(child, s.resolve(style), bold)
+                f.label_width(child.caption, font.size, font.weight, font.tracking).ceil() + 2.0
+            }
+            .Glyph => child.icon.diameter(t)
+            .Artwork => h
+            .Badge => {
+                let font = badge_font(child,t,bold)
+                f.label_width(child.caption,font.size,font.weight,font.tracking) + t.gap
+            }
+            .VisualButton | .Field | .Picker => if command_menu(child) {
+                f.label_width(child.caption,t.size,t.button_weight)+t.padding*2.0
+            } else { f.label_width(child.caption,t.size,600).ceil() + t.padding * 2.0 + 30.0 }
+            .Checkbox(_) => if s.hide_label { h } else { f.label_width(child.caption, t.size, 400) + t.size + 15.0 }
+            .Switch(_) => if s.hide_label { switch_width(t) } else { f.label_width(child.caption,t.caption,400)+switch_width(t)+8.0 }
+            .Slider { .. } => 140.0
+            .RangeSlider(_) => 180.0
+            _ => t.gap
+        }
+    }
+    if s.length < 0.0 { w = std.num.min(s.max_size, std.num.max(s.min_size, w + s.padding * 2.0)) }
+    WrapItem.new(w, h + s.padding * 2.0)
 }
 
 priv fn toolbar_rows(mut f: Frame, v: View, bounds: Rect, style: WidgetStyle, weight: u32) -> WrappedRows {
     let items: Vec<WrapItem> = []
-    for child in v.children {
-        let s = child.style
-        let resolved = s.resolve(style)
-        let t = resolved.theme
-        let h = std.num.max(t.height, t.size * 1.5)
-        let w = s.length
-        if child.segmented {
-            let (width,height) = segment_size(mut f,child,resolved,w < 0.0)
-            h = height
-            if w < 0.0 { w = width }
-        } else if w < 0.0 {
-            let bold = if s.weight > 0 { s.weight } else { weight }
-            w = match child.kind {
-                .Button => f.label_width(child.caption, t.size, 600).ceil() + t.padding * 2.0 +
-                    (if !child.icon.present() { 0.0 } else { child.icon.diameter(t) + t.gap })
-                .Icon => h
-                .Text => {
-                    let font = view_font(child, s.resolve(style), bold)
-                    f.label_width(child.caption, font.size, font.weight).ceil() + 2.0
-                }
-                .Glyph => child.icon.diameter(t)
-                .Artwork => h
-                .Badge => f.label_width(child.caption, t.caption, bold).ceil() + t.gap * 2.0
-                .VisualButton | .Field | .Picker => f.label_width(child.caption,t.size,600).ceil() + t.padding * 2.0 + 30.0
-                .Checkbox(_) => if s.hide_label { h } else { f.label_width(child.caption, t.size, 500).ceil() + t.size + t.gap + 8.0 }
-                .Switch(_) => if s.hide_label { h * 1.2 } else { f.label_width(child.caption, t.size, 500).ceil() + t.height * 1.2 + t.gap + 4.0 }
-                .Slider { .. } => 140.0
-                _ => t.gap
-            }
-        }
-        if s.length < 0.0 { w = std.num.min(s.max_size, std.num.max(s.min_size, w + s.padding * 2.0)) }
-        items.push(WrapItem.new(w, h + s.padding * 2.0))
-    }
+    for child in v.children { items.push(control_size(mut f,child,style,weight)) }
     let gap = if v.style.gap > 0.0 { v.style.gap } else { style.theme.gap }
     wrap_rows(bounds, items, gap, gap, if v.kind is .Actions { .End } else { .Start }, .Center)
 }
@@ -320,6 +379,12 @@ pub fn View.field(name: str, field: Field, label: str, style: Style = .{}) -> Vi
 }
 
 pub fn View.picker(name: str, picker: Picker, label: str, search: str = "", style: Style = .{}) -> View {
-    View { name: name.clone(), kind: .Picker, picker_data: .Some(picker.clone()),
+    picker_view(name,picker,label,search,style,picker.multiple)
+}
+
+priv fn picker_view(name: str, picker: Picker, label: str, search: str, style: Style, compact: bool) -> View {
+    let model = picker.clone()
+    model.compact = compact
+    View { name: name.clone(), kind: .Picker, picker_data: .Some(move model),
         caption: label.clone(), placeholder: search.clone(), style }
 }

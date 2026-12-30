@@ -7,6 +7,7 @@ priv struct PickerProbe {
     priv dark: bool = false
     priv removed: bool = false
     priv underlay: bool = false
+    priv element: bool = false
 }
 
 priv fn picker_probe(searchable: bool) -> PickerProbe {
@@ -21,6 +22,10 @@ priv fn picker_probe(searchable: bool) -> PickerProbe {
 
 impl Application for PickerProbe {
     fn view(app: PickerProbe, mut f: Frame) {
+        if app.element {
+            assert f.show(col().pad(16.0).child(picker("tier",app.picker,"Tier","Search tiers")),WidgetTheme.dark())
+            return
+        }
         let anchor = Rect.new(40.0,10.0,200.0,32.0)
         let _ = f.button(1,Rect.new(0.0,0.0,32.0,32.0),"A")
         if !app.removed { let _ = f.button(2,anchor,"Tier") }
@@ -43,6 +48,21 @@ impl Application for PickerProbe {
 
 priv fn picker_packet() -> Packet { Packet { width: 400.0, height: 360.0 } }
 
+test "a repeated Escape cannot dismiss a newly exposed picker" {
+    for search in [false,true] {
+        let app = picker_probe(search)
+        let f = picker_frame()
+        let out = Commands.new()
+        app.picker.show()
+        draw(app,mut f,picker_packet())
+        assert f.popup_trigger() == 2
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 } },mut out)
+        assert app.picker.open && app.leaks == 0
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27 } },mut out)
+        assert !app.picker.open && app.actions == 0
+    }
+}
+
 priv fn picker_frame(index: u64 = 0) -> Frame {
     let f = Frame.new(index,0,Rect.new(0.0,0.0,400.0,360.0))
     f.focused = true
@@ -54,6 +74,112 @@ priv fn picker_input(mut app: PickerProbe, mut f: Frame, kind: Kind, key: u64, t
     let e = Event { kind, data: Packet { key, modifiers: mods }, text: text.clone() }
     let _ = dispatch(mut app,mut f,e,mut out)
     draw_at(app,mut f,picker_packet(),f.time_ns + 200000000)
+}
+
+test "a compact searchable choice ranks typed text, announces the highlighted result and commits once" {
+    let app = picker_probe(true)
+    app.element = true
+    app.picker.selected = 11
+    assert app.picker.add(15,"Blueberry")
+    let f = picker_frame()
+    f.set_reduced_motion(true)
+    draw(app,mut f,picker_packet())
+    assert f.access.find(2,.ComboBox,.{ collapsed: true }).is_some()
+    // The accessible name and value are separate NUL-terminated strings.
+    assert f.access.strings.len() == 11 && f.access.strings.byte(4) == 0 && f.access.strings.byte(5) == 65
+    assert f.request_focus(2)
+    picker_input(mut app,mut f,.KeyDown,40)
+    assert f.focus == 4 && f.tab_order() == [4u64] && app.picker.active() == 11
+    assert f.access.find(2,.List,.{ expanded: true }).is_some()
+    assert f.access.find(10,.ListItem,.{ disabled: true }).is_some()
+    assert f.target_bounds(11) == .Some(Rect.new(20.0,117.0,360.0,28.0))
+    picker_input(mut app,mut f,.Composition,0,"仮")
+    picker_input(mut app,mut f,.KeyDown,13)
+    picker_input(mut app,mut f,.KeyDown,27)
+    assert app.picker.open && app.picker.query().is_empty() && app.actions == 0
+    picker_input(mut app,mut f,.Text,0,"by")
+    assert app.picker.len() == 2 && app.picker.active() == 13 && app.picker.selected == 11
+    assert f.access.find(13,.ListItem,.{ selected: true }).is_some()
+    picker_input(mut app,mut f,.KeyDown,80,"",2)
+    assert f.access.find(15,.ListItem,.{ selected: true }).is_some() && app.picker.selected == 11
+    picker_input(mut app,mut f,.KeyDown,13)
+    assert !app.picker.open && f.focus == 2 && app.picker.selected == 15
+    assert app.actions == 1 && app.leaks == 0 && !f.animating()
+}
+
+test "a programmatic searchable popup uses the mounted geometry for ranking and pointer acceptance" {
+    let app = picker_probe(true)
+    app.element = true
+    app.picker.show()
+    let f = picker_frame()
+    draw(app,mut f,picker_packet())
+    picker_input(mut app,mut f,.Text,0,"by")
+    assert app.picker.len() == 1 && f.hit(55.0,100.0) == 13
+    let out = Commands.new()
+    for kind in [Kind.Down,.Up] {
+        let _ = dispatch(mut app,mut f,.{ kind,data: .{ key: 1,x: 55.0,y: 100.0 } },mut out)
+    }
+    assert !app.picker.open && app.picker.selected == 13 && app.actions == 1
+}
+
+test "a compact plain list follows enabled pointer targets and cannot commit through a disabled hover" {
+    let app = picker_probe(false)
+    app.element = true
+    app.picker.show()
+    let f = picker_frame()
+    let out = Commands.new()
+    draw(app,mut f,picker_packet())
+    assert f.focus == 11 && f.hit(55.0,155.0) == 13
+    for y in [155.0f32,125.0,155.0] {
+        let _ = dispatch(mut app,mut f,.{ kind: .Move,data: .{ x: 55.0,y } },mut out)
+        draw(app,mut f,picker_packet())
+        assert f.focus == 13 && app.picker.selected == 10 && app.actions == 0
+        if y == 125.0 {
+            picker_input(mut app,mut f,.KeyDown,13)
+            assert app.picker.open && app.actions == 0
+        }
+    }
+    picker_input(mut app,mut f,.KeyDown,13)
+    assert !app.picker.open && f.focus == 2 && app.picker.selected == 13 && app.actions == 1
+    assert !f.access.contains(13) && f.hit(55.0,155.0) == 0
+    picker_input(mut app,mut f,.Activate,11)
+    assert app.picker.selected == 13 && app.actions == 1
+}
+
+test "a select revives a visible exit and opens a new layer after opacity drops below one alpha step" {
+    let theme = WidgetTheme.light()
+    for ms in [306u64,307] {
+        let f = picker_frame()
+        let p = Picker.new(2,0)
+        p.compact = true
+        p.show()
+        f.begin_at(picker_packet(),1000000000)
+        assert picker_presence(mut f,p,theme) == 1.0
+        f.commit()
+        p.close()
+        f.begin_at(picker_packet(),1000000000)
+        assert picker_presence(mut f,p,theme) == 1.0
+        f.commit()
+        let now = 1000000000+ms*1000000
+        f.begin_at(picker_packet(),now)
+        let alpha = picker_presence(mut f,p,theme)
+        f.commit()
+        // The 250 ms spring crosses 1/255 between 306 and 307 ms.
+        if ms == 306 { assert alpha > 1.0/255.0 && alpha < 1.02/255.0 && f.animating() }
+        else { assert alpha == 0.0 && !f.animating() && f.animation_count() == 0 }
+        p.show()
+        f.begin_at(picker_packet(),now+20000000)
+        let reopened = picker_presence(mut f,p,theme)
+        f.commit()
+        if ms == 306 { assert reopened > 0.28 && reopened < 0.30 && f.animating() }
+        else { assert reopened == 1.0 && !f.animating() }
+        f.set_reduced_motion(true)
+        p.close()
+        f.begin_at(picker_packet(),now+40000000)
+        assert picker_presence(mut f,p,theme) == 0.0
+        f.commit()
+        assert f.animation_deadline().is_none() && f.animation_count() == 0
+    }
 }
 
 // Rune tier fixture with a disabled selected item and a disabled row in the middle.
@@ -84,6 +210,92 @@ test "picker skips disabled choices and rejects masked or disabled accessible ac
         picker_input(mut app,mut f,.Activate,13)
         assert app.actions == 1 && app.leaks == 0
     }
+}
+
+test "arrows open only a focused menu trigger and preserve the selected row" {
+    for key in [38u64,40] {
+        let app = picker_probe(false)
+        app.picker.selected = 13
+        let f = picker_frame()
+        draw(app,mut f,picker_packet())
+        picker_input(mut app,mut f,.Focus,1)
+        picker_input(mut app,mut f,.KeyDown,key)
+        assert !app.picker.open
+        picker_input(mut app,mut f,.Focus,2)
+        picker_input(mut app,mut f,.KeyDown,key,"",2)
+        assert !app.picker.open
+        picker_input(mut app,mut f,.KeyDown,key)
+        assert app.picker.open && f.focus == 13 && app.actions == 0
+        picker_input(mut app,mut f,.KeyDown,27)
+        assert !app.picker.open && app.picker.selected == 13 && f.focus == 2
+    }
+    let app = picker_probe(true)
+    let f = picker_frame()
+    draw(app,mut f,picker_packet())
+    picker_input(mut app,mut f,.Focus,2)
+    picker_input(mut app,mut f,.KeyDown,40)
+    assert !app.picker.open
+}
+
+test "menu typeahead reveals enabled rows, cycles and times out without filtering" {
+    let app = picker_probe(false)
+    app.picker.max_rows = 2
+    assert app.picker.add(15,"Longest")
+    assert app.picker.add(16,"Loud")
+    let f = picker_frame()
+    draw(app,mut f,picker_packet())
+    picker_input(mut app,mut f,.Activate,2)
+    picker_input(mut app,mut f,.KeyDown,76)
+    picker_input(mut app,mut f,.Composition,0,"l")
+    assert f.focus == 11
+    picker_input(mut app,mut f,.Text,0,"l")
+    assert f.focus == 15 && f.access.actionable(15)
+    picker_input(mut app,mut f,.Text,0,"L")
+    assert f.focus == 16
+    picker_input(mut app,mut f,.Text,0,"l")
+    assert f.focus == 15
+    picker_input(mut app,mut f,.Text,0,"o")
+    assert f.focus == 15
+    picker_input(mut app,mut f,.Text,0,"u")
+    assert f.focus == 16 && app.picker.len() == 7 && app.picker.query().is_empty()
+    draw_at(app,mut f,picker_packet(),f.time_ns+1000000000)
+    picker_input(mut app,mut f,.Text,0,"b")
+    assert f.focus == 13 && app.picker.selected == 10 && app.actions == 0
+    picker_input(mut app,mut f,.KeyDown,13)
+    assert app.picker.selected == 13 && app.actions == 1 && !app.picker.open
+}
+
+test "menu initials and search substrings share Unicode lowercase matching" {
+    let app = picker_probe(false)
+    assert app.picker.add(15,"Été")
+    assert app.picker.add(16,"Éclair")
+    let f = picker_frame()
+    draw(app,mut f,picker_packet())
+    picker_input(mut app,mut f,.Activate,2)
+    picker_input(mut app,mut f,.Text,0,"é")
+    assert f.focus == 15
+    picker_input(mut app,mut f,.Text,0,"É")
+    assert f.focus == 16
+    let search = Picker.new(2,4)
+    search.search("TÉ")
+    assert search.add(15,"Été") && search.len() == 1
+    search.search("éT")
+    assert search.active() == 15
+}
+
+test "a live menu prefix takes spaces as text until navigation resets it" {
+    let app = picker_probe(false)
+    assert app.picker.add(15,"A track")
+    let f = picker_frame()
+    draw(app,mut f,picker_packet())
+    picker_input(mut app,mut f,.Activate,2)
+    picker_input(mut app,mut f,.Text,0,"a")
+    picker_input(mut app,mut f,.KeyDown,32)
+    picker_input(mut app,mut f,.Text,0," ")
+    assert app.picker.open && f.focus == 15 && app.actions == 0
+    picker_input(mut app,mut f,.KeyDown,36)
+    picker_input(mut app,mut f,.KeyDown,32)
+    assert app.picker.selected == 11 && app.actions == 1 && !app.picker.open
 }
 
 test "choice tab moves out in both directions and falls forward when the trigger vanishes" {
@@ -542,6 +754,95 @@ test "replayed rapid sort input keeps the page still and an outside release cann
     assert app.actions == 0 && app.leaks == 0 && replay.effects.items.is_empty()
 }
 
+test "search preedit before the first popup paint owns Tab and Return without filtering" {
+    for compact in [false,true] {
+        let app = picker_probe(true)
+        app.element = compact
+        let f = picker_frame()
+        let out = Commands.new()
+        draw(app,mut f,picker_packet())
+        let _ = dispatch(mut app,mut f,Event { kind:.Focus,data:.{ key:2 } },mut out)
+        let _ = dispatch(mut app,mut f,Event { kind:.Activate,data:.{ key:2 } },mut out)
+        assert app.picker.open && f.focus == 2 && f.popup_trigger() == 0
+        let _ = dispatch(mut app,mut f,Event { kind:.Composition,data:.{},text:"Be" },mut out)
+        assert app.picker.field.composing() && app.picker.query().is_empty()
+        let _ = dispatch(mut app,mut f,Event { kind:.KeyUp,data:.{ key:66 } },mut out)
+        let _ = dispatch(mut app,mut f,Event { kind:.Paste,data:.{},text:"stale" },mut out)
+        let _ = dispatch(mut app,mut f,Event { kind:.Timeout,data:.{ key:7 } },mut out)
+        assert app.picker.field.composing() && app.picker.query().is_empty()
+        for key in [9u64,13,40] {
+            let _ = dispatch(mut app,mut f,Event { kind:.KeyDown,data:.{ key } },mut out)
+            assert app.picker.open && app.picker.field.composing() && f.focus == 2 && app.actions == 0
+        }
+        draw_at(app,mut f,picker_packet(),1000000)
+        assert f.focus == 4 && f.composing_field == 4 && app.picker.query().is_empty()
+        picker_input(mut app,mut f,.Text,0,"Berry")
+        assert app.picker.query() == "Berry" && !app.picker.field.composing() && app.picker.active() == 13
+    }
+}
+
+test "a pending search popup keeps focus and drops old composition across a blur" {
+    let app = picker_probe(true)
+    let f = picker_frame()
+    let out = Commands.new()
+    draw(app,mut f,picker_packet())
+    f.focus = 2
+    app.picker.show()
+    let old = Event { kind:.Composition,data:.{},text:"old" }
+    let _ = dispatch(mut app,mut f,old,mut out)
+    assert app.picker.field.composing() && f.composing_field == 2
+    let _ = dispatch(mut app,mut f,Event { kind:.Blur,data:.{} },mut out)
+    assert !app.picker.field.composing() && app.picker.open
+    for e in [old,Event { kind:.Text,data:.{},text:"x" },Event { kind:.KeyDown,data:.{ key:9 } }] {
+        let _ = dispatch(mut app,mut f,e,mut out)
+        assert f.focus == 2 && f.composing_field == 0 && app.picker.query().is_empty()
+    }
+    draw(app,mut f,picker_packet())
+    assert !f.focused && f.popup_trigger() == 2 && f.focus == 4
+    let _ = dispatch(mut app,mut f,Event { kind:.Focus,data:.{} },mut out)
+    picker_input(mut app,mut f,.Text,0,"Al")
+    assert f.has_focus(4) && app.picker.query() == "Al"
+    picker_input(mut app,mut f,.Blur,0)
+    picker_input(mut app,mut f,.Focus,0)
+    assert !app.picker.open && f.has_focus(2) && f.popup_trigger() == 0
+}
+
+test "search composition can cancel or commit before the first popup paint" {
+    let app = picker_probe(true)
+    let f = picker_frame()
+    let out = Commands.new()
+    draw(app,mut f,picker_packet())
+    f.focus = 2
+    app.picker.show()
+    let composing = Event { kind:.Composition,data:.{},text:"仮" }
+    let _ = dispatch(mut app,mut f,composing,mut out)
+    let _ = dispatch(mut app,mut f,Event { kind:.KeyDown,data:.{ key:27 } },mut out)
+    assert app.picker.open && !app.picker.field.composing() && app.picker.query().is_empty()
+    let _ = dispatch(mut app,mut f,composing,mut out)
+    let _ = dispatch(mut app,mut f,Event { kind:.Text,data:.{},text:"Al" },mut out)
+    assert !app.picker.field.composing() && app.picker.query() == "Al" && app.picker.active() == 11
+    let _ = dispatch(mut app,mut f,Event { kind:.Paste,data:.{},text:"stale" },mut out)
+    assert app.picker.query() == "Al"
+}
+
+test "repeating the composition key cannot close search or choose a row after commit" {
+    for key in [13u64,27] {
+        let app = picker_probe(true)
+        let f = picker_frame()
+        let out = Commands.new()
+        app.picker.show()
+        draw(app,mut f,picker_packet())
+        picker_input(mut app,mut f,.Composition,0,"Be")
+        picker_input(mut app,mut f,.KeyDown,key)
+        picker_input(mut app,mut f,.Text,0,"Berry")
+        let held = Event { kind:.KeyDown,data:.{ key,delta:1.0 } }
+        let _ = dispatch(mut app,mut f,held,mut out)
+        assert app.picker.open && app.actions == 0 && app.picker.query() == "Berry"
+        picker_input(mut app,mut f,.KeyDown,key)
+        assert !app.picker.open && app.actions == (if key == 13 { 1 } else { 0 })
+    }
+}
+
 test "typing immediately after opening a searchable picker survives the first paint" {
     let app = picker_probe(true)
     let f = picker_frame()
@@ -579,15 +880,52 @@ test "Enter cannot commit a choice after a resize leaves no row viewport" {
     assert app.actions == 1 && app.picker.selected == 11
 }
 
-priv struct StandaloneFieldProbe { priv field: Field }
+priv struct StandaloneFieldProbe { priv field: Field, priv search: bool = false }
 
 impl Application for StandaloneFieldProbe {
     fn view(app: StandaloneFieldProbe, mut f: Frame) {
-        let _ = f.text_field(app.field,Rect.new(10.0,10.0,240.0,40.0),"Name")
+        let _ = f.text_field(app.field,Rect.new(10.0,10.0,240.0,40.0),"Name",.{},app.search)
     }
     fn event(mut app: StandaloneFieldProbe, e: Event, f: Frame, mut out: Commands) -> Update {
         if app.field.handle(e,f,mut out) { return .Redraw }
         .Quiet
+    }
+}
+
+test "the first search click uses the same origin as the painted text after the icon" {
+    let app = StandaloneFieldProbe { field: Field.new(1,"Audio"), search:true }
+    let f = picker_frame()
+    let out = Commands.new()
+    draw(app,mut f,picker_packet())
+    let icon = false
+    for command in f.scene.commands {
+        if command is .Premium { rect,kind,width,.. } && kind == 4 {
+            icon = rect == Rect.new(18.0,22.0,16.0,16.0) && width == 1.0
+        }
+    }
+    assert icon && f.focus == 0
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:.{ key:1,x:52.0,y:30.0 } },mut out)
+    assert f.focus == 1 && out.items[0] is .Hit { value,x,.. } && value == "Audio" && x == 12.0
+    let _ = dispatch(mut app,mut f,.{ kind:.Hit,data:.{ kind:3,key:2 } },mut out)
+    assert app.field.document.caret() == 2
+}
+
+test "overflow search reveal uses the physical bar width on both sides" {
+    provide { Graphics } {
+        for rtl in [false,true] {
+            let value = if rtl { "שלום לעולם ברוכים הבאים למסמך הזה שלום לעולם ברוכים הבאים למסמך הזה" }
+                else { "A long search query that extends beyond the width of its narrow input" }
+            let app = StandaloneFieldProbe { field:Field.new(1,value),search:true }
+            let f = picker_frame()
+            f.focus = 1
+            for scale in [1.0f32,2.0] {
+                draw_measured(app,mut f,.{width:400.0,height:360.0,scale},0)
+                let .Some(anchor) = f.scene.ime_bounds() else { assert false; return }
+                let width = if scale == 1.0 { 2.0f32 } else { 1.5 }
+                let x = if rtl { 40.0+width } else { 242.0-width }
+                assert (anchor.x-x).abs() < 0.05 && (anchor.w-width).abs() < 0.05
+            }
+        }
     }
 }
 
@@ -761,4 +1099,24 @@ test "key repeat cannot accept a new popup or type its trigger into search" {
             assert app.actions == 1 && app.picker.selected == 13
         }
     }
+}
+
+test "a searchable choice uses one trailing check without a cursor stripe" {
+    let p = Picker.new(2,4,10)
+    assert p.add(10,"Alpine lake")
+    p.show()
+    let f = picker_frame()
+    f.begin(picker_packet())
+    f.picker(p,Rect.new(40.0,10.0,200.0,32.0),200.0,"Photo",WidgetTheme.dark())
+    f.commit()
+    let .Some(row) = f.target_bounds(10) else { assert false; return }
+    let marks = 0u64
+    for cmd in f.scene.commands {
+        if cmd is .Box { rect, .. } && rect.intersects(row) { assert rect.w != 2.5 }
+        if cmd is .Premium { rect, kind, .. } && kind == 4 && rect.intersects(row) {
+            assert rect.w == 14.0 && rect.center().x == row.right()-14.0
+            marks += 1
+        }
+    }
+    assert marks == 1
 }

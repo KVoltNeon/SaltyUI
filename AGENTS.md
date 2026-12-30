@@ -2,6 +2,13 @@
 
 Read [BOARD.md](BOARD.md) before choosing work, and start code lookups from [docs/agent-map.md](docs/agent-map.md) instead of scanning the full repository. Inspect Git status and recent history. Keep framework changes confined to this repository and preserve unrelated changes. Put external checkouts, reference apps, captures and comparison binaries in a sibling `SaltyUI-references` directory.
 
+## Keep SaltyUI lean
+
+- Start with `El` for new UI. Reuse existing layout, input, accessibility and motion code. Keep `View` compatibility and use `Frame` for custom drawing. Avoid parallel implementations and aliases for the same operation.
+- Solve one-off needs in the app. Add a public API or dependency only when a concrete use case shows why existing pieces fall short. Check the cost in both framework and app code.
+- Remove obsolete private helpers and duplicate paths as you edit. Check callers, packaged starters and platform builds before deleting code. Local usage alone cannot establish that a public API is dead. Preserve compatibility tests.
+- For UI changes [inspect actual frames](docs/authoring.md#preview) at compact and wide sizes and during the primary interaction. Keep generated files, captures, caches and raw reports out of Git. Update the existing guide or test in place. For substantial changes, summarize what was removed, what grew and why.
+
 ## UI development
 
 Follow the [design and release workflow](docs/design-workflow.md) for new UI experiences and substantive redesigns. Prioritize art direction, motion, interaction and ease of authoring. Correctness, accessibility, input safety, reduced motion and visible smoothness matter throughout. Defer dedicated runtime optimization until the experience is approved. Keep routine fixes and release maintenance focused.

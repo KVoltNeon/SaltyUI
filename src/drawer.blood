@@ -1,0 +1,189 @@
+namespace salty
+
+// Pointer edge pan from Rune 4db55851, rune-kit-core drawer, rune-headless
+// drawer and rune-motion gesture. MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Copy)
+priv struct DrawerZone {
+    priv key: u64
+    priv open: bool
+    priv width: f32
+    priv sign: f32
+}
+
+priv struct DrawerGrab {
+    priv key: u64 = 0
+    priv open: bool = false
+    priv sign: f32 = 1.0
+    priv x: f32 = 0.0
+    priv y: f32 = 0.0
+    priv active: bool = false
+    priv distance: f32 = 0.0
+    priv samples: Vec<(u64,f32)> = []
+}
+
+priv fn drawer_zone(f: Frame, drag: DrawerGrab) -> Option<DrawerZone> {
+    for zone in f.drawers {
+        if zone.key != drag.key || drag.open != zone.open || drag.sign != zone.sign { continue }
+        if zone.open {
+            if f.popup_trigger() == zone.key { return .Some(zone) }
+        } else if f.popup.is_none() && f.access.actionable(zone.key) && f.target_bounds(zone.key) is .Some(box) {
+            let p = box.center()
+            if !box.is_empty() && f.hit(p.x,p.y) == zone.key { return .Some(zone) }
+        }
+    }
+    .None
+}
+
+priv fn commit_drawer(mut f: Frame) {
+    f.drawer_velocity = .None
+    if f.drawer_grab.key == 0 || drawer_zone(f,f.drawer_grab).is_some() { return }
+    if f.drawer_grab.active && !f.swallowed.contains(1) { f.swallowed.push(1) }
+    f.drawer_grab = .{}
+}
+
+priv fn arm_drawer(mut f: Frame, e: Event) {
+    f.drawer_grab = .{}
+    if f.blurred || f.composing_field != 0 || !f.bounds.contains(e.data.x,e.data.y) ||
+        raw_surface(f,e.data.x,e.data.y) != 0 { return }
+    let hit = f.hit(e.data.x,e.data.y)
+    if hit != 0 && (field_hit(f,hit).is_some() || f.sliders.any({ t => t.key == hit })) { return }
+    for zone in f.drawers {
+        if zone.open {
+            if !(f.popup is .Some(layer) && layer.trigger == zone.key && layer.bounds.contains(e.data.x,e.data.y)) { continue }
+        } else {
+            let edge = if zone.sign > 0.0 { e.data.x-f.bounds.x } else { f.bounds.right()-e.data.x }
+            if edge > 24.0 || f.popup.is_some() { continue }
+        }
+        let grab = DrawerGrab { key:zone.key,open:zone.open,sign:zone.sign,x:e.data.x,y:e.data.y }
+        if drawer_zone(f,grab).is_some() { f.drawer_grab = move grab }
+    }
+}
+
+// Least-squares speed in the most recent 100 ms. A pause over 40 ms
+// stops a fling, even if the previous move was very fast.
+priv fn sample_drag(mut drag: DrawerGrab, now: u64) {
+    let n = drag.samples.len()
+    if n > 0 {
+        let (last,_) = drag.samples[n-1]
+        if now < last || now-last > 40000000 { drag.samples.clear() }
+    }
+    while !drag.samples.is_empty() {
+        let (first,_) = drag.samples[0]
+        if drag.samples.len() < 20 && now-first <= 100000000 { break }
+        let _ = drag.samples.try_remove(0)
+    }
+    drag.samples.push((now,drag.distance))
+}
+
+priv fn swipe_speed(drag: DrawerGrab, now: u64) -> f32 {
+    let n = drag.samples.len().to_f64()
+    let t = 0.0f64
+    let d = 0.0f64
+    let tt = 0.0f64
+    let td = 0.0f64
+    for (time,distance) in drag.samples {
+        let dt = (now-time).to_f64()/1000000000.0
+        t += dt
+        d += distance.to_f64()
+        tt += dt*dt
+        td += dt*distance.to_f64()
+    }
+    let variance = n*tt-t*t
+    if variance > 0.000000000001*n { ((t*d-n*td)/variance).to_f32() } else { 0.0 }
+}
+
+priv fn drawer_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Commands) -> Option<Update> {
+    if e.kind == .Down && e.data.key == 1 {
+        arm_drawer(mut f,e)
+        return .None
+    }
+    if f.drawer_grab.key == 0 { return .None }
+    if e.kind is .Cancel | .Blur | .Close | .Activate || e.kind == .Focus && e.data.key != 0 ||
+        e.kind == .KeyDown && e.data.key == 27 {
+        let active = f.drawer_grab.active
+        f.drawer_grab = .{}
+        if active && e.kind == .KeyDown {
+            if !f.swallowed.contains(1) { f.swallowed.push(1) }
+            return .Some(.Redraw)
+        }
+        return .None
+    }
+    if e.kind == .Move {
+        let x = (e.data.x-f.drawer_grab.x)*f.drawer_grab.sign
+        let dy = (e.data.y-f.drawer_grab.y).abs()
+        if !x.is_finite() || !dy.is_finite() { return .None }
+        if !f.drawer_grab.active {
+            let distance = if f.drawer_grab.open { -x } else { x }
+            if distance <= 8.0 || distance <= dy {
+                if dy > 8.0 || distance < -8.0 { f.drawer_grab = .{} }
+                return .None
+            }
+            f.drawer_grab.active = true
+            sample_drag(mut f.drawer_grab,e.time_ns)
+            f.pressed = 0
+            f.hover = 0
+        }
+        f.drawer_grab.distance = if f.drawer_grab.open { -x } else { x-8.0 }
+        sample_drag(mut f.drawer_grab,e.time_ns)
+        return .Some(.Redraw)
+    }
+    if e.kind != .Up || e.data.key != 1 { return .None }
+    let drag = std.mem.replace(mut f.drawer_grab,DrawerGrab {})
+    if !drag.active { return .None }
+    if f.swallowed.find_index({ key => key == 1 }) is .Some(i) { let _ = f.swallowed.try_remove(i) }
+    let .Some(zone) = drawer_zone(f,drag) else { return .Some(.Redraw) }
+    sample_drag(mut drag,e.time_ns)
+    let speed = swipe_speed(drag,e.time_ns)
+    let flick = speed >= 500.0 && drag.distance >= 24.0
+    let commit = speed > -500.0 && (flick || drag.distance > 0.35*zone.width)
+    if commit != zone.open && zone.width > 0.0 {
+        f.drawer_velocity = .Some((zone.key,(if zone.open { -speed } else { speed })/zone.width))
+    }
+    if !commit { return .Some(.Redraw) }
+    let update = Update.Quiet
+    if zone.open {
+        f.dismiss_drag = zone.key
+        update = app.event(e,f,mut out)
+        f.dismiss_drag = 0
+    } else {
+        f.pointer_focus = zone.key
+        update = app.event(Event { kind:.Activate,data:.{ key:zone.key },time_ns:e.time_ns },f,mut out)
+    }
+    .Some(if update == .Quiet { .Redraw } else { update })
+}
+
+// Position and scrim follow the pointer with no lag. Only their destination
+// animates on release. A closed panel fades at the captured position.
+priv fn drawer_position(mut f: Frame, zone: DrawerZone, progress: f32) -> (f32,f32) {
+    let start = control_start(f)
+    if f.drawer_grab.key == zone.key && f.drawer_grab.active {
+        let dx = f.drawer_grab.distance
+        let width = std.num.max(1.0,zone.width)
+        let amount = std.num.max(0.0,if zone.open { width-dx } else { dx })
+        if amount > width {
+            let extra = (amount-width)*0.55
+            amount = width+extra/(extra/56.0+1.0)
+        }
+        let position = f.scroll_offset(zone.key,553,amount/width,start,true)
+        let scrim = f.scroll_offset(zone.key,554,std.num.min(1.0,position),start,true)
+        return (position,scrim)
+    }
+    let speed = if zone.open && f.drawer_velocity is .Some((key,value)) && key == zone.key { value } else { 0.0f32 }
+    slide_progress(mut f,zone.key,zone.open,progress,speed)
+}
+
+priv fn slide_progress(mut f: Frame, key: u64, open: bool, progress: f32, speed: f32 = 0.0) -> (f32,f32) {
+    let start = control_start(f)
+    let goal = if open { 1.0f32 } else { 0.0f32 }
+    if !open && progress <= 0.0 {
+        let _ = f.scroll_offset(key,553,0.0,start,true)
+        let _ = f.scroll_offset(key,554,0.0,start,true)
+        return (0.0,0.0)
+    }
+    // An interrupted exit reverses opacity without restarting the slide.
+    let target = if open { 1.0f32 } else { f.animated_target(key,553) ?? 1.0 }
+    let from: Option<f32> = if open && retired_presence(f,key,555) { .Some(0.0) } else { .None }
+    let position = animate_scalar(mut f,key,553,target,Tempo.Settle.curve(),start,speed,from)
+    let scrim = animate_scalar(mut f,key,554,goal,Tempo.Settle.curve(),start,0.0,from)
+    (position,scrim)
+}

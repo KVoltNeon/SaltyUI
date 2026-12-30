@@ -475,3 +475,139 @@ test "guarded corners preserve underlying presses while the visible panel blocks
         assert f.barriers.is_empty()
     }
 }
+
+test "a clipped grid animates a reorder and snaps only on actual window resize" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,160.0))
+    for ms in [0u64,10,70,100] {
+        let width = if ms == 100 { 160.0f32 } else { 240.0f32 }
+        f.begin_at(.{ width,height: 160.0 },ms*1000000)
+        let a = button("play","Play",1u64).h(40.0).motion(.Settle)
+        let b = el().h(40.0)
+        let tiles = if ms == 0 { grid(100.0).child(move a).child(move b) }
+            else { grid(100.0).child(move b).child(move a) }
+        assert f.show(col().child(col().clip().h(100.0).child(move tiles)))
+        f.commit()
+        let key = f.path(["play"])
+        let .Some(hit) = f.target_bounds(key) else { assert false; return }
+        assert f.hit(hit.center().x,hit.center().y) == key
+        if ms == 10 { assert hit.x == 0.0 }
+        if ms == 70 { assert hit.x > 0.0 && hit.x < 120.0 }
+        if ms == 100 { assert hit.x == 0.0 && hit.y == 40.0 && !f.animating() }
+    }
+}
+
+test "measured controls follow a moving parent exactly once and report its destination" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,100.0))
+    f.enable_inspection(true)
+    for ms in [0u64,10,70,70,120,1000] {
+        let x = if ms == 10 || ms == 70 { 160.0f32 } else { 0.0f32 }
+        f.begin_at(.{ width: 360.0,height: 100.0 },ms*1000000)
+        let stack = col().named("panel").size(120.0,80.0).absolute(x,0.0)
+            .child(button("one","One",1u64).h(40.0).motion(.Glide))
+            .child(button("two","Two",2u64,.{ animate_layout: true }).h(40.0))
+        assert f.show(el().child(move stack))
+        f.commit()
+        let .Some(panel) = f.snapshot().nodes.find({ n => n.name == "panel" }) else { assert false; return }
+        for name in ["one","two"] {
+            let key = f.path(["panel",name.clone()])
+            let .Some(hit) = f.target_bounds(key) else { assert false; return }
+            assert hit.x == panel.bounds.x && f.hit(hit.center().x,hit.center().y) == key
+            assert f.snapshot().nodes.any({ n => n.key == key && n.bounds.x == hit.x && n.target.x == x })
+        }
+        if ms == 70 { assert panel.bounds.x > 0.0 && panel.bounds.x < x }
+        if ms == 1000 { assert panel.bounds.x == x && !f.animating() }
+    }
+}
+
+test "row hover follows the winning child without adding an action or tab stop" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,260.0,48.0))
+    let app = PageProbe {}
+    for i in 0u64..9 {
+        if i == 1 || i == 7 { probe_event(mut app,mut f,.{ kind: .Move,data: .{ x: 25.0,y: 24.0 } }) }
+        if i == 3 { probe_event(mut app,mut f,.{ kind: .Move,data: .{ x: 145.0,y: 24.0 } }) }
+        if i == 6 { probe_event(mut app,mut f,.{ kind: .Leave,data: .{} }) }
+        f.set_reduced_motion(i >= 3)
+        f.begin_at(.{ width: 260.0,height: 48.0 },i*45000000)
+        let track = row().named("track").fill(0x101010ff).hover_fill(0x606060ff).hover_border(0x123456ff)
+            .disabled(i == 8)
+            .child(el().named("play").press("Play",1u64).size(100.0,48.0))
+            .child(button("like","Like",2u64).size(90.0,48.0))
+            .child(text("Time").color(0x111111ff).group_color(0x778899ff))
+        let root = el().child(move track)
+        if i == 4 { root.push(el().on_press(77,"Overlay")) }
+        assert f.show(root.clone())
+        if f.recheck_hover() { assert f.show(move root) }
+        f.commit()
+        let key = f.path(["track"])
+        assert key != 0 && !f.access.contains(key) && f.target_bounds(key).is_none()
+        assert f.tab_order().len() == (if i == 8 { 0 } else if i == 4 { 3 } else { 2 })
+        if i == 4 { assert f.hover == 77 && f.hit(145.0,24.0) == 77 }
+        let hot = i == 3 || i == 5 || i == 7
+        if i == 2 { assert f.scene.commands[0] is .Box { color,.. } && color > 0x101010ff && color < 0x606060ff }
+        else {
+            let expected = if hot { 0x606060ffu32 } else { 0x101010ffu32 }
+            assert f.scene.commands.any({ cmd => cmd is .Box { color,rect,.. } && rect.w == 260.0 && color == expected })
+        }
+        if i >= 3 {
+            assert !f.animating()
+            assert f.scene.commands.any({ cmd => cmd is .Box { color,.. } && color == 0x123456ff }) == hot
+            assert f.scene.commands.any({ cmd => cmd is .Text { color,.. } && color == 0x778899ff }) == hot
+        }
+    }
+}
+
+priv fn stock_tile(mut f: Frame, now: u64, moved: bool, tempo: Tempo, stock: bool = true) -> (f32,u32) {
+    f.begin_at(.{ width: 120.0,height: 40.0 },now)
+    let x = if moved { 80.0f32 } else { 0.0f32 }
+    let bg: u32 = if moved { 0xffffffff } else { 0x000000ff }
+    let tile = el().key(12).absolute(x,0.0).size(40.0,40.0).motion(tempo).fill(bg)
+    if stock { tile.stock_motion = .Some(.Linear) }
+    assert f.show(el().child(move tile))
+    f.commit()
+    for cmd in f.scene.commands {
+        if cmd is .Box { rect,color,.. } && color != 0 { return (rect.x,color) }
+    }
+    assert false
+    (0.0,0)
+}
+
+test "stock controls sample on commit and direct input stops both ongoing tracks at the same target" {
+    for stock in [false,true] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,120.0,40.0))
+        let (x0,c0) = stock_tile(mut f,0,false,.Settle,stock)
+        assert x0 == 0.0 && c0 == 0x000000ff
+        let (x,c) = stock_tile(mut f,16666667,true,.Settle,stock)
+        if stock { assert x > 0.0 && x < 80.0 && c != c0 && c != 0xffffffff }
+        else { assert x == x0 && c == c0 }
+        let (end,last) = stock_tile(mut f,25000000,true,.Still,stock)
+        assert end == 80.0 && last == 0xffffffff && !f.animating()
+        if stock {
+            let (back,gray) = stock_tile(mut f,41666667,false,.Settle)
+            assert back > 0.0 && back < 80.0 && gray != c0 && gray != last
+            f.set_reduced_motion(true)
+            let (home,ink) = stock_tile(mut f,50000000,false,.Settle)
+            assert home == x0 && ink == c0 && !f.animating()
+        }
+    }
+}
+
+test "stock perceptual tint honors premultiplied alpha and changing color spaces drops old lanes" {
+    let a = 0x0000ff80u32
+    let b = 0xff0000ffu32
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,40.0))
+    let now = 0u64
+    for step in 0..6u64 {
+        let goal = if step == 0 || step >= 4 { a } else { b }
+        if step == 5 { f.set_reduced_motion(true) }
+        f.begin_at(.{ width:100.0,height:40.0 },now)
+        let curve = Curve.Tween { seconds:1.0,easing:.Linear }
+        let color = palette_tint(mut f,51,641,goal,curve,0,0,false,step < 3)
+        f.commit()
+        assert f.animating() == (step == 1 || step == 2 || step == 4)
+        let expected = if step == 2 { control_color(a,b,0.5) } else if step == 1 { a }
+            else if step == 4 { b } else { goal }
+        assert color == expected
+        assert step != 2 || color != mix_color(a,b,0.5)
+        now += 500000000
+    }
+}

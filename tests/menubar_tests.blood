@@ -1,0 +1,248 @@
+namespace salty
+
+priv struct BarPage {
+    priv bar: MenuBar<u64>
+    priv hits: Vec<u64> = []
+    priv released: u64 = 0
+    priv invalid: bool = false
+}
+
+priv fn bar_page() -> BarPage {
+    let bar = MenuBar.new<u64>()
+    let file = Menu.new<u64>(80)
+    let share = Menu.new<u64>(82)
+    let edit = Menu.new<u64>(100)
+    let scene = Menu.new<u64>(120)
+    assert file.add(81,"New",1u64,.{ shortcut:"Ctrl+N" })
+    assert share.add(91,"Mail",2u64) && share.add(92,"Link",3u64)
+    assert file.submenu("Share",move share)
+    assert file.add(83,"Locked",4u64,.{ disabled:true })
+    assert file.add(84,"Save",5u64) && file.add(85,"Unavailable",6u64,.{disabled:true})
+    assert edit.add(101,"Undo",7u64) && edit.add(102,"Redo",8u64)
+    assert scene.add(121,"Grid",9u64)
+    assert bar.add("file","File",move file) && bar.add("edit","Edit",move edit)
+    assert bar.add("help","Help",Menu.new<u64>(110),true)
+    assert bar.add("view","View",move scene)
+    BarPage { bar:move bar }
+}
+
+impl Application for BarPage {
+    fn view(app: BarPage, mut f: Frame) {
+        let page = col().pad(16.0).gap(14.0)
+            .child(menu_bar("main",app.bar,"Application menu"))
+            .child(button("after","After",10u64))
+        if app.invalid { page.push(button("after","Repeated",11u64)) }
+        let _ = f.show_actions<u64>(move page,WidgetTheme.dark())
+    }
+
+    fn event(mut app: BarPage, e: Event, f: Frame, mut out: Commands) -> Update {
+        match app.bar.handle(e,f,mut out) {
+            .Run(action) => { app.hits.push(action); .Redraw }
+            .Changed => .Redraw
+            .Consumed => .Quiet
+            .Ignored => {
+                if e.kind == .Up { app.released = f.releasing }
+                if f.action<u64>(e) is .Some(action) { app.hits.push(action); return .Redraw }
+                .Quiet
+            }
+        }
+    }
+}
+
+priv fn bar_frame(app: BarPage) -> Frame {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,440.0,270.0))
+    f.focused = true
+    f.enable_inspection(true)
+    draw_at(app,mut f,.{ width:440.0,height:270.0 },1000000000)
+    assert f.issue().is_none()
+    f
+}
+
+priv fn bar_input(mut app: BarPage, mut f: Frame, kind: Kind, key: u64, x: f32 = 0.0, y: f32 = 0.0) {
+    let out = Commands.new()
+    let now = f.time_ns+50000000
+    let _ = dispatch(mut app,mut f,Event { kind,data:.{ key,x,y },time_ns:now },mut out)
+    draw_at(app,mut f,.{ width:440.0,height:270.0 },now)
+    assert f.issue().is_none()
+}
+
+test "a menu bar wraps across enabled triggers, enters the last enabled command and restores Tab order" {
+    let app = bar_page()
+    let f = bar_frame(app)
+    let after = f.path(["after"])
+    let group = f.path(["main"])
+    assert f.access.find(group,.MenuBar).is_some() && f.path(["main","file"]) == 80
+    assert f.tab_order() == [80u64,after]
+    assert f.access.find(110,.MenuItem,.{ disabled:true,collapsed:true }).is_some()
+    for step in [(9u64,80u64),(39,100),(39,120),(39,80),(38,84),(39,101),(37,81),(40,82),(39,91),(40,92),(37,82),(39,91),(27,82),(27,80)] {
+        bar_input(mut app,mut f,.KeyDown,step.0)
+        assert f.focus == step.1
+        assert f.access.contains(group)
+    }
+    bar_input(mut app,mut f,.KeyDown,40)
+    assert f.access.find(80,.MenuItem,.{ expanded:true }).is_some()
+    bar_input(mut app,mut f,.KeyDown,39)
+    bar_input(mut app,mut f,.KeyDown,13)
+    assert app.hits == [7u64] && f.focus == 100 && f.popup_trigger() == 0
+    bar_input(mut app,mut f,.KeyDown,9)
+    assert f.focus == after
+    bar_input(mut app,mut f,.KeyDown,9)
+    assert f.focus == 80
+}
+
+test "releasing an unrelated press above a bar still reaches its owner" {
+    let app = bar_page()
+    let f = bar_frame(app)
+    let after = f.path(["after"])
+    bar_input(mut app,mut f,.Down,1,100.0,64.0)
+    assert after != 0 && f.pressed == after
+    bar_input(mut app,mut f,.Move,0,32.0,26.0)
+    bar_input(mut app,mut f,.Up,1,32.0,26.0)
+    assert app.released == after && f.popup_trigger() == 0 && app.hits.is_empty()
+}
+
+test "a held menubar press switches on entry, ignores a disabled sibling and releases exactly once" {
+    let app = bar_page()
+    let f = bar_frame(app)
+    bar_input(mut app,mut f,.Down,1,33.0,26.0)
+    assert f.popup_trigger() == 80 && f.focus == 81
+    bar_input(mut app,mut f,.Move,0,86.0,26.0)
+    assert f.popup_trigger() == 100 && f.focus == 101
+    bar_input(mut app,mut f,.Move,0,145.0,26.0)
+    assert f.popup_trigger() == 100 && !f.access.actionable(110)
+    bar_input(mut app,mut f,.Move,0,219.0,26.0)
+    assert f.popup_trigger() == 120 && f.focus == 121
+    bar_input(mut app,mut f,.Up,1,219.0,26.0)
+    assert f.popup_trigger() == 120 && app.hits.is_empty()
+    bar_input(mut app,mut f,.Down,1,32.0,26.0)
+    assert f.popup_trigger() == 80
+    bar_input(mut app,mut f,.Up,1,32.0,26.0)
+    bar_input(mut app,mut f,.Down,1,60.0,63.0)
+    bar_input(mut app,mut f,.Up,1,60.0,63.0)
+    assert app.hits == [1u64] && f.popup_trigger() == 0
+}
+
+test "stationary pointer cannot steal a keyboard menu and outside dismissal cannot activate the page" {
+    let app = bar_page()
+    let f = bar_frame(app)
+    bar_input(mut app,mut f,.Move,0,85.0,26.0)
+    bar_input(mut app,mut f,.KeyDown,9)
+    bar_input(mut app,mut f,.KeyDown,40)
+    bar_input(mut app,mut f,.Move,0,85.0,26.0)
+    bar_input(mut app,mut f,.Move,0,84.0,26.0)
+    assert f.popup_trigger() == 80 && f.focus == 81
+    bar_input(mut app,mut f,.Down,1,340.0,65.0)
+    bar_input(mut app,mut f,.Up,1,340.0,65.0)
+    assert f.popup_trigger() == 0 && app.hits.is_empty()
+    bar_input(mut app,mut f,.KeyDown,27)
+    assert f.focus == 0
+}
+
+test "a disabled or replaced bar never handles a stale press and rejects duplicate names and keys" {
+    let app = bar_page()
+    assert !app.bar.add("  ","Label",Menu.new<u64>(200))
+    assert !app.bar.add("new","Other",Menu.new<u64>(0))
+    assert !app.bar.add("file","Duplicate",Menu.new<u64>(200))
+    assert !app.bar.add("more","More",Menu.new<u64>(100))
+    assert !app.bar.add("other","Other",Menu.new<u64>(92))
+    assert !app.bar.add("invalid","Invalid",Menu.new<u64>(0x8000000000000000))
+    let conflict = Menu.new<u64>(200)
+    assert conflict.add(91,"Other mail",20u64)
+    assert !app.bar.add("another","Another",move conflict)
+    assert !app.bar.update(80,.{ radio:true })
+    assert !app.bar.update(500,.{})
+    let f = bar_frame(app)
+    bar_input(mut app,mut f,.Activate,80)
+    assert f.focus == 81 && f.popup_trigger() == 80
+    assert app.bar.update(81,.{ disabled:true })
+    bar_input(mut app,mut f,.KeyDown,13)
+    assert app.hits.is_empty()
+    assert app.bar.update(80,.{ disabled:true })
+    bar_input(mut app,mut f,.Activate,80)
+    assert f.popup_trigger() == 0 && !f.access.actionable(80)
+    bar_input(mut app,mut f,.Activate,100)
+    assert f.popup_trigger() == 100
+    app.invalid = true
+    draw_at(app,mut f,.{ width:440.0,height:270.0 },f.time_ns+50000000)
+    assert f.issue().is_some() && f.popup_trigger() == 100 && f.access.actionable(101)
+    app.invalid = false
+    bar_input(mut app,mut f,.Activate,101)
+    assert app.hits == [7u64] && f.focus == 100
+}
+
+test "menu bar keyboard Tab skips every sibling and reduced motion retires the old popup" {
+    let app = bar_page()
+    let f = bar_frame(app)
+    f.set_reduced_motion(true)
+    bar_input(mut app,mut f,.KeyDown,9)
+    bar_input(mut app,mut f,.KeyDown,39)
+    bar_input(mut app,mut f,.KeyDown,32)
+    assert f.focus == 101 && f.popup_trigger() == 100 && !f.animating()
+    bar_input(mut app,mut f,.KeyDown,9)
+    assert f.focus == f.path(["after"]) && f.popup_trigger() == 0 && !f.animating()
+    assert f.hit(90.0,62.0) == f.focus
+}
+
+test "nested bar menus keep the parent published, with one focused command and no background actions" {
+    let app = bar_page()
+    let f = bar_frame(app)
+    for key in [9u64,40,40,39] { bar_input(mut app,mut f,.KeyDown,key) }
+    assert f.popup_trigger() == 82 && f.focus == 91
+    assert f.access.find(82,.MenuItem,.{ expanded:true }).is_some()
+    assert f.access.find(91,.MenuItem,.{ focused:true }).is_some()
+    let snap = f.snapshot()
+    assert snap.nodes.any({ n => n.key == 80 && n.enabled && !n.modal_blocked && n.action == "activate" })
+    assert snap.nodes.any({ n => n.key == 110 && !n.enabled && !n.modal_blocked })
+    assert snap.nodes.any({ n => n.key == f.path(["after"]) && n.modal_blocked })
+    assert f.access.actionable(81) && !f.access.actionable(83)
+    assert !f.access.contains(f.path(["after"]))
+    assert f.access.find(f.key(80,"\u{0}menu") ?? 0,.Menu,.{ expanded:true }).is_some()
+    assert f.access.find(f.key(82,"\u{0}menu") ?? 0,.Menu,.{ expanded:true }).is_some()
+    assert app.bar.update(84,.{ disabled:true })
+    bar_input(mut app,mut f,.Activate,84)
+    assert f.focus == 91 && app.hits.is_empty()
+    bar_input(mut app,mut f,.Activate,81)
+    assert app.hits == [1u64] && f.popup_trigger() == 0 && f.focus == 80
+    bar_input(mut app,mut f,.Activate,92)
+    assert app.hits == [1u64]
+}
+
+test "a fading bar sibling cannot intercept an overlapping command in the live menu" {
+    let app = bar_page()
+    let f = bar_frame(app)
+    bar_input(mut app,mut f,.Down,1,35.0,27.0)
+    bar_input(mut app,mut f,.Up,1,35.0,27.0)
+    bar_input(mut app,mut f,.Move,0,86.0,27.0)
+    assert f.animating() && f.popup_trigger() == 100 && f.hit(102.0,62.0) == 101
+    bar_input(mut app,mut f,.Down,1,102.0,62.0)
+    bar_input(mut app,mut f,.Up,1,102.0,62.0)
+    assert app.hits == [7u64] && f.popup_trigger() == 0
+}
+
+test "a bar hover preview exposes the child menu and Escape closes its focused parent" {
+    let app = bar_page()
+    let f = bar_frame(app)
+    bar_input(mut app,mut f,.Activate,80)
+    bar_input(mut app,mut f,.Move,0,60.0,89.0)
+    for i in 0..4 { bar_input(mut app,mut f,.Timeout,80) }
+    assert f.focus == 82 && f.popup_trigger() == 80 && f.access.actionable(91)
+    assert f.access.find(f.key(82,"\u{0}menu") ?? 0,.Menu,.{ expanded:true }).is_some()
+    bar_input(mut app,mut f,.KeyDown,27)
+    assert f.focus == 80 && f.popup_trigger() == 0 && app.hits.is_empty()
+}
+
+test "holding Escape after a menu closes leaves focus on its trigger until a new press" {
+    let app = bar_page()
+    let f = bar_frame(app)
+    bar_input(mut app,mut f,.KeyDown,9)
+    bar_input(mut app,mut f,.KeyDown,40)
+    bar_input(mut app,mut f,.KeyDown,27)
+    assert f.focus == 80 && f.popup_trigger() == 0
+    let out = Commands.new()
+    let now = f.time_ns+50000000
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 },time_ns:now },mut out)
+    draw_at(app,mut f,.{ width:440.0,height:270.0 },now)
+    assert f.focus == 80 && out.items.is_empty()
+    bar_input(mut app,mut f,.KeyDown,27)
+    assert f.focus == 0
+}

@@ -1,0 +1,271 @@
+namespace salty
+
+@derive(Copy, std.Json)
+priv enum NavAction { Open, Back, Other }
+
+priv struct NavProbe {
+    priv nav: Navigation
+    priv selected: u64 = 0
+    priv disabled: bool = false
+    priv broken: bool = false
+}
+
+impl Application for NavProbe {
+    fn view(app: NavProbe, mut f: Frame) {
+        let screen = if app.nav.top() == 1 {
+            button("list","Open",NavAction.Open).identified("item")
+        } else {
+            button("back","Back",NavAction.Back).identified("return").disabled(app.disabled)
+        }
+        let body = col().child(move screen).child(button("other","Other",NavAction.Other))
+        if app.broken { body = body.child(button("other","Duplicate",NavAction.Other)) }
+        let root = app.nav.page(mut f,88,move body)
+        let _ = f.show_actions<NavAction>(move root)
+    }
+    fn event(mut app: NavProbe, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if e.kind == .KeyDown && e.data.key == 27 && app.nav.pop() { return .Redraw }
+        match f.action<NavAction>(e) {
+            .Some(.Open) => {
+                app.selected = 7
+                app.nav.push(2,"item","return")
+            }
+            .Some(.Back) => { let _ = app.nav.pop() }
+            _ => { return .Quiet }
+        }
+        .Redraw
+    }
+}
+
+test "compact push and interrupted Back remount typed controls and restore focus once" {
+    for reduced in [false,true] {
+        let app = NavProbe { nav: Navigation.new(1) }
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+        f.focused = true
+        f.set_reduced_motion(reduced)
+        let size = Packet { width: 320.0,height: 240.0 }
+        let out = Commands.new()
+        draw_at(app,mut f,size,0)
+        let origin = f.identified("item")
+        assert origin != 0 && f.request_focus(origin)
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 13 } },mut out)
+        draw_at(app,mut f,size,100000000)
+        let back = f.identified("return")
+        assert back != 0 && f.focus == back && !f.access.contains(origin)
+        assert f.access.find(back,.Button,.{ focused: true }).is_some()
+        assert f.replacements.is_empty() == reduced
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 27 } },mut out)
+        draw_at(app,mut f,size,150000000)
+        assert f.focus != 0 && f.focus == f.identified("item") && !f.access.contains(back)
+        assert app.selected == 7 && app.nav.depth() == 1 && !app.nav.pop()
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 9 } },mut out)
+        draw_at(app,mut f,size,200000000)
+        assert f.focus != 0 && f.focus == f.path(["other"])
+    }
+}
+
+test "failed paint keeps the old route live and disabled or missing returns cannot claim focus" {
+    let app = NavProbe { nav: Navigation.new(1) }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+    let size = Packet { width: 320.0,height: 240.0 }
+    draw_at(app,mut f,size,0)
+    let origin = f.identified("item")
+    assert f.request_focus(origin)
+    app.nav.push(2,"missing","return")
+    app.broken = true
+    draw_at(app,mut f,size,100000000)
+    assert f.focus == origin && f.access.actionable(origin)
+    app.broken = false
+    draw_at(app,mut f,size,110000000)
+    assert f.focus != 0 && f.focus == f.identified("return")
+    app.nav.push(3,"return","return")
+    app.disabled = true
+    draw_at(app,mut f,size,150000000)
+    assert f.focus == 0
+    app.disabled = false
+    assert app.nav.pop() && app.nav.top() == 2
+    draw_at(app,mut f,size,200000000)
+    assert f.focus != 0 && f.focus == f.identified("return")
+    assert app.nav.pop()
+    draw_at(app,mut f,size,250000000)
+    assert f.focus == 0
+}
+
+test "pointer Back during a dissolve keeps pointer focus and ignores obsolete targets" {
+    let app = NavProbe { nav: Navigation.new(1) }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+    f.focused = true
+    let size = Packet { width: 320.0,height: 240.0 }
+    let out = Commands.new()
+    draw_at(app,mut f,size,0)
+    for ms in [100u64,150] {
+        let before = f.hit(50.0,12.0)
+        assert before != 0
+        for kind in [Kind.Down,Kind.Up] {
+            let _ = dispatch(mut app,mut f,.{ kind,data: .{ key: 1,x: 50.0,y: 12.0 },time_ns: ms*1000000 },mut out)
+        }
+        draw_at(app,mut f,size,ms*1000000)
+        assert f.focus != 0 && f.focus == f.pointer_focus && !f.access.contains(before)
+        assert f.focus == f.identified(if ms == 100 { "return" } else { "item" })
+        assert f.action<NavAction>(.{ kind: .Activate,data: .{ key: before } }).is_none()
+    }
+    assert app.selected == 7 && app.nav.depth() == 1
+}
+
+test "sidebar stacks below the exact fit threshold and retains focus across resize" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,800.0,240.0))
+    for w in [800.0f32,596.0,595.0,320.0,950.0] {
+        f.begin(.{ width: w,height: 240.0 })
+        let list = el().grow().size(80.0,72.0).on_press(1,"List")
+        let detail = el().size(90.0,72.0).on_press(2,"Detail")
+        assert f.show(master_detail(w,move list,move detail))
+        f.commit()
+        if w == 800.0 { assert f.request_focus(1) }
+        assert f.focus == 1 && f.access.actionable(2)
+        if w < 596.0 {
+            assert f.hit(w-1.0,1.0) == 1 && f.hit(1.0,88.0) == 2
+        } else {
+            assert f.hit(239.0,1.0) == 1 && f.hit(256.0,1.0) == 2
+        }
+    }
+    f.begin(.{ width: 596.1,height: 240.0 })
+    assert f.show(master_detail(596.1,el().on_press(1,"List"),el().on_press(2,"Detail"),240.1))
+    f.commit()
+    assert f.hit(257.0,1.0) == 2
+}
+
+test "app bar hysteresis reverses at four DIP, settles away from the top and respects focus" {
+    let bar = AppBar.new(56.0,20.0)
+    let heights = [76.0f32,76.0,76.0,69.0,20.0,20.0,23.0,48.0,76.0,20.0,26.0,56.0,76.0]
+    let i = 0u64
+    for y in [0.0f32,4.0,8.0,15.0,67.0,65.0,60.0,35.0,-1.0,140.0,130.0,100.0,-1.0] {
+        if y < 0.0 { bar.settle() } else { bar.scroll(y) }
+        assert bar.height() == heights[i]
+        i += 1
+    }
+    bar.scroll(220.0,true)
+    bar.scroll(260.0)
+    bar.settle()
+    assert bar.height() == 20.0
+    bar.scroll(270.0,false,true)
+    assert bar.height() == 76.0
+    bar.scroll(306.0)
+    bar.settle()
+    assert bar.height() == 20.0
+    bar.scroll(55.0,true)
+    assert bar.height() == 20.0
+    bar.settle()
+    assert bar.height() == 76.0
+}
+
+test "partial header survives a programmatic restore and snaps at half of its own height" {
+    let bar = AppBar.new(50.0,40.0)
+    bar.scroll(0.0,true)
+    bar.scroll(33.0)
+    assert bar.height() == 65.0
+    bar.scroll(400.0,true)
+    assert bar.height() == 65.0
+    bar.settle()
+    assert bar.height() == 40.0
+    bar.scroll(381.0)
+    assert bar.height() == 55.0
+    bar.scroll(388.0)
+    assert bar.height() == 55.0
+    bar.scroll(383.0)
+    assert bar.height() == 56.0
+    bar.scroll(410.0,false,true)
+    bar.settle()
+    assert bar.height() == 90.0
+    assert AppBar.new(std.f32.NAN,-20.0).height() == 56.0
+}
+
+// A header action moves without a window resize or any change to the panes.
+// Only the lower sibling differs between the control and navigation cases.
+priv fn header_spring(with_panes: bool) -> f32 {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,800.0,240.0))
+    let midway = 0.0f32
+    for ms in [0u64,10,70,1100] {
+        f.begin_at(.{ width: 800.0,height: 240.0 },ms*1000000)
+        let action = button("open","Open",1u64).size(120.0,40.0).motion(.Settle)
+        let gap = el().size(120.0,40.0)
+        let header = if ms == 0 { row().child(move action).child(move gap) }
+            else { row().child(move gap).child(move action) }
+        let body = if with_panes { master_detail(800.0,el(),el()) } else { el() }
+        assert f.show(col().child(header.h(40.0)).child(body.grow()))
+        f.commit()
+        let key = f.path(["open"])
+        let .Some(hit) = f.target_bounds(key) else { assert false; return 0.0 }
+        assert f.hit(hit.center().x,hit.center().y) == key
+        if ms == 0 { assert hit.x == 0.0 }
+        if ms == 70 { midway = hit.x }
+        if ms == 1100 { assert hit.x == 120.0 }
+    }
+    midway
+}
+
+test "a responsive pane must not snap its unrelated header sibling" {
+    let control = header_spring(false)
+    assert control > 0.0 && control < 120.0
+    let with_panes = header_spring(true)
+    assert with_panes == control
+}
+
+test "nested page changes restore each logical origin and Back at root is inert" {
+    let nav = Navigation.new(1)
+    nav.push(2,"item","detail")
+    assert nav.top() == 2 && nav.depth() == 2 && nav.target == "detail"
+    nav.push(3,"edit","save")
+    assert nav.top() == 3 && nav.depth() == 3 && nav.target == "save"
+    assert nav.pop()
+    assert nav.top() == 2 && nav.depth() == 2 && nav.target == "edit"
+    assert nav.pop()
+    assert nav.top() == 1 && nav.depth() == 1 && nav.target == "item"
+    assert !nav.pop()
+    assert nav.top() == 1 && nav.depth() == 1 && nav.target == "item" && nav.version == 4
+}
+
+test "navigation respects keyboard focus already painted in a separate toolbar" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+    f.focused = true
+    let nav = Navigation.new(1)
+    for ms in [0u64,100,150] {
+        if ms == 100 { nav.push(2,"item","return") }
+        if ms == 150 { assert nav.pop() }
+        f.begin_at(.{ width: 320.0,height: 240.0 },ms*1000000)
+        let tool = button("toolbar","Other",NavAction.Other)
+        assert f.place_actions<NavAction>(Rect.new(0.0,0.0,320.0,36.0),move tool)
+        let body = if nav.top() == 1 {
+            button("list","Open",NavAction.Open).identified("item")
+        } else {
+            button("back","Back",NavAction.Back).identified("return")
+        }
+        let root = nav.page(mut f,88,move body)
+        assert f.place_actions<NavAction>(Rect.new(0.0,48.0,320.0,36.0),move root)
+        f.commit()
+        let tool_key = f.path(["toolbar"])
+        assert f.issue().is_none() && tool_key != 0
+        if ms == 0 { assert f.request_focus(tool_key); continue }
+        let page_key = f.identified(if ms == 100 { "return" } else { "item" })
+        assert f.focus == tool_key && f.access.find(tool_key,.Button,.{ focused: true }).is_some()
+        assert f.access.find(page_key,.Button).is_some() && f.hit(50.0,60.0) == page_key
+    }
+}
+
+test "a held pointer cannot activate a reused button on another route" {
+    for reduced in [false,true] {
+        let app = NavProbe { nav: Navigation.new(1) }
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+        f.set_reduced_motion(reduced)
+        let size = Packet { width: 320.0,height: 240.0 }
+        let out = Commands.new()
+        draw_at(app,mut f,size,0)
+        let other = f.path(["other"])
+        let _ = dispatch(mut app,mut f,.{ kind: .Down,data: .{ key: 1,x: 50.0,y: 50.0 } },mut out)
+        assert other != 0 && f.pressed == other
+        draw_at(app,mut f,size,50000000)
+        assert f.pressed == other
+        app.nav.push(2,"item","return")
+        draw_at(app,mut f,size,100000000)
+        assert f.path(["other"]) == other && f.pressed == 0
+        assert f.focus == f.identified("return") && f.access.actionable(other)
+    }
+}

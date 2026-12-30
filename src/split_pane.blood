@@ -1,0 +1,156 @@
+namespace salty
+
+// Behavior adapted from Rune 4db55851, rune-headless split_drag and
+// rune-kit-core shell/split_pane (MIT, copyright 2026 Anomaly, see NOTICE.md).
+/// A ratio of the space remaining after a one-point divider. Vertical
+/// stacks the first pane above the second. Minimum sizes are in points.
+@derive(Copy)
+pub struct SplitPane {
+    pub ratio: f32 = 0.5
+    pub vertical: bool = false
+    pub min_first: f32 = 0.0
+    pub min_second: f32 = 0.0
+    /// Disable only the divider. Both panes keep their normal input.
+    pub disabled: bool = false
+}
+
+@derive(Copy)
+priv struct SplitTarget {
+    priv preferred: f32
+    priv ratio: f32
+    priv span: f32
+    priv vertical: bool
+    priv low: f32
+    priv high: f32
+}
+
+priv fn split_target(s: SplitPane, span: f32) -> SplitTarget {
+    let a = positive_size(s.min_first).to_f64()
+    let b = positive_size(s.min_second).to_f64()
+    let space = positive_size(span-1.0)
+    let low = 0.0f32
+    let high = 1.0f32
+    if space > 0.0 {
+        if a+b >= space.to_f64() {
+            low = (a/(a+b)).to_f32()
+            high = low
+        } else {
+            low = (a/space.to_f64()).to_f32()
+            high = (1.0-b/space.to_f64()).to_f32()
+        }
+    }
+    let preferred = if s.ratio.is_finite() { std.num.clamp(s.ratio,0.0,1.0) } else { 0.5 }
+    let ratio = std.num.clamp(preferred,low,high)
+    SplitTarget { preferred, ratio, span:space, vertical:s.vertical, low, high }
+}
+
+priv fn split_track(vertical: bool) -> El {
+    let track = if vertical { col() } else { row() }
+    track.stretch = true
+    move track
+}
+
+// Keep explicit child spans anchored to the same edge on both axes.
+priv fn split_content(move child: El) -> El {
+    let panel = el().clip().child(move child)
+    panel.vertical = .Start
+    move panel
+}
+
+priv fn split_slot(vertical: bool, size: f32, move child: El) -> El {
+    if vertical { child.h(size) } else { child.w(size) }
+}
+
+/// Supply the allocated width (height when vertical). Use a distinct action
+/// per divider. Accept .Range with Frame.change_from and persist only ratio.
+/// Layout constraints never overwrite the app's preferred ratio on resize.
+pub fn SplitPane.element<T: std.Json>(s: SplitPane, name: str, label: str, span: f32,
+    move first: El, move second: El, action: T, theme: WidgetTheme = .{}) -> El {
+    let total = positive_size(span)
+    let t = split_target(s,total)
+    let v = s.vertical
+    let panes = split_track(v)
+        .child(split_content(move first))
+        .child(split_slot(v,total-t.span,el().fill(theme.divider)))
+        .child(split_content(move second))
+    let grip = el().named("grip").press(label,action).disabled(s.disabled)
+        .motion(.Still).press_scale(1.0).hover(0)
+    grip.role = .Some(.Slider)
+    grip.inset_focus = true
+    grip.split = .Some(t)
+    grip.value = "${t.ratio}"
+    let hits = split_track(v).child(el()).child(move grip)
+    let root = el().named(name).clip().child(move panes).child(move hits)
+    // A single sample aligns both panes and the overlapping pointer target.
+    root.split = .Some(t)
+    root.direct_layout = true
+    split_slot(v,total,move root)
+}
+
+priv const SPLIT_RATIO: u64 = 4732
+
+priv fn split_size(mut slot: El, vertical: bool, size: f32) {
+    if vertical { slot.height = size }
+    else { slot.width = size; slot.natural_w = size }
+}
+
+// Resolve after both track IDs are known and before the height pass. Only
+// the ratio springs. Direct manipulation and resize replace a pending step.
+priv fn prepare_split(mut f: Frame, mut root: El, t: SplitTarget, theme: WidgetTheme, active: bool) {
+    let key = root.children[1].children[1].id
+    let held = active && !f.paint_only && f.pressed == key && f.slider_grab.key == key &&
+        !root.children[1].children[1].inactive
+    let resize = el_resized(f) || f.staging && f.saved[0].sliders.any({ old =>
+        old.key == key && old.split is .Some(prev) && prev.span != t.span
+    })
+    // A stationary press continues the key spring. Travel is relative to
+    // the accepted ratio and takes effect immediately on the first move.
+    let direct = f.slider_direct == key || resize || f.time_ns == 0 || root.timing == .Still
+    let from: Option<f32> = if direct { .Some(t.ratio) } else { .None }
+    let ratio = animate_scalar(mut f,key,SPLIT_RATIO,t.ratio,root.timing.curve(),control_start(f),0.0,from)
+    let size = t.span*std.num.clamp(ratio,t.low,t.high)
+    if held { root.children[0].children[1].background = theme.focus }
+    split_size(mut root.children[0].children[0],t.vertical,size)
+    split_size(mut root.children[0].children[2],t.vertical,t.span-size)
+    // The grip extends 2.5 points beyond either side of the divider.
+    let start = positive_size(size-2.5)
+    let total = if t.vertical { root.height } else { root.width }
+    let end = std.num.min(total,size+3.5)
+    split_size(mut root.children[1].children[0],t.vertical,start)
+    split_size(mut root.children[1].children[1],t.vertical,end-start)
+}
+
+priv fn split_position(t: SplitTarget, e: Event) -> f32 {
+    if t.vertical { e.data.y } else { e.data.x }
+}
+
+priv fn split_change(f: Frame, key: u64, t: SplitTarget, e: Event, base: f32) -> Option<f32> {
+    let grab = f.slider_grab
+    if grab.key == key {
+        // A press alone must not undo a newer accepted key edit before paint.
+        let .Some(start) = grab.split else { return .None }
+        if !grab.moved || start.vertical != t.vertical { return .None }
+        let cancel = (e.kind is .Cancel | .Blur) || e.kind == .KeyDown && e.data.key == 27
+        if !cancel && !(captured_press(f,key) && (e.kind == .Move || e.kind == .Up && e.data.key == 1)) {
+            return .None
+        }
+        let delta = if cancel { 0.0 } else { split_position(start,e)-grab.x }
+        if !delta.is_finite() || start.span <= 0.0 { return .None }
+        // A mid-drag resize changes the drawing, never the displacement scale.
+        let ratio = std.num.clamp(start.ratio+delta/start.span,start.low,start.high)
+        let next = if ratio == start.ratio { grab.before } else { ratio }
+        return if next == base { .None } else { .Some(next) }
+    }
+    if t.span <= 0.0 || e.kind != .KeyDown || f.focus != key || e.control() || e.alt() { return .None }
+    let drawn = std.num.clamp(if base.is_finite() { base } else { t.ratio },t.low,t.high)
+    let next = drawn
+    let step = if e.shift() { 0.1f32 } else { 0.02f32 }
+    let k = e.data.key
+    if k == (if t.vertical { 38 } else { 37 }) { next -= step }
+    else if k == (if t.vertical { 40 } else { 39 }) { next += step }
+    else if k == 36 && !e.shift() { next = t.low }
+    else if k == 35 && !e.shift() { next = t.high }
+    else { return .None }
+    next = std.num.clamp(next,t.low,t.high)
+    if next == drawn { .None } else { .Some(next) }
+}

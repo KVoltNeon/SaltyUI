@@ -1,0 +1,335 @@
+namespace salty
+
+@derive(Copy,std.Json)
+priv enum ResizePane { Columns, Rows }
+
+@derive(Copy)
+priv struct SplitProbe {
+    priv outer: f32 = 0.4
+    priv inner: f32 = 0.5
+    priv dark: bool = false
+    priv locked: bool = false
+}
+
+impl Application for SplitProbe {
+    fn view(app: SplitProbe, mut f: Frame) {
+        let theme = if app.dark { WidgetTheme.dark() } else { WidgetTheme.light() }
+        f.set_background(theme.surface)
+        let rows = SplitPane { vertical:true, ratio:app.inner, min_first:80.0, min_second:90.0 }
+        let columns = SplitPane { ratio:app.outer, min_first:120.0, min_second:150.0, disabled:app.locked }
+        let right = rows.element("inner","Rows",f.bounds.h,el().fill(theme.surface),el().fill(theme.selection),
+            ResizePane.Rows,theme)
+        let root = columns.element("outer","Columns",f.bounds.w,el().fill(theme.subtle),move right,
+            ResizePane.Columns,theme)
+        assert f.show_actions<ResizePane>(move root,theme)
+    }
+
+    fn event(mut app: SplitProbe, e: Event, f: Frame, mut _out: Commands) -> Update {
+        for action in [ResizePane.Columns,ResizePane.Rows] {
+            let base = if action is .Columns { app.outer } else { app.inner }
+            if f.change_from(e,action,.Range(base)) is .Some(edit) && edit.change is .Range(ratio) {
+                if action is .Columns { app.outer = ratio } else { app.inner = ratio }
+                return .Redraw
+            }
+        }
+        .Quiet
+    }
+}
+
+priv fn split_event(mut app: SplitProbe, mut f: Frame, kind: Kind, key: u64, x: f32 = 0.0, y: f32 = 0.0,
+    modifiers: u32 = 0) {
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,.{ kind,data:.{ key,x,y,modifiers } },mut out)
+    let next = f.time_ns+50000000
+    let p = Packet { width:f.bounds.w,height:f.bounds.h }
+    draw_at(app,mut f,p,next)
+}
+
+test "nested split grips have independent targets and axis specific fine and coarse steps" {
+    let app = SplitProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+    f.focused = true
+    draw(app,mut f,.{ width:601.0,height:401.0 })
+    let outer = f.path(["outer","grip"])
+    let inner = f.path(["outer","inner","grip"])
+    assert f.access.find(outer,.Slider).is_some()
+    assert f.target_bounds(outer) == .Some(Rect.new(237.5,0.0,6.0,401.0))
+    assert f.target_bounds(inner) == .Some(Rect.new(241.0,197.5,360.0,6.0))
+    assert f.hit(242.0,200.0) == outer && f.hit(244.0,200.0) == inner
+    split_event(mut app,mut f,.KeyDown,9)
+    assert f.focus == inner
+    split_event(mut app,mut f,.KeyDown,39)
+    assert app.inner == 0.5
+    split_event(mut app,mut f,.KeyDown,40)
+    assert (app.inner-0.52).abs() < 0.00001
+    split_event(mut app,mut f,.KeyDown,38,0.0,0.0,1)
+    assert (app.inner-0.42).abs() < 0.00001
+    split_event(mut app,mut f,.KeyDown,9)
+    assert f.focus == outer
+    split_event(mut app,mut f,.KeyDown,36)
+    assert app.outer == 0.2
+    split_event(mut app,mut f,.KeyDown,35)
+    assert app.outer == 0.75
+}
+
+test "split capture samples release outside, cancels and never transfers to the other axis" {
+    let app = SplitProbe { dark:true }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+    f.set_reduced_motion(false)
+    draw(app,mut f,.{ width:601.0,height:401.0 })
+    split_event(mut app,mut f,.Down,1,240.5,200.5)
+    split_event(mut app,mut f,.Move,0,300.5,200.5)
+    assert app.outer == 0.5 && app.inner == 0.5
+    assert f.hit(300.5,200.5) == f.pressed && f.pressed != 0
+    f.set_reduced_motion(true)
+    split_event(mut app,mut f,.KeyDown,27)
+    assert f.pressed == 0 && app.outer == 0.4
+    split_event(mut app,mut f,.Up,1,850.0,200.5)
+    assert app.outer == 0.4
+    split_event(mut app,mut f,.Down,1,430.0,199.0)
+    split_event(mut app,mut f,.Move,0,240.0,159.0)
+    assert app.inner == 0.4 && app.outer == 0.4
+    split_event(mut app,mut f,.Up,1,0.0,700.0)
+    assert app.inner == 0.775
+}
+
+test "infeasible minima share proportionally without persisting temporary constraints" {
+    let app = SplitProbe { outer:0.1 }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,241.0,161.0))
+    draw(app,mut f,.{ width:241.0,height:161.0 })
+    let outer = f.path(["outer","grip"])
+    assert f.hit(107.0,25.0) == outer
+    split_event(mut app,mut f,.Down,1,107.0,25.0)
+    split_event(mut app,mut f,.Up,1,107.0,25.0)
+    assert app.outer == 0.1
+    draw(app,mut f,.{ width:601.0,height:401.0 })
+    assert f.focus == outer
+    split_event(mut app,mut f,.KeyDown,37)
+    assert app.outer == 0.1
+    for kind in [Kind.Cancel,Kind.Blur] {
+        assert f.hit(120.0,25.0) == outer
+        split_event(mut app,mut f,.Down,1,120.0,25.0)
+        split_event(mut app,mut f,.Move,0,180.0,25.0)
+        assert app.outer == 0.3
+        split_event(mut app,mut f,kind,0)
+        assert app.outer == 0.1 && f.pressed == 0
+    }
+    draw(app,mut f,.{ width:1201.0,height:801.0 })
+    assert f.hit(120.0,25.0) == outer
+}
+
+test "a click between paints preserves the latest split edit on either axis" {
+    let app = SplitProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+    let out = Commands.new()
+    draw(app,mut f,.{ width:601.0,height:401.0 })
+    for columns in [true,false] {
+        let key = if columns { f.path(["outer","grip"]) } else { f.path(["outer","inner","grip"]) }
+        let _ = f.request_focus(key)
+        let arrow = if columns { 39u64 } else { 40u64 }
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:arrow } },mut out)
+        let point = Packet { key:1,x:if columns { 240.5 } else { 411.0 },y:200.5 }
+        for kind in [Kind.Down,Kind.Up,Kind.Down,Kind.Cancel] {
+            let _ = dispatch(mut app,mut f,.{ kind,data:point },mut out)
+        }
+        let current = if columns { app.outer } else { app.inner }
+        let expected = if columns { 0.42f32 } else { 0.52f32 }
+        assert (current-expected).abs() < 0.00001
+    }
+}
+
+test "a resize during capture retains the original travel scale and still allows cancellation" {
+    let app = SplitProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+    draw(app,mut f,.{ width:601.0,height:401.0 })
+    split_event(mut app,mut f,.Down,1,240.0,25.0)
+    split_event(mut app,mut f,.Move,0,300.0,25.0)
+    assert app.outer == 0.5
+    draw(app,mut f,.{ width:1201.0,height:401.0 })
+    split_event(mut app,mut f,.Up,1,300.0,25.0)
+    assert app.outer == 0.5 && f.pressed == 0
+    split_event(mut app,mut f,.Down,1,600.0,25.0)
+    split_event(mut app,mut f,.Move,0,720.0,25.0)
+    assert app.outer == 0.6
+    draw(app,mut f,.{ width:1.0,height:161.0 })
+    split_event(mut app,mut f,.KeyDown,27)
+    assert app.outer == 0.5 && f.pressed == 0
+}
+
+test "a collapsed split clips the grip on either edge and never edits without available space" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,201.0,50.0))
+    for ratio in [0.0f32,1.0] {
+        f.begin(.{ width:201.0,height:50.0 })
+        let split = SplitPane { ratio }
+        assert f.show_actions<ResizePane>(split.element("split","Columns",201.0,el(),el(),ResizePane.Columns))
+        f.commit()
+        let x = if ratio == 0.0 { 0.0f32 } else { 197.5f32 }
+        assert f.target_bounds(f.path(["split","grip"])) == .Some(Rect.new(x,0.0,3.5,50.0))
+    }
+    let app = SplitProbe {}
+    draw(app,mut f,.{ width:1.0,height:50.0 })
+    let key = f.path(["outer","grip"])
+    assert key != 0 && f.request_focus(key)
+    split_event(mut app,mut f,.KeyDown,39)
+    assert app.outer == 0.4
+}
+
+test "locking a held divider drops capture and keeps the nested grip interactive" {
+    let app = SplitProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+    let size = Packet { width:601.0,height:401.0 }
+    draw(app,mut f,size)
+    let outer = f.path(["outer","grip"])
+    let inner = f.path(["outer","inner","grip"])
+    split_event(mut app,mut f,.Down,1,240.5,200.5)
+    split_event(mut app,mut f,.Move,0,300.5,200.5)
+    assert app.outer == 0.5 && f.pressed == outer
+    app.locked = true
+    draw(app,mut f,size)
+    assert f.pressed == 0 && f.tab_order() == [inner]
+    assert f.access.find(outer,.Slider,.{ disabled:true }).is_some()
+    assert f.hit(302.0,200.5) == inner
+    split_event(mut app,mut f,.Up,1,450.0,200.5)
+    assert app.outer == 0.5
+    split_event(mut app,mut f,.Down,1,302.0,200.5)
+    split_event(mut app,mut f,.Up,1,302.0,240.5)
+    assert app.inner == 0.6 && app.outer == 0.5
+}
+
+// Rune 4db55851 at 601 x 401 DIP. The capture begins before the
+// keyboard spring settles and the next move uses the accepted ratio.
+test "a key spring continues through a stationary press and Escape restores the accepted preference" {
+    let app = SplitProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+    f.focused = true
+    f.animation.interval = 50000000
+    draw_at(app,mut f,.{ width:601.0,height:401.0 },1000000000)
+    let inner = f.path(["outer","inner","grip"])
+    assert f.request_focus(inner)
+    split_event(mut app,mut f,.KeyDown,40)
+    let .Some(r) = f.target_bounds(inner) else { assert false; return }
+    let y = r.y+3.0
+    assert (app.inner-0.52).abs() < 0.00001 && (y-202.75).abs() < 0.03
+    split_event(mut app,mut f,.Down,1,420.0,y)
+    assert f.pressed == inner && f.target_bounds(inner) is .Some(press) && (press.y-202.45313).abs() < 0.03
+    split_event(mut app,mut f,.Move,0,420.0,y+8.0)
+    assert f.target_bounds(inner) is .Some(held) && (held.y-213.5).abs() < 0.03
+    assert (app.inner-0.54).abs() < 0.00001
+    split_event(mut app,mut f,.KeyDown,27)
+    assert f.pressed == 0 && (app.inner-0.52).abs() < 0.00001
+    assert f.target_bounds(inner) is .Some(back) && (back.y-211.25).abs() < 0.03
+    split_event(mut app,mut f,.Up,1,420.0,y+8.0)
+    assert f.target_bounds(inner) is .Some(next) && (next.y-208.54688).abs() < 0.03
+    draw_at(app,mut f,.{ width:601.0,height:401.0 },2100000000)
+    assert f.target_bounds(inner) is .Some(rest) && (rest.y-205.5).abs() < 0.03
+}
+
+test "reduced motion and resize immediately align split targets with the accepted ratio" {
+    for reduced in [false,true] {
+        let app = SplitProbe {}
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+        f.focused = true
+        f.animation.interval = 50000000
+        f.set_reduced_motion(reduced)
+        draw_at(app,mut f,.{ width:601.0,height:401.0 },1000000000)
+        let inner = f.path(["outer","inner","grip"])
+        assert f.request_focus(inner)
+        split_event(mut app,mut f,.KeyDown,40)
+        let .Some(r) = f.target_bounds(inner) else { assert false; return }
+        if reduced { assert (r.y-205.5).abs() < 0.03 }
+        else { assert r.y > 197.5 && r.y < 205.5 }
+        draw_at(app,mut f,.{ width:1201.0,height:801.0 },1051000000)
+        assert f.focus == inner && f.hit(840.0,416.5) == inner
+        assert f.target_bounds(inner) is .Some(wide) && (wide.y-413.5).abs() < 0.03
+        assert (app.inner-0.52).abs() < 0.00001
+    }
+}
+
+test "a clipped grip publishes only the operable part of its hit target" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,210.0,50.0))
+    f.begin(.{ width:210.0,height:50.0 })
+    let s = SplitPane {}
+    let panes = s.element("split","Columns",201.0,el(),el(),ResizePane.Columns)
+    assert f.show_actions<ResizePane>(el().child(el().absolute(0.0,0.0).size(100.0,50.0).clip().child(panes.h(50.0).absolute(0.0,0.0))))
+    f.commit()
+    let grip = f.path(["split","grip"])
+    assert grip != 0 && f.hit(98.0,25.0) == grip && f.hit(101.0,25.0) == 0
+    let .Some(n) = f.access.entry(grip) else { assert false; return }
+    assert n.x == 97.5 && n.width == 2.5
+}
+
+// Same-axis fallback for a first pane capped at 330 DIP. The app knows this
+// parent's 120 DIP minimums fit. Share the exact, constrained allocation with
+// the inner split. Still on the parent trades keyboard easing for a common
+// layout and drag span. An intentionally smaller child must stay smaller.
+@derive(Copy,std.Json)
+priv enum SameAxisEdit { Parent, Child }
+
+priv struct SameAxisProbe {
+    priv vertical: bool
+    priv outer: f32 = 0.5
+    priv inner: f32 = 0.5
+}
+
+impl Application for SameAxisProbe {
+    fn view(app: SameAxisProbe, mut f: Frame) {
+        let span = if app.vertical { f.bounds.h } else { f.bounds.w }
+        let parent = SplitPane { ratio:app.outer,vertical:app.vertical,min_first:120.0,min_second:120.0 }
+        let child = SplitPane { ratio:app.inner,vertical:app.vertical,min_first:40.0,min_second:60.0 }
+        let first = std.num.clamp((span-1.0)*app.outer,120.0,span-121.0)
+        let content = child.element("inner","Child",std.num.min(330.0f32,first),el(),el(),SameAxisEdit.Child)
+        let root = parent.element("outer","Parent",span,move content,el(),SameAxisEdit.Parent).motion(.Still)
+        assert f.show_actions<SameAxisEdit>(move root)
+    }
+
+    fn event(mut app: SameAxisProbe, e: Event, f: Frame, mut _out: Commands) -> Update {
+        for action in [SameAxisEdit.Parent,SameAxisEdit.Child] {
+            let value = if action is .Parent { app.outer } else { app.inner }
+            if f.change_from(e,action,.Range(value)) is .Some(edit) && edit.change is .Range(next) {
+                if action is .Parent { app.outer = next } else { app.inner = next }
+                return .Redraw
+            }
+        }
+        .Quiet
+    }
+}
+
+test "a same-axis split uses its clipped allocation for drag and keeps a smaller explicit span" {
+    for vertical in [false,true] {
+        let app = SameAxisProbe { vertical }
+        let packet = Packet { width:if vertical { 80.0 } else { 601.0 },height:if vertical { 601.0 } else { 80.0 } }
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,packet.width,packet.height))
+        f.focused = true
+        let out = Commands.new()
+        draw_at(app,mut f,packet,1000000000)
+        let parent = f.path(["outer","grip"])
+        let child = f.path(["outer","inner","grip"])
+        assert child != 0 && f.request_focus(parent)
+        let key = if vertical { 40u64 } else { 39u64 }
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key } },mut out)
+        draw_at(app,mut f,packet,1050000000)
+        // The first slot is now 312 DIP. Its divider consumes one DIP.
+        assert (app.outer-0.52).abs() < 0.00001
+        for point in [156.0f32,233.75] {
+            let x = if vertical { 20.0f32 } else { point }
+            let y = if vertical { point } else { 20.0f32 }
+            let kind = if point == 156.0 { Kind.Down } else { Kind.Up }
+            if kind == .Down { assert f.hit(x,y) == child }
+            let _ = dispatch(mut app,mut f,.{ kind,data:.{ key:1,x,y } },mut out)
+        }
+        assert (app.inner-0.75).abs() < 0.00001
+        // Constrain 119 available DIP to leave 60, then expand to the 330 DIP cap.
+        // Shrinking must not overwrite the accepted child preference.
+        for small in [true,false] {
+            app.outer = if small { 0.2 } else { 0.8 }
+            let next = f.time_ns+50000000
+            draw_at(app,mut f,packet,next)
+            let .Some(box) = f.target_bounds(child) else { assert false; return }
+            let center = if vertical { box.center().y } else { box.center().x }
+            let expected = if small { 59.5f32 } else { 247.25f32 }
+            assert (center-expected).abs() < 0.001 && (app.inner-0.75).abs() < 0.00001
+            let edge = if small { 120.5f32 } else { 480.5f32 }
+            assert f.hit(if vertical { 20.0 } else { edge },if vertical { edge } else { 20.0 }) == parent
+        }
+    }
+}

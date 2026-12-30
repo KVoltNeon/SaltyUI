@@ -1,0 +1,296 @@
+namespace salty
+
+priv struct CalendarTrial {
+    priv grid: Calendar
+    priv labels: DateLabels = .{}
+    priv picks: u64 = 0
+    priv dismiss: u64 = 0
+}
+
+priv fn feb(day: i32) -> CivilDate { CivilDate { y:2024,m:2,d:day } }
+
+priv fn trial_calendar(range: bool = true) -> CalendarTrial {
+    let grid = Calendar.new("due",feb(29),range)
+    grid.format = DateTimeFormat.locale("en-US")
+    grid.min = CivilDate.new(2024,1,30)
+    grid.max = CivilDate.new(2025,3,1)
+    grid.blocked = [feb(9)]
+    CalendarTrial { grid:move grid }
+}
+
+impl Application for CalendarTrial {
+    fn view(app: CalendarTrial, mut f: Frame) {
+        let root = col().pad(16.0).gap(12.0).child(calendar(app.grid,7u64,.{},app.labels))
+            .child(text("Other").named("other").press("Other",8u64))
+        assert f.show_actions<u64>(move root)
+    }
+    fn event(mut app: CalendarTrial, e: Event, f: Frame, mut out: Commands) -> Update {
+        match app.grid.handle(e,f,mut out) {
+            .Ignored => return .Quiet
+            .Changed => {}
+            .Picked(_) => app.picks += 1
+            .Dismiss => app.dismiss += 1
+        }
+        .Redraw
+    }
+}
+
+priv fn calendar_draw(app: CalendarTrial, mut f: Frame) {
+    draw_at(app,mut f,.{ width:268.0,height:400.0 },f.time_ns+50000000)
+}
+
+priv fn calendar_event(mut app: CalendarTrial, mut f: Frame, e: Event) {
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,e,mut out)
+}
+
+priv fn calendar_press(mut app: CalendarTrial, mut f: Frame, key: u64, modifiers: u32 = 0) {
+    calendar_event(mut app,mut f,.{ kind:.KeyDown, data:.{ key,modifiers } })
+}
+
+test "calendar exposes a single enabled day stop even when the supplied cursor is blocked" {
+    let app = trial_calendar()
+    app.grid.cursor = feb(9)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,268.0,400.0))
+    f.focused = true
+    calendar_draw(app,mut f)
+    let group = f.path(["due","grid"])
+    let blocked = f.path(["due","grid","day-2024-02-09"])
+    let target = f.path(["due","grid","day-2024-02-10"])
+    assert f.access.find(group,.Grid,.{ multiselectable:true }).is_some()
+    let sunday = f.path(["due","grid","weekday-0"])
+    assert f.access.find(sunday,.ColumnHeader,.{ read_only:true }).is_some() && !f.access.actionable(sunday)
+    assert f.access.find(blocked,.GridCell,.{ disabled:true }).is_some()
+    assert !f.access.actionable(blocked) && f.access.actionable(target)
+    assert f.tab_order().len() == 5 && f.tab_order()[3] == target
+    for _ in 0..4 { calendar_press(mut app,mut f,9) }
+    assert f.focus == target
+    calendar_press(mut app,mut f,37)
+    assert app.grid.cursor == feb(8)
+    calendar_event(mut app,mut f,.{ kind:.Activate, data:.{ key:blocked } })
+    assert app.grid.preview().is_none()
+    app.grid.disabled = true
+    calendar_draw(app,mut f)
+    assert f.access.find(group,.Grid,.{ disabled:true,multiselectable:true }).is_some()
+    assert f.access.find(sunday,.ColumnHeader,.{ disabled:true,read_only:true }).is_some()
+    assert f.tab_order() == [f.path(["other"])]
+}
+
+test "a held pointer cannot pick another date after the roving day moves" {
+    let app = trial_calendar()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,268.0,400.0))
+    f.focused = true
+    calendar_draw(app,mut f)
+    let cursor = f.path(["due","grid","day-2024-02-29"])
+    let .Some(r) = f.target_bounds(cursor) else { assert false; return }
+    let p = r.center()
+    calendar_event(mut app,mut f,.{ kind:.Down, data:.{ key:1,x:p.x,y:p.y } })
+    assert f.pressed == cursor
+    app.grid.cursor = CivilDate { y:2024,m:3,d:1 }
+    calendar_draw(app,mut f)
+    let .Some(next) = f.target_bounds(cursor) else { assert false; return }
+    let q = next.center()
+    calendar_event(mut app,mut f,.{ kind:.Up, data:.{ key:1,x:q.x,y:q.y } })
+    assert app.grid.preview().is_none() && app.grid.selected.is_none()
+}
+
+test "calendar keyboard range holds old endpoints through Escape and pages across leap day" {
+    let app = trial_calendar()
+    let old = DateRange.new(feb(16),feb(13))
+    app.grid.selected = .Some(old)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,268.0,400.0))
+    f.focused = true
+    calendar_draw(app,mut f)
+    for _ in 0..4 { calendar_press(mut app,mut f,9) }
+    assert f.focus == f.path(["due","grid","day-2024-02-29"])
+    for key in [13u64,37,38,39] { calendar_press(mut app,mut f,key) }
+    assert app.grid.preview() == .Some(DateRange.new(feb(29),feb(22)))
+    assert app.grid.selected == .Some(old)
+    calendar_press(mut app,mut f,27)
+    assert app.dismiss == 0 && app.grid.preview().is_none() && app.grid.selected == .Some(old)
+    calendar_press(mut app,mut f,36)
+    calendar_draw(app,mut f)
+    assert f.focus == f.path(["due","grid","day-2024-02-18"])
+    calendar_press(mut app,mut f,32)
+    calendar_press(mut app,mut f,35)
+    calendar_draw(app,mut f)
+    calendar_press(mut app,mut f,13)
+    assert app.picks == 1 && app.grid.selected == .Some(DateRange.new(feb(18),feb(24)))
+    calendar_press(mut app,mut f,34)
+    assert app.grid.cursor == CivilDate { y:2024,m:3,d:24 }
+    calendar_press(mut app,mut f,34,1)
+    assert app.grid.cursor == CivilDate { y:2025,m:3,d:1 }
+    calendar_press(mut app,mut f,33,1)
+    calendar_press(mut app,mut f,33)
+    calendar_draw(app,mut f)
+    assert app.grid.cursor == feb(1) && f.focus == f.path(["due","grid","day-2024-02-01"])
+    calendar_press(mut app,mut f,27)
+    assert app.dismiss == 1
+    calendar_press(mut app,mut f,9)
+    calendar_press(mut app,mut f,39)
+    assert f.focus == f.path(["other"]) && app.grid.cursor == feb(1)
+}
+
+test "range preview follows pointer, skips blocked day and survives release outside" {
+    let app = trial_calendar()
+    app.grid.format = DateTimeFormat.locale("en-GB")
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,268.0,400.0))
+    f.focused = true
+    calendar_draw(app,mut f)
+    assert app.grid.day(0) == CivilDate.new(2024,1,29)
+    assert app.grid.day(41) == CivilDate.new(2024,3,10)
+    assert app.grid.day(42).is_none()
+    let start = Packet { key:1,x:100.0,y:144.0 }
+    let end = Packet { key:1,x:32.0,y:114.0 }
+    calendar_event(mut app,mut f,.{ kind:.Down, data:start })
+    assert app.grid.preview().is_none()
+    calendar_event(mut app,mut f,.{ kind:.Up, data:start })
+    calendar_draw(app,mut f)
+    assert app.grid.preview() == .Some(DateRange.new(feb(14),feb(14)))
+    calendar_event(mut app,mut f,.{ kind:.Move, data:end })
+    assert app.grid.preview() == .Some(DateRange.new(feb(5),feb(14)))
+    calendar_event(mut app,mut f,.{ kind:.Down, data:end })
+    calendar_event(mut app,mut f,.{ kind:.Up, data:.{ key:1,x:259.0,y:256.0 } })
+    assert app.picks == 0 && app.grid.selected.is_none()
+    calendar_event(mut app,mut f,.{ kind:.Down, data:end })
+    calendar_event(mut app,mut f,.{ kind:.Up, data:end })
+    calendar_draw(app,mut f)
+    assert app.picks == 1 && app.grid.selected == .Some(DateRange.new(feb(5),feb(14)))
+    let day = f.path(["due","grid","day-2024-02-08"])
+    let blocked = f.path(["due","grid","day-2024-02-09"])
+    assert f.access.find(day,.GridCell,.{ selected:true }).is_some()
+    assert f.access.find(blocked,.GridCell,.{ disabled:true }).is_some()
+    assert f.focus == f.path(["due","grid","day-2024-02-05"])
+}
+
+test "one-day calendar bounds, repeat, cancellation and a disabled model cannot commit stale input" {
+    let app = trial_calendar(false)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,268.0,400.0))
+    f.focused = true
+    calendar_draw(app,mut f)
+    let key = f.path(["due","grid","day-2024-02-29"])
+    let p = Packet { key:1,x:168.0,y:204.0 }
+    calendar_event(mut app,mut f,.{ kind:.Down, data:p })
+    calendar_event(mut app,mut f,.{ kind:.Cancel,data:.{} })
+    calendar_event(mut app,mut f,.{ kind:.Up, data:p })
+    calendar_event(mut app,mut f,.{ kind:.KeyDown, data:.{ key:13,delta:1.0 } })
+    assert app.picks == 0
+    app.grid.disabled = true
+    calendar_event(mut app,mut f,.{ kind:.Activate, data:.{ key } })
+    app.grid.disabled = false
+    app.grid.min = .Some(feb(20))
+    app.grid.max = .Some(feb(10))
+    for i in 1..30i32 { assert !selectable(app.grid,feb(i)) }
+    calendar_event(mut app,mut f,.{ kind:.Activate, data:.{ key } })
+    assert app.picks == 0
+    app.grid.max = .Some(feb(29))
+    calendar_event(mut app,mut f,.{ kind:.Activate, data:.{ key } })
+    assert app.picks == 1 && app.grid.selected == .Some(DateRange.new(feb(29),feb(29)))
+}
+
+test "calendar rapid arrow then Enter before repaint keeps logical focus, blur cancels subsequent keys" {
+    let app = trial_calendar(false)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,268.0,400.0))
+    f.focused = true
+    calendar_draw(app,mut f)
+    assert f.request_focus(f.path(["due","grid","day-2024-02-29"]))
+    calendar_press(mut app,mut f,39)
+    calendar_press(mut app,mut f,13)
+    let march = CivilDate { y:2024,m:3,d:1 }
+    assert app.picks == 1 && app.grid.selected == .Some(DateRange.new(march,march))
+    calendar_draw(app,mut f)
+    calendar_event(mut app,mut f,.{ kind:.Blur,data:.{} })
+    calendar_press(mut app,mut f,39)
+    calendar_press(mut app,mut f,13)
+    assert app.grid.cursor == march && app.picks == 1
+}
+
+priv fn calendar_fill(f: Frame, key: u64) -> u32 {
+    let .Some(hit) = f.target_bounds(key) else { assert false; return 0 }
+    for item in f.scene.commands {
+        if item is .Box { color,rect,stroke,.. } && stroke == 0.0 && rect == hit { return color }
+    }
+    0
+}
+
+test "range tints retarget without moving hits and reduced motion settles them immediately" {
+    let app = trial_calendar()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,268.0,400.0))
+    f.focused = true
+    calendar_draw(app,mut f)
+    let key = f.path(["due","grid","day-2024-02-14"])
+    let original = f.target_bounds(key)
+    assert f.hit(134.0,144.0) == key && calendar_fill(f,key) == 0
+    app.grid.selected = .Some(DateRange.new(feb(13),feb(16)))
+    calendar_draw(app,mut f)
+    calendar_draw(app,mut f)
+    let alpha = calendar_fill(f,key) & 255
+    assert alpha > 0 && alpha < 36
+    app.grid.selected = .None
+    calendar_draw(app,mut f)
+    assert f.target_bounds(key) == original && f.hit(134.0,144.0) == key
+    f.set_reduced_motion(true)
+    calendar_draw(app,mut f)
+    assert calendar_fill(f,key) == 0
+    app.grid.selected = .Some(DateRange.new(feb(13),feb(16)))
+    calendar_draw(app,mut f)
+    assert (calendar_fill(f,key)&255) == 36 && f.target_bounds(key) == original
+}
+
+test "localized month heading, weekdays and day names retain the focused calendar cell" {
+    let app = CalendarTrial { grid:Calendar.new("due",CivilDate { y:2026,m:4,d:15 }) }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,268.0,400.0))
+    f.focused = true
+    calendar_draw(app,mut f)
+    let day = f.path(["due","grid","day-2026-04-15"])
+    assert f.request_focus(day)
+    app.labels = .{
+        months:["1月","2月","3月","4月","5月","6月","7月","8月","9月","10月","11月","12月"],
+        weekdays_short:["日","月","火","水","木","金","土"],
+        weekdays:["日曜日","月曜日","火曜日","水曜日","木曜日","金曜日","土曜日"],
+        month_title:"{year}年{month}", day_label:"{year}年{month}{day}日 ({weekday})",
+        calendar:"カレンダー", prev_year:"前年", prev_month:"前月", next_month:"翌月", next_year:"翌年"
+    }
+    app.grid.format = DateTimeFormat.locale("ja-JP")
+    calendar_draw(app,mut f)
+    let a11y = std.text.from_utf8_lossy(f.access.strings.view_of())
+    assert f.has_focus(day) && f.path(["due","grid","day-2026-04-15"]) == day
+    for label in ["カレンダー, 2026年4月","前年","前月","翌月","翌年","日曜日","水曜日","2026年4月15日 (水曜日)"] {
+        assert a11y.contains(label)
+    }
+    assert weekday_name(3,app.labels,true) == "水"
+    calendar_press(mut app,mut f,39)
+    calendar_press(mut app,mut f,13)
+    assert app.grid.selected is .Some(range) && range.start == CivilDate { y:2026,m:4,d:16 }
+}
+
+test "date labels reject malformed patterns and treat replacement braces literally" {
+    let labels = DateLabels {
+        months:["bad"], weekdays:["bad"], weekdays_short:["bad"], prev_year:"\u{0}",
+        day_label:"{year} {month} {day} {unknown}", month_title:"{year}{month"
+    }
+    assert date_word(labels.prev_year,"Previous year") == "Previous year"
+    assert weekday_name(5,labels,true) == "Fr" && weekday_name(1,labels) == "Monday"
+    assert civil_label(feb(29),labels,true) == "February 2024"
+    assert civil_label(feb(29),labels) == "Thursday, February 29, 2024"
+    labels.months = ["1","{year}","3","4","5","6","7","8","9","10","11","12"]
+    labels.month_title = "{year}/{month}"
+    assert civil_label(feb(29),labels,true) == "2024/{year}"
+    labels.months[1] = "   "
+    labels.month_title = "{year}{month}{month}{month}{month}{month}{month}{month}{month}"
+    assert civil_label(feb(29),labels,true) == "February 2024"
+}
+
+test "date labels reject C1 controls and invisible isolates but preserve marked names" {
+    for name in ["A\u{85}B","A\u{9b}B","\u{2066}\u{2069}"," \u{200e}\u{200f} ","\u{61c}","\u{202e}\u{202c}"] {
+        assert date_word(name,"fallback") == "fallback"
+    }
+    let name = "\u{2067}مارس\u{2069}"
+    assert date_word(name,"fallback") == name
+    let title = ""
+    for _ in 0..42 { title.push("月") }
+    title.push("AA")
+    assert date_word(title,"fallback") == title
+    title.push("月")
+    assert date_word(title,"fallback") == "fallback"
+}

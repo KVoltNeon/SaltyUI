@@ -37,6 +37,7 @@ priv fn BoxMotion.rect(m: BoxMotion) -> Rect {
 @derive(Copy)
 priv struct TintMotion {
     priv surface: u32
+    priv perceptual: bool
     priv target: LinearColor
     priv r: Motion
     priv g: Motion
@@ -167,6 +168,12 @@ pub fn Frame.take_animation_wake(mut f: Frame, time_ns: u64) -> bool {
 }
 
 priv fn Frame.sample_motion(mut f: Frame, m: Motion, target: f32, curve: Curve, changed_ns: u64 = 0) -> Motion {
+    let value = f.motion_at(m,target,curve,changed_ns)
+    if value.active() { f.animation.playing = true }
+    value
+}
+
+priv fn Frame.motion_at(f: Frame, m: Motion, target: f32, curve: Curve, changed_ns: u64) -> Motion {
     let value = m
     if target.is_finite() && target != value.target {
         let start = if changed_ns == 0 { f.time_ns }
@@ -176,7 +183,6 @@ priv fn Frame.sample_motion(mut f: Frame, m: Motion, target: f32, curve: Curve, 
     } else if value.active() {
         if f.reduced_motion { value.finish() } else { let _ = value.tick(f.time_ns) }
     }
-    if value.active() { f.animation.playing = true }
     value
 }
 
@@ -185,15 +191,55 @@ pub fn Frame.animate(mut f: Frame, key: u64, property: u64, target: f32, curve: 
     f.animate_since(key,property,target,curve,0)
 }
 
+// A stock change committed on this paint shows one step. Rune's headless
+// clock uses the scripted interval, its window clock caps the step at 120 Hz.
+// A known earlier event can shorten the step. Zero requests the commit clock.
+priv fn control_start(f: Frame, changed_ns: u64 = 0) -> u64 {
+    if f.revision == 0 || f.time_ns == 0 { return f.time_ns }
+    let step = if f.handle == 0 { f.animation.interval } else { 8333333u64 }
+    // animate_since reserves zero for the current paint.
+    let start = std.num.max(1u64,f.time_ns.saturating_sub(step))
+    std.num.clamp(std.num.max(start,changed_ns),f.animation.painted_ns,f.time_ns)
+}
+
 /// Use the input timestamp for a retarget between the last and current paint.
 /// Zero means this paint. Repeated targets and initial mounts ignore the timestamp.
 pub fn Frame.animate_since(mut f: Frame, key: u64, property: u64, target: f32, curve: Curve, changed_ns: u64) -> f32 {
+    animate_scalar(mut f,key,property,target,curve,changed_ns)
+}
+
+// A directly manipulated track can enter a spring at its release speed.
+// Paint retries sample from the same committed position and velocity.
+priv fn animate_scalar(mut f: Frame, key: u64, property: u64, target: f32, curve: Curve, changed_ns: u64,
+    release_speed: f32 = 0.0, from: Option<f32> = .None) -> f32 {
     let m = Motion.new(target)
     if f.animation.scalars.find(key, property) is .Some(i) {
-        let old = f.animation.scalars.live[i].value
+        let old = if from is .Some(x) { Motion.new(x) } else { f.animation.scalars.live[i].value }
+        if release_speed != 0.0 && release_speed.is_finite() && !old.active() && old.target != target {
+            old.sample.v = release_speed.to_f64()
+        }
         m = f.sample_motion(old, target, curve, changed_ns)
     }
     f.animation.scalars.next.push(.{ key, id: property, value: m })
+    m.value()
+}
+
+// Rune's reduced color transition (rune-motion/src/props.rs) caps row washes
+// at 180 ms. Layout, semantics and the cursor update immediately.
+// Switching motion preferences starts at the current target.
+priv fn reduced_row_progress(mut f: Frame, key: u64, id: u64, shown: bool, start: u64,
+    duration: f32 = 0.18) -> f32 {
+    let target: f32 = if shown { 1.0 } else { 0.0 }
+    let m = Motion.new(target)
+    if duration > 0.0 && f.animation.scalars.find(key,id) is .Some(i) {
+        m = f.animation.scalars.live[i].value
+        if m.target != target {
+            m.to(target,.Tween { seconds:std.num.min(0.18,duration),easing:.EaseInOut },start,false)
+        }
+        if m.tick(f.time_ns) { f.animation.playing = true }
+    }
+    // Hover enters instantly, so its settled transparent track can retire.
+    if id != 319 || shown || m.active() { f.animation.scalars.next.push(.{ key,id,value:m }) }
     m.value()
 }
 
@@ -203,12 +249,25 @@ pub fn Frame.animate_since(mut f: Frame, key: u64, property: u64, target: f32, c
 /// Adaptive timing eases in and out over 100 to 200 ms based on device travel.
 pub fn Frame.scroll_offset(mut f: Frame, key: u64, property: u64, target: f32, changed_ns: u64,
     direct: bool = false, adaptive: bool = false) -> f32 {
+    publish_scroll(mut f,key,property,scroll_motion(f,key,property,target,changed_ns,direct,adaptive))
+}
+
+priv fn publish_scroll(mut f: Frame, key: u64, property: u64, m: Motion) -> f32 {
+    if m.active() { f.animation.playing = true }
+    f.animation.scalars.next.push(.{ key, id: property, value: m })
+    m.value()
+}
+
+// Row construction can sample this paint without publishing an animation.
+priv fn scroll_motion(f: Frame, key: u64, property: u64, target: f32, changed_ns: u64,
+    direct: bool, adaptive: bool, from: Option<f32> = .None) -> Motion {
     let m = Motion.new(target)
     if f.animation.scalars.find(key,property) is .Some(i) {
         let old = f.animation.scalars.live[i].value
         if !target.is_finite() {
             m = Motion.new(old.value())
         } else if !direct && !f.reduced_motion {
+            if from is .Some(start) { old = Motion.new(start) }
             let curve = Curve.Tween { seconds: 0.18, easing: .EaseOut }
             if target != old.target {
                 // Start at the last presented pose. In particular, never
@@ -223,11 +282,10 @@ pub fn Frame.scroll_offset(mut f: Frame, key: u64, property: u64, target: f32, c
                 let step = std.num.min(delta.abs(),std.num.clamp(delta.abs()/12.0,1.0,8.0))
                 old = Motion.new(old.value() + if delta < 0.0 { -step } else { step })
             }
-            m = f.sample_motion(old,target,curve,changed_ns)
+            m = f.motion_at(old,target,curve,changed_ns)
         }
     }
-    f.animation.scalars.next.push(.{ key, id: property, value: m })
-    m.value()
+    m
 }
 
 /// Last committed scalar. Input handling observes the displayed pose.
@@ -285,64 +343,96 @@ pub fn Frame.animate_color(mut f: Frame, key: u64, property: u64, target: u32, c
     palette_tint(mut f,key,property,target,curve,0)
 }
 
+// All four spring lanes share their curve. As in control_color, we can
+// interpolate cube roots of LMS directly for perceptual stock transitions.
+priv fn tint_lanes(rgba: u32, perceptual: bool) -> LinearColor {
+    if !perceptual { return linear_color(rgba) }
+    let a = (rgba & 255).to_f32()
+    let (l,m,s) = root_lms(rgba)
+    LinearColor { rgba,a,r:l*a,g:m*a,b:s*a }
+}
+
 // Stock ink and fill must cross a light/dark boundary as a pair. Interpolating
 // both separately can erase all contrast halfway through the palette change.
-priv fn palette_tint(mut f: Frame, key: u64, property: u64, target: u32, curve: Curve, surface: u32) -> u32 {
-    let m = if f.animation.colors.find(key, property) is .Some(i) && f.animation.colors.live[i].value.surface == surface {
+priv fn palette_tint(mut f: Frame, key: u64, property: u64, target: u32, curve: Curve, surface: u32,
+    changed_ns: u64 = 0, snap: bool = false, perceptual: bool = false) -> u32 {
+    let m = if !snap && f.animation.colors.find(key, property) is .Some(i) &&
+        f.animation.colors.live[i].value.surface == surface && f.animation.colors.live[i].value.perceptual == perceptual {
         let old = f.animation.colors.live[i].value
-        let t = if target == old.target.rgba { old.target } else { linear_color(target) }
+        let t = if target == old.target.rgba { old.target } else { tint_lanes(target,perceptual) }
         TintMotion {
-            surface, target: t, r: f.sample_motion(old.r, t.r, curve), g: f.sample_motion(old.g, t.g, curve),
-            b: f.sample_motion(old.b, t.b, curve), a: f.sample_motion(old.a, t.a, curve)
+            surface, perceptual, target: t, r: f.sample_motion(old.r, t.r, curve, changed_ns), g: f.sample_motion(old.g, t.g, curve, changed_ns),
+            b: f.sample_motion(old.b, t.b, curve, changed_ns), a: f.sample_motion(old.a, t.a, curve, changed_ns)
         }
     } else {
-        let t = linear_color(target)
-        TintMotion { surface, target: t, r: Motion.new(t.r), g: Motion.new(t.g), b: Motion.new(t.b), a: Motion.new(t.a) }
+        let t = tint_lanes(target,perceptual)
+        TintMotion { surface, perceptual, target: t, r: Motion.new(t.r), g: Motion.new(t.g), b: Motion.new(t.b), a: Motion.new(t.a) }
     }
     f.animation.colors.next.push(.{ key, id: property, value: m })
     if !(m.r.active() || m.g.active() || m.b.active() || m.a.active()) { return target }
     let alpha = m.a.value()
     if alpha < 0.5 { return 0 }
     let byte = std.num.min(alpha, 255.0).round().to_u32()
+    if perceptual { return encode_lms(m.r.value()/alpha,m.g.value()/alpha,m.b.value()/alpha,byte) }
     (encode_srgb(m.r.value() / alpha) << 24) | (encode_srgb(m.g.value() / alpha) << 16) |
         (encode_srgb(m.b.value() / alpha) << 8) | byte
+}
+
+priv fn disclosure_curve(open: bool, enter_ms: u32, exit_ms: u32) -> Curve {
+    if open {
+        Curve.Tween { seconds: enter_ms.to_f32() / 1000.0, easing: .Enter }
+    } else {
+        Curve.Tween { seconds: exit_ms.to_f32() / 1000.0, easing: .Exit }
+    }
 }
 
 /// Declare even during dismissal. Only the open layer should own input.
 /// Exiting visuals disappear from the store as soon as progress reaches zero.
 pub fn Frame.presence(mut f: Frame, key: u64, property: u64, open: bool, enter_ms: u32 = 160, exit_ms: u32 = 110) -> f32 {
-    let curve = if open {
-        Curve.Tween { seconds: enter_ms.to_f32() / 1000.0, easing: .Enter }
-    } else {
-        Curve.Tween { seconds: exit_ms.to_f32() / 1000.0, easing: .Exit }
-    }
+    let curve = disclosure_curve(open,enter_ms,exit_ms)
     let (motion,_) = sample_presence(mut f,key,property,open,curve,false)
     motion.value()
 }
 
+// A window can sleep across the last frame of an exit. Test the old pose at
+// the new timestamp before deciding whether an opening still interrupts it.
+priv fn retired_presence(f: Frame, key: u64, property: u64) -> bool {
+    let .Some(i) = f.animation.layers.find(key,property) else { return false }
+    let m = f.animation.layers.live[i].value
+    if m.target != 0.0 { return false }
+    let _ = m.tick(f.time_ns)
+    m.value() < 1.0/255.0
+}
+
 // Report the last settling frame too so layout cannot restart a second track.
 priv fn sample_presence(mut f: Frame, key: u64, property: u64, open: bool,
-    curve: Curve, snap: bool) -> (Motion,bool) {
-    let old = Motion.new(0.0)
+    curve: Curve, snap: bool, changed_ns: u64 = 0, mount_open: bool = false, retire_faint: bool = false) -> (Motion,bool) {
+    let old = Motion.new(if open && mount_open { 1.0 } else { 0.0 })
     if f.animation.layers.find(key, property) is .Some(i) {
         old = f.animation.layers.live[i].value
     } else if !open { return (old,false) }
     let target = if open { 1.0f32 } else { 0.0f32 }
-    let m = if snap { Motion.new(target) } else { f.sample_motion(old,target,curve) }
+    let m = if snap { Motion.new(target) } else { f.motion_at(old,target,curve,changed_ns) }
+    // Rune's opacity-only popup exit retires below one alpha step. A later
+    // opening then mounts at full opacity instead of reviving a hidden layer.
+    if (mount_open || retire_faint) && !open && m.value() < 1.0/255.0 { m.finish() }
+    if m.active() { f.animation.playing = true }
     if open || m.active() {
         f.animation.layers.next.push(.{ key, id: property, value: m })
     }
     (m,old.active() || m.active() || old.target != target)
 }
 
+priv fn prior_playback(f: Frame, key: u64, property: u64) -> Option<Playback> {
+    let .Some(i) = f.animation.clocks.find(key,property) else { return .None }
+    .Some(f.animation.clocks.live[i].value)
+}
+
 /// Revision changes restart playback. Reuse the resulting progress across
 /// keyframes, colors and paths. Delays and step holds sleep until the next boundary.
 pub fn Frame.play(mut f: Frame, key: u64, property: u64, revision: u64, clock: Timeline, index: u64 = 0) -> TimelineSample {
     let p = Playback { revision, start: f.time_ns }
-    if f.animation.clocks.find(key, property) is .Some(i) {
-        let old = f.animation.clocks.live[i].value
-        if revision == old.revision { p = old }
-    }
+    if prior_playback(f,key,property) is .Some(old) && revision == old.revision { p = old }
     p.settled = p.settled || f.reduced_motion
     let sample = clock.at(f.time_ns - p.start, index, p.settled)
     if sample.waiting || sample.step_in_ns > 0 {

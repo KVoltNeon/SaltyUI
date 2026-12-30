@@ -23,6 +23,7 @@ _Static_assert(sizeof(SuiEvent) == 48, "Packet ABI");
 @property(nonatomic) NSPoint caret;
 @property(nonatomic, copy) NSString *marked;
 @property(nonatomic) NSRange markedSelection;
+@property(nonatomic) BOOL controlClick;
 @property(nonatomic, strong) NSTrackingArea *tracker;
 @property(nonatomic, strong) CALayer *surface;
 @property(nonatomic) CGContextRef drawing;
@@ -107,6 +108,7 @@ static uint64_t keyFor(NSEvent *event) {
         case NSRightArrowFunctionKey: return 39;
         case NSDownArrowFunctionKey: return 40;
         case NSDeleteFunctionKey: return 46;
+        case NSMenuFunctionKey: return 93;
         // Raw ASCII punctuation overlaps the navigation and Delete key codes.
         // Printable text comes independently through insertText.
         case ';': case ':': return 186;
@@ -151,6 +153,7 @@ static NSString *plain(id value) {
     enqueue(self, FOCUS_IN, 0, NSZeroPoint, 0, nil);
 }
 - (void)windowDidResignKey:(NSNotification *)notification {
+    self.controlClick = NO;
     [self.inputContext discardMarkedText];
     [self unmarkText];
     enqueue(self, CANCEL_POINTER, 0, NSZeroPoint, 0, nil);
@@ -165,14 +168,24 @@ static NSString *plain(id value) {
         owner:self userInfo:nil];
     [self addTrackingArea:self.tracker];
 }
-- (void)pointer:(NSEvent *)event kind:(uint32_t)kind button:(uint64_t)button {
+- (void)pointer:(NSEvent *)event kind:(uint32_t)kind button:(uint64_t)key {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
     CGFloat delta = kind == WHEEL ? event.scrollingDeltaY : 0;
-    if (kind == WHEEL && event.hasPreciseScrollingDeltas) delta /= 40.0;
-    enqueue(self, kind, button, p, delta, nil);
+    if (kind == WHEEL && event.hasPreciseScrollingDeltas) {
+        key = 1;
+        delta /= 40.0;
+    }
+    enqueue(self, kind, key, p, delta, nil);
 }
-- (void)mouseDown:(NSEvent *)e { [self pointer:e kind:POINTER_DOWN button:1]; }
-- (void)mouseUp:(NSEvent *)e { [self pointer:e kind:POINTER_UP button:1]; }
+- (void)mouseDown:(NSEvent *)e {
+    self.controlClick = (e.modifierFlags & NSEventModifierFlagControl) != 0;
+    [self pointer:e kind:POINTER_DOWN button:self.controlClick ? 2 : 1];
+}
+- (void)mouseUp:(NSEvent *)e {
+    // Keep the original button if Control was released during the press.
+    [self pointer:e kind:POINTER_UP button:self.controlClick ? 2 : 1];
+    self.controlClick = NO;
+}
 - (void)rightMouseDown:(NSEvent *)e { [self pointer:e kind:POINTER_DOWN button:2]; }
 - (void)rightMouseUp:(NSEvent *)e { [self pointer:e kind:POINTER_UP button:2]; }
 - (void)mouseMoved:(NSEvent *)e { [self pointer:e kind:POINTER_MOVE button:0]; }
@@ -202,7 +215,15 @@ static NSString *plain(id value) {
 - (void)setMarkedText:(id)text selectedRange:(NSRange)selection replacementRange:(NSRange)range {
     self.marked = plain(text);
     self.markedSelection = selection;
-    enqueue(self, COMPOSING, 0, NSZeroPoint, 0, self.marked);
+    // AppKit's selection is a UTF-16 range within the inserted string.
+    uint64_t key = 0;
+    NSUInteger n = self.marked.length;
+    if (n && selection.location <= n && selection.length <= n - selection.location) {
+        NSString *before = [self.marked substringToIndex:NSMaxRange(selection)];
+        NSUInteger bytes = [before lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+        if (!before.length || bytes) key = (uint64_t)bytes + 1;
+    }
+    enqueue(self, COMPOSING, key, NSZeroPoint, 0, self.marked);
 }
 - (void)unmarkText {
     if (self.hasMarkedText) enqueue(self, COMPOSING, 0, NSZeroPoint, 0, nil);
@@ -584,14 +605,19 @@ uint32_t sui_render_install_font(const char *path, size_t n, float tracking, flo
     return 0;
 }
 
-uint32_t sui_render_metrics(const char *bytes, size_t count, float size, uint32_t weight, SuiMetrics *out) {
+uint32_t sui_render_tracked_metrics(const char *bytes, size_t count, float size, uint32_t weight,
+                                    float tracking, SuiMetrics *out) {
     @autoreleasepool {
-        if (!out) return 0;
-        CTLineRef line = createLine(decode(bytes, count), size, weight, out);
+        if (!out || !isfinite(tracking)) return 0;
+        CTLineRef line = spacedLine(decode(bytes, count), size, weight, out, tracking != 0 ? @(tracking) : nil);
         if (!line) return 0;
         CFRelease(line);
         return 1;
     }
+}
+
+uint32_t sui_render_metrics(const char *bytes, size_t count, float size, uint32_t weight, SuiMetrics *out) {
+    return sui_render_tracked_metrics(bytes,count,size,weight,0,out);
 }
 
 uint64_t sui_render_hit(const char *bytes, size_t count, float size, uint32_t weight, float x) {
@@ -655,6 +681,24 @@ static void drawTracked(uint64_t token, float x, float y, float w, float h, cons
         CTLineDraw(line, context);
         CGContextRestoreGState(context);
         CFRelease(line);
+    }
+}
+
+uint32_t sui_render_cursor_stops(const char *s, size_t n, float size, uint32_t weight,
+        const uint64_t *offsets, size_t count, float *positions, size_t capacity) {
+    @autoreleasepool {
+        if (!sui_cursor_request(s,n,size,offsets,count,positions,capacity)) return 0;
+        NSString *text = decode(s,n);
+        CTLineRef line = createLine(text,size,weight,NULL);
+        if (!line) return 0;
+        uint32_t at = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (i) at += sui_utf16_units(s,offsets[i-1],offsets[i]);
+            if (at > text.length) { CFRelease(line); return 0; }
+            positions[i] = n ? CTLineGetOffsetForStringIndex(line,at,NULL) : 0;
+        }
+        CFRelease(line);
+        return 1;
     }
 }
 
@@ -741,16 +785,12 @@ uint32_t sui_context_menu(uint64_t token, const char *bytes, size_t len) {
     }
 }
 
-typedef struct SemanticEntry {
-    uint64_t key;
-    uint32_t role, state;
-    float x, y, width, height;
-} SemanticEntry;
 _Static_assert(sizeof(SemanticEntry) == 32, "SemanticEntry ABI");
 
 @interface SuiNode : NSAccessibilityElement
 @property(nonatomic, weak) SuiView *owner;
 @property(nonatomic) uint64_t identity;
+@property(nonatomic) uint32_t wireRole;
 @property(nonatomic) BOOL actionable;
 @end
 
@@ -763,17 +803,32 @@ _Static_assert(sizeof(SemanticEntry) == 32, "SemanticEntry ABI");
 }
 @end
 
-static NSAccessibilityRole roleFor(uint32_t role) {
-    switch (role) {
-        case 1: return NSAccessibilityButtonRole;
-        case 2: return NSAccessibilityStaticTextRole;
-        case 3: return NSAccessibilityTextAreaRole;
-        case 4: return NSAccessibilityCheckBoxRole;
-        case 5: return NSAccessibilityListRole;
-        case 6: return NSAccessibilityRowRole;
-        case 7: return NSAccessibilityLinkRole;
-        case 8: return NSAccessibilitySliderRole;
-        case 9: return NSAccessibilityWindowRole;
+static NSAccessibilityRole roleFor(const SemanticEntry *entry) {
+    switch (entry->role) {
+        case SUI_BUTTON: return NSAccessibilityButtonRole;
+        case SUI_COLUMN_HEADER: return entry->state & 256 ? NSAccessibilityColumnRole : NSAccessibilityButtonRole;
+        case SUI_TEXT: case SUI_STATUS: case SUI_ALERT: return NSAccessibilityStaticTextRole;
+        case SUI_EDITOR: return entry->state & 128 ? NSAccessibilityTextAreaRole : NSAccessibilityTextFieldRole;
+        case SUI_CHECKBOX: case SUI_SWITCH: return NSAccessibilityCheckBoxRole;
+        case SUI_LIST: case SUI_DESCRIPTION_LIST: return NSAccessibilityListRole;
+        case SUI_TERM: case SUI_DEFINITION: return NSAccessibilityStaticTextRole;
+        case SUI_LIST_ITEM: case SUI_TABLE_ROW: case SUI_TREE_ITEM: return NSAccessibilityRowRole;
+        case SUI_TABLE: case SUI_GRID: return NSAccessibilityTableRole;
+        case SUI_TREE: return NSAccessibilityOutlineRole;
+        case SUI_GRID_CELL: case SUI_TABLE_CELL: return NSAccessibilityCellRole;
+        case SUI_SPIN_BUTTON: return NSAccessibilityIncrementorRole;
+        case SUI_LINK: return NSAccessibilityLinkRole;
+        case SUI_SLIDER: return NSAccessibilitySliderRole;
+        case SUI_PROGRESS_BAR: return NSAccessibilityProgressIndicatorRole;
+        case SUI_WINDOW: case SUI_DIALOG: case SUI_ALERT_DIALOG: return NSAccessibilityWindowRole;
+        case SUI_RADIO_GROUP: return NSAccessibilityRadioGroupRole;
+        case SUI_RADIO: case SUI_TAB: return NSAccessibilityRadioButtonRole;
+        case SUI_TAB_LIST: return NSAccessibilityTabGroupRole;
+        case SUI_MENU: return NSAccessibilityMenuRole;
+        case SUI_MENU_ITEM: case SUI_CHECK_MENU_ITEM: case SUI_RADIO_MENU_ITEM: return NSAccessibilityMenuItemRole;
+        case SUI_COMBOBOX: return NSAccessibilityComboBoxRole;
+        case SUI_MENU_BAR: return NSAccessibilityMenuBarRole;
+        case SUI_TOOLBAR: return NSAccessibilityToolbarRole;
         default: return NSAccessibilityGroupRole;
     }
 }
@@ -798,14 +853,33 @@ uint32_t sui_accessibility_publish(uint64_t token, const SemanticEntry *entries,
             const SemanticEntry *entry = &entries[i];
             NSNumber *key = @(entry->key);
             SuiNode *node = (SuiNode *)view.nodes[key] ?: [SuiNode new];
+            if (sui_live(entry) && (node.wireRole != entry->role || ![node.accessibilityLabel isEqual:strings[i * 2]] ||
+                ![node.accessibilityValue isEqual:strings[i * 2 + 1]])) {
+                NSString *title = strings[i * 2], *detail = strings[i * 2 + 1];
+                NSString *message = detail.length ? [NSString stringWithFormat:@"%@. %@", title, detail] : title;
+                NSAccessibilityPostNotificationWithUserInfo(view, NSAccessibilityAnnouncementRequestedNotification,
+                    @{ NSAccessibilityAnnouncementKey: message, NSAccessibilityPriorityKey:
+                        @(entry->role == SUI_ALERT ? NSAccessibilityPriorityHigh : NSAccessibilityPriorityMedium) });
+            }
             node.owner = view;
             node.identity = entry->key;
-            node.actionable = !(entry->state & 2) &&
-                (entry->role == 1 || entry->role == 4 || entry->role == 6 || entry->role == 7);
+            node.wireRole = entry->role;
+            node.actionable = sui_actionable(entry);
             [node setAccessibilityParent:view];
-            [node setAccessibilityRole:roleFor(entry->role)];
+            [node setAccessibilityRole:roleFor(entry)];
+            BOOL dialog = entry->role == SUI_DIALOG || entry->role == SUI_ALERT_DIALOG;
+            [node setAccessibilitySubrole:dialog ? NSAccessibilityDialogSubrole :
+                entry->role == SUI_SWITCH ? NSAccessibilitySwitchSubrole : nil];
             [node setAccessibilityLabel:strings[i * 2]];
-            if (entry->role == 4) [node setAccessibilityValue:@((entry->state & 4) != 0)];
+            if (entry->role == SUI_CHECKBOX || entry->role == SUI_SWITCH || entry->role == SUI_RADIO ||
+                entry->role == SUI_CHECK_MENU_ITEM || entry->role == SUI_RADIO_MENU_ITEM || entry->role == SUI_TAB) {
+                unsigned flag = entry->role == SUI_TAB ? 8 : 4;
+                NSNumber *value = (entry->state & 64) ? @2 : @((entry->state & flag) != 0);
+                id previous = node.accessibilityValue;
+                [node setAccessibilityValue:value];
+                if (previous && ![previous isEqual:value])
+                    NSAccessibilityPostNotification(node, NSAccessibilityValueChangedNotification);
+            }
             else [node setAccessibilityValue:strings[i * 2 + 1]];
             [node setAccessibilityEnabled:!(entry->state & 2)];
             [node setAccessibilitySelected:(entry->state & 8) != 0];

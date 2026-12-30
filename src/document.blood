@@ -27,13 +27,19 @@ priv fn Document.reindex(mut d: Document) {
     d.starts.clear()
     d.starts.push(0)
     for i in 0..d.value.text.len() {
-        if d.value.text.byte(i) == '\n' { d.starts.push(i + 1) }
+        let byte = d.value.text.byte(i)
+        if byte == '\n' || byte == '\r' && (i+1 == d.value.text.len() || d.value.text.byte(i+1) != '\n') {
+            d.starts.push(i + 1)
+        }
     }
 }
 
-pub fn Document.new(text: str) -> Document {
+pub fn Document.new(text: str) -> Document { source_document(normalize_text(text)) }
+
+// Static selection copies the original CR, LF and CRLF bytes.
+priv fn source_document(move text: str) -> Document {
     let d = Document {
-        value: Snapshot { text: normalize_text(text), anchor: 0, caret: 0 }
+        value: Snapshot { text: move text, anchor: 0, caret: 0 }
         undo_stack: [], redo_stack: [], starts: []
     }
     d.reindex()
@@ -53,6 +59,7 @@ pub fn Document.start(d: Document, line: u64) -> u64 {
 
 pub fn Document.line(d: Document, line: u64) -> view str {
     let end = if line < d.starts.len() - 1 { d.starts[line + 1] - 1 } else { d.value.text.len() }
+    if end > d.start(line) && d.value.text.byte(end-1) == '\r' { end -= 1 }
     d.value.text[d.start(line)..end]
 }
 
@@ -70,7 +77,10 @@ priv fn previous_edge(text: str, cursor: u64) -> u64 {
     if cursor == 0 { return 0 }
     let i = cursor
     while i > 0 && text.byte(i - 1) != '\n' { i -= 1 }
-    if i == cursor { return cursor - 1 }
+    if i == cursor {
+        if cursor > 1 && text.byte(cursor-2) == '\r' { return cursor-2 }
+        return cursor-1
+    }
     let last = i
     while i < cursor {
         last = i
@@ -85,7 +95,7 @@ priv fn next_edge(text: str, cursor: u64) -> u64 {
 
 priv fn safe_edge(text: str, offset: u64, forward: bool) -> u64 {
     if offset >= text.len() { return text.len() }
-    if offset == 0 || text.byte(offset) == '\n' { return offset }
+    if offset == 0 || text.byte(offset) == '\n' && text.byte(offset-1) != '\r' { return offset }
     let previous = previous_edge(text, offset)
     let next = next_edge(text, previous)
     if next == offset || forward { next } else { previous }
@@ -94,7 +104,7 @@ priv fn safe_edge(text: str, offset: u64, forward: bool) -> u64 {
 priv fn cluster_class(text: str, start: u64, end: u64) -> u8 {
     if start >= end { return 0 }
     let b = text.byte(start)
-    if b == '\n' { return 0 }
+    if b == '\n' || b == '\r' { return 0 }
     if b == ' ' || (b >= 9 && b <= 13) { return 1 }
     // Unicode White_Space above ASCII. Keep the grapheme iterator on its existing boundary.
     if b >= 128 && "\u{85}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}".contains(text[start..end]) { return 1 }
@@ -103,12 +113,12 @@ priv fn cluster_class(text: str, start: u64, end: u64) -> u8 {
     3
 }
 
-priv fn previous_word(text: str, cursor: u64) -> u64 {
+priv fn previous_word(text: str, cursor: u64, spaces: bool = false) -> u64 {
     let limit = std.num.min(cursor, text.len())
     if limit == 0 { return 0 }
     let line_start = limit
     while line_start > 0 && text.byte(line_start - 1) != '\n' { line_start -= 1 }
-    if line_start == limit { return limit - 1 }
+    if line_start == limit { return previous_edge(text,limit) }
     let i = line_start
     let run_start = line_start
     let run_kind: u8 = 0
@@ -123,10 +133,10 @@ priv fn previous_word(text: str, cursor: u64) -> u64 {
         if kind != 1 { word_start = run_start }
         i = next
     }
-    word_start
+    if spaces { run_start } else { word_start }
 }
 
-priv fn next_word(text: str, cursor: u64) -> u64 {
+priv fn next_word(text: str, cursor: u64, trailing: bool = true) -> u64 {
     if cursor >= text.len() { return text.len() }
     let pos = next_edge(text, cursor)
     if text.byte(cursor) == '\n' { return pos }
@@ -136,7 +146,7 @@ priv fn next_word(text: str, cursor: u64) -> u64 {
         if cluster_class(text, pos, next) != kind { break }
         pos = next
     }
-    if kind != 1 {
+    if kind != 1 && trailing {
         while pos < text.len() {
             let next = next_edge(text, pos)
             if cluster_class(text, pos, next) != 1 { break }
@@ -161,15 +171,20 @@ pub fn Document.select(mut d: Document, offset: u64, extend: bool) {
 
 /// Retain a logical grapheme column when crossing shorter lines.
 priv fn Document.vertical(mut d: Document, from_line: u64, to_line: u64, extend: bool) {
-    let column = d.column ?? std.text.grapheme_count(d.value.text[d.start(from_line)..d.caret()])
-    let target = d.line(to_line)
+    let first = d.start(to_line)
+    vertical_range(mut d,d.start(from_line),first,first+d.line(to_line).len(),extend)
+}
+
+// Wrapped fields supply a visual row. The document itself keeps hard lines.
+priv fn vertical_range(mut d: Document, from: u64, first: u64, last: u64, extend: bool) {
+    let column = d.column ?? std.text.grapheme_count(d.value.text[from..d.caret()])
+    let target = d.value.text[first..last]
     let offset = 0u64
     for _ in 0..column {
         if offset >= target.len() { break }
         offset = std.text.next_grapheme(target, offset)
     }
-    let at = d.start(to_line) + offset
-    d.move_to(at, extend)
+    d.move_to(first+offset, extend)
     d.column = .Some(column)
 }
 
@@ -242,7 +257,9 @@ pub fn Document.edit(mut d: Document, e: Event, mut out: Commands) -> bool {
             65 => { d.select(0, false); d.select(d.value.text.len(), true) }
             67 => { if d.first() != d.last() { out.send(.Copy(d.selected().to_owned())) } }
             88 => {
-                if d.first() != d.last() && !d.cut_pending {
+                // A focus change can discard a reply before the document
+                // sees it. A fresh press must be able to retry the cut.
+                if d.first() != d.last() && !e.key_repeat() {
                     d.cut_pending = true
                     out.send(.Cut(d.selected().to_owned()))
                 }

@@ -5,6 +5,10 @@ import json
 from math import ceil
 from pathlib import Path
 from statistics import median
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from archived import snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -22,12 +26,12 @@ def read(path):
     return json.loads(path.read_text(encoding="utf8"))
 
 
-def render(folder):
+def render(folder, pins):
     runs = read(folder/"atlas-windows.json")
     bursts = read(folder/"atlas-scroll.json")
     profile = read(folder/"atlas-profile.json")
     checked(runs["machine"] == bursts["machine"] == profile["machine"],"Host mismatch")
-    checked(runs["source"] == bursts["source_pins"] == read(ROOT/"upstream.lock.json"),"Source pins differ")
+    checked(runs["source"] == bursts["source_pins"] == read(pins),"Source pins differ")
     for i, signature in enumerate(bursts["asset_sha256"]):
         path = ROOT/"assets/atlas"/f"{i}.jpg"
         checked(sha256(path.read_bytes()).hexdigest() == runs["assets"][path.name] == signature, path)
@@ -72,10 +76,15 @@ def render(folder):
 
 if __name__=="__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--directory",type=Path,default=ROOT/"benchmarks")
+    parser.add_argument("--directory", type=Path, help="Check a new run against the current source pins")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
-    tables = render(args.directory)
+    if args.directory is not None:
+        tables = render(args.directory, ROOT / "upstream.lock.json")
+    else:
+        # These results were recorded with the compiler pinned by v0.3.0.
+        with snapshot("v0.3.0", "benchmarks/atlas-*.json", "upstream.lock.json") as tree:
+            tables = render(tree / "benchmarks", tree / "upstream.lock.json")
     if args.check:
         guide = (ROOT/"docs/atlas.md").read_text(encoding="utf8")
         for section in tables.split("\n\n"):

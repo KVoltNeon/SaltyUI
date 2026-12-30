@@ -1,0 +1,120 @@
+namespace salty
+
+// Rune 4db55851, rune-headless TooltipState::hover_card and Rune Kit HoverCard.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+/// App-owned delay and focus state for an interactive popover.
+@derive(Copy)
+pub struct HoverCard {
+    pub open: bool = false
+    pub style: PopoverStyle = .{ padding:4.0,pass_through:true }
+    priv timed: bool = false
+    priv timer: u64
+    priv open_ms: u32
+    priv close_ms: u32
+    priv on_focus: bool
+    priv trigger: u64 = 0
+    priv due: Option<u64> = .None
+    priv over_trigger: bool = false
+    priv over_body: bool = false
+    priv focus_trigger: bool = false
+}
+
+/// Reserve a distinct After token for this card. With on_focus, focusing
+/// the trigger opens immediately and focus in the card keeps it open.
+pub fn HoverCard.new(timer: u64, open_ms: u32 = 300, close_ms: u32 = 200, on_focus: bool = false) -> HoverCard {
+    HoverCard { timer,open_ms,close_ms,on_focus }
+}
+
+/// Declare an interactive preview after the trigger, even while closed.
+/// Its children share the trigger's path and the ordinary page Tab order.
+pub fn Frame.hover_card_actions<T: std.Json>(mut f: Frame, trigger: [str], card: HoverCard,
+    label: str, move body: El, theme: WidgetTheme = .{}) -> bool {
+    present_popover<T>(mut f,trigger,card.open,label,move body,theme,card.style,true,card.timed)
+}
+
+/// Close from an action in the card. A pointer still on the trigger must
+/// leave and reenter before it can start another delay.
+pub fn HoverCard.dismiss(mut card: HoverCard) {
+    card.open = false
+    card.timed = false
+    card.over_body = false
+    card.due = .None
+}
+
+priv fn hover_body(f: Frame, key: u64, target: u64) -> bool {
+    target != 0 && f.popup is .Some(layer) && layer.modeless && layer.trigger == key &&
+        f.order.find_index({ id => id == target }) is .Some(i) && i >= layer.first
+}
+
+/// Handle before routing the trigger and body actions. Return Redraw on
+/// true. Ordinary presses, including a press on the trigger, still activate.
+pub fn HoverCard.handle(mut card: HoverCard, e: Event, f: Frame, trigger: [str], mut out: Commands) -> bool {
+    if e.kind == .Timeout && e.data.key != card.timer { return false }
+    let key = f.path(trigger)
+    // Let a menu or editor popup in the card have its own Escape and Tab.
+    if card.open && f.popup is .Some(child) && child.parent == card.trigger && card.trigger != 0 &&
+        e.kind != .Blur && e.kind != .Cancel {
+        card.due = .None
+        return false
+    }
+    let was_open = card.open
+    if e.kind == .Blur || e.kind == .Cancel || f.blurred || key == 0 || !f.access.actionable(key) ||
+        !(f.target_bounds(key) is .Some(box) && !box.is_empty()) || card.trigger != 0 && card.trigger != key {
+        card.dismiss()
+        card.trigger = 0
+        card.over_trigger = false
+        card.focus_trigger = false
+        return was_open && (e.kind is .Timeout | .Cancel)
+    }
+    card.trigger = key
+    // Another event may arrive between logical dismissal and the next paint.
+    if !card.open && e.kind == .Activate && hover_body(f,key,e.data.key) { return true }
+    if popup_key(f,e,27) && (card.open || card.due.is_some()) {
+        card.dismiss()
+        return true
+    }
+    let tick = e.kind == .Timeout
+    if !tick && !(e.kind is .Move | .Down | .Up | .Leave | .Focus | .KeyDown) { return false }
+    let before = card.over_trigger
+    // A resize or scroll may have moved a still-visible trigger away from
+    // the pointer while the opening timer slept.
+    if tick && !card.open && before && f.pointer is .Some(p) && f.hit(p.x,p.y) != key {
+        card.over_trigger = false
+    }
+    if e.kind is .Move | .Down | .Up | .Leave {
+        card.over_trigger = e.kind != .Leave && f.hit(e.data.x,e.data.y) == key
+        card.over_body = card.open && e.kind != .Leave && f.popup is .Some(layer) &&
+            layer.trigger == key && layer.bounds.contains(e.data.x,e.data.y)
+    }
+    let focus = card.on_focus && f.focus == key
+    let entered = focus && !card.focus_trigger
+    card.focus_trigger = focus
+    let active = card.over_trigger || card.over_body || focus || card.on_focus && card.open && hover_body(f,key,f.focus)
+    if entered {
+        card.open = true
+        card.timed = false
+        card.due = .None
+    } else if card.open == active {
+        card.due = .None
+    } else if card.due.is_some() || card.open || !before && card.over_trigger {
+        let delay = if card.open { card.close_ms } else { card.open_ms }
+        if delay == 0 {
+            card.open = !card.open
+            card.timed = false
+        } else if card.due.is_none() {
+            let due = e.time_ns.saturating_add(delay.to_u64()*1000000)
+            card.due = .Some(due)
+            overlay_wake(mut out,card.timer,e.time_ns,due)
+        } else if tick && card.due is .Some(due) {
+            if e.time_ns.saturating_add(1000000) >= due {
+                card.open = !card.open
+                card.timed = true
+                card.due = .None
+            } else {
+                overlay_wake(mut out,card.timer,e.time_ns,due)
+            }
+        }
+    }
+    card.open != was_open && e.kind != .Up
+}

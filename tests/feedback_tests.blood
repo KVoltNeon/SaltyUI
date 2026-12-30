@@ -5,10 +5,18 @@ priv struct HintStudy {
     priv shifted: bool = false
     priv modal: bool = false
     priv activations: u64 = 0
+    priv buttons: bool = false
 }
 
 impl Application for HintStudy {
     fn view(app: HintStudy, mut f: Frame) {
+        if app.buttons {
+            let actions = row().gap(8.0).h(28.0)
+                .child(button("pin","Pin",1u64).size(64.0,28.0).tooltip("Pin this preset"))
+                .child(button("edit","Edit",2u64).size(64.0,28.0).tooltip("Edit title"))
+            assert f.show_actions<u64>(col().pad(12.0).child(move actions),WidgetTheme.dark())
+            return
+        }
         for key in [11u64,12u64] {
             let left = (key == 11) != app.shifted
             let rect = Rect.new(if left { 0.0 } else { 120.0 },0.0,40.0,38.0)
@@ -37,6 +45,148 @@ priv fn hint_frame() -> Frame {
 }
 
 priv fn hint_packet() -> Packet { Packet { width: 160.0, height: 150.0 } }
+
+test "stock hints tolerate two points of drift then restart once from the new resting position" {
+    let app = HintStudy { buttons:true }
+    let f = hint_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,hint_packet(),0)
+    f.set_label_width("Pin this preset",11.0,500,74.82)
+    for (x,ms) in [(35.0f32,100u64),(37.0,300),(38.0,500),(39.0,700)] {
+        let reply = dispatch(mut app,mut f,.{ kind:.Move,data:.{ x,y:26.0 } },mut out)
+        if ms == 500 { assert reply == .Redraw }
+        draw_at(app,mut f,hint_packet(),ms*1000000)
+        let deadline = if ms < 500 { 700000000u64 } else { 1100000000 }
+        assert f.animation_deadline() == .Some(deadline) && !f.hint.visible
+    }
+    assert !f.take_animation_wake(1099999999) && f.take_animation_wake(1100000000)
+    draw_at(app,mut f,hint_packet(),1100000000)
+    assert f.hint.visible && f.hint.key == f.path(["pin"]) && !f.animating()
+    assert f.scene.commands.any({ cmd => cmd is .Box { rect,radius,.. } && radius == 4.0 &&
+        rect == Rect.new(8.0,46.0,87.0,22.0) })
+    assert f.hit(35.0,56.0) == 0 && f.access.len() == 2
+}
+
+test "typing over a stationary help target suppresses it while keyboard focus travels" {
+    let app = HintStudy { buttons:true }
+    let f = hint_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,hint_packet(),0)
+    let _ = dispatch(mut app,mut f,.{ kind:.Move,data:.{ x:35.0,y:26.0 } },mut out)
+    draw_at(app,mut f,hint_packet(),100000000)
+    let tab = Event { kind:.KeyDown,data:.{ key:9 } }
+    for i in 1..3u64 {
+        let _ = dispatch(mut app,mut f,tab,mut out)
+        draw_at(app,mut f,hint_packet(),i*1000000000)
+        assert f.focus == f.path([if i == 1 { "pin" } else { "edit" }])
+        assert !f.hint.visible && f.animation_deadline().is_none()
+    }
+    let _ = dispatch(mut app,mut f,.{ kind:.Move,data:.{ x:80.0,y:90.0 } },mut out)
+    draw_at(app,mut f,hint_packet(),2100000000)
+    let _ = dispatch(mut app,mut f,tab,mut out)
+    draw_at(app,mut f,hint_packet(),2200000000)
+    assert f.hint.visible && f.hint.key == f.path(["pin"])
+}
+
+test "hover handoff paints the prior 80 ms exit below its neighbor's 120 ms entrance" {
+    let app = HintStudy { buttons:true }
+    let f = hint_frame()
+    let out = Commands.new()
+    f.set_reduced_motion(false)
+    draw_at(app,mut f,hint_packet(),0)
+    let _ = dispatch(mut app,mut f,.{ kind:.Move,data:.{ x:35.0,y:26.0 } },mut out)
+    for ms in [100u64,700,900] { draw_at(app,mut f,hint_packet(),ms*1000000) }
+    assert f.hint.visible && f.hint.key == f.path(["pin"])
+    let _ = dispatch(mut app,mut f,.{ kind:.Move,data:.{ x:108.0,y:26.0 } },mut out)
+    for ms in [1000u64,1050] { draw_at(app,mut f,hint_packet(),ms*1000000) }
+    assert f.hint.visible && f.hint.key == f.path(["edit"]) && f.hint.leaving == f.path(["pin"])
+    let fades: Vec<f32> = []
+    for cmd in f.scene.commands {
+        if cmd is .Premium { kind,width,.. } && kind == 9 { fades.push(width) }
+    }
+    assert fades.len() == 2 && (fades[0]-0.54053).abs() < 0.0001 && (fades[1]-0.59070).abs() < 0.0001
+    draw_at(app,mut f,hint_packet(),1080000000)
+    assert f.hint.leaving == 0 && f.hint.visible
+    f.set_reduced_motion(true)
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27 } },mut out)
+    draw_at(app,mut f,hint_packet(),1090000000)
+    assert !f.hint.visible && f.hint.leaving == 0 && !f.animating() && f.scene.is_balanced()
+}
+
+test "an explicit delay change reuses the original hover time" {
+    let f = hint_frame()
+    let anchor = Rect.new(100.0,110.0,40.0,28.0)
+    for (ms,delay) in [(100u64,1000u32),(400,600),(700,600)] {
+        f.begin_at(hint_packet(),ms*1000000)
+        assert f.button(11,anchor,"A")
+        f.hover = 11
+        f.tooltip(11,anchor,"Help",WidgetTheme.light(),delay)
+        f.commit()
+        if ms == 100 { assert f.animation_deadline() == .Some(1100000000) }
+        if ms == 400 { assert f.animation_deadline() == .Some(700000000) }
+    }
+    assert f.hint.visible && !f.animating()
+    assert f.scene.commands.any({ cmd => cmd is .Box { rect,radius,.. } && radius == 4.0 &&
+        rect.bottom() == 106.0 && rect.h == 22.0 })
+}
+
+test "a tooltip wraps outside the trigger clip, flips above the bottom edge and preserves the full hint" {
+    let label = "Keep this preset available in every workspace"
+    for y in [16.0f32,110.0] {
+        let f = hint_frame()
+        f.begin(hint_packet())
+        let window = f.bounds
+        let box = Rect.new(112.0,y,32.0,24.0)
+        f.bounds = box
+        assert f.target(11,box)
+        f.hover = 11
+        f.tooltip(11,box,label,WidgetTheme.dark(),0)
+        f.bounds = window
+        f.commit()
+        let lines = 0u64
+        let shown = ""
+        for cmd in f.scene.commands {
+            if cmd is .Text { rect,first,last,.. } {
+                assert rect.x >= 8.0 && rect.right() <= 152.0
+                if y < 50.0 { assert rect.y >= box.bottom()+4.0 && rect.bottom() <= 142.0 }
+                else { assert rect.bottom() <= box.y-4.0 && rect.y >= 8.0 }
+                shown.push(std.text.from_utf8_lossy(f.scene.bytes[first..last]))
+                lines += 1
+            }
+        }
+        assert lines > 1 && shown == label && f.scene.is_balanced()
+        assert f.hit(80.0,65.0) == 0 && f.access.len() == 0
+    }
+}
+
+test "El tooltip preserves button names and updates icon and press hints without extra targets" {
+    for i in 0..3u64 {
+        let f = hint_frame()
+        for label in ["Save now","Try later",""] {
+            f.begin(hint_packet())
+            let item = if i == 0 { button("pin","Pin",1u64) }
+                else if i == 1 { icon_button("pin","Pin",Icon.pin(),1u64,.{},"Prior hint") }
+                else { el().named("pin").press("Pin",1u64) }
+            assert f.show_actions<u64>(col().child(item.tooltip(label).h(28.0)))
+            f.commit()
+            let key = f.path(["pin"])
+            assert key != 0 && f.access.len() == 1 && f.access.strings.len() == 5
+            assert f.hit(4.0,4.0) == key
+            if label == "Save now" {
+                f.keyboard = true
+                assert f.request_focus(key)
+            } else if label.is_empty() && i != 1 {
+                assert !f.hint.visible
+            } else {
+                let expected = if label.is_empty() { "Pin" } else { label }
+                assert f.hint.visible && f.hint.key == key
+                assert f.scene.commands[f.scene.len()-1] is .Text { first,last,.. } &&
+                    std.text.from_utf8_lossy(f.scene.bytes[first..last]) == expected
+                assert f.action<u64>(.{ kind: .Activate,data: .{ key } }) == .Some(1)
+            }
+        }
+    }
+}
 
 test "hover waits without refreshes then paints one measured tooltip last and warms its neighbor" {
     let f = hint_frame()

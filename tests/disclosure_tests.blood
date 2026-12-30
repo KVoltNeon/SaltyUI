@@ -1,0 +1,502 @@
+namespace salty
+
+@derive(Copy, std.Json)
+priv enum SectionAction { Toggle(u64), Edit, OpenEditor }
+
+@derive(Copy)
+priv struct SectionInput { priv calls: u64 = 0 }
+
+impl Application for SectionInput {
+    fn view(_app: SectionInput, mut _f: Frame) {}
+    fn event(mut app: SectionInput, e: Event, f: Frame, mut out: Commands) -> Update {
+        if f.action<SectionAction>(e) is .Some(.Toggle(key)) { app.calls += key }
+        if f.action<SectionAction>(e) is .Some(.OpenEditor) { out.send(.Focus(51)) }
+        .Quiet
+    }
+}
+
+priv fn section_pose(mut f: Frame, open: bool, ms: u64, height: f32 = 40.0) {
+    f.begin_at(.{ width: 240.0,height: 340.0 },ms*1000000)
+    let group = accordion("files","Files")
+        .child(accordion_item("details","Details",open,SectionAction.Toggle(1),
+            el().h(height).named("edit").press("Edit",SectionAction.Edit)))
+        .child(accordion_item("history","History",false,SectionAction.Toggle(2),el(),true))
+        .child(accordion_item("access","Access",true,SectionAction.Toggle(3),text("Read only")))
+    let other = accordion("more","More").child(accordion_item("details","Details",false,SectionAction.Toggle(4),el()))
+    assert f.show_actions<SectionAction>(col().child(move group).child(move other))
+    f.commit()
+}
+
+test "accordion header navigation wraps within enabled siblings without activating panels" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,340.0))
+    let app = SectionInput {}
+    let out = Commands.new()
+    section_pose(mut f,true,0)
+    let first = f.path(["files","details"])
+    let last = f.path(["files","access"])
+    let disabled = f.path(["files","history"])
+    assert f.access.entry(disabled) is .Some(item) && item.state & 2 != 0
+    assert f.access.entry(first) is .Some(item) && item.state & 16 != 0
+    assert f.tab_order().len() == 4
+    for (code,key) in [(9u64,first),(38,last),(40,first),(35,last),(36,first),(40,last),(38,first)] {
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: code } },mut out)
+        assert f.focus == key && app.calls == 0
+    }
+    let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 40,modifiers: 1 } },mut out)
+    assert f.focus == first
+    let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 32 } },mut out)
+    assert app.calls == 1
+    assert f.hit(25.0,84.0) == 0
+    for kind in [Kind.Down,Kind.Up] {
+        let _ = dispatch(mut app,mut f,.{ kind,data: .{ key: 1,x: 25.0,y: 110.0 } },mut out)
+    }
+    assert app.calls == 4 && f.focus == last
+}
+
+test "accordion closure restores the trigger and revokes input while height reverses" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,340.0))
+    f.focused = true
+    section_pose(mut f,true,0)
+    let first = f.path(["files","details"])
+    let edit = f.path(["files","panel-details","edit"])
+    let last = f.path(["files","access"])
+    assert edit != 0 && f.request_focus(edit)
+    section_pose(mut f,false,10)
+    assert f.focus == first && !f.access.contains(edit)
+    assert f.access.entry(first) is .Some(entry) && entry.state & 32 != 0
+    section_pose(mut f,false,60)
+    let .Some(part) = f.target_bounds(last) else { assert false; return }
+    assert part.y > 64.0 && part.y < 104.0
+    section_pose(mut f,true,60)
+    assert !f.access.contains(edit) && f.target_bounds(last) is .Some(back) && back.y == part.y
+    section_pose(mut f,true,500)
+    assert f.access.contains(edit)
+    f.set_reduced_motion(true)
+    section_pose(mut f,true,600,76.0)
+    assert f.target_bounds(last) is .Some(grown) && grown.y == 140.0
+    section_pose(mut f,false,650)
+    assert !f.animating() && f.target_bounds(last) is .Some(end) && end.y == 64.0
+}
+
+priv fn section_scroll(mut f: Frame) {
+    f.begin(.{ width: 220.0,height: 64.0 })
+    let group = accordion("sections","Sections")
+    for i in 1..7u64 {
+        group.push(accordion_item("section-$i","Section $i",false,SectionAction.Toggle(i),el(),i == 4))
+    }
+    assert f.show_actions<SectionAction>(col().named("pane").scroll().child(move group))
+    f.commit()
+}
+
+test "accordion arrows resolve clipped headers and repeated keys before paint" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,220.0,64.0))
+    let app = SectionInput {}
+    let out = Commands.new()
+    section_scroll(mut f)
+    let first = f.path(["pane","sections","section-1"])
+    let last = f.path(["pane","sections","section-6"])
+    assert first != 0 && last != 0 && !f.access.contains(last)
+    assert f.request_focus(first)
+    for code in [35u64,38,38] {
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: code } },mut out)
+    }
+    section_scroll(mut f)
+    assert f.focus == f.path(["pane","sections","section-3"]) && f.access.contains(f.focus)
+    for code in [36u64,38] {
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: code } },mut out)
+    }
+    section_scroll(mut f)
+    assert f.focus == last && f.access.contains(last) && app.calls == 0
+}
+
+test "nested accordion arrows stay local and follow the latest enabled state" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,340.0))
+    let app = SectionInput {}
+    let out = Commands.new()
+    f.set_reduced_motion(true)
+    for locked in [true,false,true] {
+        f.begin(.{ width: 240.0,height: 340.0 })
+        let nested = accordion("nested","Nested")
+            .child(accordion_item("first","A",false,SectionAction.Toggle(1),el()))
+            .child(accordion_item("second","B",false,SectionAction.Toggle(2),el(),locked))
+            .child(accordion_item("third","C",false,SectionAction.Toggle(3),el()))
+        let root = accordion("outer","Outer")
+            .child(accordion_item("first","A",true,SectionAction.Toggle(4),move nested))
+            .child(accordion_item("second","B",false,SectionAction.Toggle(5),el()))
+        assert f.show_actions<SectionAction>(move root)
+        f.commit()
+        let first = f.path(["outer","panel-first","nested","first"])
+        let second = f.path(["outer","panel-first","nested","second"])
+        let third = f.path(["outer","panel-first","nested","third"])
+        assert first != 0 && second != 0 && third != 0
+        assert f.action<SectionAction>(.{ kind: .Activate,data: .{ key: second } }).is_none() == locked
+        let _ = f.request_focus(first)
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 40 } },mut out)
+        assert f.focus == (if locked { third } else { second })
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 35 } },mut out)
+        assert f.focus == third && app.calls == 0
+    }
+}
+
+test "accordion restores the inset header ring on the closing frame and keeps it inset" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,340.0))
+    f.focused = true
+    section_pose(mut f,true,0)
+    let header = f.path(["files","details"])
+    assert f.request_focus(f.path(["files","panel-details","edit"]))
+    let focus_color = WidgetTheme.light().focus
+    for ms in [10u64,30,500] {
+        section_pose(mut f,false,ms)
+        assert f.focus == header
+        let .Some(box) = f.target_bounds(header) else { assert false; return }
+        let rings = 0u64
+        for cmd in f.scene.commands {
+            if cmd is .Box { rect,color,stroke,.. } && color == focus_color && stroke > 0.0 {
+                assert rect == inset(box,1.0) && stroke == 2.0
+                rings += 1
+            }
+        }
+        assert rings == 1
+    }
+}
+
+priv fn section_content(open: bool) -> El {
+    let list = description_list("file","File",[("Owner","Alex"),("Revision","June"),("Status","Done")],true)
+    let group = accordion("sections","Sections")
+        .child(accordion_item("details","Details",open,SectionAction.Toggle(1),move list))
+    // Keep the old offset valid after collapse, even if focus restoration fails.
+    for i in 2..9u64 {
+        group.push(accordion_item("next-$i","Next $i",false,SectionAction.Toggle(i),el()))
+    }
+    col().named("pane").scroll().child(move group)
+}
+
+priv fn section_reader(mut f: Frame, open: bool) {
+    f.begin(.{ width: 156.0,height: 72.0 })
+    assert f.show_actions<SectionAction>(section_content(open))
+    f.commit()
+}
+
+test "accordion restores a manually scrolled header after closing a focused definition" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,156.0,72.0))
+    let app = SectionInput {}
+    let out = Commands.new()
+    f.focused = true
+    f.set_reduced_motion(true)
+    section_reader(mut f,true)
+    let pane = f.path(["pane"])
+    let header = f.path(["pane","sections","details"])
+    assert f.access.contains(header)
+    let wheel = Event { kind: .Wheel,data: .{ key: 1,x: 8.0,y: 28.0,delta: -1.0 } }
+    assert dispatch(mut app,mut f,wheel,mut out) == .Redraw
+    section_reader(mut f,true)
+    assert f.scroll_info(pane) is .Some(info) && info.offset == 80.0
+    assert !f.access.contains(header)
+    let value = f.path(["pane","sections","panel-details","file","item-1","definition"])
+    let .Some(node) = f.access.find(value,.Definition) else { assert false; return }
+    let point = Packet { key: 1,x: node.x+4.0,y: node.y+8.0 }
+    let _ = dispatch(mut app,mut f,.{ kind: .Down,data: point },mut out)
+    assert f.focus == value
+    let _ = dispatch(mut app,mut f,.{ kind: .Hit,data: .{ key: 0 } },mut out)
+    let _ = dispatch(mut app,mut f,.{ kind: .Up,data: point },mut out)
+    section_reader(mut f,true)
+    assert f.focus == value && !f.access.contains(header)
+    section_reader(mut f,false)
+    assert !f.access.contains(value)
+    section_reader(mut f,false)
+    assert f.scroll_info(pane) is .Some(info) && info.limit() > 80.0 && info.offset == 0.0
+    assert f.focus == header && f.access.entry(header) is .Some(entry) && (entry.state & 1) != 0
+    assert app.calls == 0
+}
+
+priv fn section_dialog(mut f: Frame, expanded: bool, visible: bool = true) {
+    f.begin(.{ width: 260.0,height: 180.0 })
+    assert f.show_actions<SectionAction>(button("open","Open",SectionAction.Toggle(2)))
+    assert f.dialog_actions<SectionAction>(["open"],visible,"File",section_content(expanded).h(72.0),
+        SectionAction.Edit,.{},.{ width: 156.0,height: 132.0,padding: 16.0 })
+    f.commit()
+}
+
+test "collapsing a scrolled definition inside a dialog restores the header before dismissal" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,260.0,180.0))
+    let app = SectionInput {}
+    let out = Commands.new()
+    f.focused = true
+    f.set_reduced_motion(true)
+    section_dialog(mut f,true)
+    let header = f.path(["open","pane","sections","details"])
+    let .Some(box) = f.target_bounds(header) else { assert false; return }
+    let wheel = Event { kind: .Wheel,data: .{ key: 1,x: box.x+8.0,y: box.y+12.0,delta: -1.0 } }
+    assert dispatch(mut app,mut f,wheel,mut out) == .Redraw
+    section_dialog(mut f,true)
+    let value = f.path(["open","pane","sections","panel-details","file","item-1","definition"])
+    let .Some(node) = f.access.find(value,.Definition) else { assert false; return }
+    let point = Packet { key: 1,x: node.x+4.0,y: node.y+8.0 }
+    for kind in [Kind.Down,Kind.Up] {
+        let _ = dispatch(mut app,mut f,.{ kind,data: point },mut out)
+    }
+    section_dialog(mut f,true)
+    assert f.focus == value && !f.access.contains(header)
+    section_dialog(mut f,false)
+    assert f.focus == header && f.access.contains(header) && !f.access.contains(value)
+    let enter = Event { kind: .KeyDown,data: .{ key: 13 } }
+    let _ = dispatch(mut app,mut f,enter,mut out)
+    assert app.calls == 1
+    section_dialog(mut f,false,false)
+    assert f.focus == f.path(["open"]) && f.popup_trigger() == 0
+    let _ = dispatch(mut app,mut f,enter,mut out)
+    assert app.calls == 3
+}
+
+priv fn editor_dialog(mut f: Frame, expanded: bool, ms: u64, cover: bool = false) {
+    f.begin_at(.{ width: 260.0,height: 260.0 },ms*1000000)
+    assert f.show_actions<SectionAction>(button("open","Open",SectionAction.Edit))
+    let group = accordion("files","Files")
+        .child(accordion_item("edit","Edit",expanded,SectionAction.OpenEditor,field("name",Field.new(51),"Name").h(40.0)))
+        .child(accordion_item("next","Next",false,SectionAction.Toggle(1),el()))
+    let body = el().h(120.0).child(move group)
+    if cover {
+        body.push(el().absolute(0.0,40.0).size(96.0,24.0).pad(8.0).fill(0x334455ff).child(text("Busy")))
+    }
+    assert f.dialog_actions<SectionAction>(["open"],true,"File",move body,SectionAction.Edit,.{},
+        .{ width: 200.0,height: 184.0 })
+    f.commit()
+}
+
+test "a modal header can focus the editor it reveals on the next reduced motion paint" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,260.0,260.0))
+    let app = SectionInput {}
+    let out = Commands.new()
+    f.focused = true
+    f.set_reduced_motion(true)
+    editor_dialog(mut f,false,0)
+    let edit = f.path(["open","files","edit"])
+    assert f.request_focus(edit) && !f.access.contains(51)
+    let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 13 } },mut out)
+    assert out.items.len() == 1 && out.items[0] is .Focus(51)
+    editor_dialog(mut f,true,16)
+    assert f.focus == 51 && f.access.entry(51) is .Some(node) && (node.state & 1) != 0
+}
+
+test "a modal sibling moving under opaque padding cannot accept a captured release" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,260.0,260.0))
+    let app = SectionInput {}
+    let out = Commands.new()
+    editor_dialog(mut f,false,0)
+    let next = f.path(["open","files","next"])
+    let .Some(before) = f.target_bounds(next) else { assert false; return }
+    let point = Packet { key: 1,x: before.x+4.0,y: before.y+24.0 }
+    let _ = dispatch(mut app,mut f,.{ kind: .Down,data: point },mut out)
+    assert f.pressed == next
+    editor_dialog(mut f,true,16,true)
+    editor_dialog(mut f,true,32,true)
+    let .Some(during) = f.target_bounds(next) else { assert false; return }
+    assert during.y > before.y && during.contains(point.x,point.y)
+    assert f.hit(point.x+100.0,point.y) == next
+    let _ = dispatch(mut app,mut f,.{ kind: .Up,data: point },mut out)
+    assert app.calls == 0 && f.pressed == 0 && f.hit(point.x,point.y) == 0
+}
+
+@derive(Copy)
+priv struct SectionPopover {
+    priv on_page: bool
+    priv editing: bool = false
+    priv expanded: bool = false
+}
+
+impl Application for SectionPopover {
+    fn view(app: SectionPopover, mut f: Frame) {
+        let slot = if app.on_page && app.editing { field("name",Field.new(51),"Name") } else { el() }
+        let page = col().child(slot.h(40.0)).child(button("open","Open",SectionAction.Edit).size(80.0,28.0))
+        let content = if app.on_page { text("Edit the name above") } else { field("name",Field.new(51),"Name").h(40.0) }
+        assert f.show_actions<SectionAction>(move page)
+        let group = accordion("files","Files")
+            .child(accordion_item("edit","Edit",app.expanded,SectionAction.OpenEditor,move content))
+        assert f.popover_actions<SectionAction>(["open"],true,"Files",move group,.{},.{ width: 200.0 })
+    }
+    fn event(mut app: SectionPopover, e: Event, f: Frame, mut out: Commands) -> Update {
+        if f.action<SectionAction>(e) is .Some(.OpenEditor) {
+            app.editing = true
+            app.expanded = true
+            out.send(.Focus(51))
+            return .Redraw
+        }
+        .Quiet
+    }
+}
+
+test "a modeless disclosure restores only its own editor and preserves inline page focus" {
+    for on_page in [false,true] {
+        let app = SectionPopover { on_page }
+        let packet = Packet { width: 260.0,height: 260.0 }
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,260.0,260.0))
+        let out = Commands.new()
+        f.focused = true
+        f.set_reduced_motion(true)
+        draw_at(app,mut f,packet,0)
+        let header = f.path(["open","files","edit"])
+        assert f.request_focus(header) && !f.access.contains(51)
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 13 } },mut out)
+        draw_at(app,mut f,packet,16000000)
+        assert app.expanded && f.focus == 51 && f.access.find(51,.Editor,.{ focused: true }).is_some()
+        app.expanded = false
+        draw_at(app,mut f,packet,32000000)
+        assert f.popup_trigger() == f.path(["open"]) && f.access.contains(51) == on_page
+        assert f.focus == (if on_page { 51 } else { header })
+        assert f.access.entry(f.focus) is .Some(node) && (node.state & 1) != 0
+    }
+}
+
+test "accordion disabled trigger keeps open actions live until the whole item is disabled" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,180.0))
+    let app = SectionInput {}
+    let out = Commands.new()
+    f.focused = true
+    let edit = 0u64
+    for whole in [false,true] {
+        f.begin(.{ width: 240.0,height: 180.0 })
+        let action = el().named("edit").h(28.0).press("Edit",SectionAction.Toggle(7))
+        let locked = accordion_item("details","Details",true,SectionAction.Toggle(1),move action,true)
+        let group = accordion("files","Files").child(locked.disabled(whole))
+            .child(accordion_item("next","Next",false,SectionAction.Toggle(2),el()))
+        assert f.show_actions<SectionAction>(move group)
+        f.commit()
+        let header = f.path(["files","details"])
+        let next = f.path(["files","next"])
+        assert f.action<SectionAction>(.{ kind: .Activate,data: .{ key: header } }).is_none()
+        if !whole {
+            edit = f.path(["files","panel-details","edit"])
+            assert f.access.find(header,.Button,.{ disabled: true,expanded: true }).is_some()
+            assert f.access.actionable(edit)
+        } else {
+            assert !f.access.contains(edit) && !f.tab_order().contains(edit)
+            assert f.action<SectionAction>(.{ kind: .Activate,data: .{ key: edit } }).is_none()
+        }
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 9 } },mut out)
+        assert f.focus == (if whole { next } else { edit })
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 13 } },mut out)
+        assert app.calls == (if whole { 9 } else { 7 })
+    }
+}
+
+priv fn nested_section_pose(mut f: Frame, open: bool, ms: u64) {
+    f.begin_at(.{ width: 240.0,height: 180.0 },ms*1000000)
+    let nested = accordion("inner","Revisions")
+        .child(accordion_item("a","Draft",false,SectionAction.Toggle(3),el()))
+        .child(accordion_item("b","Published",false,SectionAction.Toggle(4),el()))
+    let group = accordion("outer","Files")
+        .child(accordion_item("a","History",open,SectionAction.Toggle(1),move nested))
+        .child(accordion_item("b","Access",false,SectionAction.Toggle(2),el()))
+    assert f.show_actions<SectionAction>(move group)
+    f.commit()
+}
+
+test "accordion nested headers join Tab after entry while arrows stay in the focused group" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,180.0))
+    let app = SectionInput {}
+    let out = Commands.new()
+    f.focused = true
+    nested_section_pose(mut f,false,0)
+    let first = f.path(["outer","a"])
+    let last = f.path(["outer","b"])
+    for code in [9u64,13] {
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: code } },mut out)
+    }
+    assert app.calls == 1 && f.focus == first
+    nested_section_pose(mut f,true,16)
+    assert f.focus == first && f.tab_order().len() == 2
+    nested_section_pose(mut f,true,900)
+    let draft = f.path(["outer","panel-a","inner","a"])
+    let published = f.path(["outer","panel-a","inner","b"])
+    assert f.focus == first && f.tab_order().len() == 4
+    for (code,key) in [(40u64,last),(38,first),(9,draft),(35,published),(40,draft),(38,published),(9,last)] {
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: code } },mut out)
+        assert f.focus == key && app.calls == 1
+    }
+    let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 9,modifiers: 1 } },mut out)
+    assert f.focus == published
+    nested_section_pose(mut f,false,916)
+    assert f.focus == first && !f.access.contains(published) && f.tab_order().len() == 2
+}
+
+@derive(Copy)
+priv struct DialogPopover { priv panel: SectionPopover = .{ on_page: true } }
+
+impl Application for DialogPopover {
+    fn view(app: DialogPopover, mut f: Frame) {
+        assert f.show_actions<SectionAction>(button("dialog","File",SectionAction.Edit))
+        let editor = col().named("editor").shown(app.panel.editing).child(field("name",Field.new(51),"Name").h(40.0))
+        let body = col().child(el().h(40.0).child(move editor))
+            .child(button("open","Options",SectionAction.Edit).size(96.0,28.0))
+        assert f.dialog_actions<SectionAction>(["dialog"],true,"File",move body,SectionAction.Edit,.{},
+            .{ width: 240.0,height: 160.0 })
+        let group = accordion("files","Files").child(accordion_item("edit","Edit",app.panel.expanded,
+            SectionAction.OpenEditor,text("Edit the name above")))
+        assert f.popover_actions<SectionAction>(["dialog","open"],true,"Options",move group,.{},.{ width: 200.0 })
+    }
+    fn event(mut app: DialogPopover, e: Event, f: Frame, mut out: Commands) -> Update {
+        app.panel.event(e,f,mut out)
+    }
+}
+
+test "a nested modeless disclosure focuses a newly shown dialog editor across paints" {
+    let app = DialogPopover {}
+    let packet = Packet { width: 320.0,height: 400.0 }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,400.0))
+    let out = Commands.new()
+    f.focused = true
+    f.set_reduced_motion(true)
+    draw_at(app,mut f,packet,0)
+    let trigger = f.path(["dialog","open"])
+    assert trigger != 0 && !f.access.contains(51)
+    assert f.request_focus(f.path(["dialog","open","files","edit"]))
+    let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 13 } },mut out)
+    assert app.panel.expanded && app.panel.editing
+    for ms in [16u64,32] {
+        draw_at(app,mut f,packet,ms*1000000)
+        assert f.popup_trigger() == trigger && f.focus == 51
+        assert f.access.find(51,.Editor,.{ focused: true }).is_some() && f.scene.ime_target > 0
+    }
+}
+
+test "accordion restoration keeps the inset ring inside the same clip as the next frame" {
+    for corner in [0.0f32,12.0] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,120.0))
+        f.focused = true
+        f.set_reduced_motion(true)
+        let focus_color = WidgetTheme.light().focus
+        for open in [true,false,false] {
+            f.begin(.{ width: 240.0,height: 120.0 })
+            let edit = el().named("edit").h(28.0).press("Edit",SectionAction.Edit)
+            let group = accordion("files","Files").w(180.0).absolute(0.0,0.0)
+                .child(accordion_item("details","Details",open,SectionAction.Toggle(1),move edit))
+            let pane = el().absolute(20.0,12.0).size(140.0,90.0).radius(corner).clip().child(move group)
+            assert f.show_actions<SectionAction>(el().child(move pane))
+            f.commit()
+            if open {
+                assert f.request_focus(f.path(["files","panel-details","edit"]))
+                continue
+            }
+            assert f.focus == f.path(["files","details"])
+            let clips: Vec<Rect> = []
+            let found = false
+            let rounded = false
+            for cmd in f.scene.commands {
+                if cmd is .Clip(rect) { clips.push(rect) }
+                if cmd is .Unclip { let _ = try clips.pop() }
+                if cmd is .Premium { kind,rect,radius,.. } && kind == 12 {
+                    clips.push(rect)
+                    rounded = radius == 12.0
+                }
+                if cmd is .Premium { kind,.. } && kind == 13 { let _ = try clips.pop(); rounded = false }
+                if cmd is .Box { rect,color,stroke,.. } && color == focus_color && stroke == 2.0 {
+                    let ink = Rect.new(rect.x-1.0,rect.y-1.0,rect.w+2.0,rect.h+2.0)
+                    for clip in clips { ink = ink.intersect(clip) }
+                    assert rounded == (corner > 0.0) && ink == Rect.new(20.0,12.0,140.0,32.0)
+                    found = true
+                }
+            }
+            assert found && clips.is_empty()
+        }
+    }
+}

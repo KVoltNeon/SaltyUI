@@ -1,0 +1,117 @@
+namespace salty
+
+// Local civil dates and clock times. Rune 4db55851, MIT, see NOTICE.md.
+priv fn civil_sample(y: i32, m: i32, d: i32) -> CivilDate {
+    let date = CivilDate { y,m,d }
+    assert CivilDate.new(y,m,d) == .Some(date)
+    date
+}
+
+test "civil dates reject invalid components and handle century leap rules" {
+    for y in [0i32,10000,-1] { assert CivilDate.new(y,1,1).is_none() }
+    for m in [0i32,13,-1] { assert CivilDate.new(2024,m,1).is_none() }
+    for d in [0i32,32,-1] { assert CivilDate.new(2024,1,d).is_none() }
+    assert CivilDate.new(2000,2,29).is_some()
+    assert CivilDate.new(1900,2,29).is_none() && CivilDate.new(2100,2,29).is_none()
+    assert CivilDate.new(2024,4,31).is_none()
+    let leap = civil_sample(2024,2,29)
+    assert leap.weekday() == 4
+    assert leap.add_months(12) == CivilDate.new(2025,2,28)
+    assert civil_sample(2024,3,31).add_months(-1) == .Some(leap)
+    assert leap.add_days(1) == CivilDate.new(2024,3,1)
+    assert leap.add_days(-29) == CivilDate.new(2024,1,31)
+    let start = civil_sample(1,1,1)
+    let end = civil_sample(9999,12,31)
+    assert start.weekday() == 1 && end.weekday() == 5
+    assert start.add_days(3652058) == .Some(end) && end.add_days(-3652058) == .Some(start)
+    assert start.add_days(-1).is_none() && end.add_months(1).is_none()
+    assert leap.add_days(std.i32.MIN).is_none() && leap.add_months(std.i32.MAX).is_none()
+}
+
+test "localized numeric date formats round trip with ISO fallback and first weekday" {
+    let us = DateTimeFormat.locale("en_US.UTF-8")
+    let uk = DateTimeFormat.locale("en-GB")
+    let de = DateTimeFormat.locale("de-DE")
+    let jp = DateTimeFormat.locale("ja-JP")
+    let date = civil_sample(2024,2,9)
+    assert date.format() == "2024-02-09"
+    assert date.format(us) == "2/9/2024" && date.format(uk) == "09/02/2024"
+    assert date.format(de) == "09.02.2024" && date.format(jp) == "2024/02/09"
+    assert us.twelve_hour && !uk.twelve_hour && us.first_day == 0 && uk.first_day == 1
+    assert DateTimeFormat.locale("en-US-u-fw-sat-hc-h23").first_day == 6
+    assert !DateTimeFormat.locale("en-US-u-fw-sat-hc-h23").twelve_hour
+    for format in [us,uk,de,jp,DateTimeFormat.locale("unknown")] {
+        assert CivilDate.parse(date.format(format),format) == .Some(date)
+        assert CivilDate.parse(" 2024-02-09 ",format) == .Some(date)
+    }
+    assert CivilDate.parse("29/02/2024",uk) == CivilDate.new(2024,2,29)
+    assert CivilDate.parse("29/02/2023",uk).is_none()
+    for raw in ["00/02/2024","1x/02/2024","-1/02/2024","15/02/24","30/02/2024","2024-01-02T14:00"] {
+        assert CivilDate.parse(raw,uk).is_none()
+    }
+}
+
+test "time input validates canonical values and parses AM PM only in the proper hour range" {
+    let us = DateTimeFormat.locale("en-US")
+    assert ClockTime.new(24,0).is_none() && ClockTime.new(-1,0).is_none()
+    assert ClockTime.new(0,60).is_none() && ClockTime.new(23,59,60).is_none()
+    assert ClockTime.parse(" 9:05 ") == ClockTime.new(9,5)
+    assert ClockTime.parse("12:00 a.m.") == ClockTime.new(0,0)
+    assert ClockTime.parse("12:00PM") == ClockTime.new(12,0)
+    assert ClockTime.parse("2:09:07 pm") == ClockTime.new(14,9,7)
+    for h in 0..24 {
+        let .Some(t) = ClockTime.new(h.to_i32(),59,3) else { assert false; return }
+        assert ClockTime.parse(t.format(us,true)) == .Some(t)
+        assert ClockTime.parse(t.format(.{},true)) == .Some(t)
+    }
+    for raw in ["","24:00","-1:20","09:3","09:60","09:13:00.5","01:30 PM PM","00:05am","13:55pm","11:17:60","7:59:123","1:2:3:4"] {
+        assert ClockTime.parse(raw).is_none()
+    }
+}
+
+test "civil input accepts bidirectional marks and ISO with a custom dash format" {
+    let format = DateTimeFormat { order:.DayFirst, separator:.Dash }
+    let expected = CivilDate.new(2024,12,3)
+    assert CivilDate.parse("03-12-2024",format) == expected
+    assert CivilDate.parse("2024-12-03",format) == expected
+    assert CivilDate.parse("\u{2066}2024-\u{200f}12-03\u{2069}") == expected
+    assert CivilDate.parse("\u{feff}2024-12-03") == expected
+    assert ClockTime.parse("\u{202a}3:15 PM\u{202c}") == ClockTime.new(15,15)
+    assert ClockTime.parse("\u{feff}23:59") == ClockTime.new(23,59)
+    assert CivilDate.parse("２０２４-12-03").is_none()
+    assert ClockTime.parse("22:59\u{200b}").is_none()
+    let long = "                                                                "
+    assert CivilDate.parse("${long}2024-02-29").is_none() && ClockTime.parse("${long}22:59").is_none()
+    for tag in ["","   ",".x","----"] { assert DateTimeFormat.locale(tag) == DateTimeFormat {} }
+}
+
+test "territory inference, script, extensions and the hour cycle resolve independently" {
+    let day = civil_sample(2024,2,9)
+    let ca = DateTimeFormat.locale("fr_Latn_CA.UTF-8@euro")
+    assert day.format(ca) == "2024-02-09" && ca.first_day == 0 && !ca.twelve_hour
+    assert DateTimeFormat.locale("en-CA").twelve_hour && !DateTimeFormat.locale("en").twelve_hour
+    assert DateTimeFormat.locale("en-Latn-GB") == DateTimeFormat.locale("en-GB")
+    assert DateTimeFormat.locale("de-DE-u-fw-wed-hc-h12") == DateTimeFormat {
+        order:.DayFirst, separator:.Dot, first_day:3, twelve_hour:true
+    }
+    assert DateTimeFormat.locale("en-US-x-fw-sat").first_day == 0
+    assert DateTimeFormat.locale("dv").first_day == 5 && DateTimeFormat.locale("ar-EG").first_day == 6
+    assert day.format(DateTimeFormat.locale("zh-Hant-HK")) == "9/2/2024"
+    assert day.format(DateTimeFormat.locale("zh-Hans")) == "2024/2/9"
+    assert day.format(DateTimeFormat.locale("en-001")) == "09/02/2024"
+    for tag in ["", "C", "POSIX", "-", "unknown", "😀", "1z"] { assert DateTimeFormat.locale(tag) == DateTimeFormat {} }
+}
+
+test "spaced punctuation preserves the final dot only for the requested date formats" {
+    let d = civil_sample(2024,2,9)
+    assert d.format(DateTimeFormat.locale("ko-KR")) == "2024. 2. 9."
+    assert d.format(DateTimeFormat.locale("hu-HU")) == "2024. 02. 09."
+    assert d.format(DateTimeFormat.locale("cs-CZ")) == "9. 2. 2024"
+    for tag in ["ko-KR","hu-HU","cs-CZ","hr-HR","sr-Latn","nl-NL","es-419","fi-FI"] {
+        let f = DateTimeFormat.locale(tag)
+        assert CivilDate.parse(d.format(f),f) == .Some(d)
+        assert CivilDate.parse("2024-02-09",f) == .Some(d)
+        assert CivilDate.parse("2024-02-09.",f).is_none()
+        assert CivilDate.parse("2024. 2. 9..",f).is_none()
+    }
+}

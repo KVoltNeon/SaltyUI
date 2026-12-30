@@ -1,0 +1,494 @@
+namespace salty
+
+// Segment behavior from Rune 4db55851, date_time, MIT, see NOTICE.md.
+// Copyright 2026 Anomaly. The app owns all draft and accepted values.
+
+@derive(Copy, Eq)
+pub enum DateTimeKind { Date, Time, Both }
+
+/// A date, time or local date and time. Empty fields have no components.
+@derive(Copy, Eq)
+pub struct DateTimeValue {
+    pub date: Option<CivilDate> = .None
+    pub time: Option<ClockTime> = .None
+}
+
+@derive(Copy, Eq)
+pub enum DateTimeReply { Ignored, Changed, Committed, Invalid }
+
+@derive(Copy, Eq)
+priv enum DatePart { Year, Month, Day, Hour, Minute, Second, Period }
+
+// Negative slots are placeholders, never a public date or time.
+@derive(Copy)
+priv struct DateSlots {
+    priv year: i32 = -1
+    priv month: i32 = -1
+    priv day: i32 = -1
+    priv hour: i32 = -1
+    priv minute: i32 = -1
+    priv second: i32 = -1
+    priv period: i32 = -1
+}
+
+/// A segmented civil field. Use a unique name in each window. The minimum
+/// and maximum may each constrain the date, the daily clock, or a local
+/// instant. Single-component fields ignore limits on the other component.
+pub struct DateTimeField {
+    priv name: str
+    priv kind: DateTimeKind
+    pub format: DateTimeFormat = .{}
+    pub seconds: bool = false
+    pub minute_step: i32 = 1
+    pub second_step: i32 = 1
+    pub min: DateTimeValue = .{}
+    pub max: DateTimeValue = .{}
+    pub disabled: bool = false
+    pub read_only: bool = false
+    priv accepted: DateTimeValue = .{}
+    priv slots: DateSlots = .{}
+    priv active: u64 = 0
+    priv paste: u64 = 0
+    priv digits: str = ""
+    priv advanced: bool = false
+    priv partial_year: Option<i32> = .None
+}
+
+/// Create a segmented editor with a stable name and an optional initial date or time.
+pub fn DateTimeField.new(name: str, kind: DateTimeKind, value: DateTimeValue = .{}) -> DateTimeField {
+    let field = DateTimeField { name:name.clone(),kind }
+    field.set(value)
+    move field
+}
+
+priv fn date_parts(field: DateTimeField) -> Vec<DatePart> {
+    let parts: Vec<DatePart> = []
+    if field.kind != .Time {
+        parts = match field.format.order {
+            .YearFirst => [.Year,.Month,.Day]
+            .MonthFirst => [.Month,.Day,.Year]
+            .DayFirst => [.Day,.Month,.Year]
+        }
+    }
+    if field.kind != .Date {
+        parts.push(.Hour)
+        parts.push(.Minute)
+        if field.seconds { parts.push(.Second) }
+        if field.format.twelve_hour { parts.push(.Period) }
+    }
+    move parts
+}
+
+// Identity never depends on the current language.
+priv fn date_part_id(part: DatePart) -> str {
+    match part {
+        .Year => "year"
+        .Month => "month"
+        .Day => "day"
+        .Hour => "hour"
+        .Minute => "minute"
+        .Second => "second"
+        .Period => "period"
+    }
+}
+
+priv fn date_part_label(labels: DateLabels, part: DatePart) -> str {
+    match part {
+        .Year => date_word(labels.year,"Year")
+        .Month => date_word(labels.month,"Month")
+        .Day => date_word(labels.day,"Day")
+        .Hour => date_word(labels.hour,"Hour")
+        .Minute => date_word(labels.minute,"Minute")
+        .Second => date_word(labels.second,"Second")
+        .Period => date_word(labels.period,"AM/PM")
+    }
+}
+
+priv fn date_draft(field: DateTimeField) -> DateTimeValue {
+    let s = field.slots
+    let pair = DateTimeValue {}
+    if field.kind != .Time {
+        pair.date = CivilDate.new(s.year,s.month,s.day)
+        if pair.date.is_none() { return .{} }
+    }
+    if field.kind != .Date {
+        if field.format.twelve_hour && s.period < 0 { return .{} }
+        let seconds = if s.second < 0 && !field.seconds { 0 } else { s.second }
+        pair.time = ClockTime.new(s.hour,s.minute,seconds)
+        if pair.time.is_none() { return .{} }
+    }
+    pair
+}
+
+priv fn date_limits(field: DateTimeField) -> (DateTimeValue,DateTimeValue) {
+    let low = field.min
+    let high = field.max
+    if field.kind == .Time { low.date = .None; high.date = .None }
+    if field.kind == .Date { low.time = .None; high.time = .None }
+    // A daily clock restriction can exclude the dated endpoint entirely.
+    // Keep an impossible interval inverted at the limits of the calendar.
+    if low.date.is_some() != high.date.is_some() && civil_before(high,low) {
+        if low.date is .Some(day) && day.add_days(1) is .Some(next) {
+            low = .{ date:.Some(next),time:ClockTime.new(0,0) }
+        } else if high.date is .Some(day) && day.add_days(-1) is .Some(prev) {
+            high = .{ date:.Some(prev),time:ClockTime.new(23,59,59) }
+        }
+    }
+    (low,high)
+}
+
+priv fn civil_before(a: DateTimeValue, b: DateTimeValue) -> bool {
+    if a.date is .Some(x) && b.date is .Some(y) && x != y { return civil_ordinal(x) < civil_ordinal(y) }
+    if a.time is .Some(x) && b.time is .Some(y) {
+        return x.h*3600+x.min*60+x.sec < y.h*3600+y.min*60+y.sec
+    }
+    false
+}
+
+/// Last complete value that passed validation. Clearing a segment clears
+/// the value while keeping the other segments visible for further typing.
+pub fn DateTimeField.value(field: DateTimeField) -> DateTimeValue { field.accepted }
+
+/// Check the current draft against the bounds, including reversed limits.
+pub fn DateTimeField.invalid(field: DateTimeField) -> bool {
+    let value = date_draft(field)
+    let (low,high) = date_limits(field)
+    civil_before(high,low) || civil_before(value,low) || civil_before(high,value)
+}
+
+priv fn settle_part(mut field: DateTimeField, finish: bool = true) {
+    if field.partial_year.take() is .Some(year) && finish {
+        edit_date_part(mut field.slots,.Year,year,false)
+        if !field.invalid() { field.accepted = date_draft(field) }
+    }
+    field.digits = ""
+    field.advanced = false
+    field.paste = 0
+}
+
+/// Replace the draft from app state, dropping any partially typed number.
+pub fn DateTimeField.set(mut field: DateTimeField, value: DateTimeValue) {
+    settle_part(mut field,false)
+    let s = DateSlots {}
+    if field.kind != .Time && value.date is .Some(date) {
+        s.year = date.y; s.month = date.m; s.day = date.d
+    }
+    if field.kind != .Date && value.time is .Some(t) {
+        s.hour = t.h; s.minute = t.min; s.second = t.sec; s.period = t.h/12
+    }
+    field.slots = s
+    if !field.invalid() { field.accepted = date_draft(field) }
+}
+
+priv fn at_limit(value: DateTimeValue, limit: DateTimeValue) -> DateTimeValue {
+    DateTimeValue { date:if limit.date.is_some() { limit.date } else { value.date },
+        time:if limit.time.is_some() { limit.time } else { value.time } }
+}
+
+priv fn sync_date(mut field: DateTimeField, clamp: bool = false) -> DateTimeReply {
+    let value = date_draft(field)
+    if field.invalid() {
+        let (low,high) = date_limits(field)
+        if !clamp || civil_before(high,low) { return .Invalid }
+        // Independent clock and date limits can both apply to the same paste.
+        if civil_before(value,low) { value = at_limit(value,low) }
+        if civil_before(high,value) { value = at_limit(value,high) }
+        field.set(value)
+        if field.invalid() { return .Invalid }
+    } else { field.accepted = value }
+    .Changed
+}
+
+priv fn date_part_value(s: DateSlots, part: DatePart, twelve: bool) -> i32 {
+    match part {
+        .Year => s.year
+        .Month => s.month
+        .Day => s.day
+        .Hour => if twelve && s.hour >= 0 { hour12(s.hour) } else { s.hour }
+        .Minute => s.minute
+        .Second => s.second
+        .Period => s.period
+    }
+}
+
+priv fn date_part_bounds(s: DateSlots, part: DatePart, twelve: bool) -> (i32,i32) {
+    match part {
+        .Year => (1,9999)
+        .Month => (1,12)
+        .Day => (1,if s.month < 0 { 31 } else { month_length(if s.year < 0 { 2000 } else { s.year },s.month) })
+        .Hour => if twelve { (1,12) } else { (0,23) }
+        .Minute | .Second => (0,59)
+        .Period => (0,1)
+    }
+}
+
+priv fn edit_date_part(mut s: DateSlots, part: DatePart, v: i32, twelve: bool) {
+    match part {
+        .Year => s.year = v
+        .Month => s.month = v
+        .Day => s.day = v
+        .Hour => {
+            s.hour = if v >= 0 && twelve { v%12 + 12*std.num.max(s.period,0) } else { v }
+            if s.hour >= 0 { s.period = s.hour/12 }
+        }
+        .Minute => s.minute = v
+        .Second => s.second = v
+        .Period => {
+            s.period = v
+            if s.hour >= 0 && v >= 0 { s.hour = s.hour%12+v*12 }
+        }
+    }
+    if s.year >= 0 && s.month >= 0 { s.day = std.num.min(s.day,month_length(s.year,s.month)) }
+}
+
+priv fn step_date_part(mut field: DateTimeField, part: DatePart, key: u64) -> DateTimeReply {
+    settle_part(mut field)
+    let (minimum,maximum) = date_limits(field)
+    let bounded = minimum != DateTimeValue {} || maximum != DateTimeValue {}
+    let twelve = field.format.twelve_hour && (!bounded || key == 35 || key == 36)
+    let (low,high) = date_part_bounds(field.slots,part,twelve)
+    let current = date_part_value(field.slots,part,twelve)
+    let up = key == 38 || key == 33
+    let page = key == 33 || key == 34
+    let step = match part {
+        .Minute => std.num.clamp(field.minute_step,1,59)
+        .Second => std.num.clamp(field.second_step,1,59)
+        _ => 1i32
+    }
+    let jump = if !page { 1i32 } else { match part {
+        .Year => 10i32
+        .Month | .Hour => 3
+        .Day => 7
+        .Minute | .Second => { step = std.num.max(10,step); 1i32 }
+        .Period => 1
+    } }
+    let next = current
+    if key == 8 || key == 46 { next = -1 }
+    else if key == 35 || key == 36 { next = if key == 35 { high } else { low } }
+    else if part == .Period && current >= 0 { next = 1-current }
+    else if current < 0 {
+        next = if up { low } else { low+((high-low)/step)*step }
+        if part == .Year { next = if up { 2026+jump } else { 2026-jump } }
+        if part == .Hour && twelve { next = if up { 12 } else { 11 } }
+    } else {
+        let offset = current-low
+        next = if up { (offset/step+jump)*step } else { ((offset+step-1)/step-jump)*step }
+        let span = ((high-low)/step+1)*step
+        next = if bounded || part == .Year { std.num.clamp(low+next,low,high) } else { low+(next+span)%span }
+    }
+    edit_date_part(mut field.slots,part,next,twelve)
+    sync_date(mut field,true)
+}
+
+priv fn move_date_part(mut field: DateTimeField, f: Frame, mut out: Commands, parts: [DatePart],
+    index: u64, forward: bool, advance: bool = false) {
+    settle_part(mut field)
+    if forward && index+1 >= parts.len() || !forward && index == 0 { return }
+    let part = parts[if forward { index+1 } else { index-1 }]
+    let .Some(key) = f.find_key(f.identified(field.name),date_part_id(part)) else { return }
+    if !f.order.contains(key) { return }
+    field.active = key
+    field.advanced = advance
+    out.send(.Focus { key })
+}
+
+priv fn type_date(mut field: DateTimeField, text: str, f: Frame, mut out: Commands,
+    parts: [DatePart], index: u64) -> DateTimeReply {
+    let part = parts[index]
+    let date = part is .Year | .Month | .Day
+    let separator = if date {
+        text == "." || text == "/" || text == "-" || text == date_separator(field.format) ||
+            field.kind == .Both && text == " "
+    } else { text == ":" || field.kind == .Both && field.advanced && part == .Hour && text == " " }
+    if separator {
+        if field.advanced { settle_part(mut field) }
+        else { move_date_part(mut field,f,mut out,parts,index,true) }
+        // A locale separator such as ". " can arrive as two text events.
+        if text == "." && date_separator(field.format) == ". " { field.advanced = true }
+        return .Changed
+    }
+    if field.read_only || text.len() != 1 { return .Ignored }
+    if part == .Period {
+        let letter = std.text.lower(text)
+        if letter != "a" && letter != "p" { return .Ignored }
+        settle_part(mut field)
+        edit_date_part(mut field.slots,part,if letter == "p" { 1 } else { 0 },true)
+        return sync_date(mut field)
+    }
+    if numeric_part(text,1,1) < 0 { return .Ignored }
+    field.advanced = false
+    field.digits.push(text)
+    let number = numeric_part(field.digits,1,4)
+    let (low,high) = date_part_bounds(field.slots,part,field.format.twelve_hour)
+    let width = if part == .Year { 4u64 } else { 2 }
+    let advance = field.digits.len() >= width || number*10 > high
+    if !advance && number < low { return .Changed }
+    let value = if number == 0 && part == .Hour && low == 1 { high } else { std.num.clamp(number,low,high) }
+    // The temporary year 2 while typing 2024 must not destroy February 29.
+    if part == .Year && !advance { field.partial_year = .Some(value); return .Changed }
+    field.partial_year = .None
+    edit_date_part(mut field.slots,part,value,field.format.twelve_hour)
+    if advance { move_date_part(mut field,f,mut out,parts,index,true,true) }
+    sync_date(mut field)
+}
+
+priv fn commit_date(mut field: DateTimeField) -> DateTimeReply {
+    settle_part(mut field)
+    if sync_date(mut field,true) == .Invalid { .Invalid } else { .Committed }
+}
+
+priv fn paste_date(mut field: DateTimeField, raw: str) -> DateTimeReply {
+    settle_part(mut field)
+    let s = civil_input(raw)
+    let pair = DateTimeValue {}
+    match field.kind {
+        .Date => pair.date = CivilDate.parse(s,field.format)
+        .Time => pair.time = ClockTime.parse(s)
+        .Both => {
+            for i in 0..s.len() {
+                if s.byte(i) != 'T' && s.byte(i) != ' ' { continue }
+                let .Some(date) = CivilDate.parse(s[0..i],field.format) else { continue }
+                pair = .{ date:.Some(date),time:ClockTime.parse(s[i+1..s.len()]) }
+                break
+            }
+        }
+    }
+    if field.kind != .Time && pair.date.is_none() || field.kind != .Date && pair.time.is_none() { return .Invalid }
+    field.set(pair)
+    commit_date(mut field)
+}
+
+/// Route all events including Tab, pointer presses and focus changes. Ctrl+V
+/// requests clipboard input. A paste reply must return to the same segment.
+pub fn DateTimeField.handle(mut field: DateTimeField, e: Event, f: Frame, mut out: Commands) -> DateTimeReply {
+    let group = f.identified(field.name)
+    if field.disabled || group == 0 || !f.access.contains(group) {
+        field.active = 0
+        settle_part(mut field,false)
+        return .Ignored
+    }
+    if field.read_only && (!field.digits.is_empty() || field.paste != 0) { settle_part(mut field,false) }
+    let parts = date_parts(field)
+    let slot = parts.find_index({ part => f.find_key(group,date_part_id(part)) == .Some(f.focus) })
+    if e.kind == .Down && e.data.key == 1 && f.hover == 0 &&
+        f.access.entry(group) is .Some(n) && Rect.new(n.x,n.y,n.width,n.height).contains(e.data.x,e.data.y) {
+        if f.find_key(group,date_part_id(parts[0])) is .Some(first) && f.order.contains(first) {
+            settle_part(mut field)
+            field.active = first
+            out.send(.Focus { key:first })
+            return .Changed
+        }
+    }
+    if e.kind == .Cancel { settle_part(mut field,false); return .Ignored }
+    if e.kind == .Blur || !f.has_focus(f.focus) || slot.is_none() || !f.order.contains(f.focus) {
+        if field.active == 0 { return .Ignored }
+        field.active = 0
+        settle_part(mut field)
+        if !field.read_only && (e.kind is .Blur | .Down | .Focus | .KeyDown) { return commit_date(mut field) }
+        return .Ignored
+    }
+    let index = slot ?? 0
+    let part = parts[index]
+    if field.active != f.focus || e.kind == .Down { settle_part(mut field); field.active = f.focus }
+    if e.kind == .KeyDown && !e.control() && !e.alt() && (e.data.key == 37 || e.data.key == 39) {
+        move_date_part(mut field,f,mut out,parts,index,e.data.key == 39)
+        return .Changed
+    }
+    if e.alt() { settle_part(mut field,false); return .Ignored }
+    if field.read_only && (e.control() || e.kind != .Text) { return .Ignored }
+    if e.kind == .Text || e.kind == .KeyDown { field.paste = 0 }
+    if e.kind == .Paste {
+        if field.paste != f.focus { return .Ignored }
+        return paste_date(mut field,e.text)
+    }
+    if e.control() {
+        if e.kind != .KeyDown || e.data.key != 86 { return .Ignored }
+        field.paste = f.focus
+        out.send(.Paste)
+        return .Changed
+    }
+    if e.kind == .Text { return type_date(mut field,e.text,f,mut out,parts,index) }
+    if e.kind != .KeyDown { return .Ignored }
+    match e.data.key {
+        13 => commit_date(mut field)
+        8 | 33 | 34 | 35 | 36 | 38 | 40 | 46 => step_date_part(mut field,part,e.data.key)
+        _ => .Ignored
+    }
+}
+
+priv fn date_display(field: DateTimeField, part: DatePart, focused: bool) -> str {
+    let typing = focused && !field.read_only && !field.digits.is_empty()
+    let value = if typing { numeric_part(field.digits,1,4) }
+        else { date_part_value(field.slots,part,field.format.twelve_hour) }
+    if value < 0 { return if part == .Year { "----" } else { "--" } }
+    if part == .Period { return if value == 0 { "AM" } else { "PM" } }
+    let pad = if part == .Year { if typing { field.digits.len() } else { 4 } }
+        else if (part is .Month | .Day) && !field.format.pad { 1u64 } else { 2 }
+    padded_part(value,pad)
+}
+
+priv fn date_literal(mut f: Frame, glyph: str, t: WidgetTheme) -> El {
+    let i = request_label(mut f,glyph,t.size,400)
+    let width = f.metrics.labels[i].width
+    let height = std.num.max(18.0,f.metrics.labels[i].height.ceil())
+    let lit = text(glyph).size(width,height).font(t.size,400).line_height(16.0).center().color(t.muted)
+    lit.decorative_label = true
+    move lit
+}
+
+/// Numeric civil segments, one Tab stop each. Use the same palette when
+/// displaying this element with Frame.show_actions.
+pub fn Frame.date_time_field<T: std.Json>(mut f: Frame, field: DateTimeField, label: str, action: T,
+    theme: WidgetTheme = .{}, labels: DateLabels = .{}) -> El {
+    let group = f.identified(field.name)
+    let root = row().named(field.name).identified(field.name).gap(1.0).padding(8.0,0.0)
+        .align(.Start,.Center).radius(theme.radius).fill(theme.surface)
+        .size(if field.kind == .Both { 260.0 } else { 164.0 },theme.height)
+    root.role = .Some(.Group)
+    root.name = label.clone()
+    root.group_state.disabled = field.disabled
+    let active = false
+    let parts = date_parts(field)
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if i > 0 {
+            if part == .Period { root.push(el().w(4.0)) }
+            else if part == .Hour {
+                let opacity = if luminance(theme.surface) < 0.18 { 0.055f32 } else { 0.13 }
+                root.push(el().size(9.0,14.0).center().child(el().size(1.0,14.0).fill(mix_color(0,theme.text,opacity))))
+            } else {
+                let glyph = if part is .Minute | .Second { ":" } else { date_separator(field.format) }
+                root.push(date_literal(mut f,glyph,theme))
+            }
+        }
+        let name = date_part_id(part)
+        let key = f.find_key(group,name) ?? 0
+        let focus = !field.disabled && f.has_focus(key)
+        active = active || focus
+        let shown = date_display(field,part,focus && key == field.active)
+        let empty = shown.starts_with("-")
+        let minimum = match part { .Year => 36.0f32, .Period => 28.0, _ => 22.0 }
+        let run = request_label(mut f,shown,theme.size,400)
+        let width = std.num.max(minimum,f.metrics.labels[run].width+6.0)
+        let height = std.num.max(18.0,f.metrics.labels[run].height.ceil())
+        // Keep digits on the spinbutton. A separate clipped text child
+        // would expose the draft in diagnostic labels.
+        let segment = text(shown).named(name).size(width,height).center().radius(2.0)
+            .font(theme.size,400).line_height(16.0).color(if empty { theme.muted } else { theme.text })
+            .press(date_part_label(labels,part),action).disabled(field.disabled).press_scale(1.0)
+        if focus { segment = segment.fill(mix_color(0,theme.focus,0.29)) }
+        else { segment = segment.hover(control_hover(theme)) }
+        segment.role = .Some(.SpinButton)
+        segment.group_state.read_only = field.read_only
+        segment.value = if empty { date_word(labels.empty,"empty") } else { shown.clone() }
+        root.push(move segment)
+        if i == 2 && field.kind != .Time {
+            let suffix = date_suffix(field.format)
+            if !suffix.is_empty() { root.push(date_literal(mut f,suffix,theme)) }
+        }
+    }
+    if field.invalid() { root = root.border(theme.danger,2.0); root.value = "Out of range" }
+    else if active { root = root.border(theme.focus) }
+    else { root = root.shadow(theme.shadow,1.5,1.0) }
+    move root
+}

@@ -19,6 +19,35 @@ priv fn notes() -> salty.El {
 
 Call `f.show_actions<Action>(notes())` in `Application.view`. In `event`, handle `f.action<Action>(e)` and return `.Quiet` for unhandled input. The frame routes scrolling after application handlers. No offset, extent or drag state is needed in the model.
 
+## Large lists of fixed-height rows
+
+Use `Frame.virtual_rows` inside `view` when every entry has the same height. The callback receives a zero-based index and can read application data. Return one `El` per call.
+
+~~~blood
+let notes = f.virtual_rows("Notes",1000,40.0) { i =>
+    salty.text("Open day $i").named("note-$i").press("Open day $i",Action.Open(i))
+}
+let _ = f.show_actions<Action>(move notes)
+~~~
+
+The list owns its scroll behavior. Give it a window-unique name. Use `.grow()` or `.h(...)` inside another column. Put spacing and disclosures inside each row. The builder sets the row height and gives unnamed rows an index name.
+
+For reorderable data, name each row by its stable data ID. At rest, a focused row keeps its key and is revealed after a move within the built range. If the item leaves that range, the list takes focus. Wheel and drag input take priority.
+
+The range uses the window height before layout, so a shorter pane can build extra rows. At 320 DIPs tall, the example builds eight rows and one neighbor on the first paint. Spacers preserve all 40,000 DIPs of scroll travel. Wheel, thumb and page movement update the range. Only mounted rows have paths. Tab can reach an adjacent row through the extra row on each side. Use a measured column for arbitrary focus jumps, skipped runs of noninteractive rows, variable heights, keyed anchoring or following the end.
+
+The pane keeps spacer heights, scroll destinations and the visible origin in double precision. It subtracts the origin before drawing each row. `ScrollInfo` remains a single-precision snapshot, so a very long list can show the same numeric offset for several small moves. Use row IDs for actions. [Virtual list](../tests/element_scroll_tests.blood) and [table](../tests/table_tests.blood) tests check End, fractional clipping, precise wheel input and navigation on generated data through 4,294,967,291 rows.
+
+## Tables and trees
+
+Use `Frame.table` or `Frame.tree` when rows share a selection cursor. Both build visible rows through the fixed-height list. Give each collection a stable name. Each row ID must be positive and unique within its collection. Reuse the same ID across sorting and scrolling. See the [packaged outline and table](../tests/consumer/recipes.blood.in).
+
+For a table, keep `Table.new(name,move columns)` and pass the available width and row count to `f.table`. The index callback returns a stable row ID. The cell callback receives row and column IDs. Pass the same count and index mapping to `table.handle`. Apply a `.Sort` reply to the app's order before repainting. The header stays fixed and can still sort an empty table. Row materialization is bounded by the viewport. Remapping an anchor after an arbitrary reorder can scan the ID callback, so keep it inexpensive.
+
+For a tree, add parents before their children with `tree.add(id,label,parent)`. Omit the parent at the root. Use `tree.reveal(id)` to expand ancestors and bring a node into view. Mount `f.tree(tree,action,theme)`. Route events through `tree.handle(e,f,mut out)`. The owner is a single keyboard stop. Both models expose `selection.cursor` and `selection.selected`. Treat `.Open(id)` as a request to open the item.
+
+The cursor and accessible selection update immediately. With reduced motion, row colors and newly expanded children can fade for up to 180 ms. Closing children lose their actions at once. After a wheel scroll, a stationary pointer waits 100 ms before lighting a different row. Moving the pointer or clicking uses the current row immediately. See the [row interaction tests](../tests/row_paint_tests.blood).
+
 ## Reading position
 
 - By default, `anchor` is true. Away from the top, inserting or resizing rows above the first visible keyed row preserves its inset in DIPs. If the row disappears, the next surviving visible key keeps its screen position where possible. The top stays at zero on prepends. Use `.scroll(.{ anchor: false })` to keep the numeric offset instead.
@@ -39,7 +68,7 @@ An enabled editor reached by Tab or `request_focus` accepts text, paste and comp
 
 With focus inside a list, arrows move 40 DIPs, Page Up and Page Down move 90% of the viewport, and Home and End jump to the edges. Space pages when the list itself has focus. Button activation, editors, sliders and segmented choices keep their own keys. An open modal shields background lists.
 
-Children keep their measured heights. A direct child's grow share does not stretch it vertically. Use `control(View.body(...))` for wrapped text. Keep gaps nonnegative. Put fixed layers outside the list, bind actions to children, and use sibling lists for independent panes. Nested scroll owners and absolute direct children reject the paint. This path lays out every row. Use [RowHeights](row_heights.md) for virtualized data.
+Children keep their measured heights. A direct child's grow share does not stretch it vertically. Use `control(View.body(...))` for wrapped text. Keep gaps nonnegative. Put fixed layers outside the list, bind actions to children, and use sibling lists for independent panes. Nested scroll owners and absolute direct children reject the paint. A measured column lays out every row. [RowHeights](row_heights.md) supports custom variable-height virtualization.
 
 [Source](../src/element_scroll.blood) · [Headless tests](../tests/element_scroll_tests.blood)
 

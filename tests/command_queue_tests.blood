@@ -35,3 +35,151 @@ test "desktop replies see the current focus and append commands behind queued fo
         assert windows.frames[0].focus == 13
     }
 }
+
+priv struct CursorRelay {}
+
+impl Application for CursorRelay {
+    fn view(_a: CursorRelay, mut f: Frame) {
+        assert f.show(row().child(el().size(50.0,40.0).on_press(11,"Day")).child(el().size(50.0,40.0).on_press(12,"Cursor")))
+    }
+    fn event(mut _a: CursorRelay, e: Event, _f: Frame, mut out: Commands) -> Update {
+        if e.kind == .Activate { out.send(.Focus(12)) }
+        if e.kind == .Timeout { out.send(.Focus(11)) }
+        .Quiet
+    }
+}
+
+test "pointer focus follows a relayed click but keyboard, accessibility and deferred focus show a cue" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,40.0))
+    let a = CursorRelay {}
+    let out = Commands.new()
+    let click = Packet { key:1,x:12.0,y:12.0 }
+    draw(a,mut f,.{ width:100.0,height:40.0 })
+    for kind in [Kind.KeyDown,.Focus,.Timeout] {
+        let _ = dispatch(mut a,mut f,.{ kind:.Down,data:click },mut out)
+        assert f.pointer_focus == 11 && f.focus == 11
+        let _ = dispatch(mut a,mut f,.{ kind:.Up,data:click },mut out)
+        assert f.pointer_focus == 12 && f.focus == 12
+        let key = if kind == .Focus { 11u64 } else { 37 }
+        let _ = dispatch(mut a,mut f,.{ kind,data:.{ key } },mut out)
+        assert f.pointer_focus != f.focus
+    }
+}
+
+test "Escape during a slider drag preserves pointer modality only until the next keyboard or assistive focus" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,40.0))
+    let a = CursorRelay {}
+    let out = Commands.new()
+    f.focused = true
+    for slider in [true,false] {
+        f.begin(.{ width:100.0,height:40.0 })
+        let item = el().on_press(19,"Brightness")
+        if slider { item.role = .Some(.Slider) }
+        assert f.show(move item)
+        f.commit()
+        for kind in [Kind.KeyDown,.Focus] {
+            let click = Packet { key:1,x:50.0,y:20.0 }
+            let _ = dispatch(mut a,mut f,.{ kind:.Down,data:click },mut out)
+            assert f.has_focus(19) && f.pointer_focus == 19
+            let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key:27 } },mut out)
+            assert (f.pointer_focus == 19) == slider
+            let _ = dispatch(mut a,mut f,.{ kind:.Cancel,data:.{} },mut out)
+            let key = if kind == .Focus { 19u64 } else { 39 }
+            let _ = dispatch(mut a,mut f,.{ kind,data:.{ key } },mut out)
+            assert f.has_focus(19) && f.pointer_focus == 0
+        }
+    }
+}
+
+priv struct ReleaseProbe { priv accepted: bool = false }
+
+impl Application for ReleaseProbe {
+    fn view(_a: ReleaseProbe, mut f: Frame) { let _ = f.target(11,f.bounds) }
+
+    fn event(mut a: ReleaseProbe, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if e.kind == .Up && e.data.key == 1 {
+            assert f.pressed == 0
+            a.accepted = captured_press(f,11)
+        }
+        if e.kind == .Activate { assert !captured_press(f,11) }
+        .Quiet
+    }
+}
+
+test "capture survives a release outside only for the duration of its raw callback" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,40.0))
+    let a = ReleaseProbe {}
+    let out = Commands.new()
+    draw(a,mut f,.{ width:100.0,height:40.0 })
+    let hit = Packet { key:1,x:20.0,y:10.0 }
+    for x in [20.0f32,120.0] {
+        let _ = dispatch(mut a,mut f,.{ kind:.Down,data:hit },mut out)
+        let _ = dispatch(mut a,mut f,.{ kind:.Up,data:.{ x,..hit } },mut out)
+        assert a.accepted && !captured_press(f,11)
+        let _ = dispatch(mut a,mut f,.{ kind:.Up,data:hit },mut out)
+        assert !a.accepted
+    }
+}
+
+priv struct ClipboardProbe { priv replies: u64 = 0 }
+
+impl Application for ClipboardProbe {
+    fn view(_a: ClipboardProbe, mut f: Frame) {
+        for key in 11..13 { let _ = f.target(key,f.bounds) }
+    }
+    fn event(mut a: ClipboardProbe, e: Event, f: Frame, mut out: Commands) -> Update {
+        if e.kind == .KeyDown && e.control() {
+            if f.focus == 11 { out.send(.Focus(12)) }
+            if e.data.key == 86 { out.send(.Paste) }
+            else { out.send(.Cut(if f.focus == 11 { "" } else { "Memo" })) }
+        }
+        if e.kind is .Paste | .Copied | .Error { a.replies += 1 }
+        .Quiet
+    }
+}
+
+test "an earlier queued focus change cancels a desktop cut before the host can act" {
+    provide { std.sys.Host, Desktop, Graphics, Services } {
+        let a = ClipboardProbe {}
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,40.0))
+        draw(a,mut f,.{ width:100.0,height:40.0 })
+        assert f.request_focus(11)
+        let windows = WindowSet { frames: [] }
+        windows.frames.push(move f)
+        let timers = Timers.new()
+        // An empty Cut would synchronously send Error without using the real clipboard.
+        let e = Event { kind:.KeyDown,data:.{ key:88,modifiers:2 } }
+        assert handle(mut a,mut windows,0,e,mut timers) == .Redraw
+        assert windows.frames[0].focus == 12 && a.replies == 0
+    }
+}
+
+test "clipboard shortcuts reply once at the requesting focus and raw paste stays direct" {
+    for key in [86u64,88] {
+        let a = ClipboardProbe {}
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,40.0))
+        let out = Commands.new()
+        let packet = Packet { key,modifiers:2 }
+        let request = Event { kind:.KeyDown,data:packet }
+        let reply = Event { kind:if key == 86 { Kind.Paste } else { Kind.Copied },data:packet,text:"Memo" }
+        draw(a,mut f,.{ width:100.0,height:40.0 })
+        assert f.request_focus(11)
+        let _ = dispatch(mut a,mut f,request,mut out)
+        assert f.focus == 12 && out.items[0] is .Focus(_) && out.items.len() == 2
+        let _ = dispatch(mut a,mut f,reply,mut out)
+        assert a.replies == 0
+        let _ = dispatch(mut a,mut f,request,mut out)
+        let _ = dispatch(mut a,mut f,reply,mut out)
+        assert a.replies == 1
+        let _ = dispatch(mut a,mut f,request,mut out)
+        assert f.request_focus(11) && f.request_focus(12)
+        let _ = dispatch(mut a,mut f,reply,mut out)
+        assert a.replies == 1
+        let _ = dispatch(mut a,mut f,request,mut out)
+        let _ = dispatch(mut a,mut f,.{ kind:.Cancel,data:.{} },mut out)
+        let _ = dispatch(mut a,mut f,reply,mut out)
+        assert a.replies == 1
+        let _ = dispatch(mut a,mut f,.{ kind:.Paste,data:.{},text:"raw" },mut out)
+        assert a.replies == 2
+    }
+}

@@ -6,9 +6,12 @@ import json
 from math import ceil, isclose, isfinite
 from pathlib import Path
 from statistics import median
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from archived import snapshot
 
 
-DEFAULT = Path(__file__).resolve().parents[2] / "benchmarks" / "030"
 APPS = ("baseline", "adaptive")
 COLUMNS = ["wheel_to_paint", "assembly", "present", "internal_total", "desktop_observed"]
 
@@ -204,6 +207,10 @@ def report(folder):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", type=Path, default=DEFAULT)
+    parser.add_argument("--data", type=Path, help="Use local traces instead of the v0.3.0 archive")
     args = parser.parse_args()
-    print(report(args.data), end="")
+    if args.data is not None:
+        print(report(args.data), end="")
+    else:
+        with snapshot("v0.3.0", "benchmarks/030") as tree:
+            print(report(tree / "benchmarks/030"), end="")

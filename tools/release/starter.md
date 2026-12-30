@@ -1,6 +1,6 @@
 # Build a SaltyUI app
 
-Open a terminal in this folder. You need BLOOD 0.0.26 on PATH and the [native tools for your platform](https://github.com/KVoltNeon/SaltyUI#build-from-source). The photo counter uses a measured toolbar, an animated appearance switch and a searchable picker. Resize to see wrapping, reverse the switch mid-slide or type "coast" and press Enter. Its headless test uses a controlled clock.
+Open a terminal in this folder. You need BLOOD 0.0.26 on PATH and the [native tools for your platform](https://github.com/KVoltNeon/SaltyUI#build-from-source). The starter loads `assets/InterVariable.ttf` privately on supported hosts. Keep the included Inter license with the font. The photo counter uses a measured toolbar, an animated appearance switch and a searchable picker. Resize to see wrapping, reverse the switch mid-slide or type "coast" and press Enter. Its headless test uses a controlled clock.
 
 ~~~sh
 blood run salty.blood -- offline
@@ -12,11 +12,31 @@ Run `./counter.exe` here. On Linux and macOS use `-o counter` and run `./counter
 
 Copy the declarations you need from [desk/recipes.blood](desk/recipes.blood) under `namespace desk` in `desk/main.blood`. Recipes live in `desk.recipes`, so names can overlap. Look up parameters in [components.json](components.json) and follow `source` under `salty/`.
 
-Captions need owned strings. Clone borrowed slices as in `salty.text(item.day[0..3].clone())` for ASCII weekdays. Use `Vec<salty.View>` for growing lists since `[move child]` infers a fixed array. Separate `match` arms with commas or newlines. Parenthesize struct literals in conditions like `if value == (Selection {}) { ... }`.
+Captions need owned strings. Clone borrowed slices as in `salty.text(item.day[0..3].clone())` for ASCII weekdays. Use `Vec<salty.El>` for growing lists since `[move child]` infers a fixed array. Separate `match` arms with commas or newlines. Parenthesize struct literals in conditions like `if value == (Selection {}) { ... }`.
+
+## Preview
+
+After the offline restore, run the following command here on Windows or little-endian Linux with Python 3.10+, BLOOD, LLVM and FFmpeg on PATH.
+
+~~~sh
+python -B tools/premium/offscreen.py --sizes 300x540 480x458 800x560 --times-ms 0 18 80 380 --tap 18 theme
+~~~
+
+For a different font, pass `--font path/to/font.ttf` and use the same file in `salty.install_font` before window creation. Omit the flag if your scene factory installs its own font and supply that factory with an explicit `--app`. Open the strips and JSON in `build/offscreen`. Each size starts with a fresh `library()`. Pass `--factory "my_app()"` to use a different constructor. Use `--tap 18 add` for the counter or `--reduced` to check reduced motion. Use unique visible names. Reports flag shortened text and show the measured font size, line height and available space. Inspect the frames for contrast and balance as well. A controlled clock cannot measure live smoothness.
 
 ## Compose a screen
 
-Start with a function returning `salty.El`. Give each item a stable name and reuse local control names. The frame animates named layers automatically. For expandable rows, see [Drawers](#drawers).
+Build each component as a function returning `salty.El`. Use `salty.toolbar().gap(8.0)` to wrap controls at their measured widths, or `salty.grid(240.0).gap(12.0)` to fit as many equal columns as the available width allows. Both take `.child(...)`, `.children(move items)` or `.push(...)`.
+
+Call `f.show_actions<Intent>(move root,t)` for a window, `f.place_actions<Intent>(bounds,move root,t)` for an exact region, or `f.fit_actions<Intent>(bounds,move root,t)` to draw at the supplied width and get the measured height. The last call returns `.None` on failure. Try `blood test -k "typed mixer"` in the 0.5.0 starter for a working slider and switch. For two handles on the same rail, keep a `SliderRange` in app state and call `clip.handle(e,f,Trim.Start,Trim.End)` so each edit respects the latest opposite endpoint. Run `blood test -k "interval handles"` to try it.
+
+For dates, colors and virtual collections, start with the schedule and outline examples in [desk/recipes.blood](desk/recipes.blood). Run `blood test -k "scheduled entry"` or `blood test -k "virtual outline"`. Keep row IDs stable across sorting. The app owns the current values and selection.
+
+For a typed number, keep a `NumberField` in app state and mount it with `salty.number_field`. Run `blood test -k "decimal drafts"` to try editing, rejecting and rounding a gain value.
+
+See `print_shelf` in [the recipes](desk/recipes.blood) for a square photo, gradient overlay and fitted heading. Run `blood test -k "responsive print shelf"` to check its two widths.
+
+Give each item a stable name and reuse local control names. The frame animates named layers automatically. For expandable rows, see [Drawers](#drawers).
 
 ~~~blood
 @derive(Copy, std.Json)
@@ -28,7 +48,7 @@ priv fn note_row(id: u64, title: str, pinned: bool) -> salty.El {
             .size(36.0,36.0).center().radius(9.0).hover_scale(1.05)
             .fill(if pinned { 0xd5f4e5ff } else { 0xf5f5f5ff })
             .child(salty.icon(salty.Icon.pin())))
-        .child(salty.control(salty.View.button("open",title).on(NoteAction.Open(id))).grow())
+        .child(salty.button("open",title,NoteAction.Open(id)).grow())
 }
 ~~~
 
@@ -38,10 +58,10 @@ In `Application.view`, pass the composed tree to `f.show_actions<NoteAction>(mov
 - After commit, `f.path(["Notes","note-42","pin"])` returns the key under those named ancestors. With inspection enabled, `f.locate("pin","note-42")` also finds it. Sorting preserves identity. Look up the key again after removing a control and bringing it back, or moving it to another named parent.
 - Include the record ID in actions such as `NoteAction.Pin(id)`. If the selection changes while a button is held, rebinding the message cancels the unfinished press. Changing only the label keeps the same action.
 - `show_actions<T>` checks each binding by decoding its JSON as `T` before paint, including hidden and disabled controls. Two enums with identical encodings cannot be distinguished. Give every button a binding, including `.on(...)` on an embedded View button. Field and picker bindings are optional.
-- A closed `.shown(false)` drawer still checks names, labels and control declarations. Descendants have no live paths, targets or animation tracks. Inside a button, a wrapped `salty.control(salty.View.body(...))` shares the button's accessible name. A nested button keeps its own name and action.
+- A closed `.shown(false)` drawer still checks names, labels and control declarations. Descendants have no live paths, targets or animation tracks. Inside a button, a `salty.paragraph(...)` shares the button's accessible name. A nested button keeps its own name and action.
 - For numeric IDs, keep `.on_press(41,"Import")` and handle `.Activate` by key. Use `f.show(tree)` or `f.place(rect,tree)` to mix numeric and typed controls without a tree-wide type check. Choose one name or one numeric key per layer. The frame rejects duplicate names in one scope. Check `f.issue()` after failure. Commit restores previous controls, focus and revision.
 - `salty.row()` vertically centers its children. `salty.col()` stretches them to the available width. `salty.el()` overlays layers back to front. Use `.center()` or `.align(.End,.Center)` for intrinsic children. Use `.absolute(x,y)` inside a parent for a freely positioned child. Use `.w(w)`, `.h(h)`, `.size(w,h)`, `.pad(all)`, `.padding(x,y)` and `.gap(d)` in DIPs. `.grow()` and `salty.spacer()` share remaining main-axis space. Build lists with `items.push(move child)`. Chain temporary expressions directly.
-- `salty.text(value).font(18.0,600,.Serif).line_height(28.0)` inherits ink. Other families are `.System` and `.Mono`. Tracking is in DIPs on a single line. Use `salty.control(salty.View.body("copy",value))` for wrapped paragraphs. Use this same bridge for sliders, fields, switches, pickers and measured toolbars. Give controls in rows an explicit width or grow share.
+- `salty.text(value).font(18.0,600,.Serif).line_height(28.0)` inherits ink. Other families are `.System` and `.Mono`. Tracking is in DIPs on a single line. Use `salty.paragraph("copy",value)` for wrapping or `salty.label("copy",value)` for a single fitted line.
 - `salty.icon(salty.Icon.search(),18.0)` takes its color from the parent. Check `icons.builtins` in components.json before drawing a new path. Some icons have both outline and solid forms, such as `Icon.star()` and `Icon.star_filled()`. Use `salty.Icon.outline(path)` or `salty.Icon.filled(path)` for custom 24-unit SVG paths.
 - Layer gradients with `.gradient(top,bottom)`, use `.clip().radius(16.0)` around children, and add `.shadow(color,blur,y)` outside the clip.
 - `.on_press(41,"Import")` gives any layer a stable numeric identity, hit area, focus ring, semantics and spring feedback. Add `.checked(on)` to a press binding for checkbox semantics. `.hover_scale(1.03)` zooms the paint. A child with `.group_opacity(0.0,1.0)` fades in over a hovered parent button. Use `.selected(on)`, `.disabled(off)` and meaningful names. Children without their own actions stay decorative.
@@ -55,6 +75,18 @@ In `Application.view`, pass the composed tree to `f.show_actions<NoteAction>(mov
 Use direct drawing for custom artwork, plots or dense surfaces. All layers share the frame clock and reduced motion preference.
 
 For a hand-painted button, call `f.control_target(key,rect,name)` once per frame to register pointer, keyboard and accessibility together. Check the result before drawing. Call `f.focus_ring(key,rect)` after painting and handle `.Activate` once. If you already use `.press` on an element, it registers the control for you.
+
+## Command menus
+
+Keep a `salty.Menu<Intent>` in the model and use `salty.menu("file",app.file,"File")` inside a row. These commands use the starter's existing actions.
+
+~~~blood
+let file = salty.Menu.new<Intent>(80)
+let _ = file.add(81,"Reset",Intent.Clear,.{ shortcut: "Ctrl+R" })
+let _ = file.add(82,"Dark appearance",Intent.Theme,.{ checked: .Some(false) })
+~~~
+
+Call `app.file.handle(e,f,mut out)` before handling page shortcuts. Apply `.Run(action)` once, redraw for `.Changed`, return `.Quiet` on `.Consumed` and continue on `.Ignored`. Update the check with `app.file.update(82,.{ checked: .Some(app.dark) })` after a theme change. Each update replaces the options. The defaults are an empty shortcut hint, no check and `disabled: false`. Bind actual shortcuts in the app. For submenus, pass another menu to `file.submenu("Export",move export)` with unique keys throughout.
 
 ## Drawers
 
@@ -76,9 +108,9 @@ Inspect [the seven bundled scenes](assets/atlas/README.md) and the image transit
 2. Look up `elements.constructors` or `elements.modifiers` for behavior and defaults. For `View` controls, read `controls` for properties, child rules, validation and named recipe tests. After offline restore, open each `source` path under `salty/` for implementation details.
 3. Follow `elements.preview` to `CardPreview` in `desk/recipes.blood`. Run `blood test -k "preview a typed card"` to click the named card, sample its motion at 80 ms, edit its title and reverse it. Inspect `before.json()` and `during.json()` for the two trees. The test checks that an old snapshot cannot click the edited card.
 
-For a View button that keeps its identity across parents, wrap `View.visual_button(...).on(...).identified(...)` in `salty.control`. Use `f.mount_actions<T>` to check bindings on a View root.
+For custom button content use `salty.visual_button("play","Play track",Intent.Play,move content)`. Use `.identified("play")` to keep focus across named parents. The existing `salty.control(move view)` bridge keeps older subtrees usable.
 
-With a separate caption, `salty.View.switch_control("mute","Mute alerts",on,.{ hide_label: true })` keeps the accessible name without repeating the text.
+With a separate caption, `salty.toggle("mute","Mute alerts",on,PanelAction.Toggle,.{ hide_label: true })` keeps the accessible name without repeating the text.
 
 For rapid slider or switch changes, pass the latest accepted value to `f.change_from(e,PanelAction.Gain,.Range(app.gain))` or `f.change_from(e,PanelAction.Toggle,.Checked(app.muted))`. `f.change<PanelAction>(e)` uses the last committed value until repaint. Use a distinct action per item.
 
@@ -92,7 +124,7 @@ See `motion.helpers` and `typography.helpers` in the catalog. Use `Frame.animate
 
 When a replay depends on text width, wrap, or baseline, call `salty.draw_measured(app,mut f,packet,time_ns)` inside `provide { salty.Graphics }`. This uses the desktop text measurement loop without opening a window. Keep `draw_at` for pure tests and seed exact values with `f.set_label_metrics` when needed.
 
-Start with `settings_form` in `desk/recipes.blood` for a settings screen.
+Start with `settings_form` in `desk/recipes.blood` for a settings screen. For a radio group, a wrapping note and several tags, see `annotation` and run `blood test -k "annotate a selection"`. Look up `Field.multiline`, `Picker.select_many` and `Picker.selected_ids` under `elements.editors` in `components.json`. Choose stable, unique keys for the note, trigger, search and options. Keep both editors in app state across paints.
 
 - In `View.segmented`, bind each button with `.on(...)` and derive exactly one `selected` flag from app state. Tab enters the selected enabled button. Return `.Quiet` for unhandled key events so dispatch can send `.Activate` after an arrow key, Enter or Space. Read `f.action<SettingsIntent>(e)` on activation, update the selection and return `.Redraw`.
 - In `View.form_field`, keep the `Picker` and `Field` in the app. Route events through `Picker.handle` first, then `Field.handle`, then button actions. See the picker match in `desk/main.blood`. The app validates input and sets `error` to replace `help`. The `required` flag labels the field.

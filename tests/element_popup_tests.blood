@@ -41,3 +41,987 @@ test "a disabled or transparent composed group yields popup ownership but two li
     f.commit()
     assert f.issue() is .Some(issue) && issue.property == "open" && f.popup_trigger() == 31
 }
+
+@derive(Copy)
+priv struct PanelStudy {
+    priv open: bool = true
+    priv pass_through: bool = false
+    priv disabled: bool = false
+    priv presses: u64 = 0
+    priv modal: bool = false
+    priv placement: DialogPlacement = .Center
+    priv alert: bool = false
+    priv nested: bool = false
+    priv geometry: Option<DialogStyle> = .None
+}
+
+impl Application for PanelStudy {
+    fn view(app: PanelStudy, mut f: Frame) {
+        let actions = row().gap(8.0).h(28.0)
+            .child(button("open","Open",1u64,.{ disabled:app.disabled }).size(80.0,28.0))
+            .child(button("other","Other",2u64).size(80.0,28.0))
+        assert f.show_actions<u64>(col().pad(16.0).child(move actions))
+        let body = row().gap(8.0).h(28.0)
+            .child(button("apply","Apply",3u64).size(72.0,28.0))
+            .child(button("done","Done",4u64).size(72.0,28.0))
+        if app.modal {
+            let drawer = app.placement != .Center
+            f.set_label_metrics("Tools",13.0,500,.{ width:32.0,height:16.0,baseline:12.0 })
+            let style = app.geometry ?? DialogStyle { width:if drawer { 200.0 } else { 224.0 },height:132.0,edge_drag:drawer,
+                placement:app.placement,alert:app.alert,padding:if drawer { 12.0 } else { 16.0 } }
+            assert f.dialog_actions<u64>(["open"],app.open,"Tools",move body,4u64,WidgetTheme.dark(),style)
+            if app.open && app.nested {
+                assert f.popover_actions<u64>(["open","apply"],true,"Confirm",button("save","Save",5u64).h(28.0))
+            }
+        } else {
+            assert f.popover_actions<u64>(["open"],app.open,"Tools",move body,.{},
+                .{ width:176.0,pass_through:app.pass_through })
+        }
+    }
+    fn event(mut app: PanelStudy, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if app.geometry is .Some(current) {
+            let style = current
+            if style.handle(e,f,["open"]) {
+                app.geometry = .Some(style)
+                return .Redraw
+            }
+        }
+        if app.nested && f.dismiss_popup(f.path(["open","apply"]),e) {
+            app.nested = false
+            return .Redraw
+        }
+        if app.open && f.dismiss_popup(f.path(["open"]),e) {
+            app.open = false
+            return .Redraw
+        }
+        let .Some(action) = f.action<u64>(e) else { return .Quiet }
+        if action == 1 { app.open = !app.open }
+        else if action == 4 { app.open = false }
+        else { app.presses += action }
+        .Redraw
+    }
+}
+
+priv fn panel_packet() -> Packet { Packet { width:260.0,height:180.0 } }
+
+priv fn panel_frame() -> Frame {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,260.0,180.0))
+    f.focused = true
+    f.enable_inspection(true)
+    f
+}
+
+test "an initially open popover shares Tab and only restores focus from inside" {
+    for inside in [false,true] {
+        let app = PanelStudy {}
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,panel_packet(),0)
+        let open = f.path(["open"])
+        let apply = f.path(["open","apply"])
+        assert open != 0 && apply != 0 && f.popup_trigger() == open && !f.animating()
+        assert f.tab_order() == [open,f.path(["other"]),apply,f.path(["open","done"])]
+        assert f.access.find(open,.Button,.{ expanded:true }).is_some()
+        assert f.popup is .Some(layer) && layer.bounds == Rect.new(8.0,48.0,176.0,52.0)
+        assert f.hit(41.0,73.0) == apply && f.hit(135.0,30.0) == 0
+        for i in 1..(if inside { 4u64 } else { 3u64 }) {
+            let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:9 } },mut out)
+            draw_at(app,mut f,panel_packet(),i*50000000)
+            assert app.open && f.focus == f.order[i-1]
+            assert f.access.find(f.focus,.Button,.{ expanded:f.focus == open,focused:true }).is_some()
+        }
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27 } },mut out)
+        draw_at(app,mut f,panel_packet(),200000000)
+        assert !app.open && f.popup_trigger() == 0 && f.animating()
+        assert f.focus == (if inside { open } else { f.path(["other"]) })
+        assert !f.access.contains(apply) && f.hit(41.0,73.0) == 0
+        let _ = dispatch(mut app,mut f,.{ kind:.Activate,data:.{ key:apply } },mut out)
+        assert app.presses == 0
+        draw_at(app,mut f,panel_packet(),600000000)
+        assert !f.animating() && f.path(["open","apply"]) == 0
+    }
+}
+
+test "Escape keeps the cue of a modeless trigger opened by pointer or keyboard" {
+    for keyboard in [false,true] {
+        let app = PanelStudy { open:false }
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,panel_packet(),0)
+        let open = f.path(["open"])
+        if keyboard {
+            let _ = dispatch(mut app,mut f,preview_event(.KeyDown,50,9),mut out)
+            let _ = dispatch(mut app,mut f,preview_event(.KeyDown,100,32),mut out)
+        } else {
+            let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,40.0,25.0),mut out)
+            let _ = dispatch(mut app,mut f,preview_event(.Up,100,1,40.0,25.0),mut out)
+        }
+        draw_at(app,mut f,panel_packet(),100000000)
+        assert app.open && f.focus == open && f.popup_trigger() == open
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,150,27),mut out)
+        draw_at(app,mut f,panel_packet(),150000000)
+        assert !app.open && f.focus == open && (f.pointer_focus == open) != keyboard
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,200,9),mut out)
+        assert f.focus == f.path(["other"]) && f.pointer_focus == 0
+    }
+}
+
+test "outside dismissal consumes a click or passes its complete press to the background" {
+    for pass in [true,false] {
+        for paint in [true,false] {
+            let app = PanelStudy { pass_through:pass }
+            let f = panel_frame()
+            let out = Commands.new()
+            draw_at(app,mut f,panel_packet(),0)
+            let point = Packet { key:1,x:135.0,y:30.0 }
+            let _ = dispatch(mut app,mut f,.{ kind:.Down,data:point },mut out)
+            assert app.open != pass && app.presses == 0
+            if paint { draw_at(app,mut f,panel_packet(),50000000) }
+            let _ = dispatch(mut app,mut f,.{ kind:.Up,data:point },mut out)
+            assert !app.open && app.presses == (if pass { 2 } else { 0 })
+            draw_at(app,mut f,panel_packet(),100000000)
+            assert f.focus == (if pass { f.path(["other"]) } else { 0 })
+            assert f.pressed == 0 && f.popup_trigger() == 0
+        }
+    }
+}
+
+test "popover hits follow interrupted motion and never survive a hidden or disabled trigger" {
+    for reduced in [false,true] {
+        let f = panel_frame()
+        let app = PanelStudy { open:false }
+        f.set_reduced_motion(reduced)
+        draw_at(app,mut f,panel_packet(),0)
+        app.open = true
+        draw_at(app,mut f,panel_packet(),50000000)
+        let apply = f.path(["open","apply"])
+        let .Some(bounds) = f.target_bounds(apply) else { assert false; return }
+        assert bounds.x >= 20.0 && (bounds.x == 20.0) == reduced
+        assert f.hit(bounds.x+0.1,bounds.y+0.1) == apply && f.hit(bounds.x-0.1,bounds.y) != apply
+        assert f.animating() != reduced
+        app.open = false
+        draw_at(app,mut f,panel_packet(),100000000)
+        assert !f.access.contains(apply) && f.popup_trigger() == 0
+        app.open = true
+        draw_at(app,mut f,panel_packet(),150000000)
+        assert f.hit(45.0,75.0) == f.path(["open","apply"])
+        app.disabled = true
+        draw_at(app,mut f,panel_packet(),200000000)
+        assert f.popup_trigger() == 0 && f.hit(45.0,75.0) == 0
+    }
+}
+
+test "typed dialogs own the Tab cycle, header close and scrim while alerts require a deliberate dismissal" {
+    for alert in [false,true] {
+        let app = PanelStudy { modal:true,alert }
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,panel_packet(),0)
+        let open = f.path(["open"])
+        let close = f.path(["open","header","close"])
+        let apply = f.path(["open","apply"])
+        assert f.popup_trigger() == open && !f.access.contains(open)
+        assert close != 0 && apply != 0 && f.focus == close && f.hit(218.0,48.0) == close
+        assert f.tab_order() == [close,apply,f.path(["open","done"])]
+        assert f.access.entries.any({ e => e.role == semantic_role(if alert { .AlertDialog } else { .Dialog }) })
+        assert f.target_bounds(apply) == .Some(Rect.new(18.0,74.0,72.0,28.0))
+        let _ = dispatch(mut app,mut f,.{ kind:.Activate,data:.{ key:open } },mut out)
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:9,modifiers:1 } },mut out)
+        assert app.open && f.focus == f.path(["open","done"])
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:9 } },mut out)
+        assert app.open && f.focus == close
+        let where = Packet { key:1,x:245.0,y:160.0 }
+        let _ = dispatch(mut app,mut f,.{ kind:.Down,data:where },mut out)
+        assert app.open == alert
+        draw_at(app,mut f,panel_packet(),50000000)
+        let _ = dispatch(mut app,mut f,.{ kind:.Up,data:.{ key:1,x:125.0,y:30.0 } },mut out)
+        assert app.presses == 0
+        if alert {
+            let _ = dispatch(mut app,mut f,.{ kind:.Activate,data:.{ key:close } },mut out)
+            assert !app.open
+            draw_at(app,mut f,panel_packet(),100000000)
+        }
+        assert f.focus == open && f.access.contains(open) && !f.access.contains(close)
+        assert f.action<u64>(.{ kind:.Activate,data:.{ key:apply } }).is_none()
+    }
+}
+
+test "nested popover Escape returns focus inside the parent before dismissing the dialog" {
+    let app = PanelStudy { modal:true,nested:true }
+    let f = panel_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,panel_packet(),0)
+    let open = f.path(["open"])
+    let apply = f.path(["open","apply"])
+    let save = f.path(["open","apply","save"])
+    assert save != 0 && f.popup_trigger() == apply && f.access.actionable(save) && !f.access.contains(open)
+    let _ = dispatch(mut app,mut f,.{ kind:.Focus,data:.{ key:save } },mut out)
+    let esc = Event { kind:.KeyDown,data:.{ key:27 } }
+    let _ = dispatch(mut app,mut f,esc,mut out)
+    draw_at(app,mut f,panel_packet(),50000000)
+    assert app.open && !app.nested && f.popup_trigger() == open && f.focus == apply && !f.access.contains(save)
+    let _ = dispatch(mut app,mut f,esc,mut out)
+    draw_at(app,mut f,panel_packet(),100000000)
+    assert !app.open && f.popup_trigger() == 0 && f.focus == open && f.access.actionable(open)
+    assert f.pointer_focus == 0
+}
+
+priv fn drawer_event(mut app: PanelStudy, mut f: Frame, kind: Kind, x: f32, ms: u64, y: f32 = 116.0) {
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,.{ kind,data:.{ key:1,x,y },time_ns:ms*1000000 },mut out)
+    draw_at(app,mut f,panel_packet(),ms*1000000)
+}
+
+priv fn adjustable_panel(moveable: bool = true, resizable: bool = true) -> PanelStudy {
+    let style = DialogStyle { width:224.0,height:132.0,resizable }
+    if moveable { style.offset = .Some(Point { x:0.0,y:0.0 }) }
+    PanelStudy { modal:true,geometry:.Some(style) }
+}
+
+test "dialog header drag clamps to the current viewport and leaves the close button interactive" {
+    let packet = Packet { width:360.0,height:260.0 }
+    let app = adjustable_panel(true,false)
+    let f = panel_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,packet,0)
+    let close = f.path(["open","header","close"])
+    let apply = f.path(["open","apply"])
+    assert f.focus == close && f.popup is .Some(p) && p.bounds == Rect.new(68.0,64.0,224.0,132.0)
+    let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,126.0,86.0),mut out)
+    for (ms,x,y,px,py) in [(100u64,486.0f32,346.0f32,120.0f32,112.0f32),
+        (150,-234.0,-174.0,16.0,16.0),(200,150.0,106.0,92.0,84.0)] {
+        let _ = dispatch(mut app,mut f,preview_event(.Move,ms,0,x,y),mut out)
+        draw_at(app,mut f,packet,ms*1000000)
+        assert f.focus == close && f.popup is .Some(p) && p.bounds == Rect.new(px,py,224.0,132.0)
+        assert f.target_bounds(apply) == .Some(Rect.new(px,py+50.0,72.0,28.0))
+        assert f.hit(px+200.0,py+24.0) == close
+    }
+    let _ = dispatch(mut app,mut f,preview_event(.Up,250,1,292.0,108.0),mut out)
+    assert app.open && app.presses == 0
+    draw_at(app,mut f,panel_packet(),300000000)
+    assert f.popup is .Some(p) && p.bounds == Rect.new(20.0,32.0,224.0,132.0)
+    let _ = dispatch(mut app,mut f,preview_event(.Down,350,1,220.0,56.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,400,1,220.0,56.0),mut out)
+    assert !app.open
+}
+
+test "dialog corner tracks a pointer with a pinned or centered origin and Escape rolls back the drag" {
+    for moveable in [true,false] {
+        let packet = Packet { width:780.0,height:420.0 }
+        let app = adjustable_panel(moveable)
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,packet,0)
+        let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,494.0,268.0),mut out)
+        let _ = dispatch(mut app,mut f,preview_event(.Move,100,0,518.0,286.0),mut out)
+        let _ = dispatch(mut app,mut f,preview_event(.Up,150,1,518.0,286.0),mut out)
+        draw_at(app,mut f,packet,150000000)
+        let changed = if moveable { Rect.new(278.0,144.0,248.0,150.0) } else { Rect.new(254.0,126.0,272.0,168.0) }
+        assert f.popup is .Some(p) && p.bounds == changed
+        let _ = dispatch(mut app,mut f,preview_event(.Down,200,1,518.0,286.0),mut out)
+        let _ = dispatch(mut app,mut f,preview_event(.Move,250,0,494.0,270.0),mut out)
+        draw_at(app,mut f,packet,250000000)
+        assert f.popup is .Some(p) && p.bounds.w == 224.0
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,300,27),mut out)
+        draw_at(app,mut f,packet,300000000)
+        assert app.open && f.popup is .Some(p) && p.bounds == changed
+        let _ = dispatch(mut app,mut f,preview_event(.Up,350,1,294.0,201.0),mut out)
+        assert app.presses == 0 && app.open
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,400,27),mut out)
+        assert !app.open
+    }
+}
+
+test "dialog move cancellation and interrupted capture cannot activate the exposed page" {
+    for event in [Kind.Blur,.Cancel,.KeyDown,.Paint] {
+        let packet = Packet { width:360.0,height:260.0 }
+        let app = adjustable_panel()
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,packet,0)
+        let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,126.0,86.0),mut out)
+        let _ = dispatch(mut app,mut f,preview_event(.Move,100,0,150.0,106.0),mut out)
+        draw_at(app,mut f,packet,100000000)
+        assert f.popup is .Some(p) && p.bounds.x == 92.0
+        if event == .Paint { app.open = false }
+        else { let _ = dispatch(mut app,mut f,preview_event(event,150,27),mut out) }
+        draw_at(app,mut f,packet,150000000)
+        if event != .Paint { assert app.open && f.popup is .Some(p) && p.bounds == Rect.new(68.0,64.0,224.0,132.0) }
+        let _ = dispatch(mut app,mut f,preview_event(.Up,200,1,130.0,30.0),mut out)
+        assert app.presses == 0 && f.pressed == 0
+    }
+}
+
+test "the moving drawer header rides its panel without a second spring" {
+    for edge in [DialogPlacement.Left,DialogPlacement.Right] {
+        let app = PanelStudy { open:false,modal:true,placement:edge }
+        let f = panel_frame()
+        draw_at(app,mut f,panel_packet(),0)
+        app.open = true
+        for ms in [150u64,200,250,300,350,400,450,500] {
+            draw_at(app,mut f,panel_packet(),ms*1000000)
+            let scene = f.snapshot()
+            assert scene.nodes.any({ n => n.name == "header" && (n.bounds.x-n.target.x).abs() < 0.01 })
+        }
+    }
+}
+
+test "drawer edge capture preserves ordinary clicks, previews the exact drag and settles through the trigger" {
+    for right in [false,true] {
+        let app = PanelStudy { modal:true,open:false,placement:if right { .Right } else { .Left } }
+        let f = panel_frame()
+        draw_at(app,mut f,panel_packet(),0)
+        let key = f.path(["open"])
+        drawer_event(mut app,mut f,.Down,if right { 256.0 } else { 4.0 },100)
+        drawer_event(mut app,mut f,.Move,if right { 248.0 } else { 12.0 },150)
+        assert !f.drawer_grab.active && f.popup_trigger() == 0
+        drawer_event(mut app,mut f,.Move,if right { 206.0 } else { 54.0 },200)
+        assert f.drawer_grab.active && !app.open && f.pressed == 0
+        assert f.animated_value(key,553) == .Some(0.21)
+        assert !f.access.actionable(f.path(["open","apply"]))
+        drawer_event(mut app,mut f,.Move,if right { 160.0 } else { 100.0 },250)
+        drawer_event(mut app,mut f,.Up,if right { 160.0 } else { 100.0 },300)
+        assert app.open && f.focus == f.path(["open","apply"]) && !f.access.contains(key)
+        draw_at(app,mut f,panel_packet(),900000000)
+        drawer_event(mut app,mut f,.Down,if right { 106.0 } else { 154.0 },950)
+        drawer_event(mut app,mut f,.Move,if right { 196.0 } else { 64.0 },1000)
+        drawer_event(mut app,mut f,.Up,if right { 288.0 } else { -28.0 },1050)
+        assert !app.open && f.popup_trigger() == 0 && f.pressed == 0 && app.presses == 0
+        assert f.access.actionable(key)
+    }
+    let app = PanelStudy { modal:true,open:false,placement:.Left }
+    let f = panel_frame()
+    draw_at(app,mut f,panel_packet(),0)
+    drawer_event(mut app,mut f,.Down,20.0,100,30.0)
+    drawer_event(mut app,mut f,.Up,20.0,150,30.0)
+    assert app.open && f.popup_trigger() == f.path(["open"])
+}
+
+test "an edge drag cancels on blur, lost capture, vertical intent and trigger removal" {
+    for event in [Kind.Blur,Kind.Cancel,Kind.Move,Kind.Paint] {
+        let app = PanelStudy { modal:true,open:false,placement:.Left }
+        let f = panel_frame()
+        draw_at(app,mut f,panel_packet(),0)
+        drawer_event(mut app,mut f,.Down,20.0,100,30.0)
+        if event == .Move { drawer_event(mut app,mut f,.Move,24.0,125,60.0) }
+        drawer_event(mut app,mut f,.Move,184.0,150,30.0)
+        if event == .Paint {
+            app.disabled = true
+            draw_at(app,mut f,panel_packet(),200000000)
+        } else if event != .Move { drawer_event(mut app,mut f,event,184.0,200) }
+        drawer_event(mut app,mut f,.Up,144.0,250,30.0)
+        assert !app.open && app.presses == 0 && f.pressed == 0 && !f.drawer_grab.active
+        assert f.popup_trigger() == 0
+    }
+}
+
+test "drawer fling uses recent velocity, travel threshold and a stationary release" {
+    for (distance,delay,opens) in [(23.0f32,16u64,false),(51.0,16u64,true),(51.0,50u64,false),
+        (70.0,50u64,false),(71.0,50u64,true)] {
+        let app = PanelStudy { modal:true,open:false,placement:.Left }
+        let f = panel_frame()
+        draw_at(app,mut f,panel_packet(),0)
+        drawer_event(mut app,mut f,.Down,4.0,100)
+        drawer_event(mut app,mut f,.Move,16.0,116)
+        drawer_event(mut app,mut f,.Move,12.0+distance,132)
+        drawer_event(mut app,mut f,.Up,12.0+distance,132+delay)
+        assert app.open == opens && (f.popup_trigger() != 0) == opens
+        if delay == 16 && opens {
+            assert f.animated_velocity(f.path(["open"]),553) is .Some(speed) && speed > 0.0
+        }
+    }
+}
+
+test "reopening a fading drawer resumes the slide without jumping back to the edge" {
+    let app = PanelStudy { modal:true,open:false,placement:.Left }
+    let f = panel_frame()
+    draw_at(app,mut f,panel_packet(),0)
+    let trigger = f.path(["open"])
+    app.open = true
+    draw_at(app,mut f,panel_packet(),50000000)
+    draw_at(app,mut f,panel_packet(),700000000)
+    app.open = false
+    draw_at(app,mut f,panel_packet(),750000000)
+    assert f.animating() && f.popup_trigger() == 0
+    app.open = true
+    draw_at(app,mut f,panel_packet(),800000000)
+    assert f.popup_trigger() == trigger && f.animated_value(trigger,553) == .Some(1.0)
+    assert f.hit(50.0,60.0) == f.path(["open","apply"])
+    app.open = false
+    draw_at(app,mut f,panel_packet(),850000000)
+    app.open = true
+    draw_at(app,mut f,panel_packet(),1200000000)
+    assert f.popup_trigger() == trigger && f.animated_value(trigger,553) is .Some(x) && x < 0.2
+}
+
+test "invalid overlay bindings cannot replace the last accepted geometry or activation route" {
+    let app = PanelStudy {}
+    let f = panel_frame()
+    draw_at(app,mut f,panel_packet(),0)
+    let apply = f.path(["open","apply"])
+    let revision = f.revision()
+    f.begin(panel_packet())
+    assert f.show_actions<u64>(button("open","Open",1u64))
+    assert !f.dialog_actions<u64>(["open"],true,"Replacement",button("wrong","Wrong","string"),4u64)
+    f.commit()
+    assert f.revision() == revision && f.issue() is .Some(issue) && issue.property == "action"
+    assert f.popup_trigger() == f.path(["open"]) && f.hit(40.0,70.0) == apply
+    assert f.action<u64>(.{ kind:.Activate,data:.{ key:apply } }) == .Some(3)
+}
+
+priv struct PreviewStudy {
+    priv card: HoverCard
+    priv presses: u64 = 0
+    priv disabled: bool = false
+    priv nested: bool = false
+    priv shifted: bool = false
+}
+
+impl Application for PreviewStudy {
+    fn view(app: PreviewStudy, mut f: Frame) {
+        let actions = row().gap(8.0).h(28.0)
+            .child(button("inspect","Inspect",1u64,.{ disabled:app.disabled }).size(80.0,28.0))
+            .child(button("other","Other",2u64).size(80.0,28.0))
+        assert f.show_actions<u64>(col().pad(if app.shifted { 52.0 } else { 16.0 }).child(move actions))
+        let body = row().gap(8.0).h(28.0)
+            .child(button("apply","Apply",3u64).size(72.0,28.0))
+            .child(button("close","Close",4u64).size(72.0,28.0))
+        assert f.hover_card_actions<u64>(["inspect"],app.card,"Preview",move body)
+        if app.nested && app.card.open {
+            assert f.popover_actions<u64>(["inspect","apply"],true,"Details",button("edit","Edit",5u64).h(28.0))
+        }
+    }
+    fn event(mut app: PreviewStudy, e: Event, f: Frame, mut out: Commands) -> Update {
+        if app.card.handle(e,f,["inspect"],mut out) { return .Redraw }
+        if app.nested && f.dismiss_popup(f.path(["inspect","apply"]),e) {
+            app.nested = false
+            return .Redraw
+        }
+        let .Some(action) = f.action<u64>(e) else { return .Quiet }
+        if action == 4 { app.card.dismiss() } else { app.presses += action }
+        .Redraw
+    }
+}
+
+priv fn preview_study(focus: bool = false) -> PreviewStudy {
+    let card = HoverCard.new(71,300,200,focus)
+    card.style.width = 160.0
+    PreviewStudy { card }
+}
+
+priv fn preview_event(kind: Kind, ms: u64, key: u64 = 0, x: f32 = 0.0, y: f32 = 0.0) -> Event {
+    Event { kind,time_ns:ms*1000000,data:.{ key,x,y } }
+}
+
+test "hover card bridges the gutter, reentry cancels its timer and closing restores the last page stop" {
+    let app = preview_study()
+    let f = panel_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,panel_packet(),0)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,100,0,34.0,30.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,200,0,48.0,30.0),mut out)
+    assert out.items.len() == 1 && out.items[0] is .After { token,ms } && token == 71 && ms == 300
+    let _ = dispatch(mut app,mut f,preview_event(.Timeout,400,68),mut out)
+    assert !app.card.open
+    let _ = dispatch(mut app,mut f,preview_event(.Timeout,400,71),mut out)
+    draw_at(app,mut f,panel_packet(),400000000)
+    assert app.card.open && f.popup is .Some(layer) && layer.bounds == Rect.new(8.0,48.0,160.0,36.0)
+    let apply = f.path(["inspect","apply"])
+    assert apply != 0 && f.hit(50.0,66.0) == apply
+    let _ = dispatch(mut app,mut f,preview_event(.Move,500,0,50.0,46.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,650,0,50.0,66.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Timeout,700,71),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Down,750,1,50.0,66.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,800,1,50.0,66.0),mut out)
+    assert app.card.open && app.presses == 3 && f.focus == apply
+    let _ = dispatch(mut app,mut f,preview_event(.Leave,950),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,1100,0,50.0,66.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Leave,1200),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Timeout,1270,71),mut out)
+    assert app.card.open && out.items[out.items.len()-1] is .After { token,ms } && token == 71 && ms == 130
+    let _ = dispatch(mut app,mut f,preview_event(.Timeout,1400,71),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Activate,1401,apply),mut out)
+    assert !app.card.open && app.presses == 3
+    draw_at(app,mut f,panel_packet(),1410000000)
+    assert f.focus == f.path(["other"]) && !f.access.contains(apply) && f.popup_trigger() == 0
+}
+
+test "hover card Escape disarms opening until reentry and trigger press keeps it open" {
+    let app = preview_study()
+    let f = panel_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,panel_packet(),0)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,100,0,30.0,25.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,150,27),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,200,0,50.0,25.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Timeout,400,71),mut out)
+    assert !app.card.open && app.card.due.is_none()
+    let _ = dispatch(mut app,mut f,preview_event(.Leave,450),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,500,0,44.0,25.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Timeout,800,71),mut out)
+    draw_at(app,mut f,panel_packet(),800000000)
+    let _ = dispatch(mut app,mut f,preview_event(.Down,850,1,44.0,25.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,900,1,44.0,25.0),mut out)
+    assert app.card.open && app.presses == 1
+    let _ = dispatch(mut app,mut f,preview_event(.Down,950,1,146.0,25.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,1000,1,146.0,25.0),mut out)
+    assert app.presses == 3 && app.card.open
+    let _ = dispatch(mut app,mut f,preview_event(.Timeout,1150,71),mut out)
+    assert !app.card.open && f.focus == f.path(["other"])
+}
+
+test "hover card focus is optional and holds across both sides of the modeless Tab order" {
+    for focus in [false,true] {
+        let app = preview_study(focus)
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,panel_packet(),0)
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,100,9),mut out)
+        draw_at(app,mut f,panel_packet(),100000000)
+        assert app.card.open == focus && f.focus == f.path(["inspect"])
+        if !focus { continue }
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,300,9),mut out)
+        assert f.focus == f.path(["other"]) && app.card.due == .Some(500000000)
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,450,9),mut out)
+        let _ = dispatch(mut app,mut f,preview_event(.Timeout,500,71),mut out)
+        assert app.card.open && f.focus == f.path(["inspect","apply"]) && app.card.due.is_none()
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,600,9),mut out)
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,700,32),mut out)
+        draw_at(app,mut f,panel_packet(),700000000)
+        assert !app.card.open && f.focus == f.path(["other"]) && f.animating()
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,750,9),mut out)
+        draw_at(app,mut f,panel_packet(),750000000)
+        assert app.card.open && f.focus == f.path(["inspect"])
+    }
+}
+
+test "hover card Escape retains the trigger pointer cue until a navigation key" {
+    let app = preview_study()
+    let f = panel_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,panel_packet(),0)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,100,0,40.0,25.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Timeout,400,71),mut out)
+    draw_at(app,mut f,panel_packet(),400000000)
+    let _ = dispatch(mut app,mut f,preview_event(.Down,450,1,40.0,25.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,500,1,40.0,25.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,550,27),mut out)
+    draw_at(app,mut f,panel_packet(),550000000)
+    assert !app.card.open && f.focus == f.path(["inspect"]) && f.pointer_focus == f.focus
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,600,9),mut out)
+    assert f.focus == f.path(["other"]) && f.pointer_focus == 0
+}
+
+test "hover card gives a nested popover its own Escape and timer boundary" {
+    let app = preview_study()
+    let f = panel_frame()
+    let out = Commands.new()
+    f.set_reduced_motion(true)
+    draw_at(app,mut f,panel_packet(),0)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,100,0,40.0,25.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Timeout,400,71),mut out)
+    draw_at(app,mut f,panel_packet(),400000000)
+    let _ = dispatch(mut app,mut f,preview_event(.Leave,450),mut out)
+    app.nested = true
+    draw_at(app,mut f,panel_packet(),500000000)
+    assert f.popup_trigger() == f.path(["inspect","apply"])
+    let _ = dispatch(mut app,mut f,preview_event(.Timeout,650,71),mut out)
+    assert app.card.open && app.card.due.is_none()
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,700,27),mut out)
+    draw_at(app,mut f,panel_packet(),700000000)
+    assert !app.nested && app.card.open && f.popup_trigger() == f.path(["inspect"])
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 } },mut out)
+    assert app.card.open
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,750,27),mut out)
+    assert !app.card.open
+}
+
+test "a delayed hover wake checks current geometry even if the trigger key survived" {
+    let app = preview_study()
+    let f = panel_frame()
+    let out = Commands.new()
+    f.set_reduced_motion(true)
+    draw_at(app,mut f,panel_packet(),0)
+    let key = f.path(["inspect"])
+    let _ = dispatch(mut app,mut f,preview_event(.Move,100,0,40.0,25.0),mut out)
+    assert app.card.due.is_some()
+    app.shifted = true
+    draw_at(app,mut f,panel_packet(),200000000)
+    assert f.access.actionable(key) && f.hit(40.0,25.0) != key
+    let _ = dispatch(mut app,mut f,preview_event(.Timeout,400,71),mut out)
+    assert !app.card.open && app.card.due.is_none()
+    let _ = dispatch(mut app,mut f,preview_event(.Move,450,0,75.0,65.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Timeout,750,71),mut out)
+    assert app.card.open
+}
+
+priv struct EditingSurface {
+    priv model: Field
+    priv modal: bool
+    priv open: bool = true
+}
+
+impl Application for EditingSurface {
+    fn view(app: EditingSurface, mut f: Frame) {
+        let trigger = button("open","Open",1u64).size(80.0,28.0)
+        assert f.show_actions<u64>(col().pad(16.0).child(move trigger))
+        let input = field("editor",app.model,"Name").h(28.0)
+        if app.modal {
+            f.set_label_metrics("Name",13.0,500,.{ width:40.0,height:16.0,baseline:12.0 })
+            assert f.dialog_actions<u64>(["open"],app.open,"Name",move input,2u64,WidgetTheme.dark(),
+                .{ width:200.0,height:120.0 })
+        } else {
+            assert f.popover_actions<u64>(["open"],app.open,"Name",move input)
+        }
+    }
+    fn event(mut app: EditingSurface, e: Event, f: Frame, mut out: Commands) -> Update {
+        if f.dismiss_popup(f.path(["open"]),e) { app.open = false; return .Redraw }
+        if app.model.handle(e,f,mut out) { return .Redraw }
+        .Quiet
+    }
+}
+
+test "the composing editor owns Escape and a repeat cannot dismiss its enclosing surface" {
+    for modal in [true,false] {
+        let app = EditingSurface { model:Field.new(91),modal }
+        let f = panel_frame()
+        let out = Commands.new()
+        f.set_reduced_motion(true)
+        draw_at(app,mut f,panel_packet(),0)
+        let _ = dispatch(mut app,mut f,preview_event(.Focus,100,91),mut out)
+        let _ = dispatch(mut app,mut f,.{ kind:.Composition,data:.{},text:"字" },mut out)
+        assert f.focus == 91 && f.composing_field == 91 && app.model.composing()
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,150,27),mut out)
+        assert app.open && !app.model.composing()
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 } },mut out)
+        assert app.open
+        f.composing_field = 77
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,250,27),mut out)
+        assert !app.open
+    }
+}
+
+test "hover card pending wake cannot reopen after blur, cancellation or trigger removal" {
+    for cancel in [Kind.Blur,Kind.Cancel,Kind.Leave,Kind.Move] {
+        let app = preview_study()
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,panel_packet(),0)
+        let _ = dispatch(mut app,mut f,preview_event(.Move,100,0,30.0,25.0),mut out)
+        assert app.card.due == .Some(400000000)
+        if cancel == .Move {
+            app.disabled = true
+            draw_at(app,mut f,panel_packet(),200000000)
+        } else {
+            let _ = dispatch(mut app,mut f,preview_event(cancel,200),mut out)
+        }
+        let _ = dispatch(mut app,mut f,preview_event(.Timeout,400,71),mut out)
+        assert !app.card.open && app.card.due.is_none()
+    }
+}
+
+priv struct SheetStudy {
+    priv panel: Sheet
+    priv count: u64 = 0
+    priv alert: bool = false
+    priv long: bool = false
+}
+
+impl Application for SheetStudy {
+    fn view(app: SheetStudy, mut f: Frame) {
+        f.set_label_metrics("Details",13.0,500,.{ width:40.0,height:16.0,baseline:12.0 })
+        f.set_label_metrics("Details",14.0,500,.{ width:46.0,height:17.0,baseline:13.0 })
+        assert f.show_actions<u64>(col().pad(16.0).child(button("inspect","Inspect",1u64).size(80.0,28.0)))
+        let body = col().child(button("apply","Apply",2u64).size(72.0,28.0))
+        if app.long { body.push(el().h(580.0)) }
+        body.push(button("done","Done",3u64).h(28.0))
+        assert f.sheet_actions<u64>(["inspect"],app.panel,"Details",move body,3u64,WidgetTheme.dark(),
+            .{ alert:app.alert })
+    }
+    fn event(mut app: SheetStudy, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if app.panel.handle(e,f,["inspect"]) { return .Redraw }
+        let .Some(action) = f.action<u64>(e) else { return .Quiet }
+        if action == 1 { app.panel.open = true }
+        else if action == 3 { app.panel.open = false }
+        else { app.count += 1 }
+        .Redraw
+    }
+}
+
+priv fn sheet_packet(width: f32 = 360.0) -> Packet { Packet { width,height:420.0 } }
+
+test "sheet and desktop dialog restore focus with the cue from the last navigation" {
+    for width in [360.0f32,780.0] {
+        for step in [0u64,1,2] {
+            let app = SheetStudy { panel:Sheet.new() }
+            let f = panel_frame()
+            let out = Commands.new()
+            f.set_reduced_motion(true)
+            draw_at(app,mut f,sheet_packet(width),0)
+            let inspect = f.path(["inspect"])
+            let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,40.0,25.0),mut out)
+            let _ = dispatch(mut app,mut f,preview_event(.Up,100,1,40.0,25.0),mut out)
+            for ms in [100u64,150] {
+                draw_at(app,mut f,sheet_packet(width),ms*1000000)
+                assert app.panel.open && f.focus != 0 && f.focus != inspect && f.pointer_focus == f.focus
+            }
+            if step != 0 {
+                let _ = dispatch(mut app,mut f,preview_event(.KeyDown,200,9),mut out)
+                draw_at(app,mut f,sheet_packet(width),200000000)
+                assert f.pointer_focus == 0 && f.focus == f.path(["inspect","body","apply"])
+            }
+            if step == 2 {
+                let _ = dispatch(mut app,mut f,preview_event(.Down,250,1,40.0,25.0),mut out)
+                let _ = dispatch(mut app,mut f,preview_event(.Up,275,1,40.0,25.0),mut out)
+            } else { let _ = dispatch(mut app,mut f,preview_event(.KeyDown,250,27),mut out) }
+            draw_at(app,mut f,sheet_packet(width),300000000)
+            assert !app.panel.open && f.focus == inspect && f.access.actionable(inspect)
+            assert (f.pointer_focus == inspect) == (step != 1)
+            let ring = f.scene.commands.any { cmd =>
+                cmd is .Box { rect,stroke,.. } && stroke == 2.0 && rect == Rect.new(13.0,13.0,86.0,34.0)
+            }
+            assert ring == (step == 1)
+        }
+    }
+}
+
+test "sheet shares modal capture, exposes resize and fits both detents above the keyboard" {
+    let f = panel_frame()
+    let out = Commands.new()
+    let app = SheetStudy { panel:Sheet.new(true) }
+    f.set_reduced_motion(true)
+    draw_at(app,mut f,sheet_packet(),0)
+    let id = f.path(["inspect"])
+    let grip = f.path(["inspect","grabber"])
+    assert f.popup is .Some(layer) && layer.modal && layer.bounds == Rect.new(0.0,210.0,360.0,210.0)
+    assert grip != 0 && f.focus == grip && f.hit(180.0,222.0) == grip
+    assert f.access.find(grip,.Button,.{ collapsed:true,focused:true }).is_some()
+    assert !f.access.actionable(id) && f.action<u64>(preview_event(.Activate,10,grip)).is_none()
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,100,32),mut out)
+    draw_at(app,mut f,sheet_packet(),100000000)
+    assert app.panel.large && f.popup is .Some(layer) && (layer.bounds.h-386.4).abs() < 0.01
+    assert f.access.find(grip,.Button,.{ expanded:true,focused:true }).is_some()
+    app.panel.safe_top = 32.0
+    app.panel.safe_left = 9.0
+    app.panel.safe_right = 17.0
+    app.panel.safe_bottom = 44.0
+    app.panel.keyboard_inset = 88.0
+    draw_at(app,mut f,sheet_packet(),150000000)
+    assert f.popup is .Some(layer) && layer.bounds == Rect.new(0.0,44.0,360.0,288.0)
+    let apply = f.path(["inspect","body","apply"])
+    assert f.target_bounds(apply) is .Some(box) && box.x == 25.0
+    let body = f.path(["inspect","body"])
+    assert f.scroll_info(body) is .Some(info) && info.viewport.x == 0.0 && info.viewport.w == 360.0
+    assert f.target_bounds(f.path(["inspect","body","done"])) is .Some(box) && box.x == 25.0 && box.w == 302.0
+    let _ = dispatch(mut app,mut f,preview_event(.Activate,200,apply),mut out)
+    assert app.count == 1 && app.panel.open
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,250,27),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Activate,251,apply),mut out)
+    draw_at(app,mut f,sheet_packet(),250000000)
+    assert app.count == 1 && !app.panel.open && f.focus == id && !f.access.contains(grip)
+}
+
+test "sheet grip and header track the panel during entry and a detent handoff" {
+    let f = panel_frame()
+    let app = SheetStudy { panel:Sheet.new() }
+    let out = Commands.new()
+    draw_at(app,mut f,sheet_packet(),0)
+    app.panel.open = true
+    for ms in [150u64,200,250,300,350,400,450,500] {
+        draw_at(app,mut f,sheet_packet(),ms*1000000)
+    }
+    let grip = f.path(["inspect","grabber"])
+    assert f.popup is .Some(layer) && f.target_bounds(grip) is .Some(hit) && (hit.y-layer.bounds.y).abs() < 0.01
+    assert f.hit(180.0,222.0) == grip
+    let _ = dispatch(mut app,mut f,preview_event(.Down,550,1,180.0,222.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,600,1,180.0,222.0),mut out)
+    draw_at(app,mut f,sheet_packet(),600000000)
+    draw_at(app,mut f,sheet_packet(),650000000)
+    assert app.panel.large && f.popup is .Some(layer) && layer.bounds.h > 210.0 && layer.bounds.h < 386.4
+    assert f.popup is .Some(layer) && f.target_bounds(grip) is .Some(hit) && (hit.y-layer.bounds.y).abs() < 0.01
+    draw_at(app,mut f,sheet_packet(),700000000)
+    assert !f.scene.commands.any({ cmd => cmd is .Box { rect,stroke,.. } && stroke == 0.0 && rect.w == 360.0 && rect.h == 24.0 })
+    assert f.scene.commands.any({ cmd => cmd is .Box { rect,stroke,.. } && stroke == 1.0 && rect.w == 359.0 })
+    draw_at(app,mut f,sheet_packet(),1150000000)
+    let scene = f.snapshot()
+    assert scene.nodes.any({ n => n.role == "dialog" && n.bounds.h == 386.40625 })
+}
+
+test "sheet differentiates a click, a slow pull, a flick and an interrupted dismissal" {
+    let f = panel_frame()
+    let out = Commands.new()
+    let app = SheetStudy { panel:Sheet.new(true) }
+    f.set_reduced_motion(true)
+    draw_at(app,mut f,sheet_packet(),0)
+    let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,180.0,222.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,100,1,180.0,222.0),mut out)
+    assert app.panel.large && app.panel.open
+    draw_at(app,mut f,sheet_packet(),100000000)
+    let _ = dispatch(mut app,mut f,preview_event(.Down,200,1,180.0,45.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,250,0,180.0,85.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,275,1,180.0,85.0),mut out)
+    assert app.panel.open && !app.panel.large
+    draw_at(app,mut f,sheet_packet(),300000000)
+    let _ = dispatch(mut app,mut f,preview_event(.Down,400,1,180.0,222.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,450,0,180.0,264.0),mut out)
+    draw_at(app,mut f,sheet_packet(),450000000)
+    assert f.popup is .Some(layer) && layer.bounds.y == 252.0
+    let _ = dispatch(mut app,mut f,preview_event(.Up,600,1,180.0,264.0),mut out)
+    assert app.panel.open && !app.panel.large
+    draw_at(app,mut f,sheet_packet(),600000000)
+    let _ = dispatch(mut app,mut f,preview_event(.Down,700,1,180.0,222.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,750,0,180.0,302.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,775,27),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,800,1,180.0,222.0),mut out)
+    assert app.panel.open && !app.panel.large && app.panel.drag.is_none()
+    let _ = dispatch(mut app,mut f,preview_event(.Down,850,1,180.0,222.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,900,0,180.0,262.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,925,1,180.0,262.0),mut out)
+    assert !app.panel.open && app.count == 0
+    draw_at(app,mut f,sheet_packet(),925000000)
+    assert f.focus == f.path(["inspect"]) && f.pointer_focus == f.focus
+}
+
+test "sheet header drag uses resistance and blur cancels before release" {
+    let f = panel_frame()
+    let out = Commands.new()
+    let app = SheetStudy { panel:Sheet.new(true),alert:true }
+    f.set_reduced_motion(true)
+    draw_at(app,mut f,sheet_packet(),0)
+    let _ = dispatch(mut app,mut f,preview_event(.Down,100,1,180.0,245.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,200,0,180.0,345.0),mut out)
+    draw_at(app,mut f,sheet_packet(),200000000)
+    assert f.popup is .Some(layer) && layer.bounds.y > 210.0 && layer.bounds.y < 266.0
+    let _ = dispatch(mut app,mut f,preview_event(.Blur,220),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,230,1,180.0,345.0),mut out)
+    draw_at(app,mut f,sheet_packet(),250000000)
+    assert app.panel.open && app.panel.drag.is_none() && !app.panel.large
+    assert f.popup is .Some(layer) && layer.bounds.y == 210.0
+}
+
+test "sheet desktop breakpoint chooses a fitted dialog, anchored popover or retained sheet" {
+    let f = panel_frame()
+    let app = SheetStudy { panel:Sheet.new(true) }
+    f.set_reduced_motion(true)
+    draw_at(app,mut f,sheet_packet(639.0),0)
+    assert f.popup is .Some(layer) && layer.bounds.w == 639.0 && layer.bounds.y == 210.0
+    draw_at(app,mut f,sheet_packet(640.0),100000000)
+    assert f.popup is .Some(layer) && layer.modal && layer.bounds.w == 480.0 && layer.bounds.h < 200.0
+    assert f.path(["inspect","grabber"]) == 0 && f.access.actionable(f.path(["inspect","header","close"]))
+    app.panel.desktop = .Popover
+    draw_at(app,mut f,sheet_packet(780.0),200000000)
+    assert f.popup is .Some(layer) && layer.modeless && layer.bounds.y == 48.0
+    assert f.access.actionable(f.path(["inspect"])) && f.access.actionable(f.path(["inspect","body","apply"]))
+    app.panel.desktop = .Sheet
+    draw_at(app,mut f,sheet_packet(780.0),300000000)
+    assert f.popup is .Some(layer) && layer.modal && layer.bounds.w == 780.0 && layer.bounds.y == 210.0
+    assert f.access.actionable(f.path(["inspect","grabber"]))
+}
+
+test "desktop popover uses a regular header and gap, and supports keyboard dismissal" {
+    let app = SheetStudy { panel:Sheet.new() }
+    let f = panel_frame()
+    let out = Commands.new()
+    app.panel.desktop = .Popover
+    f.set_reduced_motion(true)
+    draw_at(app,mut f,sheet_packet(780.0),0)
+    let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,40.0,25.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,100,1,40.0,25.0),mut out)
+    draw_at(app,mut f,sheet_packet(780.0),100000000)
+    let inspect = f.path(["inspect"])
+    let close = f.path(["inspect","header","close"])
+    let apply = f.path(["inspect","body","apply"])
+    assert f.popup is .Some(layer) && layer.modeless && layer.bounds == Rect.new(8.0,48.0,200.0,116.0)
+    assert f.target_bounds(close) == .Some(Rect.new(172.0,60.0,24.0,24.0))
+    assert f.target_bounds(apply) == .Some(Rect.new(20.0,96.0,72.0,28.0))
+    assert f.focus == inspect && f.access.actionable(close)
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,150,27),mut out)
+    draw_at(app,mut f,sheet_packet(780.0),150000000)
+    assert !app.panel.open && f.focus == inspect && f.pointer_focus == inspect && !f.access.contains(apply)
+}
+
+test "panel close controls retain their pointer and keyboard action without obscuring the body" {
+    for mode in [SheetDesktop.Dialog,.Popover] {
+        for keyboard in [false,true] {
+            let app = SheetStudy { panel:Sheet.new(true) }
+            let f = panel_frame()
+            let out = Commands.new()
+            app.panel.desktop = mode
+            f.set_reduced_motion(true)
+            draw_at(app,mut f,sheet_packet(780.0),0)
+            let close = f.path(["inspect","header","close"])
+            let info = f.snapshot()
+            assert f.access.actionable(close) && info.nodes.any({ n => n.name == "close" && n.label == "Close" })
+            if keyboard {
+                for i in 1..(if mode == .Dialog { 4u64 } else { 3u64 }) {
+                    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,i*50,9),mut out)
+                    draw_at(app,mut f,sheet_packet(780.0),i*50000000)
+                }
+                assert f.focus == close && !f.hint.visible
+                let _ = dispatch(mut app,mut f,preview_event(.KeyDown,200,32),mut out)
+            } else {
+                let box = f.target_bounds(close) ?? Rect.new(0.0,0.0,0.0,0.0)
+                let p = box.center()
+                let _ = dispatch(mut app,mut f,preview_event(.Move,50,0,p.x,p.y),mut out)
+                draw_at(app,mut f,sheet_packet(780.0),750000000)
+                assert !f.hint.visible && f.hit(p.x,p.y) == close
+                let _ = dispatch(mut app,mut f,preview_event(.Down,800,1,p.x,p.y),mut out)
+                let _ = dispatch(mut app,mut f,preview_event(.Up,850,1,p.x,p.y),mut out)
+            }
+            assert !app.panel.open && app.count == 0
+        }
+    }
+}
+
+test "sheet body scroll handles wheel input independently of vertical drag" {
+    let f = panel_frame()
+    let app = SheetStudy { panel:Sheet.new(true),long:true }
+    let out = Commands.new()
+    f.set_reduced_motion(true)
+    draw_at(app,mut f,sheet_packet(),0)
+    let body = f.path(["inspect","body"])
+    assert f.scroll_info(body) is .Some(info) && info.limit() > 0.0
+    let _ = dispatch(mut app,mut f,.{ kind:.Wheel,data:.{ x:30.0,y:312.0,delta:-1.0 },time_ns:50000000 },mut out)
+    draw_at(app,mut f,sheet_packet(),50000000)
+    assert f.scroll_info(body) is .Some(info) && info.offset > 0.0
+    assert app.panel.open && !app.panel.large && app.panel.drag.is_none()
+}
+
+test "an obscuring keyboard preserves sheet modality and invalidates a pending drag" {
+    let f = panel_frame()
+    let app = SheetStudy { panel:Sheet.new(true) }
+    let out = Commands.new()
+    f.set_reduced_motion(true)
+    draw_at(app,mut f,sheet_packet(),0)
+    let id = f.path(["inspect"])
+    let _ = dispatch(mut app,mut f,preview_event(.Down,100,1,160.0,222.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,150,0,160.0,314.0),mut out)
+    app.panel.keyboard_inset = 60.0
+    draw_at(app,mut f,sheet_packet(),180000000)
+    assert f.popup is .Some(layer) && layer.bounds.y == 150.0
+    let _ = dispatch(mut app,mut f,preview_event(.Up,200,1,160.0,314.0),mut out)
+    assert app.panel.open && !app.panel.large && app.panel.drag.is_none()
+    for keyboard in [420.0f32,0.0,540.0] {
+        app.panel.keyboard_inset = keyboard
+        draw_at(app,mut f,sheet_packet(),250000000)
+        assert f.popup_trigger() == id && f.hit(40.0,32.0) == 0 && !f.access.actionable(id)
+        assert f.access.actionable(f.path(["inspect","grabber"])) == (keyboard == 0.0)
+        if keyboard > 0.0 { assert f.order.is_empty() }
+    }
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,300,27),mut out)
+    draw_at(app,mut f,sheet_packet(),300000000)
+    assert !app.panel.open && f.popup_trigger() == 0 && f.access.actionable(id)
+}
+
+test "a sudden keyboard inset keeps the resize button within safe edges during motion" {
+    let f = panel_frame()
+    let app = SheetStudy { panel:Sheet.new(true,true) }
+    draw_at(app,mut f,sheet_packet(),0)
+    app.panel.safe_top = 20.0
+    app.panel.keyboard_inset = 280.0
+    draw_at(app,mut f,sheet_packet(),16000000)
+    let grip = f.path(["inspect","grabber"])
+    assert f.popup is .Some(panel) && panel.bounds.y >= 32.0 && panel.bounds.bottom() <= 140.0
+    assert f.target_bounds(grip) == .Some(Rect.new(0.0,32.0,360.0,24.0))
+    assert f.hit(180.0,44.0) == grip
+}

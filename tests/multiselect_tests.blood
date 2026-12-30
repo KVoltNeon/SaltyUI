@@ -1,0 +1,324 @@
+namespace salty
+
+priv fn tag_picker() -> Picker {
+    let p = Picker.new(10,11)
+    assert p.add(101,"Audio")
+    assert p.add(102,"Archived",true)
+    assert p.add(103,"Documentation")
+    assert p.add(104,"Design")
+    assert p.add(105,"Video")
+    assert p.add(106,"Data export")
+    assert p.add(107,"Video edits")
+    assert p.add(108,"Voice")
+    assert p.select_many([101,104])
+    move p
+}
+
+test "ordered multi choice rejects unknown IDs atomically and survives filtering, reorder and removal" {
+    let p = tag_picker()
+    assert p.select_many([104,101,104,108,101])
+    assert !p.select_many([101,999])
+    assert p.selected_ids() == [104u64,101,108]
+    p.show()
+    assert p.active() == 104
+    p.search("  vD  ")
+    assert p.len() == 3 && p.active() == 105
+    assert p.reorder([108,107,106,105,104,103,102,101])
+    assert p.active() == 105 && p.selected_ids() == [104u64,101,108]
+    assert p.remove(101) && p.selected_ids() == [104u64,108]
+    assert p.select_many([]) && p.selected_ids().is_empty()
+    let menu = Picker.new(1,0,2)
+    assert menu.add(2,"Keep") && !menu.select_many([])
+    assert menu.selected_ids() == [2u64]
+    assert menu.remove(2) && menu.selected_ids().is_empty()
+}
+
+test "multi search rewards contiguous word starts, keeps tied order and matches Unicode scalars" {
+    let p = Picker.new(1,2)
+    for label in ["axbc","zabc","a bc","abcx","abcy","Éclair","東京"] { assert p.add(10+p.len(),label) }
+    assert p.select_many([])
+    p.search("abc")
+    assert p.len() == 5 && p.active() == 13
+    assert p.add(17,"abc") && p.len() == 6 && p.active() == 13
+    p.search("abc")
+    assert p.active() == 17
+    p.search("éc")
+    assert p.len() == 1 && p.active() == 15
+    p.search("京")
+    assert p.len() == 1 && p.active() == 16
+    p.search("missing")
+    assert p.active() == 0 && p.len() == 0
+    p.search("   ")
+    assert p.len() == 8 && p.active() == 10
+}
+
+priv struct TagProbe {
+    priv choices: Picker
+    priv disabled: bool = false
+    priv neighbors: bool = false
+    priv prompted: bool = false
+    priv still: bool = false
+    priv toggles: Vec<u64> = []
+}
+
+impl Application for TagProbe {
+    fn view(app: TagProbe, mut f: Frame) {
+        let body = col().pad(16.0)
+        if app.neighbors { body = body.child(field("before",Field.new(1),"Before")) }
+        let tags = picker("tags",app.choices,"Tags","Search tags",.{ disabled: app.disabled })
+        if app.still { tags = tags.motion(.Still) }
+        if app.prompted { tags = tags.prompt("group","Choose tags",.{ help: "Select one or more" }) }
+        body = body.child(move tags)
+        if app.neighbors { body = body.child(field("after",Field.new(2),"After")) }
+        assert f.show(move body,WidgetTheme.dark())
+    }
+    fn event(mut app: TagProbe, e: Event, f: Frame, mut out: Commands) -> Update {
+        match app.choices.handle(e,f,mut out) {
+            .Chosen(id) => { app.toggles.push(id); .Redraw }
+            .Changed => .Redraw
+            _ => .Quiet
+        }
+    }
+}
+
+priv fn tag_frame(app: TagProbe, w: f32 = 260.0, h: f32 = 240.0) -> Frame {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,w,h))
+    f.focused = true
+    f.set_reduced_motion(true)
+    draw_at(app,mut f,.{ width: w,height: h },1000000000)
+    move f
+}
+
+priv fn tag_event(mut app: TagProbe, mut f: Frame, kind: Kind, key: u64,
+    text: str = "", mods: u32 = 0, repeat: bool = false) {
+    let out = Commands.new()
+    let e = Event { kind, data: .{ key,modifiers: mods,delta: if repeat { 1.0 } else { 0.0 } }, text: text.clone() }
+    let _ = dispatch(mut app,mut f,e,mut out)
+    draw_at(app,mut f,.{ width: f.bounds.w,height: f.bounds.h },f.time_ns+50000000)
+    assert f.scene.is_balanced() && f.issue().is_none()
+}
+
+test "multi popup retains the filter and selection, wraps chips, and restores focus in both layouts" {
+    for width in [260.0f32,780.0] {
+        let app = TagProbe { choices: tag_picker() }
+        let f = tag_frame(app,width)
+        assert f.tab_order() == [10u64] && f.access.find(10,.ComboBox,.{ collapsed: true }).is_some()
+        let body = f.find_key(10,"chip-104") ?? 0
+        let remove = f.find_key(10,"remove-104") ?? 0
+        assert body != 0 && remove != 0 && body != remove
+        assert f.access.find(body,.ListItem).is_some() && f.access.find(remove,.Button).is_some()
+        assert f.hit(24.0,30.0) == 10
+        tag_event(mut app,mut f,.Activate,10)
+        assert f.focus == 11 && f.popup_trigger() == 10
+        assert f.access.find(10,.List,.{ expanded: true,multiselectable: true }).is_some()
+        assert f.access.find(101,.ListItem,.{ selected: true }).is_some()
+        assert f.access.find(102,.ListItem,.{ disabled: true }).is_some()
+        assert f.access.find(104,.ListItem,.{ selected: true }).is_some()
+        assert f.target_bounds(101) == .Some(Rect.new(20.0,89.0,width-40.0,28.0))
+        tag_event(mut app,mut f,.Activate,102)
+        assert app.toggles.is_empty()
+        tag_event(mut app,mut f,.KeyDown,40)
+        assert app.choices.active() == 103
+        tag_event(mut app,mut f,.KeyDown,13)
+        assert app.choices.open && app.choices.selected_ids() == [101u64,104,103]
+        let top: f32 = if width == 260.0 { 70.0 } else { 48.0 }
+        assert f.popup is .Some(layer) && layer.bounds.y == top
+        tag_event(mut app,mut f,.KeyDown,13,"",0,true)
+        assert app.toggles == [103u64]
+        tag_event(mut app,mut f,.KeyDown,37)
+        assert f.find_key(10,"chip-103") == .Some(f.focus)
+        tag_event(mut app,mut f,.KeyDown,8)
+        assert f.focus == body && app.choices.selected_ids() == [101u64,104]
+        tag_event(mut app,mut f,.KeyDown,39)
+        assert f.focus == 11
+        tag_event(mut app,mut f,.Text,0,"vd")
+        assert app.choices.len() == 3 && app.choices.active() == 105
+        tag_event(mut app,mut f,.KeyDown,13)
+        assert app.choices.open && app.choices.query() == "vd" && app.toggles == [103u64,103,105]
+        assert f.access.find(105,.ListItem,.{ selected: true }).is_some()
+        tag_event(mut app,mut f,.KeyDown,27)
+        assert !app.choices.open && f.focus == 10
+        tag_event(mut app,mut f,.Activate,remove)
+        assert app.toggles == [103u64,103,105,104] && app.choices.selected_ids() == [101u64,105]
+        assert !app.choices.open && f.focus == 10 && !f.access.contains(remove)
+    }
+}
+
+test "composition, repeats, query editing and modifiers never delete selected chips by accident" {
+    let app = TagProbe { choices: tag_picker() }
+    let f = tag_frame(app)
+    tag_event(mut app,mut f,.Activate,10)
+    tag_event(mut app,mut f,.Composition,0,"仮")
+    for key in [8u64,37,13] { tag_event(mut app,mut f,.KeyDown,key) }
+    assert app.choices.open && app.choices.query().is_empty() && f.focus == 11
+    tag_event(mut app,mut f,.KeyDown,27)
+    assert app.choices.open && app.toggles.is_empty()
+    tag_event(mut app,mut f,.Composition,0,"v")
+    tag_event(mut app,mut f,.Text,0,"vd")
+    tag_event(mut app,mut f,.KeyDown,80,"",2)
+    assert app.choices.active() == 107
+    tag_event(mut app,mut f,.KeyDown,78,"",2)
+    assert app.choices.active() == 105
+    tag_event(mut app,mut f,.KeyDown,36)
+    tag_event(mut app,mut f,.KeyDown,8)
+    assert app.choices.query() == "vd"
+    tag_event(mut app,mut f,.KeyDown,35)
+    for _ in 0..2 { tag_event(mut app,mut f,.KeyDown,8) }
+    assert app.choices.query().is_empty() && app.toggles.is_empty()
+    tag_event(mut app,mut f,.KeyDown,8,"",0,true)
+    tag_event(mut app,mut f,.KeyDown,8,"",2)
+    assert app.toggles.is_empty()
+    tag_event(mut app,mut f,.KeyDown,8)
+    assert app.toggles == [104u64] && app.choices.open && f.focus == 11
+    tag_event(mut app,mut f,.KeyDown,37)
+    tag_event(mut app,mut f,.KeyDown,46,"",0,true)
+    assert app.toggles == [104u64]
+    tag_event(mut app,mut f,.KeyDown,46)
+    assert app.toggles == [104u64,101] && f.focus == 11 && app.choices.open
+}
+
+test "closed roving chips share a tab stop and preserve stable copy, delete and arrow targets" {
+    let app = TagProbe { choices: tag_picker(), neighbors: true }
+    let f = tag_frame(app,360.0,320.0)
+    let out = Commands.new()
+    let copy = Event { kind: .KeyDown,data: .{ key: 67,modifiers: 2 } }
+    assert f.tab_order() == [1u64,10,2] && f.request_focus(10)
+    let _ = dispatch(mut app,mut f,copy,mut out)
+    assert out.items.len() == 1 && out.items[0] is .Copy(s) && s == "Audio, Design"
+    for reverse in [false,true] {
+        let _ = f.request_focus(10)
+        tag_event(mut app,mut f,.KeyDown,37)
+        assert f.find_key(10,"chip-104") == .Some(f.focus)
+        tag_event(mut app,mut f,.KeyDown,9,"",if reverse { 1 } else { 0 })
+        assert f.focus == (if reverse { 1 } else { 2 })
+    }
+    assert f.request_focus(10)
+    tag_event(mut app,mut f,.KeyDown,37)
+    tag_event(mut app,mut f,.KeyDown,36)
+    assert f.find_key(10,"chip-101") == .Some(f.focus)
+    let _ = dispatch(mut app,mut f,copy,mut out)
+    assert out.items.len() == 2 && out.items[1] is .Copy(s) && s == "Audio"
+    tag_event(mut app,mut f,.KeyDown,46)
+    assert f.find_key(10,"chip-104") == .Some(f.focus)
+    tag_event(mut app,mut f,.KeyDown,8)
+    assert f.focus == 10 && app.choices.selected_ids().is_empty() && !app.choices.open
+}
+
+test "chip actions follow identity through replacement, removal, disabled and stale snapshots" {
+    let app = TagProbe { choices: tag_picker() }
+    let f = tag_frame(app)
+    let stale = f.find_key(10,"remove-101") ?? 0
+    assert stale != 0 && f.access.actionable(stale)
+    assert app.choices.remove(101)
+    assert app.choices.select_many([104,105])
+    // A queued native action still targets the old snapshot. Never remove
+    // the item which took its index, even before the next frame commits.
+    tag_event(mut app,mut f,.Activate,stale)
+    assert !f.access.contains(stale) && app.toggles.is_empty()
+    let design = f.find_key(10,"remove-104") ?? 0
+    assert design != stale && design != 0
+    assert app.choices.select_many([105,104])
+    tag_event(mut app,mut f,.Activate,design)
+    assert app.toggles == [104u64] && app.choices.selected_ids() == [105u64]
+    tag_event(mut app,mut f,.Activate,design)
+    assert app.toggles == [104u64]
+    app.choices.show()
+    app.disabled = true
+    tag_event(mut app,mut f,.Move,0)
+    assert f.popup_trigger() == 0 && f.tab_order().is_empty()
+    assert f.access.find(10,.ComboBox,.{ disabled: true,collapsed: true }).is_some()
+    let remove = f.find_key(10,"remove-105") ?? 0
+    assert f.access.find(remove,.Button,.{ disabled: true }).is_some()
+    tag_event(mut app,mut f,.Activate,remove)
+    tag_event(mut app,mut f,.KeyDown,8)
+    assert app.choices.selected_ids() == [105u64] && app.toggles == [104u64]
+}
+
+test "a multiple inline list toggles rows without losing its tab stop or accepting hidden controls" {
+    let p = tag_picker()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+    f.focused = true
+    f.focus = 10
+    let bounds = Rect.new(0.0,0.0,240.0,123.0)
+    assert f.selection_list(p,bounds,"Tags")
+    f.commit()
+    assert f.access.find(10,.List,.{ multiselectable: true,focused: true }).is_some() && f.tab_order() == [10u64]
+    assert p.handle_list(.{ kind: .Activate,data: .{ key: 104 } },f) == .Ignored
+    assert p.handle_list(.{ kind: .Activate,data: .{ key: 102 } },f) == .Ignored
+    assert p.handle_list(.{ kind: .KeyDown,data: .{ key: 40 } },f) == .Changed
+    assert p.active() == 103
+    assert p.handle_list(.{ kind: .KeyDown,data: .{ key: 32 } },f) == .Chosen(103)
+    assert p.selected_ids() == [101u64,104,103]
+    assert p.handle_list(.{ kind: .Activate,data: .{ key: 101 } },f) == .Chosen(101)
+    assert p.selected_ids() == [104u64,103] && !p.open
+}
+
+test "multi popup interrupted motion preserves live row hits, restores focus and retires exit paint" {
+    let app = TagProbe { choices: tag_picker() }
+    let f = tag_frame(app)
+    f.set_reduced_motion(false)
+    tag_event(mut app,mut f,.Activate,10)
+    assert f.animating() && f.focus == 11 && f.hit(36.0,102.0) == 101
+    tag_event(mut app,mut f,.KeyDown,27)
+    assert f.animating() && f.focus == 10 && f.popup_trigger() == 0
+    assert !f.access.contains(101) && f.hit(36.0,102.0) == 0
+    tag_event(mut app,mut f,.Activate,10)
+    assert f.animating() && f.focus == 11 && f.hit(36.0,102.0) == 101
+    tag_event(mut app,mut f,.Activate,103)
+    assert f.popup is .Some(layer) && layer.bounds.y > 48.0 && layer.bounds.y < 70.0
+    tag_event(mut app,mut f,.KeyDown,27)
+    f.set_reduced_motion(true)
+    tag_event(mut app,mut f,.Move,0)
+    assert !f.animating() && f.focus == 10 && f.popup_trigger() == 0
+    assert f.target_bounds(10) == .Some(Rect.new(16.0,16.0,228.0,50.0))
+}
+
+test "multi reveal retains the edge margin until reaching an end and wraps past disabled matches" {
+    for width in [260.0f32,780.0] {
+        let app = TagProbe { choices: tag_picker() }
+        let small = width == 260.0
+        let f = tag_frame(app,width,if small { 240.0 } else { 420.0 })
+        tag_event(mut app,mut f,.Activate,10)
+        for _ in 0..3 { tag_event(mut app,mut f,.KeyDown,40) }
+        assert app.choices.active() == 105
+        assert f.target_bounds(105) is .Some(video) && video.y == (if small { 183.0 } else { 201.0 })
+        tag_event(mut app,mut f,.KeyDown,35)
+        assert app.choices.active() == 108
+        assert f.target_bounds(108) is .Some(voice) && voice.y == (if small { 199.0 } else { 253.0 })
+        tag_event(mut app,mut f,.KeyDown,40)
+        assert app.choices.active() == 101
+        tag_event(mut app,mut f,.KeyDown,34)
+        assert app.choices.active() == 107
+        assert f.target_bounds(107) is .Some(edits) && edits.y == (if small { 183.0 } else { 237.0 })
+        tag_event(mut app,mut f,.KeyDown,33)
+        assert app.choices.active() == 101
+        tag_event(mut app,mut f,.Text,0,"qzz")
+        tag_event(mut app,mut f,.KeyDown,13)
+        assert app.choices.open && app.choices.active() == 0 && !f.access.contains(101)
+        assert f.popup is .Some(layer) && layer.bounds.h == 73.0 && app.toggles.is_empty()
+        assert !f.animating()
+    }
+}
+
+test "a prompted multi picker animates wrapping once and keeps an authored Still layout immediate" {
+    for still in [false,true] {
+        let app = TagProbe { choices: tag_picker(),prompted: true,still }
+        let f = tag_frame(app,260.0,320.0)
+        let out = Commands.new()
+        assert f.target_bounds(10) is .Some(start) && start.h == 28.0
+        f.set_reduced_motion(false)
+        assert app.choices.select_many([101,104,103])
+        tag_event(mut app,mut f,.Move,0)
+        let .Some(box) = f.target_bounds(10) else { assert false; return }
+        if still { assert box.h == 50.0 } else { assert box.h > 28.0 && box.h < 50.0 }
+        draw_at(app,mut f,.{ width: 260.0,height: 320.0 },f.time_ns+1000000000)
+        assert f.target_bounds(10) is .Some(end) && end.h == 50.0
+        assert !f.animating() && f.issue().is_none() && f.scene.is_balanced()
+        let remove = f.find_key(10,"remove-103") ?? 0
+        let .Some(r) = f.target_bounds(remove) else { assert false; return }
+        for kind in [Kind.Down,Kind.Up] {
+            let _ = dispatch(mut app,mut f,.{ kind,data: .{ key: 1,x: r.center().x,y: r.center().y } },mut out)
+        }
+        assert app.toggles == [103u64] && !app.choices.open
+    }
+}

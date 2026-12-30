@@ -1,0 +1,206 @@
+namespace salty
+
+/// Decimal input constraints. A zero page step uses ten ordinary steps.
+/// Decimal places are optional and capped at twelve. Zero means integers.
+@derive(Copy)
+pub struct NumberOptions {
+    pub min: Option<f64> = .None
+    pub max: Option<f64> = .None
+    pub step: f64 = 1.0
+    pub page_step: f64 = 0.0
+    pub decimals: Option<u64> = .None
+    pub fixed_decimals: bool = false
+    pub allow_empty: bool = true
+    pub preserve_invalid: bool = false
+    pub read_only: bool = false
+}
+
+/// Keep this editor in app state. The accepted value can differ from the
+/// live text during incomplete, out-of-bounds and over-precision edits.
+pub struct NumberField {
+    priv editor: Field
+    priv accepted: Option<f64>
+    priv options: NumberOptions
+    priv edited: bool = false
+}
+
+priv fn finite_number(x: Option<f64>) -> Option<f64> {
+    if x is .Some(v) && v.is_finite() { .Some(if v == 0.0 { 0.0 } else { v }) } else { .None }
+}
+
+// The editor accepts ordinary decimal notation. Expand scientific output
+// from the shortest round-trip formatter before returning it to the editor.
+priv fn plain_number(x: f64) -> str {
+    let s = ""
+    s.push_f64_shortest_compact(if x == 0.0 { 0.0 } else { x })
+    let .Some(at) = std.text.find_sub_in(s,0,s.len(),"e") else { return move s }
+    let exponent: Option<i64> = try std.num.parse_i64(s[at+1..])
+    let .Some(n) = exponent else { return move s }
+    let sign = if x < 0.0 { "-" } else { "" }
+    let head = s[sign.len()..at].clone()
+    let digits = head.replace(".","")
+    if n < 0 { return "${sign}0.${std.text.repeat("0",(-n-1).to_u64())}$digits" }
+    let point = n.to_u64()+1
+    if point >= digits.len() { return "$sign$digits${std.text.repeat("0",point-digits.len())}" }
+    "$sign${digits[..point]}.${digits[point..]}"
+}
+
+priv fn number_places(s: str) -> u64 {
+    if std.text.find_sub_in(s,0,s.len(),".") is .Some(at) { s.len()-at-1 } else { 0 }
+}
+
+priv fn rounded_number(x: f64, places: u64) -> f64 {
+    let scale = 1.0f64
+    for _ in 0..std.num.min(places,12) { scale *= 10.0 }
+    let scaled = x*scale
+    if !scaled.is_finite() { return x }
+    let result = scaled.round()/scale
+    if result == 0.0 { 0.0 } else { result }
+}
+
+priv fn number_text(o: NumberOptions, x: f64) -> str {
+    let .Some(d) = o.decimals else { return plain_number(x) }
+    let value = rounded_number(x,d)
+    if o.fixed_decimals { std.text.fmt_f64_fixed_ties_even(value,d) } else { plain_number(value) }
+}
+
+priv fn number_limit(o: NumberOptions, value: f64) -> f64 {
+    if o.min is .Some(lo) && value < lo { return lo }
+    if o.max is .Some(hi) && value > hi { return hi }
+    value
+}
+
+priv fn decimal_value(s: str) -> Option<f64> {
+    // Reject exponent notation, infinities and non-decimal syntax.
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' || b == '.' || i == 0 && (b == '+' || b == '-') { continue }
+        return .None
+    }
+    let result: Option<f64> = try std.num.parse_f64(s)
+    finite_number(result)
+}
+
+/// The same nonzero key identifies the editor across paints.
+pub fn NumberField.new(key: u64, value: Option<f64> = .None, options: NumberOptions = .{}) -> NumberField {
+    let o = options
+    o.min = finite_number(o.min)
+    o.max = finite_number(o.max)
+    if o.min is .Some(lo) && o.max is .Some(hi) && lo > hi { o.max = o.min }
+    if !o.step.is_finite() || o.step <= 0.0 { o.step = 1.0 }
+    if !o.page_step.is_finite() || o.page_step <= 0.0 {
+        o.page_step = if (o.step*10.0).is_finite() { o.step*10.0 } else { o.step }
+    }
+    if o.decimals is .Some(d) { o.decimals = .Some(std.num.min(d,12)) }
+    let accepted = finite_number(value)
+    let editor = Field.new(key,if accepted is .Some(v) { plain_number(v) } else { "" })
+    editor.spin = true
+    editor.read_only = o.read_only
+    NumberField { editor:move editor, accepted, options:o }
+}
+
+/// Latest accepted number. An empty field is distinct from zero.
+pub fn NumberField.value(n: NumberField) -> Option<f64> { n.accepted }
+
+/// Current draft, including incomplete text such as "-" or "1.".
+pub fn NumberField.text(n: NumberField) -> view str { n.editor.document.text() }
+
+/// Whether the draft violates the numeric format or configured limits.
+pub fn NumberField.invalid(n: NumberField) -> bool { n.editor.invalid }
+
+/// Mount a single-line numeric editor. Route events to NumberField.handle.
+pub fn number_field(name: str, model: NumberField, label: str, style: Style = .{}) -> El {
+    field(name,model.editor,label,style)
+}
+
+priv fn number_draft(mut n: NumberField) {
+    n.edited = true
+    let o = n.options
+    let s = n.text().trim()
+    n.editor.invalid = false
+    if s.is_empty() {
+        if o.allow_empty { n.accepted = .None } else { n.editor.invalid = true }
+        return
+    }
+    if s == "-" || s == "+" || o.decimals != .Some(0) && (s == "." || s == "-." || s == "+.") { return }
+    let .Some(v) = decimal_value(s) else { n.editor.invalid = true; return }
+    if s.ends_with(".") { n.editor.invalid = o.decimals == .Some(0); return }
+    if n.accepted is .Some(old) && number_limit(o,old) == old && s == number_text(o,old) { return }
+    if number_limit(o,v) != v || o.decimals is .Some(d) && number_places(s) > d {
+        n.editor.invalid = true
+    } else { n.accepted = .Some(v) }
+}
+
+priv fn settle_number(mut n: NumberField, value: Option<f64>) {
+    let text = if value is .Some(v) { number_text(n.options,v) } else { "" }
+    if n.text() != text {
+        n.editor.document = Document.new(text)
+        n.editor.document.select(text.len(),false)
+    }
+    n.accepted = value
+    n.edited = false
+    n.editor.invalid = false
+}
+
+priv fn commit_number(mut n: NumberField) {
+    let o = n.options
+    let s = n.text().trim()
+    if s.is_empty() && o.allow_empty { settle_number(mut n,.None); return }
+    if n.accepted is .Some(v) && number_limit(o,v) == v && (!n.edited || s == number_text(o,v)) {
+        settle_number(mut n,.Some(v))
+        return
+    }
+    let parsed = decimal_value(s)
+    if o.preserve_invalid && (n.editor.invalid || parsed.is_none()) { n.editor.invalid = true; return }
+    let next = if parsed.is_some() { parsed } else { n.accepted }
+    if next is .Some(v) {
+        let rounded = if o.decimals is .Some(d) { rounded_number(v,d) } else { v }
+        settle_number(mut n,.Some(number_limit(o,rounded)))
+    } else { settle_number(mut n,.None) }
+}
+
+priv fn step_number(mut n: NumberField, delta: f64) {
+    let o = n.options
+    let base = decimal_value(n.text().trim()) ?? (n.accepted ?? 0.0)
+    let raw = base+delta
+    let places = o.decimals ?? std.num.max(number_places(plain_number(base)),number_places(plain_number(delta)))
+    let next = if raw.is_finite() { rounded_number(raw,places) } else { base }
+    settle_number(mut n,.Some(number_limit(o,next)))
+}
+
+/// Route to each editor before shortcuts. Up and Down step the value, Page
+/// keys step farther, Enter and focus loss commit, and Escape discards the
+/// draft. Losing focus leaves the event available to its new target.
+pub fn NumberField.handle(mut n: NumberField, e: Event, f: Frame, mut out: Commands) -> bool {
+    let key = n.editor.key
+    if e.kind == .Blur || !editor_focus(f,key) {
+        if n.edited && field_hit(f,key).is_some() { commit_number(mut n) }
+        let _ = n.editor.handle(e,f,mut out)
+        return false
+    }
+    if n.editor.read_only || field_hit(f,key).is_none() && !pending_editor(f,key) {
+        return n.editor.handle(e,f,mut out)
+    }
+    if e.kind == .KeyDown && !live_preedit(n.editor,f) && !e.control() && !e.alt() && !e.shift() {
+        let o = n.options
+        match e.data.key {
+            13 => { commit_number(mut n); return true }
+            27 => {
+                if n.edited { let saved = n.accepted; settle_number(mut n,saved) }
+                out.send(.Focus { key:0 })
+                return true
+            }
+            33 | 34 | 38 | 40 => {
+                let step = if e.data.key == 33 || e.data.key == 34 { o.page_step } else { o.step }
+                step_number(mut n,if e.data.key == 33 || e.data.key == 38 { step } else { -step })
+                return true
+            }
+            _ => {}
+        }
+    }
+    if !(e.kind is .Text | .Paste | .Copied | .KeyDown) { return n.editor.handle(e,f,mut out) }
+    let before = n.text().to_owned()
+    let handled = n.editor.handle(e,f,mut out)
+    if n.text() != before { number_draft(mut n) }
+    handled
+}

@@ -132,11 +132,6 @@ namespace {
 // Simple child IDs are positions in the current snapshot. Events delivered
 // back to BLOOD always carry the stable element key instead.
 const wchar_t ACCESSIBLE_PROP[] = L"SaltyUI.IAccessible.v1";
-struct SemanticEntry {
-    uint64_t key;
-    uint32_t role, state;
-    float x, y, width, height;
-};
 static_assert(sizeof(SemanticEntry) == 32, "BLOOD semantic layout mismatch");
 struct Child {
     SemanticEntry data;
@@ -155,7 +150,16 @@ void free_children(Child *children, long count) {
 
 const long roles[] = { ROLE_SYSTEM_CLIENT, ROLE_SYSTEM_PUSHBUTTON, ROLE_SYSTEM_STATICTEXT,
     ROLE_SYSTEM_TEXT, ROLE_SYSTEM_CHECKBUTTON, ROLE_SYSTEM_LIST, ROLE_SYSTEM_LISTITEM,
-    ROLE_SYSTEM_LINK, ROLE_SYSTEM_SLIDER, ROLE_SYSTEM_WINDOW };
+    ROLE_SYSTEM_LINK, ROLE_SYSTEM_SLIDER, ROLE_SYSTEM_WINDOW, ROLE_SYSTEM_GROUPING,
+    ROLE_SYSTEM_RADIOBUTTON, ROLE_SYSTEM_MENUPOPUP, ROLE_SYSTEM_MENUITEM, ROLE_SYSTEM_MENUITEM,
+    ROLE_SYSTEM_COMBOBOX, ROLE_SYSTEM_MENUBAR, ROLE_SYSTEM_MENUITEM,
+    ROLE_SYSTEM_TABLE, ROLE_SYSTEM_ROW, ROLE_SYSTEM_COLUMNHEADER, ROLE_SYSTEM_OUTLINE, ROLE_SYSTEM_OUTLINEITEM,
+    ROLE_SYSTEM_TABLE, ROLE_SYSTEM_CELL, ROLE_SYSTEM_SPINBUTTON, ROLE_SYSTEM_GROUPING, ROLE_SYSTEM_CELL,
+    ROLE_SYSTEM_DIALOG, ROLE_SYSTEM_ALERT, ROLE_SYSTEM_CHECKBUTTON,
+    ROLE_SYSTEM_PAGETAB, ROLE_SYSTEM_PAGETABLIST, ROLE_SYSTEM_PROPERTYPAGE,
+    ROLE_SYSTEM_STATUSBAR, ROLE_SYSTEM_ALERT, ROLE_SYSTEM_GROUPING, ROLE_SYSTEM_TOOLBAR, ROLE_SYSTEM_PROGRESSBAR,
+    ROLE_SYSTEM_GROUPING, ROLE_SYSTEM_LIST, ROLE_SYSTEM_STATICTEXT, ROLE_SYSTEM_STATICTEXT };
+static_assert(ARRAYSIZE(roles) == SUI_DEFINITION + 1, "Missing MSAA role");
 
 class Accessible final : public IAccessible {
     LONG refs = 1;
@@ -188,16 +192,21 @@ class Accessible final : public IAccessible {
         return (LONG)(v >= 0.f ? v + 0.5f : v - 0.5f);
     }
     bool actionable(long id) const {
-        if (!id) return false;
-        const auto &data = children[id - 1].data;
-        long role = roles[data.role];
-        return !(data.state & 2) && (role == ROLE_SYSTEM_PUSHBUTTON ||
-            role == ROLE_SYSTEM_CHECKBUTTON || role == ROLE_SYSTEM_LINK || role == ROLE_SYSTEM_LISTITEM);
+        return id && sui_actionable(&children[id - 1].data);
     }
     bool focusable(long id) const {
         if (!id) return false;
         const auto &data = children[id - 1].data;
-        return !(data.state & 2) && roles[data.role] != ROLE_SYSTEM_STATICTEXT;
+        if (data.state & SUI_OFFSCREEN) return false;
+        if (data.role == SUI_COLUMN_HEADER) return sui_actionable(&data);
+        return !(data.state & 2) && data.role != SUI_TEXT && data.role != SUI_RADIO_GROUP &&
+               data.role != SUI_MENU && data.role != SUI_MENU_BAR &&
+               data.role != SUI_GRID && data.role != SUI_GROUP && data.role != SUI_TABLE_CELL &&
+               data.role != SUI_DIALOG && data.role != SUI_ALERT_DIALOG &&
+               data.role != SUI_TAB_LIST && data.role != SUI_TAB_PANEL &&
+               !sui_live(&data) && data.role != SUI_REGION && data.role != SUI_TOOLBAR && data.role != SUI_PROGRESS_BAR &&
+               data.role != SUI_NOTE && data.role != SUI_DESCRIPTION_LIST &&
+               data.role != SUI_TERM && data.role != SUI_DEFINITION;
     }
     RECT bounds(long id) const {
         RECT area = {};
@@ -258,6 +267,18 @@ public:
                 if (i + 1 == focus) focusMoved = true;
                 else moved = moved ? -1 : i + 1;
             }
+        }
+        for (long i = 0; i < size; ++i) {
+            if (!sui_live(&next[i].data)) continue;
+            long j = reorder ? 0 : i;
+            while (j < oldCount && old[j].data.key != next[i].data.key) ++j;
+            if (j < oldCount && old[j].data.role == next[i].data.role &&
+                !wcscmp(next[i].name, old[j].name) && !wcscmp(next[i].value, old[j].value)) continue;
+#ifdef EVENT_OBJECT_LIVEREGIONCHANGED
+            NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, hwnd, OBJID_CLIENT, i + 1);
+#else
+            if (next[i].data.role == SUI_ALERT) NotifyWinEvent(EVENT_SYSTEM_ALERT, hwnd, OBJID_CLIENT, i + 1);
+#endif
         }
         if (moved) NotifyWinEvent(EVENT_OBJECT_LOCATIONCHANGE, hwnd, OBJID_CLIENT,
                                   moved > 0 ? moved : CHILDID_SELF);
@@ -344,12 +365,16 @@ public:
         if (id.lVal) {
             const auto &item = children[id.lVal - 1].data;
             if (item.state & 2) state |= STATE_SYSTEM_UNAVAILABLE;
-            else if (roles[item.role] != ROLE_SYSTEM_STATICTEXT) state |= STATE_SYSTEM_FOCUSABLE;
+            else if (focusable(id.lVal)) state |= STATE_SYSTEM_FOCUSABLE;
             if (item.state & 4) state |= STATE_SYSTEM_CHECKED;
+            if (item.state & 64) state |= STATE_SYSTEM_MIXED;
+            if (item.state & 256) state |= STATE_SYSTEM_READONLY;
+            if (item.state & 512) state |= STATE_SYSTEM_MULTISELECTABLE;
+            if (item.state & SUI_OFFSCREEN) state |= STATE_SYSTEM_OFFSCREEN;
             if (item.state & 8) state |= STATE_SYSTEM_SELECTED;
             if (item.state & 16) state |= STATE_SYSTEM_EXPANDED;
             if (item.state & 32) state |= STATE_SYSTEM_COLLAPSED;
-            if (roles[item.role] == ROLE_SYSTEM_LISTITEM && !(item.state & 2))
+            if (sui_selectable(&item))
                 state |= STATE_SYSTEM_SELECTABLE;
         }
         if (focused == id.lVal && GetFocus() == hwnd) state |= STATE_SYSTEM_FOCUSED;

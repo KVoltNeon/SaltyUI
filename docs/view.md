@@ -60,7 +60,7 @@ Use `View.space` for a named spacer. Fixed children may overflow their parent. S
 
 ## Appearance and motion
 
-Pass a [WidgetTheme](../src/widgets.blood) to `mount`, `mount_at` or a direct control's `WidgetStyle`. Start with `salty.WidgetTheme.light()` or `salty.WidgetTheme.dark()`. Both use comfortable sizing. Calling `.compact()` switches to a 30 DIP control height, 13 DIP text and a 6 DIP gap. Calling `.comfortable()` restores 36, 14 and 8 DIPs. Direct controls use the rectangles you supply.
+Pass a [WidgetTheme](../src/widgets.blood) to `mount`, `mount_at` or a direct control's `WidgetStyle`. Start with `salty.WidgetTheme.light()` or `salty.WidgetTheme.dark()`. Both use 13 DIP text, 24 DIP buttons, 28 DIP fields and an 8 DIP gap. Calling `.compact()` gives fields and buttons a 24 DIP height and a 6 DIP gap. Calling `.comfortable()` gives controls a 36 DIP height, 14 DIP text and an 8 DIP gap. A literal `WidgetTheme {}` keeps the older sizes and button weight. Direct controls use the rectangles you supply.
 
 | Use | Theme fields |
 | --- | --- |
@@ -77,6 +77,8 @@ The [Gallery](../examples/gallery.blood) combines direct controls with keyed che
 For a keyed slider, mount `View.slider("gain", "Gain", app.gain)`. In the event handler, call `f.slider_change(f.path(["gain"]), e, app.gain)` and store any returned value. The keyed version retains its last painted range and rectangle. In direct mode, call `Slider.change` with the same configuration used for drawing. [Prism](../examples/prism.blood) uses `Frame.slider_value` for formatted accessible values such as percentages and seconds.
 
 `Frame.card` and `Frame.badge` are [decorative](../src/surfaces.blood). Include their meaning in a nearby accessible label. `Frame.progress` publishes a read-only percentage and animates the visible value. [Frame.notice and Frame.tooltip](../src/feedback.blood) support a read-only status message and a noninteractive hover or focus hint. The application determines when to dismiss a notice.
+
+For a timed message or an Undo button, paint a [notification stack](controls.md#notifications) after the page.
 
 ## Measured toolbars
 
@@ -107,7 +109,7 @@ The desktop host measures labels after the pure view requests their widths. If w
 
 Declare a stable strip ID, a list of `salty.Tab { key, label, disabled }` and an enabled selected ID. Paint with `f.tabs(strip, bounds, tabs, selected, theme)`. Call `salty.tab_change(f, e, tabs, selected)` before application shortcuts, store the returned selection and redraw. [Workspace](../examples/workspace.blood) uses `.All` to synchronize its inspectors.
 
-One enabled tab participates in Tab traversal. Left and Right wrap, Home and End choose the first and last enabled items. The [strip](../src/tabs.blood) exposes buttons with selected state and animates the underline between measured labels. Call `f.tab_panel(key, bounds, label)` for a separate read-only panel name. Mount only the selected content. Dedicated native tab roles and programmatic relationships between tabs and panels remain open.
+One enabled tab participates in Tab traversal. Left and Right wrap, Home and End choose the first and last enabled items. The [strip](../src/tabs.blood) exposes buttons with selected state and moves a single rounded background between selected tabs. Call `f.tab_panel(key, bounds, label)` for a separate read-only panel name. Mount only the selected content. Dedicated native tab roles and programmatic relationships between tabs and panels remain open.
 
 Text controls use single-line native shaping. [Document](../src/document.blood) retains a logical grapheme column during vertical navigation. Variable-width text and mixed-direction text may land at a different horizontal pixel. The Core Text and Canvas selection paths draw one horizontal span, so a selection crossing multiple visual runs can highlight the wrong characters.
 

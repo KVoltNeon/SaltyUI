@@ -1,0 +1,419 @@
+namespace salty
+
+priv struct SegmentTrial {
+    priv field: DateTimeField
+    priv labels: DateLabels = .{}
+    priv reply: DateTimeReply = .Ignored
+}
+
+priv fn input_trial(kind: DateTimeKind, locale: str = "en-US") -> SegmentTrial {
+    let value = DateTimeValue { date:CivilDate.new(2024,2,29),time:ClockTime.new(23,58,29) }
+    let field = DateTimeField.new("due",kind,value)
+    field.format = DateTimeFormat.locale(locale)
+    field.seconds = kind == .Time
+    SegmentTrial { field:move field }
+}
+
+impl Application for SegmentTrial {
+    fn view(app: SegmentTrial, mut f: Frame) {
+        let theme = WidgetTheme.dark()
+        let input = f.date_time_field(app.field,"Booking",1u64,theme,app.labels).w(236.0)
+        let root = col().pad(16.0).gap(12.0).child(move input)
+            .child(text("Other").named("other").press("Other",2u64))
+        assert f.show_actions<u64>(move root,theme)
+    }
+    fn event(mut app: SegmentTrial, e: Event, f: Frame, mut out: Commands) -> Update {
+        app.reply = app.field.handle(e,f,mut out)
+        if app.reply == .Ignored { .Quiet } else { .Redraw }
+    }
+}
+
+priv fn input_draw(app: SegmentTrial, mut f: Frame) {
+    draw_at(app,mut f,.{ width:268.0,height:140.0 },f.time_ns+50000000)
+}
+
+priv fn input_frame(app: SegmentTrial) -> Frame {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,268.0,140.0))
+    f.focused = true
+    input_draw(app,mut f)
+    move f
+}
+
+priv fn input_event(mut app: SegmentTrial, mut f: Frame, e: Event) {
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,e,mut out)
+}
+
+priv fn input_key(mut app: SegmentTrial, mut f: Frame, key: u64, modifiers: u32 = 0) {
+    input_event(mut app,mut f,.{ kind:.KeyDown,data:.{ key,modifiers } })
+}
+
+priv fn type_digits(mut app: SegmentTrial, mut f: Frame, ascii: str) {
+    for i in 0..ascii.len() { input_event(mut app,mut f,.{ kind:.Text,data:.{},text:ascii[i..i+1].clone() }) }
+}
+
+test "a segmented clock auto-advances once, changes period and wraps each unit independently" {
+    let app = input_trial(.Time)
+    let f = input_frame(app)
+    let hour = f.path(["due","hour"])
+    let minute = f.path(["due","minute"])
+    let second = f.path(["due","second"])
+    let period = f.path(["due","period"])
+    assert f.tab_order() == [hour,minute,second,period,f.path(["other"])]
+    assert f.access.find(f.identified("due"),.Group).is_some()
+    assert f.access.find(hour,.SpinButton).is_some() && !f.access.actionable(hour)
+    let exposed = std.text.from_utf8_lossy(f.access.strings.view_of())
+    assert exposed.contains("Hour\u{0}11\u{0}") && exposed.contains("AM/PM\u{0}PM\u{0}")
+    input_key(mut app,mut f,9)
+    type_digits(mut app,mut f,"12:")
+    assert f.focus == minute
+    type_digits(mut app,mut f,"34:56")
+    assert f.focus == period
+    assert app.field.value().time == ClockTime.new(12,34,56)
+    type_digits(mut app,mut f,"a")
+    assert app.field.value().time == ClockTime.new(0,34,56)
+    input_key(mut app,mut f,37)
+    input_key(mut app,mut f,38)
+    assert app.field.value().time == ClockTime.new(0,34,57)
+    input_key(mut app,mut f,35)
+    input_key(mut app,mut f,38)
+    input_key(mut app,mut f,37)
+    input_key(mut app,mut f,34)
+    assert app.field.value().time == ClockTime.new(0,30,0)
+    input_key(mut app,mut f,36)
+    input_key(mut app,mut f,8)
+    assert app.field.value().time.is_none()
+    input_draw(app,mut f)
+    assert std.text.from_utf8_lossy(f.access.strings.view_of()).contains("Minute\u{0}empty\u{0}")
+    type_digits(mut app,mut f,"59")
+    input_key(mut app,mut f,13)
+    assert app.reply == .Committed && app.field.value().time == ClockTime.new(0,59,0)
+    input_key(mut app,mut f,9)
+    assert f.focus == period
+}
+
+test "localized date parts preserve leading zero and use leap year limits" {
+    let app = input_trial(.Date,"en-GB")
+    let f = input_frame(app)
+    input_key(mut app,mut f,9)
+    assert f.focus == f.path(["due","day"])
+    type_digits(mut app,mut f,"28/0")
+    input_draw(app,mut f)
+    assert std.text.from_utf8_lossy(f.access.strings.view_of()).contains("Month\u{0}00\u{0}")
+    type_digits(mut app,mut f,"2/2")
+    input_draw(app,mut f)
+    assert std.text.from_utf8_lossy(f.access.strings.view_of()).contains("Year\u{0}2\u{0}")
+    type_digits(mut app,mut f,"025")
+    input_key(mut app,mut f,13)
+    assert app.field.value().date == CivilDate.new(2025,2,28)
+    input_key(mut app,mut f,37)
+    input_key(mut app,mut f,37)
+    input_key(mut app,mut f,38)
+    assert app.field.value().date == CivilDate.new(2025,2,1)
+    input_key(mut app,mut f,33)
+    assert app.field.value().date == CivilDate.new(2025,2,8)
+    input_key(mut app,mut f,35)
+    input_key(mut app,mut f,39)
+    input_key(mut app,mut f,38)
+    assert app.field.value().date == CivilDate.new(2025,3,28)
+    input_key(mut app,mut f,9)
+    input_key(mut app,mut f,9)
+    assert f.focus == f.path(["other"]) && app.reply == .Committed
+    input_key(mut app,mut f,9,1)
+    assert f.focus == f.path(["due","year"])
+    app.field.set(.{ date:CivilDate.new(2024,2,29) })
+    input_key(mut app,mut f,38)
+    assert app.field.value().date == CivilDate.new(2025,2,28)
+}
+
+test "calendar date plus time paste is atomic, preserves hidden seconds and rejects invalid days" {
+    let app = input_trial(.Both)
+    let f = input_frame(app)
+    input_key(mut app,mut f,9)
+    let old = app.field.value()
+    for text in ["2025-02-29T09:30","2024-03-30T24:00","2024-02-01","11:00","2024-02-29T04:15Z"] {
+        input_key(mut app,mut f,86,2)
+        input_event(mut app,mut f,.{ kind:.Paste,data:.{},text:text.clone() })
+        assert app.reply == .Invalid && app.field.value() == old
+    }
+    input_key(mut app,mut f,86,2)
+    input_event(mut app,mut f,.{ kind:.Paste,data:.{},text:"\u{2066}3/5/2024 2:15:27 PM\u{2069}" })
+    assert app.reply == .Committed
+    assert app.field.value() == DateTimeValue { date:CivilDate.new(2024,3,5),time:ClockTime.new(14,15,27) }
+    input_key(mut app,mut f,38)
+    assert app.field.value() == DateTimeValue { date:CivilDate.new(2024,4,5),time:ClockTime.new(14,15,27) }
+    input_key(mut app,mut f,86,2)
+    input_key(mut app,mut f,9)
+    input_event(mut app,mut f,.{ kind:.Paste,data:.{},text:"2024-02-29T02:00" })
+    assert app.reply == .Ignored && app.field.value().date == CivilDate.new(2024,4,5)
+}
+
+test "bounded drafts keep the last accepted time until commit and blocked controls do not edit" {
+    let app = input_trial(.Time,"en-GB")
+    app.field.min = .{ time:ClockTime.new(8,30,0) }
+    app.field.max = .{ time:ClockTime.new(17,15,0) }
+    app.field.set(.{ time:ClockTime.new(10,5,10) })
+    app.field.minute_step = 15
+    let f = input_frame(app)
+    let old = app.field.value()
+    input_key(mut app,mut f,9)
+    type_digits(mut app,mut f,"23")
+    assert app.field.value() == old && app.field.invalid() && app.reply == .Invalid
+    input_key(mut app,mut f,13)
+    assert app.reply == .Committed && !app.field.invalid()
+    assert app.field.value() == app.field.max
+    input_key(mut app,mut f,40)
+    assert app.field.value().time == ClockTime.new(17,0,0)
+    app.field.read_only = true
+    input_draw(app,mut f)
+    assert f.access.find(f.path(["due","hour"]),.SpinButton,.{ read_only:true }).is_some()
+    input_key(mut app,mut f,38)
+    type_digits(mut app,mut f,"04")
+    assert app.field.value().time == ClockTime.new(17,0,0)
+    input_key(mut app,mut f,39)
+    assert f.focus == f.path(["due","second"])
+    app.field.disabled = true
+    app.field.read_only = false
+    input_key(mut app,mut f,38)
+    assert app.field.value().time == ClockTime.new(17,0,0)
+    input_draw(app,mut f)
+    assert f.tab_order() == [f.path(["other"])]
+    assert f.access.find(f.path(["due"]),.Group,.{ disabled:true }).is_some()
+    assert f.access.find(f.path(["due","hour"]),.SpinButton,.{ disabled:true }).is_some()
+}
+
+test "an empty segmented clock rejects signed or multibyte digits and cancels a pending paste" {
+    let app = input_trial(.Time)
+    app.field.set(.{})
+    let f = input_frame(app)
+    let p = Packet { key:1,x:26.0,y:29.0 }
+    input_event(mut app,mut f,.{ kind:.Down,data:p })
+    input_event(mut app,mut f,.{ kind:.Up,data:p })
+    assert f.focus == f.path(["due","hour"])
+    for text in ["-1","１","2a","\u{0}","22:59"] {
+        input_event(mut app,mut f,.{ kind:.Text,data:.{},text:text.clone() })
+        assert app.reply == .Ignored && app.field.value().time.is_none()
+    }
+    type_digits(mut app,mut f,"00:59:20p")
+    assert app.field.value().time == ClockTime.new(12,59,20)
+    input_key(mut app,mut f,86,2)
+    input_event(mut app,mut f,.{ kind:.Cancel,data:.{} })
+    input_event(mut app,mut f,.{ kind:.Paste,data:.{},text:"05:12" })
+    assert app.field.value().time == ClockTime.new(12,59,20)
+    input_key(mut app,mut f,86,2)
+    input_event(mut app,mut f,.{ kind:.Blur,data:.{} })
+    input_event(mut app,mut f,.{ kind:.Paste,data:.{},text:"06:30" })
+    assert app.field.value().time == ClockTime.new(12,59,20)
+    input_event(mut app,mut f,.{ kind:.Focus,data:.{} })
+    input_event(mut app,mut f,.{ kind:.Paste,data:.{},text:"06:30" })
+    assert app.field.value().time == ClockTime.new(12,59,20)
+}
+
+test "date and time bounds compare whole instants with mixed and inverted limits rejected safely" {
+    let app = input_trial(.Both,"en-GB")
+    app.field.min = .{ date:CivilDate.new(2024,2,29),time:ClockTime.new(20,0) }
+    app.field.max = .{ date:CivilDate.new(2024,3,1),time:ClockTime.new(10,0) }
+    let f = input_frame(app)
+    input_key(mut app,mut f,9)
+    input_key(mut app,mut f,86,2)
+    input_event(mut app,mut f,.{ kind:.Paste,data:.{},text:"2024-03-01T09:00:25" })
+    assert app.field.value() == DateTimeValue { date:CivilDate.new(2024,3,1),time:ClockTime.new(9,0,25) }
+    input_key(mut app,mut f,86,2)
+    input_event(mut app,mut f,.{ kind:.Paste,data:.{},text:"2024-03-01T10:00:01" })
+    assert app.field.value() == app.field.max
+    app.field.min = .{ date:CivilDate.new(2024,3,2) }
+    input_key(mut app,mut f,13)
+    assert app.reply == .Invalid && app.field.value() == app.field.max
+}
+
+test "numeric date separators stay in their section and accept a trailing dot" {
+    let app = input_trial(.Both,"ko-KR")
+    let f = input_frame(app)
+    input_key(mut app,mut f,9)
+    assert f.focus == f.path(["due","year"])
+    type_digits(mut app,mut f,":")
+    assert f.focus == f.path(["due","year"])
+    input_key(mut app,mut f,86,2)
+    input_event(mut app,mut f,.{ kind:.Paste,data:.{},text:"2025. 4. 8. 14:59" })
+    assert app.field.value() == DateTimeValue { date:CivilDate.new(2025,4,8),time:ClockTime.new(14,59) }
+    type_digits(mut app,mut f,"2026/05-06 11:30")
+    assert app.field.value() == DateTimeValue { date:CivilDate.new(2026,5,6),time:ClockTime.new(11,30) }
+    input_key(mut app,mut f,37)
+    type_digits(mut app,mut f,"/")
+    assert f.focus == f.path(["due","hour"])
+}
+
+test "clipboard replies cannot overwrite later typing or a field made read only" {
+    let app = input_trial(.Time,"en-GB")
+    let f = input_frame(app)
+    input_key(mut app,mut f,9)
+    input_key(mut app,mut f,86,2)
+    type_digits(mut app,mut f,"1")
+    input_event(mut app,mut f,.{ kind:.Paste,data:.{},text:"09:13" })
+    assert app.field.value().time == ClockTime.new(1,58,29)
+    input_key(mut app,mut f,86,2)
+    app.field.read_only = true
+    input_event(mut app,mut f,.{ kind:.Paste,data:.{},text:"09:13" })
+    app.field.read_only = false
+    input_event(mut app,mut f,.{ kind:.Paste,data:.{},text:"09:13" })
+    assert app.field.value().time == ClockTime.new(1,58,29)
+}
+
+test "typing February 29 waits for the full year before a leap adjustment" {
+    for locale in ["en-US","en-GB"] {
+        let app = input_trial(.Date,locale)
+        app.field.set(.{})
+        let f = input_frame(app)
+        input_key(mut app,mut f,9)
+        type_digits(mut app,mut f,if locale == "en-US" { "02/29/2024" } else { "29/02/2024" })
+        input_key(mut app,mut f,13)
+        assert app.field.value().date == CivilDate.new(2024,2,29)
+        type_digits(mut app,mut f,"2024")
+        assert app.field.value().date == CivilDate.new(2024,2,29)
+        type_digits(mut app,mut f,"2025")
+        assert app.field.value().date == CivilDate.new(2025,2,28)
+    }
+}
+
+test "typing native Korean punctuation does not skip the month or day" {
+    let app = input_trial(.Both,"ko-KR")
+    let f = input_frame(app)
+    input_key(mut app,mut f,9)
+    type_digits(mut app,mut f,"2025. 04. 08. 14:59")
+    input_key(mut app,mut f,13)
+    assert app.field.value() == DateTimeValue { date:CivilDate.new(2025,4,8),time:ClockTime.new(14,59,29) }
+}
+
+test "segment inspection never contains a draft, even when a four digit year is measured before paint" {
+    for reduced in [false,true] {
+        let app = input_trial(.Date,"en-GB")
+        let f = input_frame(app)
+        f.set_reduced_motion(reduced)
+        f.enable_inspection(true)
+        let year = f.path(["due","year"])
+        assert f.request_focus(year)
+        type_digits(mut app,mut f,"1784")
+        input_draw(app,mut f)
+        let tree = f.snapshot()
+        assert !tree.nodes.any({ n => n.label.contains("1784") || n.name.contains("1784") })
+        assert tree.nodes.any({ n => n.key == year && n.role == "spinbutton" && n.action == "range" && !n.shortened })
+        assert std.text.from_utf8_lossy(f.access.strings.view_of()).contains("Year\u{0}1784\u{0}")
+        assert f.action<u64>(.{ kind:.Activate,data:.{ key:year } }).is_none()
+        assert f.change<u64>(.{ kind:.Activate,data:.{ key:year } }).is_none()
+    }
+}
+
+test "read-only clock separators can navigate while numbers and stepping remain inert" {
+    let app = input_trial(.Time)
+    app.field.read_only = true
+    let before = app.field.value()
+    let f = input_frame(app)
+    input_key(mut app,mut f,9)
+    type_digits(mut app,mut f,"12:34:")
+    assert f.focus == f.path(["due","second"])
+    input_key(mut app,mut f,38)
+    input_key(mut app,mut f,8)
+    assert app.field.value() == before
+}
+
+test "a locale switch during year entry preserves both focus and the partial value" {
+    let app = input_trial(.Date,"en-GB")
+    let f = input_frame(app)
+    let year = f.path(["due","year"])
+    assert f.request_focus(year)
+    type_digits(mut app,mut f,"20")
+    app.labels = .{ year:"年",month:"月",day:"\u{0}",empty:"未入力" }
+    app.field.format = DateTimeFormat.locale("ja-JP")
+    input_draw(app,mut f)
+    let names = std.text.from_utf8_lossy(f.access.strings.view_of())
+    assert f.has_focus(year) && f.tab_order()[0] == year
+    assert names.contains("年\u{0}20\u{0}") && names.contains("Day\u{0}29\u{0}")
+    type_digits(mut app,mut f,"28")
+    assert app.field.value().date == CivilDate.new(2028,2,29)
+    assert f.focus == f.path(["due","month"])
+    input_key(mut app,mut f,8)
+    input_draw(app,mut f)
+    assert std.text.from_utf8_lossy(f.access.strings.view_of()).contains("月\u{0}未入力\u{0}")
+}
+
+test "independent date and time bounds both apply on one paste" {
+    let app = input_trial(.Both,"en-GB")
+    app.field.min = .{ date:CivilDate.new(2024,3,5) }
+    app.field.max = .{ time:ClockTime.new(10,0) }
+    let f = input_frame(app)
+    input_key(mut app,mut f,9)
+    input_key(mut app,mut f,86,2)
+    input_event(mut app,mut f,.{ kind:.Paste,data:.{},text:"2024-03-01T18:00" })
+    assert app.reply == .Committed && !app.field.invalid()
+    assert app.field.value() == DateTimeValue { date:app.field.min.date,time:app.field.max.time }
+    app.field.min = .{ time:ClockTime.new(15,30) }
+    app.field.max = .{ date:CivilDate.new(2024,3,1) }
+    input_key(mut app,mut f,13)
+    assert app.reply == .Committed && !app.field.invalid()
+    assert app.field.value() == DateTimeValue { date:app.field.max.date,time:app.field.min.time }
+}
+
+test "single component controls ignore irrelevant limits when validating and wrapping" {
+    let app = input_trial(.Time,"en-GB")
+    app.field.min = .{ date:CivilDate.new(2024,3,2) }
+    app.field.max = .{ date:CivilDate.new(2024,3,1) }
+    let f = input_frame(app)
+    assert !app.field.invalid()
+    input_key(mut app,mut f,9)
+    input_key(mut app,mut f,38)
+    assert app.field.value().time == ClockTime.new(0,58,29)
+    let date = input_trial(.Date)
+    date.field.min = .{ time:ClockTime.new(22,0) }
+    date.field.max = .{ time:ClockTime.new(1,0) }
+    assert !date.field.invalid()
+}
+
+test "turning read-only before navigation cancels a provisional year" {
+    for key in [37u64,9] {
+        let app = input_trial(.Date,"en-GB")
+        let old = app.field.value()
+        let f = input_frame(app)
+        assert f.request_focus(f.path(["due","year"]))
+        type_digits(mut app,mut f,"20")
+        assert app.field.value() == old
+        app.field.read_only = true
+        input_draw(app,mut f)
+        input_key(mut app,mut f,key)
+        assert app.field.value() == old
+    }
+}
+
+test "a daily clock cap can exclude the first or last day of a combined interval" {
+    let app = input_trial(.Both,"en-GB")
+    let f = input_frame(app)
+    input_key(mut app,mut f,9)
+    let morning = DateTimeValue { time:ClockTime.new(10,0) }
+    let evening = DateTimeValue { time:ClockTime.new(18,0) }
+    app.field.min = .{ date:CivilDate.new(2024,3,1),time:evening.time }
+    app.field.max = morning
+    let next = DateTimeValue { date:CivilDate.new(2024,3,2),time:ClockTime.new(9,0) }
+    app.field.set(next)
+    assert !app.field.invalid() && app.field.value() == next
+    app.field.set(app.field.min)
+    assert app.field.invalid()
+    input_key(mut app,mut f,13)
+    assert app.reply == .Committed
+    assert app.field.value() == DateTimeValue { date:next.date,time:ClockTime.new(0,0) }
+    app.field.min = evening
+    app.field.max = .{ date:CivilDate.new(2024,3,1),time:morning.time }
+    let prev = DateTimeValue { date:CivilDate.new(2024,2,29),time:ClockTime.new(19,0) }
+    app.field.set(prev)
+    assert !app.field.invalid() && app.field.value() == prev
+    app.field.set(app.field.max)
+    input_key(mut app,mut f,13)
+    assert app.reply == .Committed
+    assert app.field.value() == DateTimeValue { date:prev.date,time:ClockTime.new(23,59,59) }
+    let old = app.field.value()
+    app.field.max.date = CivilDate.new(1,1,1)
+    input_key(mut app,mut f,13)
+    assert app.reply == .Invalid && app.field.value() == old
+    app.field.max = morning
+    app.field.min.date = CivilDate.new(9999,12,31)
+    input_key(mut app,mut f,13)
+    assert app.reply == .Invalid && app.field.value() == old
+}

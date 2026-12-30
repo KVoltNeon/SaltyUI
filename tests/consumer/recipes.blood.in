@@ -89,7 +89,7 @@ test "transport controls bind actions and retire the queue at rest" {
 }
 
 @derive(std.Json)
-priv enum PanelAction { Toggle, Gain, Query, Export, Pin, Share }
+priv enum PanelAction { Monitor, Toggle, Gain, Query, Export, Pin, Share }
 
 priv fn panel_controls(field: salty.Field, enabled: bool, gain: f32) -> salty.View {
     let icon_path = "M4 12 H20"
@@ -107,6 +107,7 @@ priv fn panel_controls(field: salty.Field, enabled: bool, gain: f32) -> salty.Vi
     salty.View.column("panel", [
         salty.View.heading("title", "Controls", .{ length: 28.0 }),
         salty.View.field("query", field, "Filter", .{ length: 36.0 }).on(PanelAction.Query),
+        salty.View.switch_control("monitor","Monitor",enabled,.{ length: 32.0 }).on(PanelAction.Monitor),
         salty.View.checkbox("mute", "Mute alerts", enabled, .{ length: 32.0 }).on(PanelAction.Toggle),
         salty.View.slider("gain", "Gain", gain, .{ length: 32.0 }, 0.0, 1.0, 0.1).on(PanelAction.Gain),
         move buttons,
@@ -121,6 +122,9 @@ test "form, range, media and icon controls report typed changes and reject inval
     f.begin_at(packet, 0)
     assert f.mount(panel_controls(field, false, 0.5))
     f.commit()
+    let monitor = f.path(["panel","monitor"])
+    assert f.change<PanelAction>(salty.Event { kind: .Activate,data: .{ key: monitor } }) is .Some(change) &&
+        change.action is .Monitor && change.change is .Checked(true)
     let mute = f.path(["panel", "mute"])
     let gain = f.path(["panel", "gain"])
     let export_btn = f.path(["panel", "tools", "export"])
@@ -373,7 +377,7 @@ priv fn note_row(id: u64, title: str, pinned: bool) -> salty.El {
             .size(36.0,36.0).center().radius(9.0).hover_scale(1.05)
             .fill(if pinned { 0xd5f4e5ff } else { 0xf5f5f5ff })
             .child(salty.icon(salty.Icon.pin())))
-        .child(salty.control(salty.View.button("open",title).on(NoteAction.Open(id))).grow())
+        .child(salty.button("open",title,NoteAction.Open(id)).grow())
 }
 
 test "named rows share typed actions with embedded controls" {
@@ -388,11 +392,46 @@ test "named rows share typed actions with embedded controls" {
     assert f.action<NoteAction>(salty.Event { kind: .Activate,data: .{ key: open } }) is .Some(.Open(10))
 }
 
-// A named drawer and its toggle share the row's scope. Keep the closing
-// content available until it has slid out. The frame owns the clock.
+test "the public scroll options literal works in a packaged client" {
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,160.0,40.0))
+    let options = salty.Scroll { anchor: false,follow_end: true }
+    let list = salty.col().named("notes").scroll(move options).child(salty.text("Draft").h(80.0))
+    assert f.show(move list)
+    f.commit()
+    assert f.scroll_info(f.path(["notes"])) is .Some(info) && info.content == 80.0
+}
+
 @derive(Copy, std.Json)
 priv enum PrintAction { Inspect, Close }
 
+priv fn print_shelf(title: str, path: str) -> salty.El {
+    let cover = salty.image(path).named("cover").press("Inspect $title",PrintAction.Inspect)
+        .w_fraction(0.25,96.0,180.0).aspect_ratio(1.0).radius(12.0).pad(10.0)
+        .scrim([.{ offset: 0.4,color: 0x0b182000 },.{ offset: 1.0,color: 0x0b1820de }])
+        .child(salty.col().child(salty.spacer())
+            .child(salty.text("Inspect").font(14.0,600).color(0xffffffff).group_color(0xffdb88ff)))
+    salty.row().named("shelf").gap(16.0)
+        .child(move cover)
+        .child(salty.heading("title",title).grow().font(32.0,700).fit_font(16.0))
+}
+
+test "a responsive print shelf keeps square artwork and a readable title" {
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,320.0,180.0))
+    f.enable_inspection(true)
+    for width in [320.0f32,560.0] {
+        f.begin(.{ width,height: 180.0 })
+        assert f.show_actions<PrintAction>(print_shelf("Alpine lake","assets/atlas/1.jpg"))
+        f.commit()
+        let key = f.path(["shelf","cover"])
+        let side = if width == 320.0 { 96.0f32 } else { 140.0f32 }
+        assert f.target_bounds(key) is .Some(box) && box.w == side && box.h == side
+        assert f.snapshot().nodes.any({ n => n.name == "title" && n.visible && !n.shortened })
+        assert f.action<PrintAction>(salty.Event { kind: .Activate,data: .{ key } }) is .Some(.Inspect)
+    }
+}
+
+// A named drawer and its toggle share the row's scope. Keep the closing
+// content available until it has slid out. The frame owns the clock.
 priv fn print_row(open: bool) -> salty.El {
     let cover = salty.row().named("toggle").press("Inspect Cypress",PrintAction.Inspect)
         .grow().h(112.0).padding(18.0,0.0).radius(16.0).expanded(open)
@@ -402,7 +441,7 @@ priv fn print_row(open: bool) -> salty.El {
     let details = salty.col().named("details").size(156.0,112.0).pad(12.0).gap(8.0)
         .fill(0xf4eedfff).color(0x233c37ff).radius(16.0)
         .child(salty.text("Print 07 of 40").font(15.0,600).grow())
-        .child(salty.control(salty.View.button("done","Done").on(PrintAction.Close)).h(36.0))
+        .child(salty.button("done","Done",PrintAction.Close).h(36.0))
         .shown(open,.{ x: 16.0,restore: "toggle" })
     salty.row().gap(12.0).child(move cover).child(move details)
 }
@@ -432,4 +471,727 @@ test "open a print inspector and return focus while it closes" {
     assert f.show_actions<PrintAction>(print_row(false))
     f.commit()
     assert f.focus == toggle && !f.access.contains(done) && f.animating()
+}
+
+@derive(Copy, std.Json)
+priv enum Audio { Mute, Gain, Reset }
+
+priv fn mixer(muted: bool, gain: f32) -> salty.El {
+    salty.col().named("audio").gap(12.0)
+        .child(salty.toolbar().gap(8.0)
+            .child(salty.toggle("mute","Mute",muted,Audio.Mute))
+            .child(salty.button("reset","Reset",Audio.Reset)))
+        .child(salty.slider("gain","Gain",gain,Audio.Gain).disabled(muted))
+}
+
+test "a typed mixer changes gain and disables the slider when muted" {
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,320.0,200.0))
+    assert f.show_actions<Audio>(mixer(false,0.5))
+    f.commit()
+    let gain = f.path(["audio","gain"])
+    assert f.request_focus(gain)
+    let step = salty.Event { kind: .KeyDown,data: .{ key: 39 } }
+    assert f.change<Audio>(step) is .Some(edit) && edit.action is .Gain && edit.change is .Range(x) && x > 0.5
+    let click = salty.Event { kind: .Activate,data: .{ key: f.path(["audio","mute"]) } }
+    assert f.change<Audio>(click) is .Some(toggle) && toggle.action is .Mute && toggle.change is .Checked(true)
+    f.begin(.{ width: 320.0,height: 200.0 })
+    assert f.show_actions<Audio>(mixer(true,0.5))
+    f.commit()
+    assert !f.access.actionable(gain)
+}
+
+@derive(Copy,std.Json)
+priv enum Trim { Start, End }
+
+test "interval handles accept two edits before the next paint" {
+    let clip = salty.SliderRange { low:25.0,high:75.0,max:100.0,step:5.0,gap:10.0 }
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,240.0,44.0))
+    let input = salty.range_slider("clip","Clip",clip,Trim.Start,Trim.End).w(220.0)
+    assert f.show_actions<Trim>(salty.col().child(move input),salty.WidgetTheme.light())
+    f.commit()
+    assert f.request_focus(f.path(["clip","low"]))
+    let end = salty.Event { kind:.KeyDown,data:.{ key:35 } }
+    assert clip.handle(end,f,Trim.Start,Trim.End)
+    assert f.request_focus(f.path(["clip","high"]))
+    let home = salty.Event { kind:.KeyDown,data:.{ key:36 } }
+    assert !clip.handle(home,f,Trim.Start,Trim.End)
+    assert clip.low == 65.0 && clip.high == 75.0
+    assert clip.handle(end,f,Trim.Start,Trim.End) && clip.high == 100.0
+}
+
+test "decimal drafts keep the last accepted gain until commit" {
+    let gain = salty.NumberField.new(51,.Some(1.25),.{
+        min:.Some(-5.0),max:.Some(10.0),step:0.25,decimals:.Some(2),fixed_decimals:true
+    })
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,240.0,100.0))
+    f.focused = true
+    let input = salty.number_field("value",gain,"Gain").prompt("gain","Gain in dB")
+    assert f.show(salty.col().child(move input),salty.WidgetTheme.light())
+    f.commit()
+    assert f.request_focus(51)
+    let out = salty.Commands.new()
+    assert gain.handle(.{ kind:.KeyDown,data:.{ key:65,modifiers:2 } },f,mut out)
+    assert gain.handle(.{ kind:.Text,data:.{},text:"-2.756" },f,mut out)
+    assert gain.invalid() && gain.text() == "-2.756" && gain.value() == .Some(1.25)
+    assert gain.handle(.{ kind:.KeyDown,data:.{ key:13 } },f,mut out)
+    assert !gain.invalid() && gain.text() == "-2.76" && gain.value() == .Some(-2.76)
+}
+
+@derive(Copy,std.Json)
+priv enum Documents { Tabs }
+
+test "document tabs select by key and ask before closing" {
+    let tabs = salty.TabStrip.new("pages",[
+        .{ key:1,label:"Overview",pinned:true },.{ key:2,label:"Report",closable:true }
+    ])
+    let t = salty.WidgetTheme.light()
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,320.0,200.0))
+    let strip = f.tab_strip(tabs,f.bounds.w,Documents.Tabs,t)
+    let panel = tabs.panel(salty.text("Overview of the report"))
+    assert f.show_actions<Documents>(salty.col().child(move strip).child(move panel),t)
+    f.commit()
+    let out = salty.Commands.new()
+    let report = f.path(["pages","items","2","tab"])
+    assert tabs.handle(.{ kind:.Activate,data:.{ key:report } },f,mut out) == .Selected(2)
+    let remove = f.path(["pages","items","2","close"])
+    assert tabs.handle(.{ kind:.Activate,data:.{ key:remove } },f,mut out) == .Close(2)
+    assert tabs.items.len() == 2 && tabs.close(2) && tabs.selected == 1
+}
+
+@derive(Copy,Eq,std.Json)
+priv enum HeaderAction { Add, Pin, Save, Copy }
+
+test "window toolbar keeps its title between two action groups" {
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,360.0,92.0))
+    let save = 0u64
+    for saving in [false,true] {
+        f.begin(.{ width:360.0,height:92.0 })
+        let add = salty.icon_button("add","Add",salty.Icon.plus(),HeaderAction.Add,.{ intent:.Outline }).size(28.0,28.0)
+        let actions = salty.row().gap(4.0)
+            .child(salty.button("pin","Pin",HeaderAction.Pin,.{ intent:.Secondary }).size(64.0,28.0))
+            .child(salty.button("save",if saving { "Saving" } else { "Save" },HeaderAction.Save,
+                .{ intent:if saving { .Loading } else { .Primary } }).size(64.0,28.0))
+        let bar = salty.window_toolbar("header","Document actions",move add,move actions,.Some(salty.text("Release plans")))
+        assert f.show_actions<HeaderAction>(salty.col().child(move bar),salty.WidgetTheme.light())
+        f.commit()
+        if !saving { save = f.path(["header","save"]) }
+        assert save != 0 && f.path(["header","save"]) == save
+        let action = f.action<HeaderAction>(.{ kind:.Activate,data:.{ key:save } })
+        if saving { assert f.hit(320.0,24.0) == 0 && action.is_none() }
+        else { assert f.hit(320.0,24.0) == save && action == .Some(.Save) }
+    }
+}
+
+@derive(Copy,Eq)
+priv enum CopyPhase { Idle, Pending, Copied, Failed }
+
+priv struct CopyExcerpt {
+    priv phase: CopyPhase = .Idle
+    priv attempt: u64 = 0
+}
+
+priv fn excerpt_button(c: CopyExcerpt, t: salty.WidgetTheme) -> salty.El {
+    let label = match c.phase { .Idle => "Copy", .Pending => "Copying", .Copied => "Copied", .Failed => "Retry" }
+    let glyph = if c.phase == .Copied { salty.Icon.check() }
+        else { salty.Icon.outline("M8 8 H20 V21 H8 Z M4 16 V3 H15") }
+    if c.phase == .Copied { glyph.style.color = .Custom(t.success) }
+    let intent: salty.ButtonIntent = if c.phase == .Pending { .Loading }
+        else if c.phase == .Failed { .Warning } else { .Secondary }
+    salty.icon_label("copy",label,glyph,HeaderAction.Copy,.{ intent }).motion(.Still).keep_selection()
+}
+
+priv fn request_excerpt(mut c: CopyExcerpt, f: salty.Frame, e: salty.Event, source: str) -> Option<(u64,str)> {
+    if e.kind == .Timeout && e.data.key == c.attempt && c.phase == .Copied { c.phase = .Idle }
+    if c.phase == .Pending || f.action<HeaderAction>(e) != .Some(.Copy) { return .None }
+    c.attempt += 1
+    c.phase = .Pending
+    .Some((c.attempt,f.selected_text() ?? source.clone()))
+}
+
+// A host with salty.Services supplies the result of salty.clipboard_write(f.handle,value).
+// This single-button example reserves its timer tokens for copy attempts.
+priv fn finish_excerpt(mut c: CopyExcerpt, attempt: u64, written: bool, mut out: salty.Commands) {
+    if c.phase != .Pending || attempt != c.attempt { return }
+    c.phase = if written { .Copied } else { .Failed }
+    if written { out.send(.After { token:attempt,ms:2000 }) }
+}
+
+test "copy feedback requires confirmation and ignores an earlier reply or timeout" {
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,120.0,28.0))
+    let out = salty.Commands.new()
+    let c = CopyExcerpt {}
+    let t = salty.WidgetTheme.light()
+    let source = "Review 東京"
+    for i in [1u64,2,3] {
+        f.begin(.{ width:120.0,height:28.0 })
+        assert f.show_actions<HeaderAction>(excerpt_button(c,t),t)
+        f.commit()
+        let click = salty.Event { kind:.Activate,data:.{ key:f.path(["copy"]) } }
+        let .Some((attempt,value)) = request_excerpt(mut c,f,click,source) else { assert false; return }
+        assert attempt == i && value == source && request_excerpt(mut c,f,click,source).is_none()
+        f.begin(.{ width:120.0,height:28.0 })
+        assert f.show_actions<HeaderAction>(excerpt_button(c,t),t)
+        f.commit()
+        assert f.action<HeaderAction>(click).is_none() && f.tab_order().is_empty()
+        finish_excerpt(mut c,i-1,true,mut out)
+        assert c.phase == .Pending
+        finish_excerpt(mut c,i,i != 1,mut out)
+        if i == 1 { assert c.phase == .Failed && out.items.is_empty() }
+        else { assert c.phase == .Copied && out.items[i-2] is .After {token,ms} && token == i && ms == 2000 }
+    }
+    for token in [2u64,3] {
+        let _ = request_excerpt(mut c,f,.{ kind:.Timeout,data:.{ key:token } },source)
+        assert (c.phase == .Idle) == (token == 3)
+    }
+}
+
+@derive(Copy,std.Json)
+priv enum Schedule { Dates, Start, Accent, Groups, Entries }
+
+test "pick a day for a scheduled entry without losing its time or accent" {
+    let t = salty.WidgetTheme.light()
+    let start = salty.DateTimeValue { date:salty.CivilDate.new(2024,2,28),time:salty.ClockTime.new(9,30) }
+    let .Some(day) = start.date else { assert false; return }
+    let dates = salty.Calendar.new("dates",day)
+    let field = salty.DateTimeField.new("start",.Both,start)
+    field.format = salty.DateTimeFormat.locale("en-GB")
+    let accent = salty.ColorPicker.new(300,0x396bdfff)
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,320.0,660.0))
+    f.focused = true
+    let input = f.date_time_field(field,"Start",Schedule.Start,t)
+    assert f.show_actions<Schedule>(salty.col().gap(12.0)
+        .child(move input).child(salty.calendar(dates,Schedule.Dates,t))
+        .child(salty.color_picker("accent",accent,Schedule.Accent,"Accent",96.0)),t)
+    f.commit()
+    let key = f.path(["dates","grid","day-2024-02-29"])
+    let out = salty.Commands.new()
+    let reply = dates.handle(.{ kind:.Activate,data:.{ key } },f,mut out)
+    let .Picked(range) = reply else { assert false; return }
+    field.set(.{ date:.Some(range.start),time:field.value().time })
+    assert field.value().date == day.add_days(1) && field.value().time == start.time
+    assert accent.value().rgba() == 0x396bdfff
+}
+
+test "a virtual outline and table keep independent row identities" {
+    let t = salty.WidgetTheme.dark()
+    let groups = salty.Tree.new("groups")
+    assert groups.add(1,"Upcoming") && groups.add(2,"This week",1)
+    assert groups.set_expanded(1,true)
+    let columns: Vec<salty.TableColumn> = [
+        .{ id:1,title:"Entry",track:salty.Track.minmax(100.0,400.0),sortable:true }
+    ]
+    let entries = salty.Table.new("entries",move columns)
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,480.0,200.0))
+    let outline = f.tree(groups,Schedule.Groups,t).w(160.0)
+    let table = f.table(entries,10000,320.0,Schedule.Entries,t,{ i => i+1 }) { id,_ => "Entry $id" }
+    assert f.show_actions<Schedule>(salty.row().child(move outline).child(table.grow()),t)
+    f.commit()
+    assert f.identified("groups") != 0 && f.identified("entries") != 0
+    assert f.path(["groups","2"]) != 0 && f.path(["entries","2"]) != 0
+    assert f.path(["groups","2"]) != f.path(["entries","2"]) && f.path(["entries","10000"]) == 0
+}
+
+priv fn annotation(note: salty.Field, tags: salty.Picker, density: SettingsIntent) -> salty.El {
+    salty.col().gap(12.0)
+        .child(salty.radio_group<SettingsIntent>("size","Density",[
+            .{ name:"compact", label:"Compact", message:SettingsIntent.Compact, selected:density == .Compact },
+            .{ name:"roomy", label:"Comfortable", message:SettingsIntent.Comfortable, selected:density == .Comfortable }
+        ],true))
+        .child(salty.field("notes",note,"Notes"))
+        .child(salty.picker("tags",tags,"Tags","Find a tag"))
+}
+
+test "annotate a selection with a wrapping note and several tags" {
+    let note = salty.Field.multiline(20,"First line",2,4,true)
+    let tags = salty.Picker.new(21,22)
+    assert tags.add(101,"Art") && tags.add(102,"Printing") && tags.add(103,"Landscape")
+    assert tags.select_many([101,103])
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,320.0,300.0))
+    f.focused = true
+    let out = salty.Commands.new()
+    assert f.show_actions<SettingsIntent>(annotation(note,tags,.Compact),salty.WidgetTheme.light())
+    f.commit()
+    let compact = f.path(["size","compact"])
+    assert f.tab_order() == [compact,20,21]
+    assert f.access.find(compact,.RadioButton,.{ checked:true }).is_some()
+    assert f.access.find(20,.Editor,.{ multiline:true }).is_some()
+    assert f.access.find(21,.ComboBox,.{ collapsed:true }).is_some()
+    assert f.request_focus(20)
+    assert note.handle(.{ kind:.KeyDown,data:.{ key:13 } },f,mut out)
+    assert note.handle(.{ kind:.Text,data:.{},text:"Second line" },f,mut out)
+    assert note.document.text() == "First line\nSecond line"
+    assert tags.selected_ids() == [101u64,103]
+}
+
+@derive(Copy, std.Json)
+priv enum DocumentAction { New, Share, Undo }
+
+test "a menu bar exposes commands and runs a nested document action once" {
+    let file = salty.Menu.new<DocumentAction>(80)
+    let share = salty.Menu.new<DocumentAction>(82)
+    let edit = salty.Menu.new<DocumentAction>(100)
+    assert file.add(81,"New",DocumentAction.New,.{ shortcut:"Ctrl+N" })
+    assert share.add(91,"Copy link",DocumentAction.Share)
+    assert file.submenu("Share",move share)
+    assert edit.add(101,"Undo",DocumentAction.Undo)
+    let bar = salty.MenuBar.new<DocumentAction>()
+    assert bar.add("file","File",move file) && bar.add("edit","Edit",move edit)
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,360.0,230.0))
+    f.focused = true
+    let out = salty.Commands.new()
+    for id in [80u64,82,91] {
+        f.begin(.{width:360.0,height:230.0})
+        assert f.show(salty.col().child(salty.menu_bar("commands",bar,"Document commands")))
+        f.commit()
+        assert f.access.actionable(id)
+        let result = bar.handle(.{ kind:.Activate,data:.{ key:id } },f,mut out)
+        if id == 91 { assert result is .Run(.Share) }
+        else { assert result is .Changed }
+    }
+    assert bar.handle(.{kind:.Activate,data:.{key:91}},f,mut out) is .Ignored
+}
+
+test "a secondary command attaches to a named button without replacing its primary action" {
+    let options = salty.Menu.new<DocumentAction>(110)
+    assert options.add(111,"Copy link",DocumentAction.Share)
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,320.0,200.0))
+    let out = salty.Commands.new()
+    f.focused = true
+    for key in [93u64,13] {
+        f.begin(.{width:320.0,height:200.0})
+        assert f.show_actions<DocumentAction>(salty.col().child(salty.button("note","New note",DocumentAction.New)))
+        assert f.context_menu(["note"],options,"Note actions")
+        f.commit()
+        if key == 93 {
+            let note = f.path(["note"])
+            assert f.request_focus(note)
+            assert f.action<DocumentAction>(.{kind:.Activate,data:.{key:note}}) is .Some(.New)
+        }
+        let reply = options.handle(.{kind:.KeyDown,data:.{key}},f,mut out)
+        if key == 93 { assert reply is .Changed }
+        else { assert reply is .Run(.Share) }
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+priv enum SurfaceAction { Filters, Options, History, Close }
+
+priv struct SurfaceRecipe {
+    priv current: SurfaceAction = .Close
+    priv options: salty.DialogStyle
+}
+
+impl salty.Application for SurfaceRecipe {
+    fn view(app: SurfaceRecipe, mut f: salty.Frame) {
+        let t = salty.WidgetTheme.light()
+        let tools = salty.row().gap(8.0)
+            .child(salty.button("filters","Filters",SurfaceAction.Filters))
+            .child(salty.button("options","Options",SurfaceAction.Options))
+            .child(salty.button("history","History",SurfaceAction.History))
+        assert f.show_actions<SurfaceAction>(salty.col().pad(16.0).child(move tools),t)
+        assert f.popover_actions<SurfaceAction>(["filters"],app.current == .Filters,"Filters",
+            salty.button("done","Apply",SurfaceAction.Close),t,.{ align:.Start })
+        assert f.dialog_actions<SurfaceAction>(["options"],app.current == .Options,"Options",
+            salty.button("done","Save",SurfaceAction.Close),SurfaceAction.Close,t,app.options)
+        assert f.dialog_actions<SurfaceAction>(["history"],app.current == .History,"History",
+            salty.button("done","Back",SurfaceAction.Close),SurfaceAction.Close,t,.{ placement:.Right,edge_drag:true })
+    }
+
+    fn event(mut app: SurfaceRecipe, e: salty.Event, f: salty.Frame, mut _out: salty.Commands) -> salty.Update {
+        if app.current == .Options && app.options.handle(e,f,["options"]) { return .Redraw }
+        if f.dismiss_popup(f.popup_trigger(),e) {
+            app.current = .Close
+            return .Redraw
+        }
+        let .Some(action) = f.action<SurfaceAction>(e) else { return .Quiet }
+        app.current = action
+        .Redraw
+    }
+}
+
+test "a popover, dialog and drawer share a typed close action" {
+    let app = SurfaceRecipe { options:.{ width:320.0,height:160.0,
+        offset:.Some(salty.Point { x:0.0,y:0.0 }),resizable:true } }
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,400.0,280.0))
+    let out = salty.Commands.new()
+    let packet = salty.Packet { width:400.0,height:280.0 }
+    f.set_reduced_motion(true)
+    salty.draw(app,mut f,packet)
+    for name in ["filters","options","history"] {
+        let trigger = f.path([name.clone()])
+        let _ = salty.dispatch(mut app,mut f,.{ kind:.Activate,data:.{ key:trigger } },mut out)
+        salty.draw(app,mut f,packet)
+        let done = f.path([name.clone(),"done"])
+        assert f.popup_trigger() == trigger && f.access.actionable(done)
+        assert f.access.actionable(trigger) == (name == "filters")
+        if name == "options" {
+            let _ = salty.dispatch(mut app,mut f,.{ kind:.Down,data:.{ key:1,x:78.0,y:80.0 } },mut out)
+            let _ = salty.dispatch(mut app,mut f,.{ kind:.Move,data:.{ x:90.0,y:89.0 } },mut out)
+            let _ = salty.dispatch(mut app,mut f,.{ kind:.Up,data:.{ key:1,x:90.0,y:89.0 } },mut out)
+            salty.draw(app,mut f,packet)
+            assert app.options.offset is .Some(p) && p.x == 12.0 && p.y == 9.0
+        }
+        let _ = salty.dispatch(mut app,mut f,.{ kind:.Activate,data:.{ key:done } },mut out)
+        salty.draw(app,mut f,packet)
+        assert app.current == .Close && f.popup_trigger() == 0 && !f.access.contains(done)
+    }
+}
+
+priv struct PreviewRecipe {
+    priv preview: salty.HoverCard
+}
+
+impl salty.Application for PreviewRecipe {
+    fn view(app: PreviewRecipe, mut f: salty.Frame) {
+        let t = salty.WidgetTheme.light()
+        let inspect = salty.button("inspect","Inspect",SurfaceAction.Options).size(88.0,28.0)
+        assert f.show_actions<SurfaceAction>(salty.col().pad(16.0).child(move inspect),t)
+        assert f.hover_card_actions<SurfaceAction>(["inspect"],app.preview,"Preview",
+            salty.button("done","Done",SurfaceAction.Close).h(28.0),t)
+    }
+
+    fn event(mut app: PreviewRecipe, e: salty.Event, f: salty.Frame, mut out: salty.Commands) -> salty.Update {
+        if app.preview.handle(e,f,["inspect"],mut out) { return .Redraw }
+        let .Some(action) = f.action<SurfaceAction>(e) else { return .Quiet }
+        if action == .Close { app.preview.dismiss() }
+        .Redraw
+    }
+}
+
+test "a hover card reuses popover placement and typed actions" {
+    let app = PreviewRecipe { preview:salty.HoverCard.new(62) }
+    app.preview.style.width = 160.0
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,260.0,180.0))
+    let out = salty.Commands.new()
+    let packet = salty.Packet { width:260.0,height:180.0 }
+    salty.draw(app,mut f,packet)
+    let _ = salty.dispatch(mut app,mut f,.{ kind:.Move,data:.{ x:24.0,y:24.0 } },mut out)
+    assert !app.preview.open
+    let _ = salty.dispatch(mut app,mut f,.{ kind:.Timeout,time_ns:300000000,data:.{ key:62 } },mut out)
+    salty.draw(app,mut f,packet)
+    let done = f.path(["inspect","done"])
+    assert app.preview.open && f.access.actionable(done)
+    let _ = salty.dispatch(mut app,mut f,.{ kind:.Activate,data:.{ key:done } },mut out)
+    assert !app.preview.open
+}
+
+priv struct SheetRecipe {
+    priv details: salty.Sheet
+}
+
+impl salty.Application for SheetRecipe {
+    fn view(app: SheetRecipe, mut f: salty.Frame) {
+        let t = salty.WidgetTheme.dark()
+        let show = salty.button("details","Details",SurfaceAction.Options).size(80.0,28.0)
+        assert f.show_actions<SurfaceAction>(salty.col().pad(16.0).child(move show),t)
+        assert f.sheet_actions<SurfaceAction>(["details"],app.details,"Details",
+            salty.button("done","Done",SurfaceAction.Close).h(28.0),SurfaceAction.Close,t)
+    }
+
+    fn event(mut app: SheetRecipe, e: salty.Event, f: salty.Frame, mut _out: salty.Commands) -> salty.Update {
+        if app.details.handle(e,f,["details"]) { return .Redraw }
+        let .Some(action) = f.action<SurfaceAction>(e) else { return .Quiet }
+        app.details.open = action == .Options
+        .Redraw
+    }
+}
+
+test "the same sheet keeps its body action on a narrow and a wide window" {
+    let app = SheetRecipe { details:salty.Sheet.new() }
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,360.0,420.0))
+    let out = salty.Commands.new()
+    f.set_reduced_motion(true)
+    for width in [360.0f32,780.0] {
+        let packet = salty.Packet { width,height:420.0 }
+        salty.draw(app,mut f,packet)
+        let trigger = f.path(["details"])
+        let _ = salty.dispatch(mut app,mut f,.{ kind:.Activate,data:.{ key:trigger } },mut out)
+        salty.draw(app,mut f,packet)
+        let done = f.path(["details","body","done"])
+        assert app.details.open && f.access.actionable(done)
+        assert f.access.actionable(f.path(["details","grabber"])) == (width == 360.0)
+        let _ = salty.dispatch(mut app,mut f,.{ kind:.Activate,data:.{ key:done } },mut out)
+        assert !app.details.open
+    }
+}
+
+@derive(Copy, Eq, std.Json)
+priv enum SaveAction { Save, Undo }
+
+priv struct SaveRecipe {
+    priv updates: salty.ToastStack<SaveAction>
+    priv saved: bool = false
+    priv last: u64 = 0
+}
+
+impl salty.Application for SaveRecipe {
+    fn view(app: SaveRecipe, mut f: salty.Frame) {
+        let t = salty.WidgetTheme.dark()
+        let save = salty.button("save","Save",SaveAction.Save).size(80.0,28.0)
+        assert f.show_actions<SaveAction>(salty.col().pad(16.0).child(move save),t)
+        assert f.toasts(app.updates,t)
+    }
+    fn event(mut app: SaveRecipe, e: salty.Event, f: salty.Frame, mut out: salty.Commands) -> salty.Update {
+        match app.updates.handle(e,f,mut out) {
+            .Action(.Undo) => { app.saved = false; return .Redraw }
+            .Ignored => {}
+            _ => return .Redraw
+        }
+        if f.action<SaveAction>(e) != .Some(.Save) { return .Quiet }
+        app.saved = true
+        app.last = app.updates.show("save","Changes saved",e.time_ns,mut out,
+            .{ description:"Your updates are available.",countdown:true },.Some(("Undo",SaveAction.Undo)))
+        .Redraw
+    }
+}
+
+test "a timed toast carries its own Undo action" {
+    let app = SaveRecipe { updates:salty.ToastStack.new<SaveAction>(61) }
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,360.0,280.0))
+    let out = salty.Commands.new()
+    let packet = salty.Packet { width:360.0,height:280.0 }
+    f.set_reduced_motion(true)
+    salty.draw(app,mut f,packet)
+    let save = salty.Event { kind:.Activate,data:.{ key:f.path(["save"]) } }
+    let _ = salty.dispatch(mut app,mut f,save,mut out)
+    salty.draw(app,mut f,packet)
+    assert app.saved && f.access.find(61,.Region).is_some()
+    let undo = salty.Event { kind:.Activate,data:.{ key:f.hit(32.0,206.0) } }
+    let _ = salty.dispatch(mut app,mut f,undo,mut out)
+    assert !app.saved && !app.updates.dismiss(app.last,0,mut out)
+    let _ = salty.dispatch(mut app,mut f,save,mut out)
+    app.updates.set_visible(false,0,mut out)
+    app.updates.set_visible(true,1000000000,mut out)
+    assert app.updates.dismiss(app.last,1000000000,mut out)
+}
+
+@derive(Copy, std.Json)
+priv enum PaneAction { Resize, Move(u64), Back }
+
+test "a resized pane retains its ratio and restores a reorder handle after Back" {
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,601.0,240.0))
+    f.focused = true
+    f.set_reduced_motion(true)
+    let nav = salty.Navigation.new(1)
+    let divider = salty.SplitPane { ratio:0.4,min_first:120.0,min_second:150.0 }
+    let sort = salty.Sortable.new()
+    for pass in 0..3u64 {
+        f.begin(.{ width:601.0,height:240.0 })
+        let list = salty.col()
+        for id in [1u64,2] {
+            list.push(salty.button("move-$id","Move $id",PaneAction.Move(id)).identified("row-$id").h(36.0))
+        }
+        let body = if nav.top() == 1 { move list }
+            else { salty.button("back","Back",PaneAction.Back).identified("back") }
+        let content = nav.page(mut f,70,move body)
+        let panes = divider.element("panes","Sidebar",f.bounds.w,move content,salty.el(),PaneAction.Resize)
+        assert f.show_actions<PaneAction>(move panes)
+        f.commit()
+        let row = f.identified("row-1")
+        if pass == 0 {
+            assert f.request_focus(f.path(["panes","grip"]))
+            let right = salty.Event { kind:.KeyDown,data:.{ key:39 } }
+            let .Some(edit) = f.change_from(right,PaneAction.Resize,.Range(divider.ratio)) else { assert false; return }
+            let .Range(next) = edit.change else { assert false; return }
+            divider.ratio = next
+            nav.push(2,"row-1","back")
+        } else if pass == 1 {
+            assert f.focus == f.identified("back") && row == 0 && nav.pop()
+        } else {
+            assert f.focus == row && row != 0 && f.hit(252.0,64.0) == f.path(["panes","grip"])
+            let rows: Vec<salty.SortRow> = []
+            for id in [row,f.identified("row-2")] {
+                let .Some(rect) = f.target_bounds(id) else { assert false; return }
+                rows.push(.{ handle:id,bounds:rect })
+            }
+            // These whole-row buttons are unscrolled and fully visible.
+            let first = rows[0].bounds
+            let sidebar = salty.Rect.new(first.x,first.y,first.w,f.bounds.h)
+            assert sidebar.w == (f.bounds.w-1.0)*divider.ratio && sidebar.w < f.bounds.w
+            let groups = [salty.SortGroup { id:1,bounds:sidebar,rows:move rows }]
+            for key in [32u64,40] {
+                assert sort.handle(.{ kind:.KeyDown,data:.{ key } },f,groups) is .Changed
+            }
+            let drop = sort.handle(.{ kind:.KeyDown,data:.{ key:32 } },f,groups)
+            assert drop is .Move(m) && m.handle == row && m.index == 1
+        }
+    }
+}
+
+@derive(Copy,std.Json)
+priv enum InboxAction { PinMessage, PinFromTray }
+
+priv struct InboxRecipe {
+    priv swipe: salty.SwipeRows
+    priv pinned: bool = false
+}
+
+impl salty.Application for InboxRecipe {
+    fn view(app: InboxRecipe, mut f: salty.Frame) {
+        let key = f.identified("message")
+        let x = app.swipe.position(mut f,key)
+        let pin = salty.button("pin","Pin",InboxAction.PinFromTray).size(76.0,40.0)
+            .disabled(app.pinned || app.swipe.exposed(key,x) < 76.0)
+        let label = if app.pinned { "Pinned" } else { "Pin message" }
+        let item = salty.button("item",label,InboxAction.PinMessage).identified("message")
+            .absolute(x,0.0).size(f.bounds.w,40.0).motion(.Still).disabled(app.pinned)
+        assert f.show_actions<InboxAction>(salty.el().clip().child(move pin).child(move item))
+    }
+
+    fn event(mut app: InboxRecipe, e: salty.Event, f: salty.Frame, mut _out: salty.Commands) -> salty.Update {
+        let key = f.identified("message")
+        let rows = [salty.SwipeRow { handle:key,leading:76.0,trailing:0.0 }]
+        match app.swipe.handle(e,f,rows) {
+            .Ignored => {}
+            _ => return .Redraw
+        }
+        match f.action<InboxAction>(e) {
+            .Some(.PinMessage) => {}
+            .Some(.PinFromTray) => {
+                let offset = app.swipe.offset(key)
+                if offset <= 0.0 || app.swipe.exposed(key,offset) < 76.0 { return .Quiet }
+            }
+            .None => return .Quiet
+        }
+        app.pinned = true
+        app.swipe = salty.SwipeRows.new()
+        .Redraw
+    }
+}
+
+test "an interrupted closing swipe restores the Pin button without invoking it" {
+    let app = InboxRecipe { swipe:salty.SwipeRows.new() }
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,320.0,40.0))
+    let out = salty.Commands.new()
+    let size = salty.Packet { width:320.0,height:40.0 }
+    f.set_reduced_motion(true)
+    salty.draw(app,mut f,size)
+    let pin = f.path(["pin"])
+    assert pin != 0 && f.access.find(pin,.Button,.{ disabled:true }).is_some()
+    for e in [
+        salty.Event { kind:.Down,data:.{ key:1,x:120.0,y:20.0 } },
+        salty.Event { kind:.Up,data:.{ key:1,x:170.0,y:20.0 } },
+        salty.Event { kind:.Down,data:.{ key:1,x:120.0,y:20.0 } },
+        salty.Event { kind:.Move,data:.{ x:80.0,y:20.0 } },
+        salty.Event { kind:.Cancel,data:.{} }
+    ] {
+        let _ = salty.dispatch(mut app,mut f,e,mut out)
+        if e.kind == .Down && f.access.actionable(pin) {
+            let _ = salty.dispatch(mut app,mut f,.{ kind:.Activate,data:.{ key:pin } },mut out)
+            assert !app.pinned
+        }
+        salty.draw(app,mut f,size)
+        if e.kind == .Move { assert f.hit(20.0,20.0) != pin }
+    }
+    assert !app.pinned && f.hit(20.0,20.0) == pin && f.access.find(pin,.Button).is_some()
+    let _ = salty.dispatch(mut app,mut f,.{ kind:.Activate,data:.{ key:pin } },mut out)
+    assert app.pinned
+}
+
+test "a closed swipe row offers the same Pin command by keyboard" {
+    let app = InboxRecipe { swipe:salty.SwipeRows.new() }
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,320.0,40.0))
+    let out = salty.Commands.new()
+    let size = salty.Packet { width:320.0,height:40.0 }
+    f.focused = true
+    salty.draw(app,mut f,size)
+    let key = f.identified("message")
+    let _ = salty.dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:9 } },mut out)
+    assert key != 0 && f.has_focus(key) && !app.pinned && app.swipe.offset(key) == 0.0
+    let _ = salty.dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:13 } },mut out)
+    salty.draw(app,mut f,size)
+    assert app.pinned && f.access.find(key,.Button,.{ disabled:true }).is_some()
+    assert f.access.find(f.path(["pin"]),.Button,.{ disabled:true }).is_some()
+}
+
+@derive(Copy,std.Json)
+priv enum TransferAction { Details, Remove }
+
+@derive(Copy)
+priv struct TransferRecipe {
+    priv done: bool = false
+    priv tagged: bool = true
+    priv details: bool = false
+    priv dark: bool = false
+}
+
+impl salty.Application for TransferRecipe {
+    fn view(app: TransferRecipe, mut f: salty.Frame) {
+        let t = if app.dark { salty.WidgetTheme.dark() } else { salty.WidgetTheme.light() }
+        let width = f.bounds.w
+        f.set_background(t.canvas)
+        let owner = salty.el().size(28.0,28.0).radius(14.0).fill(t.selection)
+            .child(salty.text("AJ").center()).child(salty.image("missing.jpg").radius(14.0))
+        let tag = salty.el().named("remove").press("Remove draft",TransferAction.Remove)
+            .size(80.0,28.0).shown(app.tagged).child(salty.badge("tag","Draft ×"))
+        let head = salty.row().gap(8.0).child(move owner).child(move tag)
+        if app.done { head.push(salty.progress_circle("done","Copied",1.0)) }
+        else if width < 300.0 { head.push(salty.spinner("busy")) }
+        else { head.push(salty.loader("busy")) }
+        let status = if app.done { salty.callout("saved","Saved","Available offline",t) }
+            else { salty.col().gap(8.0).h(66.0).child(salty.skeleton()).child(salty.skeleton())
+                .child(salty.row().h(14.0).child(salty.skeleton().w_fraction(0.6))) }
+        let list = salty.description_list("info","File",[("Owner","Alex Jones")],width < 300.0,t)
+            .padding(12.0,8.0)
+        let details = salty.accordion("files","Transfers")
+            .child(salty.accordion_item("details","Details",app.details,TransferAction.Details,move list,false,t))
+        let meter = salty.progress("copy","Copy",if app.done { .Some(1.0) } else { .None })
+        assert f.show_actions<TransferAction>(salty.col().pad(12.0).gap(8.0).child(move head)
+            .child(move meter).child(move status).child(move details),t)
+    }
+    fn event(mut app: TransferRecipe, e: salty.Event, f: salty.Frame, mut out: salty.Commands) -> salty.Update {
+        match f.action<TransferAction>(e) {
+            .Some(.Details) => { app.details = !app.details }
+            .Some(.Remove) => { app.tagged = false; out.send(.Focus(f.path(["files","details"]))) }
+            .None => return .Quiet
+        }
+        .Redraw
+    }
+}
+
+test "transfer feedback shares one action tree and sleeps when complete" {
+    for (width,reduced) in [(212.0f32,true),(540.0,true),(212.0,false),(540.0,false)] {
+        let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,width,400.0))
+        let packet = salty.Packet { width,height:400.0 }
+        let app = TransferRecipe { dark:width > 300.0 }
+        let out = salty.Commands.new()
+        f.set_reduced_motion(reduced)
+        for ms in [0u64,100,2100] {
+            let done = ms > 0
+            app.done = done
+            if ms == 100 {
+                let tab = salty.Event { kind:.KeyDown,data:.{ key:9 } }
+                let _ = salty.dispatch(mut app,mut f,tab,mut out)
+                assert f.focus == f.path(["remove"])
+                let _ = salty.dispatch(mut app,mut f,tab,mut out)
+                assert f.focus == f.path(["files","details"])
+                let _ = salty.dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:13 } },mut out)
+                assert app.details
+            }
+            salty.draw_at(app,mut f,packet,ms*1000000)
+            assert f.access.find(f.path(["copy"]),.ProgressBar).is_some()
+            assert f.access.find(f.path(["busy"]),.ProgressBar).is_some() == !done
+            assert f.access.find(f.path(["done"]),.ProgressBar).is_some() == done
+            assert f.access.find(f.path(["saved"]),.Note).is_some() == done
+            if reduced || ms != 100 {
+                assert f.access.find(f.path(["files","panel-details","info"]),.DescriptionList).is_some() == done
+                assert f.animation_deadline().is_some() == (!reduced && !done)
+            }
+            assert f.tab_order().len() == 2
+            let remove = salty.Event { kind:.Activate,data:.{ key:f.path(["remove"]) } }
+            assert f.action<TransferAction>(remove) is .Some(.Remove)
+            let e = salty.Event { kind:.Activate,data:.{ key:f.path(["files","details"]) } }
+            assert f.action<TransferAction>(e) is .Some(.Details)
+        }
+        let remove = salty.Event { kind:.Activate,data:.{ key:f.path(["remove"]) } }
+        let _ = salty.dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:9,modifiers:1 } },mut out)
+        assert f.focus == remove.data.key
+        let _ = salty.dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:32 } },mut out)
+        salty.draw_at(app,mut f,packet,2110000000)
+        assert f.animating() == !reduced
+        assert !app.tagged && f.tab_order().len() == 1 && !f.access.contains(remove.data.key)
+        assert f.action<TransferAction>(remove).is_none() && f.focus == f.path(["files","details"])
+        salty.draw_at(app,mut f,packet,3100000000)
+        assert !f.animating() && f.focus == f.path(["files","details"])
+    }
 }

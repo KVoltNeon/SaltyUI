@@ -65,6 +65,157 @@ priv fn log_event(mut a: LogDemo, mut f: Frame, e: Event) -> Update {
     dispatch(mut a,mut f,e,mut out)
 }
 
+priv fn fixed_log(mut f: Frame, time: u64, count: u64 = 1000, h: f32 = 320.0) -> ScrollInfo {
+    f.begin_at(.{ width: 360.0,height: h },time)
+    let built = 0u64
+    let rows = f.virtual_rows("Log",count,40.0) { i =>
+        built += 1
+        text("Read $i").named("item-$i").press("Read $i",LogAction.Read(i))
+    }
+    assert f.show_actions<LogAction>(col().named("page").child(rows.grow()))
+    f.commit()
+    let .Some(info) = f.scroll_info(f.identified("Log")) else { assert false; return .{ viewport: f.bounds,content: 0.0 } }
+    assert info.content == count.to_f32()*40.0 && info.viewport.h == h
+    assert built <= (h/40.0).ceil().to_u64()+3
+    if time == 0 { assert built == 9 }
+    info
+}
+
+test "fixed rows build only the window through easing, precise input and End" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,320.0))
+    let a = LogDemo {}
+    f.focused = true
+    assert fixed_log(mut f,0).offset == 0.0
+    let first = f.path(["page","Log","item-0"])
+    assert first != 0 && f.hit(2.0,2.0) == first && f.path(["page","Log","item-9"]) == 0
+    assert f.request_focus(first)
+    assert log_event(mut a,mut f,.{ kind: .Wheel,time_ns: 1,data: .{ delta: -100.0 } }) == .Redraw
+    for t in [1u64,90000001,190000001] {
+        let y = fixed_log(mut f,t).offset
+        assert y > 0.0 && (if t < 190000001 { y < 8000.0 } else { y == 8000.0 })
+        let i = ((y+2.0)/40.0).floor().to_u64()
+        assert f.hit(2.0,2.0) == f.path(["page","Log","item-$i"])
+    }
+    assert f.focus == f.identified("Log") && !f.access.contains(first)
+    assert log_event(mut a,mut f,.{ kind: .Wheel,data: .{ delta: -0.5 } }) == .Redraw
+    assert fixed_log(mut f,200000000).offset == 8040.0
+    assert log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 35 } }) == .Redraw
+    assert fixed_log(mut f,210000000).offset == 39680.0
+    assert f.hit(20.0,319.0) == f.path(["page","Log","item-999"])
+    let point = Packet { key: 1,x: 20.0,y: 319.0 }
+    let _ = log_event(mut a,mut f,.{ kind: .Down,data: point })
+    let _ = log_event(mut a,mut f,.{ kind: .Up,data: point })
+    assert a.clicked == 999 && a.clicks == 1
+    assert fixed_log(mut f,220000000,20,400.0).offset == 400.0
+    assert f.hit(2.0,2.0) == f.path(["page","Log","item-10"])
+    assert fixed_log(mut f,230000000,0).offset == 0.0
+}
+
+test "Tab continues past the first fixed window without hidden actions" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,320.0))
+    let a = LogDemo {}
+    f.focused = true
+    let _ = fixed_log(mut f,0)
+    for i in 0..16u64 {
+        let next = f.path(["page","Log","item-$i"])
+        assert next != 0
+        if i >= 8 { assert !f.access.contains(next) && f.target_bounds(next).is_none() }
+        let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 9 } })
+        let _ = fixed_log(mut f,i+1)
+        assert f.focus == next && f.target_bounds(next) is .Some(box) && box.h == 40.0
+    }
+    for i in 1..16u64 {
+        let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 9,modifiers: 1 } })
+        let _ = fixed_log(mut f,16+i)
+        assert f.focus == f.path(["page","Log","item-${15-i}"])
+    }
+}
+
+test "fixed rows track a thumb jump and the same in-flight pose when rows disappear" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,320.0))
+    let a = LogDemo {}
+    let thumb = fixed_log(mut f,0).thumb.center()
+    let _ = log_event(mut a,mut f,.{ kind: .Down,data: .{ key: 1,x: thumb.x,y: thumb.y } })
+    let _ = log_event(mut a,mut f,.{ kind: .Move,data: .{ x: thumb.x,y: 160.0 } })
+    assert fixed_log(mut f,1).offset == 19840.0
+    assert f.hit(2.0,2.0) == f.path(["page","Log","item-496"])
+    let _ = log_event(mut a,mut f,.{ kind: .Up,data: .{ key: 1 } })
+    let _ = log_event(mut a,mut f,.{ kind: .Wheel,time_ns: 2,data: .{ delta: -200.0 } })
+    let y = fixed_log(mut f,50000002,800).offset
+    let i = ((y+2.0)/40.0).floor().to_u64()
+    assert f.hit(2.0,2.0) == f.path(["page","Log","item-$i"])
+    f.set_reduced_motion(true)
+    assert fixed_log(mut f,60000002,800).offset == 31680.0
+    assert f.hit(2.0,319.0) == f.path(["page","Log","item-799"])
+}
+
+test "invalid fixed rows reject the candidate without changing the last list" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,320.0))
+    let _ = fixed_log(mut f,0)
+    let first = f.hit(2.0,2.0)
+    for h in [0.0f32,40.0] {
+        f.begin(.{ width: 360.0,height: 320.0 })
+        let rows = f.virtual_rows("Log",1000,h) { i => text("$i") }
+        assert !f.show(rows.gap(4.0))
+        f.commit()
+        assert f.issue().is_some() && f.hit(2.0,2.0) == first
+    }
+}
+
+priv fn short_rows(mut f: Frame, swap: u64 = 0, height: f32 = 80.0) -> ScrollInfo {
+    f.begin(.{ width: 360.0,height: 320.0 })
+    let rows = f.virtual_rows("Rows",1000,40.0) { i =>
+        let id = if i == 0 { swap } else if i == swap { 0 } else { i }
+        text("Read $id").named("row-$id").press("Read $id",LogAction.Read(id))
+    }
+    assert f.show_actions<LogAction>(col().child(text("Header").h(48.0))
+        .child(col().named("Panel").h(height).child(rows.grow())).child(text("Footer").h(40.0)))
+    f.commit()
+    let .Some(info) = f.scroll_info(f.identified("Rows")) else { assert false; return .{ viewport: f.bounds,content: 0.0 } }
+    assert info.viewport.y == 48.0 && info.viewport.h == height && info.content == 40000.0
+    info
+}
+
+test "reordering fixed rows follows a mounted item by key" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,320.0))
+    let a = LogDemo {}
+    f.focused = true
+    let _ = short_rows(mut f)
+    let key = f.hit(8.0,49.0)
+    assert f.request_focus(key)
+    assert short_rows(mut f,1).offset == 0.0 && f.focus == key && f.hit(8.0,89.0) == key
+    assert short_rows(mut f,3).offset == 80.0 && f.focus == key && f.hit(8.0,89.0) == key
+    assert f.path(["Panel","Rows","row-0"]) == key
+    let _ = log_event(mut a,mut f,.{ kind: .KeyDown,data: .{ key: 13 } })
+    assert a.clicks == 1 && a.clicked == 0
+    assert short_rows(mut f,3,40.0).offset == 120.0 && f.focus == key
+    let _ = log_event(mut a,mut f,.{ kind: .Wheel,data: .{ x: 8.0,y: 52.0,delta: -0.25 } })
+    assert short_rows(mut f,3).offset == 140.0 && short_rows(mut f,3).offset == 140.0
+    assert f.focus == key && f.target_bounds(key) is .Some(box) && box.h == 20.0
+    let _ = short_rows(mut f,999)
+    assert f.focus == f.identified("Rows") && !f.access.contains(key) && f.target_bounds(key).is_none()
+}
+
+test "a short fixed pane clamps both scroll edges and keeps hits below its header" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,320.0))
+    let a = LogDemo {}
+    f.set_reduced_motion(true)
+    assert short_rows(mut f).offset == 0.0
+    let down = Event { kind: .Wheel,data: .{ x: 8.0,y: 80.0,delta: -10000.0 } }
+    let up = Event { kind: .Wheel,data: .{ x: 8.0,y: 80.0,delta: 10000.0 } }
+    assert log_event(mut a,mut f,up) == .Quiet
+    assert log_event(mut a,mut f,down) == .Redraw
+    assert short_rows(mut f).offset == 39920.0
+    assert log_event(mut a,mut f,down) == .Quiet
+    assert f.hit(8.0,47.0) == 0 && f.hit(8.0,128.0) == 0
+    assert f.hit(8.0,48.0) == f.path(["Panel","Rows","row-998"])
+    assert f.hit(8.0,127.0) == f.path(["Panel","Rows","row-999"])
+    assert short_rows(mut f,0,110.0).offset == 39890.0
+    assert f.hit(8.0,48.0) == f.path(["Panel","Rows","row-997"])
+    assert log_event(mut a,mut f,up) == .Redraw
+    assert short_rows(mut f).offset == 0.0 && f.hit(8.0,48.0) == f.path(["Panel","Rows","row-0"])
+}
+
 priv fn log_toolbar(a: LogDemo, mut f: Frame) -> f32 {
     f.begin(.{ width: 240.0,height: 140.0 })
     assert f.show_actions<LogAction>(col().child(text("Jump").h(40.0).named("Jump").press("Jump to last",LogAction.Jump))
@@ -325,6 +476,24 @@ test "wheel advances on input, cancels held actions and yields to precise input 
     let _ = log_paint(a,mut f,70000000)
     f.set_reduced_motion(true)
     assert log_paint(a,mut f,80000000).offset == mid.offset-10.0+80.0 && !f.animating()
+}
+
+test "whole precise wheel steps land immediately and take over an unfinished mouse glide" {
+    let a = LogDemo { end: 50 }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    let _ = log_paint(a,mut f)
+    let precise = Event { kind:.Wheel,data:.{ key:1,delta:-1.0 },time_ns:10000000 }
+    assert log_event(mut a,mut f,precise) == .Redraw
+    assert log_paint(a,mut f,10000000).offset == 80.0
+    assert log_event(mut a,mut f,.{ kind:.Wheel,data:.{ key:1,delta:-2.5 } }) == .Redraw
+    assert log_event(mut a,mut f,.{ kind:.Wheel,data:.{ key:1,delta:1.0 } }) == .Redraw
+    assert log_paint(a,mut f,20000000).offset == 200.0
+    let _ = log_event(mut a,mut f,.{ kind:.Wheel,data:.{ delta:-1.0 },time_ns:30000000 })
+    let mid = log_paint(a,mut f,50000000).offset
+    assert mid > 200.0 && mid < 280.0
+    let _ = log_event(mut a,mut f,.{ kind:.Wheel,data:.{ key:1,delta:2.0 },time_ns:60000000 })
+    assert log_paint(a,mut f,60000000).offset == mid-160.0
+    assert log_paint(a,mut f,500000000).offset == mid-160.0
 }
 
 test "scrollbar capture survives pointer exit, releases outside and cancels on Escape" {
@@ -752,4 +921,78 @@ test "a new View column allocation drives reveal and later navigation overrides 
     assert g.request_focus(g.path(["Journal","item-2","read"]))
     let _ = log_event(mut a,mut g,.{ kind: .KeyDown,data: .{ key: 35 } })
     assert log_paint(a,mut g).offset == 200.0
+}
+
+priv fn cursor_rows(mut f: Frame, index: u64, revision: u64, reject: bool = false) -> u64 {
+    f.begin_at(.{width:240.0,height:340.0},revision*16666667+1)
+    let cursor = RowCursor { index,version:revision,height:28.0 }
+    let built = 0u64
+    let rows = virtual_column(mut f,"CursorRows",10000,28.0,.Some(cursor)) { i =>
+        built += 1
+        text("Item $i").named("item-$i").press("Item $i",LogAction.Read(i))
+    }
+    assert built <= 16
+    assert f.show_actions<LogAction>(col().child(rows.h(91.0)))
+    if reject { assert !f.show(row().named("Invalid").scroll()) }
+    f.commit()
+    assert f.issue().is_some() == reject
+    f.identified("CursorRows")
+}
+
+test "cursor reveal supersedes an unfinished wheel and retries a rejected frame at the actual pane height" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,340.0))
+    let a = LogDemo {}
+    f.focused = true
+    let owner = cursor_rows(mut f,0,0)
+    assert f.request_focus(owner)
+    let wheel = Event { kind:.Wheel,time_ns:2,data:.{x:12.0,y:12.0,delta:-100.0} }
+    assert log_event(mut a,mut f,wheel) == .Redraw
+    let _ = cursor_rows(mut f,1,1)
+    assert f.scroll_info(owner) is .Some(p) && p.offset == 0.0
+    let _ = cursor_rows(mut f,9999,2,true)
+    assert f.scroll_info(owner) is .Some(p) && p.offset == 0.0
+    let _ = cursor_rows(mut f,9999,2)
+    assert f.scroll_info(owner) is .Some(p) && p.offset == p.limit() && p.viewport.h == 91.0
+    let last = f.find_key(owner,"item-9999") ?? 0
+    assert last != 0 && f.hit(5.0,90.0) == last && f.focus == owner
+    let _ = cursor_rows(mut f,4000,3)
+    assert f.scroll_info(owner) is .Some(p) && p.offset == 112000.0
+    assert f.hit(5.0,0.0) == (f.find_key(owner,"item-4000") ?? 0)
+}
+
+priv fn many_rows(mut f: Frame, count: u64, ms: u64) -> u64 {
+    f.begin_at(.{width:260.0,height:101.5},ms*1000000)
+    let built = 0u64
+    let rows = f.virtual_rows("Events",count,27.5) { i =>
+        built += 1
+        text("Event $i").named("item-$i").press("Item $i",LogAction.Read(i))
+    }
+    assert f.show_actions<LogAction>(col().child(rows.grow()))
+    f.commit()
+    assert f.issue().is_none() && built <= 7
+    f.identified("Events")
+}
+
+test "virtual rows keep short wheel deltas and Tab targets after End past the f32 integer range" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,260.0,101.5))
+    f.focused = true
+    let count = 4294967291u64
+    let pane = many_rows(mut f,count,1)
+    assert f.request_focus(pane)
+    assert log_event(mut a,mut f,.{kind:.KeyDown,data:.{key:35}}) == .Redraw
+    let _ = many_rows(mut f,count,20)
+    let last = f.find_key(pane,"item-4294967290") ?? 0
+    assert last != 0 && f.hit(10.0,101.0) == last
+    assert f.target_bounds(last) is .Some(r) && r.y == 74.0 && r.h == 27.5
+    assert log_event(mut a,mut f,.{kind:.Wheel,data:.{key:1,x:12.0,y:42.0,delta:0.05}}) == .Redraw
+    let _ = many_rows(mut f,count,40)
+    assert f.target_bounds(last) is .Some(r) && r.y == 78.0 && r.h == 23.5
+    assert f.request_focus(f.hit(10.0,76.0))
+    let _ = log_event(mut a,mut f,.{kind:.KeyDown,data:.{key:9}})
+    let _ = many_rows(mut f,count,60)
+    assert f.focus == last && f.target_bounds(last) is .Some(r) && r.y == 74.0 && r.h == 27.5
+    let _ = log_event(mut a,mut f,.{kind:.KeyDown,data:.{key:36}})
+    let _ = many_rows(mut f,count,80)
+    assert f.hit(10.0,1.0) == (f.find_key(pane,"item-0") ?? 0) && !f.access.contains(last)
 }

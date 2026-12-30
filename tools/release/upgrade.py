@@ -1,4 +1,4 @@
-"""Exercise a v0.3.0 or v0.2.0 starter upgrade and byte-for-byte rollback before publication.
+"""Exercise a historical starter upgrade and byte-for-byte rollback before publication.
 
 With --candidate DIR --sha256 HEX, use the public starter and a specific
 local distribution, then fetch the published rollback from a cold cache.
@@ -20,12 +20,14 @@ from verify import BASE, check
 
 # Published runtime and starter SHA-256 pairs, independent of the download route.
 BASELINES = {
+    "v0.4.0": ("349b2b809133f44dc50dd4a88767508cefdf038dc0b94ad81fabba6e13e420f7",
+               "a1a3f1d3a23e2f94526ae05f06ffdb0bcd09d9fdd71af3e4e6dfd92f85c7efa8"),
     "v0.3.0": ("bdc7e1e3dcd83b9e5a6ac9e1a8e5ce1d06e2b3c626a8b9a98bd095d8f029b249",
                "35fd907191f505e58d38e4e6cca59497f07213840f4dd939b6cda48ea92a1742"),
     "v0.2.0": ("bcd44ae712d423aa05168259ecbea20dc69470378a9d6c75ca539ed4ab5d2446",
                "906298075327581edffa59b48121f2f608eddc67551d79558a50fbad363ab1a2"),
 }
-CURRENT = "v0.4.0"
+CURRENT = "v0.5.0"
 
 
 def stage_candidate(directory, digest, mirror):
@@ -46,7 +48,7 @@ def stage_candidate(directory, digest, mirror):
 
 def published_starter(root, old):
     starter_sha = BASELINES[old][1]
-    name = f"SaltyUI-Starter-{old}.zip"
+    name = f"SaltyUI-{old}.zip" if old == "v0.4.0" else f"SaltyUI-Starter-{old}.zip"
     path = root / name
     subprocess.run(["curl", "-q", "--proto", "=https", "--proto-redir", "=https",
                     "-fsSL", "--max-time", "90", "-o", str(path), f"{BASE}/{old}/{name}"],
@@ -63,6 +65,7 @@ def historical_starter(root, mirror, old):
     subprocess.run(["git", "archive", "--format=zip", "-o", str(archive), old, "--",
                     "tools/release", "tests/consumer", "tools/toolchain/BLOOD-LICENSE",
                     "inventory/rune/LICENSE", "inventory/gpui/notices/LICENSE-APACHE",
+                    *(["assets/atlas"] if old == "v0.4.0" else []),
                     "package.blood", "src", "native", "LICENSE", "NOTICE.md"], cwd=package.ROOT, check=True)
     with zipfile.ZipFile(archive) as z:
         z.extractall(prior)
@@ -70,7 +73,7 @@ def historical_starter(root, mirror, old):
                    cwd=prior, check=True)
     old_tar = mirror / old / f"SaltyUI-{old}.tar"
     check(sha256(old_tar.read_bytes()).hexdigest() == old_sha, "Unexpected historical package")
-    return mirror / old / f"SaltyUI-Starter-{old}.zip"
+    return mirror / old / ("App.zip" if old == "v0.4.0" else f"SaltyUI-Starter-{old}.zip")
 
 
 def verify_install(work, version, digest):
@@ -91,11 +94,11 @@ def verify_install(work, version, digest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--from-version", choices=BASELINES, default="v0.3.0")
+    parser.add_argument("--from-version", choices=BASELINES, default="v0.4.0")
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--candidate", type=Path, metavar="DIR", help="Local v0.4.0 distribution")
+    source.add_argument("--candidate", type=Path, metavar="DIR", help="Local v0.5.0 distribution")
     source.add_argument("--published", action="store_true", help="Test both public release downloads")
-    parser.add_argument("--sha256", metavar="HEX", help="Expected v0.4.0 library SHA-256")
+    parser.add_argument("--sha256", metavar="HEX", help="Expected v0.5.0 library SHA-256")
     parser.add_argument("--blood", default="blood")
     args = parser.parse_args()
     if (args.candidate is None) != (args.sha256 is None):
@@ -104,7 +107,7 @@ def main():
     old_sha = BASELINES[old][0]
     env = dict(os.environ)
     env.pop("BLOOD_DB", None)
-    scratch = package.ROOT / "build/upgrade-040"
+    scratch = package.ROOT / "build/upgrade-050"
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="rollback-", dir=scratch) as folder:
         root = Path(folder).resolve()
@@ -124,12 +127,16 @@ def main():
             digest = sha256(assets[f"SaltyUI-{current}.tar"]).hexdigest()
         work = root / "counter"
         with zipfile.ZipFile(starter) as z:
-            z.extractall(work)
+            if "App/workspace.blood" in z.namelist():
+                z.extractall(work, [n for n in z.namelist() if n.startswith("App/")])
+                work = work / "App"
+            else:
+                z.extractall(work)
         # BLOOD 0.0.26 refuses older checkout pins. Migrate the scratch client
         # exactly as an existing user would, leaving the release archive intact.
         workspace = work / "workspace.blood"
         old_workspace = workspace.read_bytes()
-        old_pin = b'toolchain: "0.0.25"'
+        old_pin = b'toolchain: "0.0.26"' if old == "v0.4.0" else b'toolchain: "0.0.25"'
         check(old_workspace.count(old_pin) == 1, "Unexpected starter toolchain")
         migrated = old_workspace.replace(old_pin, b'toolchain: "0.0.26"')
         workspace.write_bytes(migrated)

@@ -84,6 +84,8 @@ def app_files(version, data):
     )
     return {
         **{f"assets/atlas/{i}.jpg": (ROOT / f"assets/atlas/{i}.jpg").read_bytes() for i in range(7)},
+        **{f"assets/{name}": (ROOT / "assets/sona" / name).read_bytes()
+           for name in ("InterVariable.ttf", "Inter-LICENSE.txt")},
         "assets/atlas/README.md": source_bytes(ROOT / "tools/release/artwork.md"),
         "workspace.blood": workspace,
         "desk/main.blood": main,
@@ -96,6 +98,9 @@ def app_files(version, data):
         ".gitignore": b"/salty/\n/.salty-cache/\n/.blood/\n/build/\n/counter\n/counter.exe\n",
         "LICENSE": source_bytes(ROOT / "LICENSE"),
         "README.md": source_bytes(ROOT / "tools/release/starter.md"),
+        "AGENTS.md": source_bytes(ROOT / "tools/release/app-agents.md"),
+        **{f"tools/premium/{name}": source_bytes(ROOT / "tools/premium" / name)
+           for name in ("offscreen.py", "scene.blood.in", "bitmap.cpp.in")},
     }
 
 

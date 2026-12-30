@@ -1,0 +1,828 @@
+namespace salty
+
+// Exact plain-text paths in Rune Kit's TextArea and rune-edit at 4db55851.
+priv struct NoteForm {
+    priv note: Field
+    priv draft: Field
+    priv submits: u64 = 0
+    priv unhandled: u64 = 0
+}
+
+impl Application for NoteForm {
+    fn view(app: NoteForm, mut f: Frame) {
+        let _ = f.show(col().pad(16.0).gap(12.0)
+            .child(field("notes",app.note,"Notes"))
+            .child(field("draft",app.draft,"Add a comment")),WidgetTheme.dark())
+    }
+
+    fn event(mut app: NoteForm, e: Event, f: Frame, mut out: Commands) -> Update {
+        let notes = app.note.handle(e,f,mut out)
+        let draft = app.draft.handle(e,f,mut out)
+        if notes || draft { return .Redraw }
+        if f.focus == app.draft.key && e.kind == .KeyDown && e.data.key == 13 {
+            app.submits += 1
+            return .Redraw
+        }
+        app.unhandled += 1
+        .Quiet
+    }
+}
+
+priv fn area_key(key: u64, modifiers: u32 = 0) -> Event {
+    Event { kind: .KeyDown, data: .{ key, modifiers } }
+}
+
+priv fn area_event(kind: Kind, text: str) -> Event { Event { kind, data: .{}, text: text.clone() } }
+
+priv fn area_frame() -> Frame {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,260.0))
+    f.focused = true
+    f.focus = 10
+    f.enable_inspection(true)
+    f.set_reduced_motion(true)
+    move f
+}
+
+priv fn show_area(mut f: Frame, model: Field, width: f32 = 180.0) -> Rect {
+    f.begin(.{ width, height: 340.0 })
+    assert f.show(col().child(field("notes",model,"Notes")),WidgetTheme.dark())
+    f.commit()
+    assert f.scene.is_balanced() && f.access.len() == 1
+    f.target_bounds(model.key) ?? Rect.new(0.0,0.0,0.0,0.0)
+}
+
+test "multiline forms share El focus and preserve the pinned two-editor sequence" {
+    for w in [240.0f32,360.0,680.0] {
+        let start = "One line\nSecond line, with a longer passage to wrap.\nThird line"
+        let app = NoteForm { draft: Field.multiline(11), note: Field.multiline(10,start,2,4,true) }
+        let f = area_frame()
+        let out = Commands.new()
+        let size = Packet { width: w, height: 240.0 }
+        f.focus = 0
+        draw(app,mut f,size)
+        assert f.tab_order().len() == 2
+        assert f.access.find(10,.Editor,.{ multiline:true }).is_some()
+        assert f.target_bounds(11) is .Some(draft) && draft.h == 80.0 && draft.w == w-32.0
+        for e in [area_key(9),area_key(35,2),area_key(13),area_event(.Text,"A"),area_key(13),area_event(.Text,"B"),area_key(38,1)] {
+            let _ = dispatch(mut app,mut f,e,mut out)
+            draw(app,mut f,size)
+            assert f.focus == 10 && f.scene.is_balanced()
+        }
+        assert app.note.document.selected() == "\nB" && app.note.document.caret() == 65
+        assert f.target_bounds(10) is .Some(note) && note.h == 86.0
+        assert f.access.find(10,.Editor,.{ focused:true, multiline:true }).is_some()
+        assert f.target_bounds(11) is .Some(draft) && draft.y == 114.0
+        for e in [area_key(13),area_key(9),area_event(.Text,"C"),area_key(13,1),area_event(.Text,"D")] {
+            let _ = dispatch(mut app,mut f,e,mut out)
+            draw(app,mut f,size)
+        }
+        assert f.focus == 11 && app.draft.document.text() == "C\nD" && app.submits == 0
+        assert app.note.document.text() == "$start\nA\n" && !f.snapshot().json().contains("Third line")
+        assert dispatch(mut app,mut f,area_key(13),mut out) == .Redraw
+        let repeat = area_key(13)
+        repeat.data.delta = 1.0
+        let _ = dispatch(mut app,mut f,repeat,mut out)
+        assert app.submits == 1 && app.draft.document.text() == "C\nD"
+    }
+}
+
+test "multiline input preserves tabs and line breaks across paste history and typed changes" {
+    let d = Field.multiline(10,"a\r\nb\rc",1,3,true)
+    let f = area_frame()
+    let out = Commands.new()
+    f.begin(.{ width: 320.0, height: 300.0 })
+    assert f.mount_actions<u64>(View.field("input",d,"Notes").on(12u64))
+    f.commit()
+    assert d.document.text() == "a\nb\nc"
+    let paste = area_event(.Paste,"\r\n\tD\u{0}\u{2028}E\u{2029}F")
+    assert f.change<u64>(paste) is .Some(change) && change.change is .Text(value) && value == "\n\tD\nE\nF"
+    assert d.handle(paste,f,mut out) && d.document.text() == "a\nb\nc\n\tD\nE\nF"
+    assert d.handle(area_key(90,2),f,mut out) && d.document.text() == "a\nb\nc"
+    assert d.handle(area_key(89,2),f,mut out) && d.document.lines() == 6
+    assert !d.handle(area_key(13,2),f,mut out)
+    assert d.handle(area_key(13,3),f,mut out) && d.document.lines() == 6
+    assert d.handle(area_key(13,4),f,mut out) && d.document.lines() == 7
+    assert d.handle(area_key(65,2),f,mut out) && d.handle(area_key(88,2),f,mut out)
+    assert out.items.len() == 1 && out.items[0] is .Cut(value) && value == d.document.text()
+    let reply = area_event(.Copied,d.document.text().to_owned())
+    assert d.handle(reply,f,mut out) && d.document.text().is_empty()
+    assert d.handle(area_key(90,2),f,mut out) && d.document.lines() == 7
+}
+
+test "read-only fields retain selection and copy but block composition and mutation" {
+    for multi in [false,true] {
+        let d = if multi { Field.multiline(10,"a\nb") } else { Field.new(10,"a\nb") }
+        let f = area_frame()
+        let out = Commands.new()
+        d.read_only = true
+        f.begin(.{ width: 260.0, height: 240.0 })
+        assert f.mount_actions<u64>(View.field("input",d,"Preview").on(8u64))
+        f.commit()
+        assert f.access.find(10,.Editor,.{ focused:true, read_only:true, multiline:multi }).is_some()
+        assert f.scene.ime_target == 0 && d.handle(area_key(65,2),f,mut out)
+        let value = d.document.text().to_owned()
+        assert d.document.selected() == value && d.handle(area_key(67,2),f,mut out)
+        for e in [area_key(13),area_key(8),area_key(46),area_key(88,2),area_key(86,2),area_key(90,2),
+            area_event(.Composition,"仮"),area_event(.Paste,"x"),area_event(.Text,"y"),area_event(.Copied,value)] {
+            assert d.handle(e,f,mut out) && f.change<u64>(e).is_none()
+        }
+        assert d.document.selected() == value && !d.document.can_undo() && !d.composing()
+        assert out.items.len() == 1 && out.items[0] is .Copy(text) && text == value
+    }
+}
+
+test "read-only multiline composition cannot capture Tab before repaint" {
+    let app = NoteForm { draft: Field.multiline(11), note: Field.multiline(10,"read only") }
+    let f = area_frame()
+    let out = Commands.new()
+    app.note.read_only = true
+    draw(app,mut f,.{ width: 300.0, height: 230.0 })
+    let _ = dispatch(mut app,mut f,area_event(.Composition,"仮"),mut out)
+    let _ = dispatch(mut app,mut f,area_key(9),mut out)
+    assert f.focus == 11 && !app.note.composing()
+}
+
+test "multiline visual rows wrap long tokens and keep end affinity across keyboard selection" {
+    let f = area_frame()
+    let d = Field.multiline(10,"abcdef\nx\n123456",1,5)
+    let out = Commands.new()
+    // Pure replay estimates four ASCII characters in the 34 DIP viewport.
+    assert show_area(mut f,d,50.0).h == 103.5
+    d.document.select(2,false)
+    assert d.handle(area_key(35),f,mut out) && d.document.caret() == 4
+    assert d.handle(area_key(36,1),f,mut out) && d.document.selected() == "abcd"
+    d.document.select(3,false)
+    assert d.handle(area_key(40),f,mut out) && d.document.caret() == 6
+    assert d.handle(area_key(40),f,mut out) && d.document.caret() == 8
+    assert d.handle(area_key(40),f,mut out) && d.document.caret() == 12
+    assert d.handle(area_key(33,1),f,mut out) && d.document.caret() == 3
+    assert d.handle(area_key(35,2),f,mut out) && d.document.caret() == d.document.text().len()
+    assert show_area(mut f,d,360.0).h == 68.5
+}
+
+test "IME preedit over multiline selection stays temporary and cannot submit or steal focus" {
+    let app = NoteForm { draft: Field.multiline(11), note: Field.multiline(10,"abc\ndef",1,4,true) }
+    let f = area_frame()
+    let out = Commands.new()
+    let size = Packet { width: 340.0, height: 270.0 }
+    app.note.document.select(1,false)
+    app.note.document.select(5,true)
+    draw(app,mut f,size)
+    let _ = dispatch(mut app,mut f,area_event(.Composition,"仮\n名"),mut out)
+    for key in [9u64,13,37] {
+        let _ = dispatch(mut app,mut f,area_key(key),mut out)
+        assert f.focus == 10 && app.note.composing()
+    }
+    draw(app,mut f,size)
+    assert app.note.document.selected() == "bc\nd" && !app.note.document.can_undo()
+    assert !f.snapshot().json().contains("仮") && f.scene.ime_target > 0
+    let bars = 0u64
+    for c in f.scene.commands {
+        if c is .Line { color, .. } && color == WidgetTheme.dark().accent { bars += 1 }
+    }
+    assert bars == 2
+    let _ = dispatch(mut app,mut f,area_key(27),mut out)
+    assert !app.note.composing() && app.note.document.selected() == "bc\nd"
+    let _ = dispatch(mut app,mut f,area_event(.Composition,"字"),mut out)
+    let _ = dispatch(mut app,mut f,area_event(.Text,"字"),mut out)
+    assert app.note.document.text() == "a字ef" && !app.note.composing()
+    app.note.document.undo()
+    assert app.note.document.text() == "abc\ndef" && !app.note.document.can_undo()
+    let _ = dispatch(mut app,mut f,area_event(.Composition,"未"),mut out)
+    let _ = dispatch(mut app,mut f,area_event(.Blur,""),mut out)
+    assert !app.note.composing()
+}
+
+test "multiline pointer hits use the committed row and dragging across a hard break extends selection" {
+    let f = area_frame()
+    let d = Field.multiline(10,"Aé\nB🍵\n\nlast",1,4)
+    let out = Commands.new()
+    let _ = show_area(mut f,d)
+    f.pressed = 10
+    assert d.handle(Event { kind:.Down, data:.{ key:1,x:17.0,y:32.0 } },f,mut out)
+    assert out.items[0] is .Hit { value, x, start, .. } && value == "B🍵" && start == 4 && x == 9.0
+    assert d.handle(Event { kind:.Hit, data:.{ kind:3,key:5 } },f,mut out)
+    assert d.handle(Event { kind:.Move, data:.{ x:11.0,y:51.0 } },f,mut out)
+    assert out.items[1] is .Hit { value, start, .. } && value.is_empty() && start == 10
+    assert d.handle(Event { kind:.Hit, data:.{ kind:5,key:10 } },f,mut out)
+    assert d.document.selected() == "🍵\n"
+    assert d.handle(Event { kind:.Move, data:.{ x:130.0,y:122.0 } },f,mut out)
+    assert out.items[2] is .Hit { value, start, .. } && value == "last" && start == 11
+}
+
+test "pointer hits during single-line preedit use the displayed bytes then select committed text" {
+    for search in [false,true] {
+        let f = area_frame()
+        let d = Field.new(10,"aBCDEfghi")
+        let out = Commands.new()
+        d.document.select(1,false)
+        d.document.select(6,true)
+        d.preedit = "字"
+        assert f.text_field(d,Rect.new(0.0,0.0,180.0,32.0),"Find",.{},search)
+        f.commit()
+        f.pressed = 10
+        assert d.handle(Event { kind:.Down,data:.{ key:1,x:68.0,y:17.0 } },f,mut out)
+        assert out.items[0] is .Hit { value, start, .. } && value == "a字ghi" && start == 0
+        assert d.handle(Event { kind:.Hit,data:.{ kind:3,key:5 } },f,mut out)
+        assert !d.composing() && d.document.caret() == 7
+        assert d.document.text() == "aBCDEfghi" && !d.document.can_undo()
+    }
+}
+
+test "blurred editors reject delayed input and resume on focus without a stale preedit" {
+    for multi in [false,true] {
+        let input = if multi { Field.multiline(10,"keep") } else { Field.new(10,"keep") }
+        let app = NoteForm { note:move input, draft:Field.new(11) }
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,300.0))
+        let out = Commands.new()
+        f.focus = 10
+        f.begin(.{ width:320.0,height:300.0 })
+        assert f.mount_actions<u64>(View.field("input",app.note,"Notes").on(12u64))
+        f.commit()
+        // Headless callers can assign a focus key before any window event.
+        let mark = area_event(.Text,"!")
+        assert !f.focused && f.change<u64>(mark).is_some()
+        assert app.note.handle(mark,f,mut out) && app.note.document.text() == "keep!"
+        app.note.document.undo()
+        let _ = dispatch(mut app,mut f,area_event(.Composition,"仮"),mut out)
+        assert app.note.composing()
+        let _ = dispatch(mut app,mut f,area_event(.Blur,""),mut out)
+        assert !app.note.composing() && !f.focused
+        for e in [area_event(.Composition,"古"),area_event(.Text,"古"),area_event(.Paste,"old"),area_key(8)] {
+            assert f.change<u64>(e).is_none()
+            let _ = dispatch(mut app,mut f,e,mut out)
+            assert !app.note.composing() && f.composing_field == 0 && app.note.document.text() == "keep"
+        }
+        let _ = dispatch(mut app,mut f,Event { kind:.Focus,data:.{ key:10 } },mut out)
+        let text = area_event(.Text,"新")
+        assert f.change<u64>(text).is_some()
+        let _ = dispatch(mut app,mut f,text,mut out)
+        assert app.note.document.text() == "keep新"
+    }
+}
+
+test "a dialog retains its editor through window blur without submitting or moving on stale keys" {
+    let app = NoteForm { note:Field.new(10), draft:Field.multiline(11,"draft") }
+    let f = area_frame()
+    let out = Commands.new()
+    for pass in 0..3u64 {
+        f.begin(.{ width:360.0,height:260.0 })
+        assert f.button(1,Rect.new(8.0,8.0,110.0,32.0),"Create")
+        let _ = f.dialog(1,11,300.0,210.0)
+        assert f.text_field(app.note,Rect.new(52.0,44.0,256.0,32.0),"Title")
+        assert f.text_field(app.draft,Rect.new(52.0,90.0,256.0,80.0),"Body")
+        f.commit()
+        assert f.popup_trigger() == 1 && f.focus == 11 && f.has_focus(11) == (pass != 1)
+        if pass == 0 {
+            let _ = dispatch(mut app,mut f,area_event(.Composition,"仮"),mut out)
+            assert app.draft.composing()
+            let blur = area_event(.Blur,"")
+            assert !f.dismiss_popup(1,blur)
+            let _ = dispatch(mut app,mut f,blur,mut out)
+            assert !app.draft.composing()
+        } else if pass == 1 {
+            for e in [area_key(13),area_key(9),area_event(.Text,"x"),area_event(.Paste,"y"),area_event(.Composition,"z")] {
+                let _ = dispatch(mut app,mut f,e,mut out)
+                assert f.focus == 11 && app.submits == 0 && !app.draft.composing()
+            }
+            let _ = dispatch(mut app,mut f,area_event(.Focus,""),mut out)
+        } else {
+            let _ = dispatch(mut app,mut f,area_event(.Text,"!"),mut out)
+            let _ = dispatch(mut app,mut f,area_key(13),mut out)
+            assert app.draft.document.text() == "draft!" && app.submits == 1 && app.note.document.text().is_empty()
+        }
+    }
+}
+
+test "native editors need live focus while application commands still arrive on blur" {
+    let app = NoteForm { note:Field.new(10,"keep"), draft:Field.new(11) }
+    let f = Frame.new(0,1,Rect.new(0.0,0.0,360.0,260.0))
+    let out = Commands.new()
+    f.focus = 10
+    draw(app,mut f,.{ width:360.0,height:260.0 })
+    assert !app.note.handle(area_event(.Text,"old"),f,mut out)
+    let _ = dispatch(mut app,mut f,area_event(.Blur,""),mut out)
+    let before = app.unhandled
+    for e in [area_key(13),area_key(9),area_event(.Text,"x"),area_event(.Composition,"x")] {
+        let _ = dispatch(mut app,mut f,e,mut out)
+        assert app.unhandled == before && f.focus == 10
+    }
+    for e in [area_key(179),area_key(0x1002f),area_event(.KeyUp,""),area_event(.Paste,"x"),
+        area_event(.Copied,"x"),area_event(.Timeout,"")] {
+        let n = app.unhandled
+        let _ = dispatch(mut app,mut f,e,mut out)
+        assert app.unhandled == n+1 && app.note.document.text() == "keep"
+    }
+}
+
+test "a pointer hit over IME replacement maps the shaped row back across hard lines" {
+    let f = area_frame()
+    let d = Field.multiline(10,"aBC\nDE\nfghi",1,4)
+    let out = Commands.new()
+    d.document.select(1,false)
+    d.document.select(8,true)
+    let _ = show_area(mut f,d)
+    assert d.handle(area_event(.Composition,"字"),f,mut out)
+    let _ = show_area(mut f,d)
+    f.pressed = 10
+    assert d.handle(Event { kind:.Down,data:.{ key:1,x:44.0,y:17.0 } },f,mut out)
+    assert out.items[0] is .Hit { value, start, .. } && value == "a字ghi" && start == 0
+    assert d.handle(Event { kind:.Hit,data:.{ kind:3,key:5 } },f,mut out)
+    assert !d.composing() && d.document.caret() == 9
+    assert d.document.text() == "aBC\nDE\nfghi" && !d.document.can_undo()
+}
+
+test "selection hides the insertion bar while retaining the active end as an IME anchor" {
+    provide { Graphics } {
+        for multi in [false,true] {
+            let d = if multi { Field.multiline(10,"abc\ndef") } else { Field.new(10,"abc def") }
+            let f = area_frame()
+            let _ = show_area(mut f,d)
+            let .Some(end) = f.scene.ime_bounds() else { assert false; return }
+            d.document.select(1,true)
+            let _ = show_area(mut f,d)
+            let .Some(start) = f.scene.ime_bounds() else { assert false; return }
+            assert start.x < end.x && (start.y < end.y) == multi
+            let selected = false
+            for c in f.scene.commands {
+                if c is .Mark { first,last,color,.. } {
+                    if first == last { assert color == 0 }
+                    else { selected = true; assert color != 0 }
+                }
+            }
+            assert selected
+        }
+    }
+}
+
+test "a queued replacement cannot slice old multiline hits at stale byte offsets" {
+    let f = area_frame()
+    let d = Field.multiline(10,"a\nbc\nlast",1,4)
+    let out = Commands.new()
+    let _ = show_area(mut f,d)
+    assert d.handle(area_key(65,2),f,mut out)
+    assert d.handle(area_event(.Text,"🍵"),f,mut out)
+    f.pressed = 10
+    assert d.handle(Event { kind:.Down,data:.{key:1,x:9.0,y:27.0} },f,mut out)
+    assert out.items.is_empty() && d.handle(area_key(38),f,mut out)
+    assert d.document.text() == "🍵"
+    let _ = show_area(mut f,d,18.0)
+    assert f.fields[0].area is .Some(layout) && layout.rows.len() == 1 && layout.rows[0].last == 4
+}
+
+test "a multiline wheel detaches from the caret and yields at the edge" {
+    let f = area_frame()
+    let d = Field.multiline(10,"one\ntwo\nthree\nfour\nfive\nsix",2,2)
+    let out = Commands.new()
+    let wheel = Event { kind:.Wheel,data:.{x:14.0,y:15.0,delta:1.0} }
+    assert show_area(mut f,d).h == 51.0
+    assert f.fields[0].area is .Some(a) && a.offset == 70.0 && f.scene.ime_target > 0
+    assert d.handle(wheel,f,mut out)
+    assert d.handle(wheel,f,mut out)
+    assert !d.handle(wheel,f,mut out)
+    let _ = show_area(mut f,d)
+    assert f.fields[0].area is .Some(a) && a.offset == 0.0 && f.scene.ime_target == 0
+    assert !d.handle(Event { kind:.Wheel,data:.{x:220.0,y:15.0,delta:-1.0} },f,mut out)
+    assert d.handle(area_key(37),f,mut out)
+    let _ = show_area(mut f,d)
+    assert f.fields[0].area is .Some(a) && a.offset == 70.0 && f.scene.ime_target > 0
+    f.focus = 0
+    assert d.handle(wheel,f,mut out)
+    let _ = show_area(mut f,d)
+    assert f.focus == 0 && f.fields[0].area is .Some(a) && a.offset == 17.5
+}
+
+test "multiline prompt validation and disabled state preserve public names and hide private text" {
+    let f = area_frame()
+    let d = Field.multiline(10,"private\nnotes",1,4)
+    let out = Commands.new()
+    for disabled in [false,true] {
+        f.begin(.{ width: 320.0, height: 320.0 })
+        let row = field("input",d,"Placeholder").prompt("body","Notes",.{ error:"Review text" }).disabled(disabled)
+        assert f.show(col().child(move row),WidgetTheme.light())
+        f.commit()
+        assert f.access.len() == 1 && f.path(["body","input"]) == 10
+        assert f.access.find(10,.Editor,.{ multiline:true,disabled,focused:!disabled }).is_some()
+        assert !f.snapshot().json().contains("private")
+        assert d.handle(area_event(.Text,"!"),f,mut out) != disabled
+    }
+    assert d.document.text() == "private\nnotes!" && !d.invalid
+}
+
+test "a measured multiline caret follows the clipped active row across resize" {
+    provide { Graphics } {
+        let app = NoteForm { draft:Field.multiline(11), note:Field.multiline(10,"A🍵\na\nabc\ne\u{301}",2,2,true) }
+        let f = area_frame()
+        for width in [340.0f32,176.0,660.0] {
+            draw_measured(app,mut f,.{ width,height:260.0 },1000000000)
+            let .Some(box) = f.target_bounds(10) else { assert false; return }
+            let .Some(bar) = f.scene.ime_bounds() else { assert false; return }
+            assert bar.x > box.x+8.0 && bar.y >= box.y+8.0+17.5 && bar.bottom() <= box.bottom()-8.0
+            assert f.fields[0].area is .Some(a) && a.offset == 35.0
+        }
+        app.note.read_only = true
+        draw_measured(app,mut f,.{ width:260.0,height:260.0 },1100000000)
+        assert f.scene.ime_bounds().is_none()
+    }
+}
+
+test "a full multiline row retains the caret at final, hard and soft breaks" {
+    provide { Graphics } {
+        let text = "MMMMMMMM"
+        let .Some(metrics) = measure_text(text,WidgetTheme.dark().size,400) else { assert false; return }
+        let width = metrics.width+48.0
+        for value in [text,"$text\nx","MMMMMMMMx"] {
+            let app = NoteForm { draft:Field.new(11), note:Field.multiline(10,value,2,2,true) }
+            let f = area_frame()
+            let out = Commands.new()
+            app.note.document.select(0,false)
+            draw_measured(app,mut f,.{ width,height:260.0 },0)
+            assert f.fields[0].area is .Some(a) && a.rows[0].last == 8 && (a.bounds.w-metrics.width).abs() < 0.01
+            assert dispatch(mut app,mut f,area_key(35),mut out) == .Redraw
+            for scale in [1.0f32,2.0] {
+                draw_measured(app,mut f,.{ width,height:260.0,scale },1000000000)
+                let .Some(bar) = f.scene.ime_bounds() else { assert false; return }
+                assert (bar.x-metrics.width-24.0).abs() <= 0.1 && bar.w >= 0.99 && bar.y < 41.5
+            }
+        }
+    }
+}
+
+test "bounded multiline growth keeps a visible IME anchor without scrolling the first line away" {
+    provide { Graphics } {
+        let f = area_frame()
+        f.set_reduced_motion(false)
+        let app = NoteForm { draft: Field.multiline(11), note: Field.multiline(10,"a\nb\nc",2,4,true) }
+        let out = Commands.new()
+        let size = Packet { width: 360.0, height: 260.0 }
+        draw_measured(app,mut f,size,0)
+        assert dispatch(mut app,mut f,area_key(13),mut out) == .Redraw
+        // Rune's capture advances one 60 Hz tick on the input sample.
+        for now in [100000000u64,200000000] {
+            draw_measured(app,mut f,size,now)
+            let .Some(a) = f.target_bounds(10) else { assert false; return }
+            let .Some(b) = f.target_bounds(11) else { assert false; return }
+            assert (b.y-a.bottom()-12.0).abs() < 0.01 && f.animating()
+            assert f.fields[0].area is .Some(layout) && layout.offset <= 1.0
+            let expected = if now == 100000000 { 69.67f32 } else { 82.33f32 }
+            assert (a.h-expected).abs() < 0.02
+            let .Some(bar) = f.scene.ime_bounds() else { assert false; return }
+            assert bar.y > a.y && bar.bottom() <= a.bottom()-8.0+0.01
+        }
+        let _ = dispatch(mut app,mut f,area_key(8),mut out)
+        draw_measured(app,mut f,size,231000000)
+        assert f.target_bounds(10) is .Some(box) && box.h > 68.5 && box.h < 86.0
+        draw_measured(app,mut f,.{ width: 240.0, height: 260.0 },240000000)
+        assert f.target_bounds(10) is .Some(box) && box.h == 68.5
+        assert !f.animating() && f.scene.ime_bounds().is_some()
+    }
+}
+
+test "a labeled multiline editor grows with its prompt and honors reduced motion and fixed sizing" {
+    let d = Field.multiline(10,"A",1,4,true)
+    let f = area_frame()
+    f.set_reduced_motion(false)
+    for step in 0..5u64 {
+        f.begin_at(.{ width:320.0, height:320.0 },step*100000000)
+        if step == 1 { d.document.replace("\nB\nC") }
+        let form = field("note",d,"Body").prompt("message","Message",.{ help:"Plain text" })
+        assert f.show(col().child(move form).child(button("done","Done",1u64)),WidgetTheme.dark())
+        f.commit()
+        let .Some(note) = f.target_bounds(10) else { assert false; return }
+        let .Some(done) = f.target_bounds(f.path(["done"])) else { assert false; return }
+        assert note.bottom() < done.y
+        if step == 0 { assert note.h == 33.5 }
+        if step == 1 || step == 2 { assert note.h > 33.5 && note.h < 68.5 && f.animating() }
+        if step == 3 { f.set_reduced_motion(true) }
+        if step == 4 { assert note.h == 68.5 && !f.animating() }
+    }
+    f.begin_at(.{ width:320.0, height:320.0 },600000000)
+    assert f.show(col().child(field("note",d,"Body").h(54.0)),WidgetTheme.dark())
+    f.commit()
+    assert f.target_bounds(10) is .Some(note) && note.h == 54.0 && f.animated_rect(10,503).is_none()
+}
+
+test "an intervening modal retires the routed multiline preedit even without an editing callback" {
+    let app = NoteForm { draft:Field.multiline(11),note:Field.multiline(10,"ab",1,3) }
+    let f = area_frame()
+    let out = Commands.new()
+    let size = Packet { width:340.0,height:270.0 }
+    draw(app,mut f,size)
+    let _ = dispatch(mut app,mut f,area_event(.Composition,"未"),mut out)
+    draw(app,mut f,size)
+    assert f.composing_field == 10
+    f.begin(size)
+    app.view(mut f)
+    let box = f.dialog(10,999,100.0,48.0)
+    assert f.button(999,box,"Close")
+    f.commit()
+    assert f.dismiss_popup(10,.{kind:.KeyDown,data:.{key:27}})
+    draw(app,mut f,size)
+    assert f.has_focus(10) && f.composing_field == 0
+    let _ = dispatch(mut app,mut f,area_key(37),mut out)
+    assert !app.note.composing() && app.note.document.caret() == 1
+    assert app.note.document.text() == "ab" && !app.note.document.can_undo()
+}
+
+test "routed preedit supplies displayed bytes until the pointer reply and retires on a direct focus switch" {
+    for multi in [false,true] {
+        let note = if multi { Field.multiline(10,"aBCDEfghi") } else { Field.new(10,"aBCDEfghi") }
+        note.document.select(1,false)
+        note.document.select(6,true)
+        let app = NoteForm { note:move note,draft:Field.new(11) }
+        let f = area_frame()
+        let size = Packet { width:320.0,height:270.0 }
+        let out = Commands.new()
+        draw(app,mut f,size)
+        let _ = dispatch(mut app,mut f,area_event(.Composition,"字"),mut out)
+        draw(app,mut f,size)
+        let _ = dispatch(mut app,mut f,.{kind:.Down,data:.{kind:3,key:1,x:36.0,y:31.0}},mut out)
+        assert out.items.len() == 1 && out.items[0] is .Hit {value,..} && value == "a字ghi"
+        let _ = dispatch(mut app,mut f,.{kind:.Hit,data:.{kind:3,key:5}},mut out)
+        assert !app.note.composing() && app.note.document.caret() == 7
+        let _ = dispatch(mut app,mut f,area_event(.Composition,"old"),mut out)
+        assert f.request_focus(11) && f.request_focus(10)
+        draw(app,mut f,size)
+        assert f.composing_field == 0
+        let _ = dispatch(mut app,mut f,area_key(37),mut out)
+        assert !app.note.composing() && app.note.document.caret() == 6
+    }
+}
+
+test "preedit cursor follows normalized UTF-8 across hard lines without moving the saved selection" {
+    for multi in [false,true] {
+        let d = if multi { Field.multiline(10,"abc") } else { Field.new(10,"abc") }
+        let f = area_frame()
+        let out = Commands.new()
+        d.document.select(1,false)
+        d.document.select(2,true)
+        let _ = show_area(mut f,d,460.0)
+        let input = area_event(.Composition,"é\r\n🦊e\u{301}字")
+        // Zero means unspecified. A cursor inside a scalar or combining
+        // sequence goes to the preceding grapheme boundary.
+        let keys = [1u64,2,3,5,7,9,10,12,15,0,99]
+        let offsets = [0u64,0,2,3,3,7,7,10,13,13,13]
+        for i in 0..keys.len() {
+            input.data.key = keys[i]
+            assert d.handle(input,f,mut out)
+            let _ = show_area(mut f,d,460.0)
+            assert d.preedit_cursor == offsets[i] && f.scene.ime_target > 0
+            let expected = if multi && offsets[i] >= 3 { offsets[i]-3 } else { 1+offsets[i] }
+            assert f.scene.commands[f.scene.ime_target-1] is .Mark { first,last,.. } &&
+                first == expected && last == expected
+            assert d.document.text() == "abc" && d.document.selected() == "b" && !d.document.can_undo()
+        }
+        assert d.handle(area_event(.Text,"文"),f,mut out) && d.document.text() == "a文c"
+        d.document.undo()
+        assert d.document.selected() == "b" && !d.composing() && out.items.is_empty()
+    }
+}
+
+test "preedit joins adjacent committed accents and emoji only in the displayed range" {
+    for multi in [false,true] {
+        for emoji in [false,true] {
+            let initial = if emoji { "👩\u{200d}" } else { "\u{301}z" }
+            let typed = if emoji { "👧" } else { "e" }
+            let whole = if emoji { 11u64 } else { 3u64 }
+            let d = if multi { Field.multiline(10,initial) } else { Field.new(10,initial) }
+            if !emoji { d.document.select(0,false) }
+            let f = area_frame()
+            let out = Commands.new()
+            let _ = show_area(mut f,d,460.0)
+            let input = area_event(.Composition,typed)
+            if emoji { input.data.key = 1 }
+            assert d.handle(input,f,mut out)
+            let _ = show_area(mut f,d,460.0)
+            let expected = if emoji { 0u64 } else { whole }
+            assert f.scene.ime_target > 0 && f.scene.commands[f.scene.ime_target-1] is .Mark { first,last,.. } &&
+                first == expected && last == expected
+            assert f.scene.commands.any({ c => c is .Mark { first,last,.. } && first == 0 && last == whole })
+            assert d.document.text() == initial && !d.document.can_undo()
+            assert d.handle(area_event(.Text,typed),f,mut out) && d.document.caret() == whole
+            assert d.handle(area_key(90,2),f,mut out) && d.document.text() == initial
+        }
+    }
+}
+
+test "measured preedit underlines the entire replacement even with a mid-string cursor" {
+    provide { Graphics } {
+        for multi in [false,true] {
+            let note = if multi { Field.multiline(10,"aBZ") } else { Field.new(10,"aBZ") }
+            note.document.select(1,false)
+            note.document.select(2,true)
+            let app = NoteForm { note:move note,draft:Field.new(11) }
+            let f = area_frame()
+            let out = Commands.new()
+            let size = Packet { width:360.0,height:260.0 }
+            draw_measured(app,mut f,size,0)
+            let preedit = Event {kind:.Composition,data:.{key:3},text:"אב cd"}
+            let _ = dispatch(mut app,mut f,preedit,mut out)
+            draw_measured(app,mut f,size,1000000)
+            assert f.scene.ime_bounds().is_some() && f.scene.ime_target > 0
+            let target = f.scene.commands[f.scene.ime_target-1]
+            let .Mark { start,end,first,last,.. } = target else { assert false; return }
+            assert first == 3 && last == 3 && end-start == 9
+            let marked = false
+            for c in f.scene.commands {
+                if c is .Mark { rect,start:a,end:b,first:left,last:right,.. } && rect.h == 1.5 {
+                    marked = a == start && b == end && left == 1 && right == 8
+                }
+            }
+            assert marked && app.note.document.selected() == "B" && out.items.is_empty()
+        }
+    }
+}
+
+test "right-to-left editors reveal both ends and use the painted origin for pointer hits" {
+    provide { Graphics } {
+        for multi in [false,true] {
+            let text = if multi { "שלום" } else { "שלום לעולם ברוכים הבאים למסמך הזה" }
+            let note = if multi { Field.multiline(10,text) } else { Field.new(10,text) }
+            let app = NoteForm { note:move note,draft:Field.new(11) }
+            let f = area_frame()
+            let out = Commands.new()
+            for width in [170.0f32,550.0] {
+                let size = Packet { width,height:260.0 }
+                app.note.document.select(text.len(),false)
+                draw_measured(app,mut f,size,1000000)
+                let .Some(left) = f.scene.ime_bounds() else { assert false; return }
+                assert f.fields[0].rtl && left.x >= 24.0
+                let _ = dispatch(mut app,mut f,area_key(39,1),mut out)
+                assert app.note.document.selected() == text[text.len()-2..text.len()]
+                let _ = dispatch(mut app,mut f,area_key(37),mut out)
+                assert app.note.document.caret() == text.len() && app.note.document.selected().is_empty()
+                let _ = dispatch(mut app,mut f,area_key(36),mut out)
+                draw_measured(app,mut f,size,2000000)
+                let .Some(right) = f.scene.ime_bounds() else { assert false; return }
+                assert right.x > left.x && right.x >= width-27.0 && right.right() <= width-22.0
+                let press = Event { kind:.Down,data:.{ kind:3,key:1,x:right.x-0.25,y:right.center().y } }
+                let _ = dispatch(mut app,mut f,press,mut out)
+                let .Hit { value,x,size:em,weight,.. } = out.items[0] else { assert false; return }
+                assert value == text && text_hit(value,em,weight,x) == .Some(0)
+                out.items.clear()
+                let _ = dispatch(mut app,mut f,.{kind:.Cancel,data:.{}},mut out)
+            }
+        }
+    }
+}
+
+priv fn check_mixed_arrows(text: str, order: [u64], multi: bool) needs { Graphics } {
+    let note = if multi { Field.multiline(10,text) } else { Field.new(10,text) }
+    note.document.select(order[0],false)
+    let app = NoteForm { note:move note,draft:Field.new(11) }
+    let f = area_frame()
+    let out = Commands.new()
+    let p = Packet { width:460.0,height:260.0 }
+    draw_measured(app,mut f,p,0)
+    assert f.metrics.cursor.positions.len() == order.len() && !f.metrics.cursor.pending
+    let size = WidgetTheme.dark().size
+    let previous = -1.0f32
+    for i in 0..order.len() {
+        let at = app.note.document.caret()
+        assert at == order[i]
+        let .Some(bar) = text_caret(Rect.new(0.0,0.0,420.0,42.0),text,at,size,400) else { assert false; return }
+        assert bar.x > previous && text_hit(text,size,400,bar.x) == .Some(at)
+        previous = bar.x
+        if i+1 < order.len() { let _ = dispatch(mut app,mut f,area_key(39),mut out) }
+    }
+    // The same visual run must also work when several keystrokes arrive between paints.
+    for i in 1..order.len() {
+        let _ = dispatch(mut app,mut f,area_key(37),mut out)
+        assert app.note.document.caret() == order[order.len()-1-i]
+    }
+    let _ = dispatch(mut app,mut f,area_key(39,1),mut out)
+    assert app.note.document.caret() == order[1] && !app.note.document.selected().is_empty()
+    let _ = dispatch(mut app,mut f,area_key(37),mut out)
+    assert app.note.document.caret() == order[0] && app.note.document.selected().is_empty()
+    draw_measured(app,mut f,p,1000000)
+    assert f.scene.ime_bounds().is_some() && out.items.is_empty()
+}
+
+test "mixed-script arrows and hits follow primary carets across both directional seams" {
+    provide { Graphics } {
+        for multi in [false,true] {
+            // Rune 4db55851, rune-text/src/layout/cursor_tests.rs, Arabic with LTR digits.
+            check_mixed_arrows("و123",[5u64,3,4,2,0],multi)
+            check_mixed_arrows("a אבג z",[0u64,1,2,6,4,8,9,10],multi)
+        }
+    }
+}
+
+test "word arrows use the displayed side of an embedded run and preserve selection anchors" {
+    provide { Graphics } {
+        let p = Packet { width:550.0,height:260.0 }
+        let text = "Start سلام عربي and עברית today"
+        let f = area_frame()
+        let out = Commands.new()
+        for multi in [false,true] {
+            let note = if multi { Field.multiline(10,text) } else { Field.new(10,text) }
+            let app = NoteForm { note:move note,draft:Field.new(11) }
+            draw_measured(app,mut f,p,0)
+            // Recorded on Rune 4db55851. The two word walks are asymmetric.
+            for byte in [39u64,24,15,0,0] {
+                assert app.note.handle(area_key(37,2),f,mut out) && app.note.document.caret() == byte
+            }
+            for byte in [6u64,15,24,28,39,44,44] {
+                assert app.note.handle(area_key(39,2),f,mut out) && app.note.document.caret() == byte
+            }
+            app.note.document.select(6,false)
+            assert app.note.handle(area_key(39),f,mut out) && app.note.document.caret() == 21
+            assert app.note.handle(area_key(39,3),f,mut out) && app.note.document.caret() == 15
+            assert app.note.document.first() == 15 && app.note.document.last() == 21
+            assert app.note.handle(area_key(37),f,mut out) && app.note.document.caret() == 21
+            assert app.note.document.selected().is_empty()
+        }
+        for word in ["a א z","a אב z","a אבג z"] {
+            let app = NoteForm { note:Field.new(10,word),draft:Field.new(11) }
+            draw_measured(app,mut f,p,1000000)
+            assert app.note.handle(area_key(37,2),f,mut out) && app.note.document.caret() == word.len()-1
+            assert app.note.handle(area_key(37,2),f,mut out)
+            assert app.note.document.caret() == (if word == "a א z" { 2u64 } else { 0 })
+        }
+        let app = NoteForm { note:Field.new(10,"אב cd גד"),draft:Field.new(11) }
+        draw_measured(app,mut f,p,2000000)
+        for byte in [8u64,5,0,0] {
+            assert app.note.handle(area_key(39,2),f,mut out) && app.note.document.caret() == byte
+        }
+        assert app.note.handle(area_key(37,3),f,mut out) && app.note.document.selected() == "אב "
+        assert app.note.handle(area_key(39),f,mut out) && app.note.document.caret() == 0
+        assert out.items.is_empty()
+    }
+}
+
+test "queued vertical moves and replacements never borrow the previous line direction" {
+    provide { Graphics } {
+        let p = Packet { width:460.0,height:260.0 }
+        let app = NoteForm { note:Field.multiline(10,"abc\nאבג"),draft:Field.new(11) }
+        let f = area_frame()
+        let out = Commands.new()
+        app.note.document.select(1,false)
+        draw_measured(app,mut f,p,0)
+        assert app.note.handle(area_key(40),f,mut out) && app.note.document.caret() == 6
+        assert app.note.handle(area_key(37),f,mut out) && app.note.document.caret() == 8
+        draw_measured(app,mut f,p,1000000)
+        assert app.note.handle(area_key(38),f,mut out) && app.note.document.caret() == 2
+        assert app.note.handle(area_key(39),f,mut out) && app.note.document.caret() == 3
+        for multi in [false,true] {
+            app.note = if multi { Field.multiline(10,"אב גד") } else { Field.new(10,"אב גד") }
+            app.note.document.select(0,false)
+            draw_measured(app,mut f,p,2000000)
+            assert app.note.handle(area_key(37,2),f,mut out) && app.note.document.caret() == 5
+            assert app.note.handle(area_key(39,3),f,mut out) && app.note.document.selected() == "אב "
+            assert app.note.handle(area_key(65,2),f,mut out)
+            // Same byte count, opposite direction. No intervening paint.
+            assert app.note.handle(area_event(.Text,"abcdefghi"),f,mut out)
+            assert app.note.handle(area_key(37),f,mut out) && app.note.document.caret() == 8
+        }
+        assert out.items.is_empty()
+    }
+}
+
+test "a rejected frame restores mixed cursor stops through measurement and hover retries" {
+    provide { Graphics } {
+        let p = Packet { width:460.0,height:260.0 }
+        let f = area_frame()
+        let out = Commands.new()
+        let app = NoteForm { note:Field.new(10,"a אבג z"),draft:Field.new(11) }
+        app.note.document.select(2,false)
+        draw_measured(app,mut f,p,0)
+        assert f.metrics.cursor.used && f.metrics.prior_cursor.is_none()
+        for sample in ["a و123","c גד d"] {
+            f.begin_at(p,1000000)
+            assert f.text_field(Field.new(10,sample),Rect.new(16.0,16.0,420.0,36.0),"Search")
+            assert resolve_labels(mut f) && f.metrics.cursor.text == sample
+            if sample == "a و123" { retry_ids(mut f) }
+            else {
+                f.pointer = .Some(Point { x:24.0,y:24.0 })
+                assert f.recheck_hover()
+            }
+        }
+        assert !f.show(col().child(text("one").key(77)).child(text("two").key(77)))
+        f.commit()
+        assert f.issue().is_some() && f.metrics.cursor.used && f.metrics.prior_cursor.is_none()
+        assert f.metrics.cursor.text == app.note.document.text() && !f.metrics.cursor.pending
+        assert app.note.handle(area_key(39),f,mut out) && app.note.document.caret() == 6
+        draw_measured(app,mut f,p,2000000)
+        assert f.issue().is_none() && app.note.handle(area_key(37),f,mut out)
+        assert app.note.document.caret() == 2 && out.items.is_empty()
+    }
+}
+
+test "visual stops use entire graphemes and skip pure and abnormally long runs" {
+    provide { Graphics } {
+        let m = new_label_metrics()
+        for value in ["abc123","שלום לכולם","日本語","👩‍👧"] {
+            request_cursor_line(mut m,10,0,value,13.0)
+            assert !m.cursor.used && !resolve_cursor_line(mut m.cursor)
+        }
+        request_cursor_line(mut m,10,0,"aא👩‍👧e\u{301}",13.0)
+        assert resolve_cursor_line(mut m.cursor) && m.cursor.offsets.len() == 5
+        assert m.cursor.offsets[2] == 3 && m.cursor.offsets[3] == 14 && m.cursor.offsets[4] == 17
+        request_cursor_line(mut m,10,0,"aא👩‍👧e\u{301}",13.0)
+        assert !resolve_cursor_line(mut m.cursor)
+        let long = "א"
+        for _ in 0..4096 { long.push("a") }
+        request_cursor_line(mut m,10,0,long,13.0)
+        assert !resolve_cursor_line(mut m.cursor) && m.cursor.positions.is_empty()
+    }
+}

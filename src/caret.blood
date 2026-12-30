@@ -26,21 +26,198 @@ pub fn text_caret(rect: Rect, value: str, byte: u64, size: f32, weight: u32) -> 
     shaped_caret(rect, value, byte, size, weight)
 }
 
+// Only the focused mixed line needs visual order. Its shaping survives
+// cursor and selection changes, including repeated arrows between paints.
+priv struct CursorLine {
+    priv owner: u64 = 0
+    priv first: u64 = 0
+    priv text: str = ""
+    priv size: f32 = 0.0
+    priv offsets: Vec<u64> = []
+    priv positions: Vec<f32> = []
+    priv used: bool = false
+    priv pending: bool = false
+}
+
+// Conservative fast path from Rune Kit's diff editor at 4db55851 (MIT).
+// The shaper determines the actual order, including embedded numbers.
+priv fn rtl_script(c: u64) -> bool {
+    if (c >= 0x660 && c <= 0x669) || (c >= 0x6f0 && c <= 0x6f9) { return false }
+    (c >= 0x590 && c <= 0x8ff) || (c >= 0xfb1d && c <= 0xfdff) ||
+        (c >= 0xfe70 && c <= 0xfeff) || (c >= 0x10800 && c <= 0x10fff) ||
+        (c >= 0x1e800 && c <= 0x1efff)
+}
+
+priv fn mixed_line(text: str) -> bool {
+    let rtl = false
+    let other = false
+    for c in text.chars() {
+        if c == 0x200e || c == 0x200f || (c >= 0x202a && c <= 0x202e) ||
+            (c >= 0x2066 && c <= 0x2069) { return true }
+        if rtl_script(c.to_u64()) { rtl = true }
+        else if c > 32 { other = true }
+        if rtl && other { return true }
+    }
+    false
+}
+
+priv fn request_cursor_line(mut m: LabelMetrics, owner: u64, first: u64, text: str, size: f32) {
+    if m.cursor.owner != owner || m.cursor.first != first || m.cursor.size != size || m.cursor.text != text {
+        if !mixed_line(text) { return }
+        discard_cursor(mut m)
+        m.cursor = CursorLine { owner,first,text:text.clone(),size,pending:true }
+    }
+    m.cursor.used = true
+}
+
+priv fn resolve_cursor_line(mut line: CursorLine, weight: u32 = 400) -> bool needs { Graphics } {
+    if !line.used || !line.pending { return false }
+    line.pending = false
+    let stops: Vec<u64> = [0]
+    let at = 0u64
+    while at < line.text.len() {
+        // Pango can scan a run for each insertion point. Keep exceptionally
+        // long unwrapped lines on the single-position measurement path.
+        if stops.len() > 4096 { return false }
+        at = std.text.next_grapheme(line.text,at)
+        stops.push(at)
+    }
+    let positions = Vec.filled<f32>(stops.len(),0.0)
+    if Graphics.cursor_stops(line.text,line.size,weight,stops,mut positions) == 0 { return false }
+    for x in positions { if !x.is_finite() { return false } }
+    line.offsets = move stops
+    line.positions = move positions
+    true
+}
+
+// A hit on the weak side of a bidi boundary may return an index whose
+// displayed strong caret is on the opposite edge of the run.
+priv fn mixed_hit(text: str, size: f32, weight: u32, x: f32, raw: u64) -> Option<u64> needs { Graphics } {
+    if !mixed_line(text) { return .None }
+    let line = CursorLine { text:text.clone(),size,used:true,pending:true }
+    if !resolve_cursor_line(mut line,weight) { return .None }
+    let nearest = 0u64
+    for i in 1..line.offsets.len() {
+        let d = (line.positions[i]-x).abs()
+        let best = (line.positions[nearest]-x).abs()
+        if d < best || d == best && line.offsets[i] == raw { nearest = i }
+    }
+    .Some(line.offsets[nearest])
+}
+
+// Keep a stable order at coincident stops. A directional seam can put
+// logical neighbors many glyphs apart on the same line.
+priv fn left_of(line: CursorLine, a: u64, b: u64, rtl: bool) -> bool {
+    if line.positions[a] != line.positions[b] { line.positions[a] < line.positions[b] }
+    else if rtl { a > b } else { a < b }
+}
+
+priv fn cursor_class(line: CursorLine, i: u64) -> u8 {
+    cluster_class(line.text,line.offsets[i],line.offsets[i+1])
+}
+
+priv fn rtl_at(line: CursorLine, i: u64) -> bool {
+    for c in line.text[line.offsets[i]..line.offsets[i+1]].chars() { return rtl_script(c.to_u64()) }
+    false
+}
+
+// Rune 4db55851 visual_step checks the cluster drawn immediately to the
+// right of a backward word stop in LTR text. At an embedded RTL run's
+// opening edge this is the last cluster of the run, even for two letters
+// whose primary stops alone appear to be in increasing order.
+priv fn cursor_word(line: CursorLine, i: u64, right: bool) -> bool {
+    let count = line.offsets.len()
+    if i == 0 || i+1 == count { return true }
+    let kind = cursor_class(line,i)
+    if kind == 1 || kind == cursor_class(line,i-1) { return false }
+    if right || line.positions[i-1] >= line.positions[i] || line.positions[i+1] <= line.positions[i] ||
+        !rtl_at(line,i) { return true }
+    let j = i+1
+    while j+1 < count && line.positions[j+1] < line.positions[j] { j += 1 }
+    j+1 == count || !rtl_at(line,j) || cursor_class(line,j) != cursor_class(line,j-1)
+}
+
+priv fn visual_arrow(mut field: Field, line: CursorLine, e: Event, rtl: bool) -> bool {
+    let doc = field.document
+    let last = line.first+line.text.len()
+    if !line.used || line.owner != field.key || line.positions.is_empty() ||
+        field.rows == 0 && last != doc.text().len() ||
+        doc.caret() < line.first || doc.caret() > last || last > doc.text().len() ||
+        !mark_boundary(doc.text(),line.first) || !mark_boundary(doc.text(),last) ||
+        doc.text()[line.first..last] != line.text { return false }
+    let byte = doc.caret()-line.first
+    let .Some(at) = line.offsets.find_index({ edge => edge == byte }) else { return false }
+    let right = e.data.key == 39
+    let next = at
+    if !e.control() && !e.shift() && doc.first() != doc.last() {
+        if doc.first() < line.first || doc.last() > last { return false }
+        let anchor = if doc.first() == doc.caret() { doc.last() } else { doc.first() }
+        let .Some(other) = line.offsets.find_index({ edge => edge+line.first == anchor }) else { return false }
+        if left_of(line,at,other,rtl) == right { next = other }
+    } else {
+        for i in 0..line.offsets.len() {
+            if i != at && left_of(line,at,i,rtl) == right && (!e.control() || cursor_word(line,i,right)) &&
+                (next == at || left_of(line,i,next,rtl) == right) { next = i }
+        }
+        if next == at && (field.rows > 0 || doc.first() == doc.last()) { return field.rows == 0 }
+    }
+    let goal = line.first+line.offsets[next]
+    field.document.select(goal,e.shift())
+    if field.rows > 0 && goal == last { field.upstream = .Some(last) }
+    true
+}
+
 /// Paint a caret and request IME placement below it on the next presentation.
 /// The scene already owns this mark's text. Retain only its one-based index.
 pub fn Scene.ime_caret(mut s: Scene, rect: Rect, value: str, byte: u64, size: f32, color: u32, weight: u32) {
+    editor_caret(mut s,rect,value,byte,size,color,weight,false)
+}
+
+priv fn editor_underline(mut f: Frame, line: Rect, text: str, a: u64, b: u64, size: f32,
+    y: f32, color: u32, stroke: f32, start: u64) {
+    let i = request_label(mut f,text,size,400)
+    if f.metrics.labels[i].estimated {
+        let x = line.x+f.label_width(text[..a].clone(),size,400)
+        let end = line.x+f.label_width(text[..b].clone(),size,400)
+        f.scene.line(x,y,end,y,color,stroke)
+    } else {
+        // A logical range may span several separate visual runs.
+        let band = Rect.new(line.x,y-stroke*0.5,line.w,stroke)
+        scene_mark(mut f.scene,band,text,a,b,size,color,400,false,.Some(start))
+    }
+}
+
+// Rune 4db55851 caret_pixel_rect (MIT). Trim the painted bar while keeping
+// the full measured line available for the input method and pointer hits.
+priv fn editor_width(scale: f32) -> f32 {
+    if !scale.is_finite() || scale <= 0.0 { return 1.0 }
+    let width = std.num.max(1.0,(1.5*scale).round())/scale
+    if width.is_finite() { width } else { 1.0 }
+}
+
+priv fn editor_bar(line: Rect, text: [u8], at: u64, size: f32, weight: u32, scale: f32) -> Option<Rect> needs { Graphics } {
+    if !scale.is_finite() || scale <= 0.0 { return .None }
+    let .Some(bar) = shaped_caret(line,text,at,size,weight) else { return .None }
+    let ink = Rect.new((bar.x*scale).round()/scale,bar.y+bar.h*0.1,editor_width(scale),bar.h*0.8)
+    if !finite_rect(ink) { return .None }
+    .Some(ink.intersect(line))
+}
+
+// A selection hides the insertion bar but still anchors a new composition.
+priv fn editor_caret(mut s: Scene, rect: Rect, value: str, byte: u64, size: f32, color: u32, weight: u32, hidden: bool,
+    start: Option<u64> = .None, scale: f32 = 0.0) {
     if value.contains("\n") || value.contains("\r") { return }
     let before = s.len()
-    s.caret(rect, value, byte, size, color, weight)
-    if s.len() > before { s.ime_target = s.len() }
+    scene_mark(mut s,rect,value,byte,byte,size,color,weight,hidden,start)
+    if s.len() > before { s.ime_target = s.len(); s.editor_scale = scale }
 }
 
 /// Last IME caret, clipped to its line box and active scene clips.
 pub fn Scene.ime_bounds(s: Scene) -> Option<Rect> needs { Graphics } {
-    if s.ime_target == 0 || !s.is_balanced() { return .None }
-    if s.commands[s.ime_target - 1] is .Mark { rect, start, end, first, size, weight, .. } {
+    if s.ime_target == 0 || s.ime_target > s.len() || !s.is_balanced() { return .None }
+    if s.commands[s.ime_target - 1] is .Mark { rect, start, end, first, last, size, weight, .. } && first == last {
         let .Some(bar) = shaped_caret(rect, s.bytes[start..end], first, size, weight) else { return .None }
-        let visible = rect.intersect(bar)
+        let visible = rect.intersect(Rect.new(bar.x,bar.y,editor_width(s.editor_scale),bar.h))
         let cursor = s.ime_target - 1
         let closed: u64 = 0
         while cursor > 0 && !visible.is_empty() {
@@ -50,6 +227,22 @@ pub fn Scene.ime_bounds(s: Scene) -> Option<Rect> needs { Graphics } {
                 .Clip(bounds) => {
                     if closed == 0 { visible = visible.intersect(bounds) }
                     else { closed -= 1 }
+                }
+                .Premium { kind,rect:group,radius,width,.. } => {
+                    if kind == 10 || kind == 13 { closed += 1 }
+                    else if kind == 9 || kind == 12 {
+                        if closed > 0 { closed -= 1 }
+                        else if kind == 12 {
+                            visible = visible.intersect(group)
+                            if radius > 0.0 && !mask_overlaps(.{box:group,radius},visible) { return .None }
+                        } else {
+                            if width <= 0.0 { return .None }
+                            let k = group.w
+                            visible = Rect.new(group.x+(visible.x-group.x)*k,group.y+(visible.y-group.y)*k,
+                                visible.w*k,visible.h*k)
+                            if !finite_rect(visible) { return .None }
+                        }
+                    }
                 }
                 _ => {}
             }

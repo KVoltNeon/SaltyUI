@@ -1,8 +1,8 @@
 # Windows measurements
 
-The [wheel follow-up](wheel-latency.md) separates hosted desktop pixels, local timing through EndDraw, CPU replay and deterministic first-paint movement. The [release record](release-candidate-0.3.0.md) covers native frame intervals and the limits of the measurements.
+The [wheel follow-up](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/docs/wheel-latency.md) separates hosted desktop pixels, local timing through EndDraw, CPU replay and deterministic first-paint movement. The [release record](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/docs/release-candidate-0.3.0.md) covers native frame intervals and the limits of the measurements.
 
-The [0.3.0 candidate report](candidate-0.3.md#performance) compares the tagged 0.2.0 build, local changes and pinned clients on one 60 Hz laptop. It separates native paint intervals from desktop pixel observations, renderer submission, memory and [large-list filtering](pickers.md#large-list-measurements).
+The [0.3.0 candidate report](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/docs/candidate-0.3.md#performance) compares the tagged 0.2.0 build, local changes and pinned clients on one 60 Hz laptop. It separates native paint intervals from desktop pixel observations, renderer submission, memory and [large-list filtering](pickers.md#large-list-measurements).
 
 For the native photography browser, see [Atlas results, comparison images and limits](atlas.md). The [reproduction guide](../tools/premium/README.md) covers whole-frame startup checks, input, process resources, repeated wheel steps and the paired DirectWrite experiment.
 
@@ -12,7 +12,7 @@ The earlier measurements below cover a small Lights window on one Windows machin
 
 ## Switch comparison at 78db819
 
-The [second run](../benchmarks/windows-lights-78db819.json) used the console-subsystem Lights executable from `./build.ps1` and the same two upstream binaries as the first run. The SaltyUI digest starts with `08f26953`. Each application had five fresh processes with warm OS caches, six posted clicks per process and a three-second idle sample per launch. The harness rotated launch order. The table shows medians on this one machine.
+The [second run](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/benchmarks/windows-lights-78db819.json) used the console-subsystem Lights executable from `./build.ps1` and the same two upstream binaries as the first run. The SaltyUI digest starts with `08f26953`. Each application had five fresh processes with warm OS caches, six posted clicks per process and a three-second idle sample per launch. The harness rotated launch order. The table shows medians on this one machine.
 
 | Application | Launch to observed switch | Posted click to first color change | Click to white knob | Private memory | Working set | Idle CPU, one core |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -24,7 +24,7 @@ Rune animated the switch while the other two changed immediately. Launch, input 
 
 ## Initial switch comparison
 
-The [raw trials](../benchmarks/windows-lights.json) contain 15 fresh processes and 90 toggles. Each app had five launches and six clicks per launch. The harness rotated the order across rounds. Each cell below gives the median across the relevant samples. Memory is measured after the initial settling period.
+The [raw trials](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/benchmarks/windows-lights.json) contain 15 fresh processes and 90 toggles. Each app had five launches and six clicks per launch. The harness rotated the order across rounds. Each cell below gives the median across the relevant samples. Memory is measured after the initial settling period.
 
 | Application | Launch to observed switch | Posted click to first color change | Click to white knob | Private memory | Working set | Idle CPU, one core |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -44,7 +44,7 @@ The machine ran Windows 11 build 26300 on a Ryzen 9 7940HS, 16 logical processor
 
 The [BLOOD frame probe](../benchmarks/frame_profile.blood) warms up a window for 12 frames, then repeats 180 frames with a label, a switch and accessibility publication. It times view assembly, Direct2D submission and semantic publication together. BLOOD's per-thread heap counters cover this drawing function. They exclude event polling, native renderer allocations, COM allocations and work on other threads.
 
-The [controlled comparison](../benchmarks/windows-frames.json) built two variants from SaltyUI revision `28de8d1ee797e8b5a2ba6e01143be083733fbe33`. Recreating the semantic tree every frame allocated seven blocks and 512 bytes per frame in all three trials. Clearing and reusing its buffers reduced these counts to zero for this workload. All reported buffer copy counts were zero. The change is in [Frame.begin](../src/app.blood) and [AccessibilityTree.clear](../src/services.blood).
+The [controlled comparison](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/benchmarks/windows-frames.json) built two variants from SaltyUI revision `28de8d1ee797e8b5a2ba6e01143be083733fbe33`. Recreating the semantic tree every frame allocated seven blocks and 512 bytes per frame in all three trials. Clearing and reusing its buffers reduced these counts to zero for this workload. All reported buffer copy counts were zero. The change is in [Frame.begin](../src/app.blood) and [AccessibilityTree.clear](../src/services.blood).
 
 | Semantic storage | BLOOD blocks per 180 frames | BLOOD bytes per 180 frames | Median of frame p50 | Median of frame p95 |
 | --- | ---: | ---: | ---: | ---: |
@@ -55,13 +55,13 @@ The measured benefit is reduced allocation. The p50 frame time remained close to
 
 ## Direct2D target experiment
 
-The [separate target trials](../benchmarks/windows-targets.json) used that same pinned SaltyUI revision, alternating the Direct2D default target and an explicit software target. There were five starts and ten clicks per target. The software variant had a lower median launch time in this small-window run, 119.59 ms against 347.91 ms, and lower median private memory, 7.02 MiB against 51.85 MiB. Median click-to-change was 6.55 ms for software and 6.10 ms for the default target. The initial launches took 741.79 and 941.88 ms. System load varied substantially and approached saturation in one sample. Treat this as exploratory.
+The [separate target trials](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/benchmarks/windows-targets.json) used that same pinned SaltyUI revision, alternating the Direct2D default target and an explicit software target. There were five starts and ten clicks per target. The software variant had a lower median launch time in this small-window run, 119.59 ms against 347.91 ms, and lower median private memory, 7.02 MiB against 51.85 MiB. Median click-to-change was 6.55 ms for software and 6.10 ms for the default target. The initial launches took 741.79 and 941.88 ms. System load varied substantially and approached saturation in one sample. Treat this as exploratory.
 
 The Windows host now honors `SALTY_D2D=software` as an opt-in setting. The default target remains unchanged. The comparison used a compile-time target change before that setting existed. It does not predict throughput for large frames, animation or complex text.
 
 ## Bounded window lifetime test
 
-The [resource trace](../benchmarks/windows-soak.json) covers a later SaltyUI Lights build, using the default Direct2D target at 96 DPI. After 32 warmup toggles and two resizes, the [driver](../tools/bench/soak.py) ran for 75.18 seconds. It posted 1,056 clicks and 1,056 Space key presses, checked the expected switch pixel after every activation, and resized the client 66 times between 320 by 200 and 560 by 360. Counts were sampled after each complete group of 64 transitions, at the original size and state. The final reading followed a one-second cooldown.
+The [resource trace](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/benchmarks/windows-soak.json) covers a later SaltyUI Lights build, using the default Direct2D target at 96 DPI. After 32 warmup toggles and two resizes, the [driver](../tools/bench/soak.py) ran for 75.18 seconds. It posted 1,056 clicks and 1,056 Space key presses, checked the expected switch pixel after every activation, and resized the client 66 times between 320 by 200 and 560 by 360. Counts were sampled after each complete group of 64 transitions, at the original size and state. The final reading followed a one-second cooldown.
 
 | Resource | Warm baseline | Observed range | After cooldown |
 | --- | ---: | ---: | ---: |

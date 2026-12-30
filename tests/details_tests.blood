@@ -1,0 +1,111 @@
+namespace salty
+
+@derive(Copy,std.Json)
+priv enum DetailAction { Close }
+
+test "a wrapping note reserves a trailing action and only an explicit alert requests urgency" {
+    let narrow = 0.0f32
+    for (width,alert) in [(220.0f32,true),(720.0,false)] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,400.0))
+        f.begin(.{ width,height: 400.0 })
+        let t = WidgetTheme.dark()
+        let note = callout("sync","Shared changes","Updates appear on all devices after the next sync.",
+            t,t.success,Icon.check(),alert).child(el().named("close").size(20.0,20.0).press("Close",DetailAction.Close))
+        let bounds = f.bounds
+        let .Some(height) = f.fit_actions<DetailAction>(bounds,move note,t) else { assert false; return }
+        f.commit()
+        let root = f.path(["sync"])
+        let close = f.path(["sync","close"])
+        assert f.access.find(root,if alert { .Alert } else { .Note }).is_some()
+        let labels = std.text.from_utf8_lossy(f.access.strings.view_of())
+        assert labels.contains("Shared changes\u{0}Updates appear on all devices after the next sync.\u{0}") == alert
+        assert f.tab_order().len() == 1 && f.hit(width-23.0,21.0) == close
+        assert f.action<DetailAction>(.{ kind: .Activate,data: .{ key: close } }) is .Some(.Close)
+        if alert { narrow = height } else { assert narrow > height && height >= 66.0 }
+    }
+}
+
+test "description terms and values keep reading order across widths and layouts" {
+    for stacked in [true,false] {
+        for width in [128.0f32,184.0,240.0,400.0,720.0] {
+            let f = Frame.new(0,0,Rect.new(0.0,0.0,width,400.0))
+            f.begin(.{ width,height: 400.0 })
+            let list = description_list("files","Files",[("Standort","Gemeinsamer Arbeitsbereich"),("Revision","June 4")],stacked)
+            assert f.show(col().child(move list))
+            f.commit()
+            assert f.access.len() == 5 && f.tab_order().is_empty()
+            assert f.access.find(f.path(["files"]),.DescriptionList).is_some()
+            let term = f.access.entries[1]
+            let value = f.access.entries[2]
+            let next = f.access.entries[3]
+            assert term.key == f.path(["files","item-0","term"])
+            assert value.key == f.path(["files","item-0","definition"])
+            assert f.access.find(term.key,.Term).is_some() && f.access.find(value.key,.Definition).is_some()
+            assert label_source(f,f.path(["files"])) == "Gemeinsamer Arbeitsbereich\nJune 4"
+            assert next.y >= value.y+value.height+8.0
+            if stacked { assert value.x == term.x && value.y == term.y+term.height+2.0 }
+            else { assert value.x == std.num.min(112.0,width*0.5)+12.0 && value.y <= term.y }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct DefinitionReader {}
+
+impl Application for DefinitionReader {
+    fn view(_app: DefinitionReader, mut _f: Frame) {}
+    fn event(mut _app: DefinitionReader, _e: Event, _f: Frame, mut _out: Commands) -> Update { .Quiet }
+}
+
+test "selected definitions survive stacking and lose stale copy data after an update" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,220.0))
+    let app = DefinitionReader {}
+    f.focused = true
+    f.set_reduced_motion(true)
+    for (stacked,value) in [(false,"June"),(true,"June"),(true,"July")] {
+        f.begin(.{ width:360.0,height:220.0 })
+        let list = description_list("file","File",[("Owner","Alex"),("Revision",value.clone())],stacked)
+        assert f.show(col().child(move list))
+        f.commit()
+        if !stacked {
+            let out = Commands.new()
+            let point = Packet { key:1,x:126.0,y:10.0 }
+            let _ = dispatch(mut app,mut f,.{ kind:.Down,data:point },mut out)
+            assert f.focus == f.path(["file","item-0","definition"])
+            let _ = dispatch(mut app,mut f,.{ kind:.Hit,data:.{ key:0 } },mut out)
+            let _ = dispatch(mut app,mut f,.{ kind:.Up,data:point },mut out)
+            let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:65,modifiers:2 } },mut out)
+        }
+        let copy = Commands.new()
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:67,modifiers:2 } },mut copy)
+        if value == "June" {
+            assert copy.items.len() == 1 && copy.items[0] is .Copy(text) && text == "Alex\nJune"
+        } else {
+            assert f.reading.is_none() && copy.items.is_empty()
+            assert !f.scene.commands.any({ c => c is .Mark { transient,.. } && transient })
+        }
+    }
+}
+
+test "a two-line term has a leading inset and no extra trailing gap" {
+    for (theme,height) in [(WidgetTheme.light(),32.0f32),(WidgetTheme.dark(),32.0),(WidgetTheme {},34.0)] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,376.0,140.0))
+        let list = description_list("file","File",[("Long\nterm","June"),("Owner","Alex")],false,theme)
+        assert f.show(col().child(move list),theme)
+        f.commit()
+        let .Some(term) = f.access.find(f.path(["file","item-0","term"]),.Term) else { assert false; return }
+        let .Some(next) = f.access.find(f.path(["file","item-1","definition"]),.Definition) else { assert false; return }
+        assert term.y == 2.0 && term.height == height && next.y == term.y+term.height+8.0
+    }
+}
+
+test "unusable term widths keep space for definitions" {
+    for width in [0.0f32,-1.0,std.f32.NAN,std.f32.INFINITY] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+        let list = description_list("file","File",[("Term","Definition")],false,.{},width)
+        assert f.show(col().child(move list))
+        f.commit()
+        let .Some(value) = f.access.find(f.path(["file","item-0","definition"]),.Definition) else { assert false; return }
+        assert value.x == 12.0 && value.width > 0.0
+    }
+}

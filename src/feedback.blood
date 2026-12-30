@@ -1,26 +1,52 @@
 namespace salty
 
+// Rune compact help, pinned 4db55851, rune-kit-core and rune-runtime.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+priv const TOOLTIP_DELAY_MS: u32 = 600
+
 @derive(Copy)
 priv struct HintState {
     priv key: u64 = 0
-    priv due: u64 = 0
+    priv since: u64 = 0
+    priv rest: Option<Point> = .None
     priv warm_until: u64 = 0
     priv blocked: u64 = 0
+    priv leaving: u64 = 0
     priv visible: bool = false
 }
 
-@derive(Copy)
 priv struct HintRequest {
     priv key: u64
     priv anchor: Rect
     priv label: u64
-    priv foreground: u32
+    priv font: TextStyle
+    priv lines: Vec<FittedLine> = []
     priv background: u32
+    priv edge: u32
     priv shadow: u32
     priv radius: f32
-    priv size: f32
-    priv active: bool
     priv delay_ms: u32
+}
+
+/// Show a noninteractive hint on a button, slider or pressable layer. The
+/// accessible name stays unchanged. Empty restores the default icon hint.
+pub fn El.tooltip(move e: El, label: str) -> El {
+    if e.widget.take() is .Some(v) {
+        if v.kind is .Button | .Icon | .VisualButton | .Slider { .. } { v.hint = label.clone() }
+        else { e.hint = label.clone() }
+        e.widget = .Some(move v)
+    } else { e.hint = label.clone() }
+    move e
+}
+
+// Measure drift from the initial resting point, including several small moves.
+priv fn hint_moved(f: Frame) -> bool {
+    if !f.hint.visible && f.hint.rest is .Some(start) && f.pointer is .Some(pt) {
+        let dx = pt.x-start.x
+        let dy = pt.y-start.y
+        return dx*dx+dy*dy > 4.0
+    }
+    false
 }
 
 priv fn track_pointer(mut f: Frame, e: Event) -> bool {
@@ -42,27 +68,47 @@ priv fn track_pointer(mut f: Frame, e: Event) -> bool {
         if e.kind != .Leave { f.keyboard = false }
     } else if e.kind == .KeyDown {
         let key = e.data.key
-        if key == 9 || (key >= 35 && key <= 40) {
-            f.keyboard = true
-            f.hint.blocked = 0
-        } else if f.hint.key != 0 && (key == 27 || key == 13 || key == 32) {
-            f.hint.blocked = f.hint.key
-        }
+        if key == 9 || (key >= 35 && key <= 40) { f.keyboard = true }
+        if f.hint.key != 0 { f.hint.blocked = f.hint.key }
     }
-    f.hint.key != 0 && (was_keyboard != f.keyboard || old != f.hint.blocked)
+    f.hint.key != 0 && (was_keyboard != f.keyboard || old != f.hint.blocked || hint_moved(f))
 }
 
 /// A noninteractive hint. An explicit declaration after an icon overrides its
 /// accessible name for display. The overlay paints above siblings at commit.
 pub fn Frame.tooltip(mut f: Frame, target: u64, anchor: Rect, label: str, theme: WidgetTheme = .{},
     delay_ms: u32 = 500) {
-    let active = if f.keyboard { f.has_focus(target) } else { f.hover == target }
-    if !active && (target != f.hint.key || !f.hint.visible && f.hint.due != 0) { return }
-    if target == 0 || !f.order.contains(target) || label.is_empty() || anchor.is_empty() { return }
-    if !active && f.hint_request is .Some(other) && other.active { return }
-    let i = request_label(mut f,label,theme.caption,500)
-    f.hint_request = .Some(HintRequest { key: target, anchor, label: i, active, delay_ms,
-        foreground: theme.surface, background: theme.text, shadow: theme.shadow, radius: theme.radius, size: theme.caption })
+    if target == 0 || (f.hover != target && !(f.keyboard && f.has_focus(target)) &&
+        !(target == f.hint.key && f.hint.visible) && target != f.hint.leaving) { return }
+    if !f.order.contains(target) || label.is_empty() || anchor.is_empty() { return }
+    let font = TextStyle { size: theme.caption,color: theme.text,weight: 500,overflow: .Wrap }
+    let i = request_label(mut f,label,font.size,font.weight)
+    let hint = HintRequest { key: target, anchor, label: i, delay_ms, font,
+        edge: control_color(0,theme.text,if luminance(theme.subtle) < 0.18 { 0.055 } else { 0.11 }),
+        background: if theme.surface == theme.canvas { theme.subtle } else { theme.surface },
+        shadow: theme.shadow, radius: std.num.min(4.0,theme.radius) }
+    if f.hints.find_index({ prior => prior.key == target }) is .Some(at) { f.hints[at] = move hint }
+    else { f.hints.push(move hint) }
+}
+
+// The trigger can sit inside a small clip. Wait for the window bounds to
+// return before wrapping. A single line reuses its cached label directly.
+priv fn prepare_hint(mut f: Frame) {
+    let width = f.bounds.w-28.0
+    if width <= 0.0 { return }
+    for i in 0..f.hints.len() {
+        let hint = f.hints[i]
+        let label = f.metrics.labels[hint.label]
+        if !hint.lines.is_empty() ||
+            label.width <= width && !label.text.contains("\n") && !label.text.contains("\r") { continue }
+        let area = inset(f.bounds,8.0)
+        let room = popover(area,hint.anchor,area.w,area.h,.Below,4.0).rect
+        let text = label.text.clone()
+        let font = hint.font
+        let fit = TextFit { bounds: room }
+        let lines = break_lines(mut f,text,Rect.new(0.0,0.0,width,room.h-10.0),font,mut fit)
+        f.hints[i].lines = move lines
+    }
 }
 
 // Waiting incurs a single deadline. Reduction skips the reveal, never the
@@ -70,42 +116,77 @@ pub fn Frame.tooltip(mut f: Frame, target: u64, anchor: Rect, label: str, theme:
 priv fn commit_hint(mut f: Frame) {
     let old = f.hint
     let now = f.time_ns
-    let warm = old.warm_until
-    if old.visible { warm = now + std.num.min(std.u64.MAX-now,300000000) }
-    let .Some(req) = f.hint_request else {
-        f.hint = HintState { warm_until: warm, blocked: old.blocked }
-        return
-    }
-    if f.pressed != 0 || req.key == old.blocked || !f.order.contains(req.key) {
-        f.hint = HintState { blocked: old.blocked }
-        return
-    }
-    let due = old.due
-    if req.active {
-        if f.keyboard || old.visible || now < warm { due = now }
-        else if old.key != req.key || due == 0 {
-            due = now + std.num.min(std.u64.MAX-now,req.delay_ms.to_u64()*1000000)
+    let warm = if old.blocked != 0 { 0u64 } else if old.visible { now.saturating_add(300000000) } else { old.warm_until }
+    let next = HintState { warm_until: warm,blocked: old.blocked }
+    if f.hints.is_empty() { f.hint = next; return }
+    prepare_hint(mut f)
+    // A stationary pointer over another hint takes priority over keyboard focus.
+    let hover = f.hover
+    let target = if f.hints.any({ h => h.key == hover }) { hover } else if f.keyboard { f.focus } else { 0 }
+    if target == old.blocked || f.pressed != 0 || !f.order.contains(target) { target = 0 }
+    let leaving = if old.visible && old.key != target { old.key } else { old.leaving }
+    if leaving != 0 && leaving != target && f.hints.find_index({ h => h.key == leaving }) is .Some(i) &&
+        f.hints.try_remove(i) is .Some(req) && paint_hint(mut f,req,false) { next.leaving = leaving }
+    if target != 0 && f.hints.find_index({ h => h.key == target }) is .Some(i) && f.hints.try_remove(i) is .Some(req) {
+        next.key = target
+        let due = now
+        if target == hover && !old.visible && (warm == 0 || now > warm) {
+            let fresh = old.key != target || hint_moved(f)
+            next.since = if fresh { now } else { old.since }
+            next.rest = if fresh { f.pointer } else { old.rest }
+            due = next.since.saturating_add(req.delay_ms.to_u64()*1000000)
         }
         if now < due {
-            f.hint = HintState { key: req.key, due, warm_until: warm }
             f.animation.waiting = .Some(std.num.min(f.animation.waiting ?? due,due))
-            return
+        } else {
+            next.visible = true
+            let _ = paint_hint(mut f,req,true)
         }
     }
-    let t = f.presence(req.key,550,req.active,110,80)
-    f.hint = HintState { key: if t > 0.0 || req.active { req.key } else { 0 },
-        visible: req.active, warm_until: warm }
-    if t <= 0.0 { return }
+    f.hints.clear()
+    f.hint = next
+}
+
+priv fn paint_hint(mut f: Frame, req: HintRequest, open: bool) -> bool {
+    let curve = if open { Curve.Tween { seconds: 0.12,easing: .EaseOut } } else { Curve.Tween { seconds: 0.08,easing: .EaseIn } }
+    // Input dismisses immediately, while pointer handoff begins at paint.
+    let start = if !open && req.key == f.hint.blocked { control_start(f) } else { 0 }
+    let (motion,_) = sample_presence(mut f,req.key,550,open,curve,false,start)
+    let t = motion.value()
+    if t <= 0.0 { return false }
     let width = f.metrics.labels[req.label].width
-    let area = inset(f.bounds,4.0)
-    let panel = popover(area,req.anchor,width+22.0,req.size+18.0,.Above,5.0+t*3.0,.Center).rect
-    if panel.h < req.size+4.0 || panel.w < 12.0 { return }
-    let alpha = (t*255.0).round().to_u32()
-    f.shadow(panel,(req.shadow & 0xffffff00)|((req.shadow & 255).to_f32()*t).to_u32(),req.radius,8.0,2.0)
-    f.scene.fill(panel,(req.background & 0xffffff00)|alpha,req.radius)
-    let pad = std.num.max(4.0,(panel.w-width)*0.5)
-    let text = Rect.new(panel.x+pad,panel.y,panel.w-2.0*pad+1.0,panel.h)
-    f.scene.text(text,f.metrics.labels[req.label].text,req.size,(req.foreground & 0xffffff00)|alpha,500)
+    if !req.lines.is_empty() {
+        width = 0.0
+        for line in req.lines { width = std.num.max(width,line.metrics.width) }
+    }
+    let line_height = (req.font.size*12.0/11.0).ceil()
+    let height = line_height*std.num.max(1,req.lines.len()).to_f32()
+    // Compact help sits two points lower on the positioning line below its
+    // trigger. A flipped hint retains the four point gap above the trigger.
+    let anchor = req.anchor
+    anchor.h += 2.0
+    let panel = popover(inset(f.bounds,8.0),anchor,width.ceil()+12.0,height+10.0,.Below,4.0,.Center).rect
+    if panel.h < height || panel.w <= 12.0 { return false }
+    let first = f.scene.len()
+    f.shadow(panel,req.shadow,req.radius,8.0,4.0)
+    f.scene.fill(panel,req.background,req.radius)
+    hairline(mut f,panel,req.edge,req.radius)
+    let text = Rect.new(panel.x+6.0,panel.y+(panel.h-height)*0.5,panel.w-11.0,line_height)
+    if f.scale > 0.0 {
+        text.x = (text.x*f.scale).round()/f.scale
+        text.y = (text.y*f.scale).round()/f.scale
+    }
+    if req.lines.is_empty() {
+        f.scene.text(text,f.metrics.labels[req.label].text,req.font.size,req.font.color,req.font.weight)
+    }
+    for line in req.lines {
+        f.scene.text(text,line.text,req.font.size,req.font.color,req.font.weight)
+        text.y += line_height
+    }
+    let x = std.num.clamp(anchor.center().x,panel.x,panel.right())
+    let y = if panel.y >= req.anchor.bottom() { panel.y } else { panel.bottom() }
+    f.scene.fade_from(first,t,0.96+0.04*t,.{ x,y })
+    true
 }
 
 /// A read-only status message. The caller decides how long it stays mounted.

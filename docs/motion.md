@@ -70,6 +70,31 @@ Prefer one ink that stays legible on both surfaces. For example, keep the accent
 
 ### Page changes
 
+Use `salty.master_detail(width,move list,move detail)` to show both panes. Pass the available content width in DIPs. The panes stack below 596 by default (240 sidebar, 16 gap and 340 minimum detail width). Pane layout snaps to its allocation, including in-flow descendants. Use page dissolves or control feedback for motion inside the panes. Keep the selected row in your model.
+
+For one compact page at a time, store `salty.Navigation.new(1)` in that model. In a typed Open handler call `app.nav.push(2,"item","return")`. Give the invoking button `.identified("item")` and the destination Back button `.identified("return")`. On Back or an unhandled Escape call `app.nav.pop()`. It returns false at the root. Request a redraw after changing the stack.
+
+Build the current body from `app.nav.top()`, then call `let root = app.nav.page(mut f,88,move body)` before `f.show_actions`. Use one stable, unique host key per stack. The incoming page owns input throughout the dissolve. A held press ends at a route change, even when the new page reuses a control. Focus resolves once when the destination mounts. If a separately painted toolbar already has keyboard focus, that toolbar keeps it. Use a visible, enabled target on the first paint. A missing target does not steal focus later. See the [navigation tests](../tests/page_navigation_tests.blood) for interrupted Back and reduced motion.
+
+To keep a sidebar on wide windows and switch to one page on compact windows, choose the body before mounting it. Here `list` and `detail` are typed trees. Keep the selection independent of the current page so Back leaves the row selected.
+
+```blood
+let body = if f.bounds.w >= 596.0 {
+    salty.master_detail(f.bounds.w,move list,move detail)
+} else if app.nav.top() == 1 {
+    move list
+} else {
+    salty.col().child(salty.button("back","Back",Intent.Back).identified("return"))
+        .child(detail.grow())
+}
+let root = app.nav.page(mut f,88,move body)
+let _ = f.show_actions<Intent>(move root)
+```
+
+Change the selection on every Open. Push the detail route and handle Escape only in the compact branch. On a wide window the sidebar stays available. A button shared by both layouts keeps focus through its logical ID. If the focused Back button disappears, Tab enters the wide layout. Resize leaves the stack intact, so returning to compact width restores the previous compact route.
+
+For a collapsing header use `salty.AppBar.new(56.0,20.0)` for 56 collapsible DIPs above a 20 DIP pinned row. Pass the clamped offset to `bar.scroll(offset,restoring,keep_shown)` on scroll or focus changes. Set `restoring` for programmatic jumps or layout corrections. Keep `keep_shown` true on each update while focus stays inside the header. Call `bar.settle()` when scrolling ends and use `bar.height()` for the visible area. The app supplies these signals. Read the last committed offset with `f.scroll_info(f.path(["notes"]))`. The first 8 DIPs of downward travel and 4 DIPs of upward travel filter out minor reversals. At rest the header snaps closed at half collapse unless the offset is less than its collapsible height.
+
 Call `let pose = f.page_transition(host_key, revision, changed_ns)` every paint. Change the revision when replacing the page, including back navigation. It can be any u64. Each host owns one track per window. The first mount is settled. A change retargets travel, arrival opacity and outgoing opacity from the previous motion at the event timestamp. Pass a fourth argument such as `.{ offset: .{ x: 18.0, y: 0.0 } }` for horizontal movement. The `travel`, `enter` and `exit` curves can be customized separately.
 
 1. While `pose.outgoing > 0.0`, draw the previous page using `f.begin_passive()` and `f.end_passive(mut layer)`. Enclose its commands with `f.scene.fade_from(first, pose.outgoing)`. Save `first = f.scene.len()` before drawing each group.
@@ -210,7 +235,7 @@ Build `salty.motion.main` or open Motion in the [Windows examples](https://githu
 - Drag the timeline to scrub. Left and Right select adjacent poses. Home and End select Ribbon and Fan.
 - **Reduce motion** stops the timer and steps directly between poses.
 
-[Five tests](../tests/motion_showcase_tests.blood) cover stagger, overshoot, the loop boundary, delayed timers, pause, seek, reduced motion and focus targets. [Native recording](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/motion.gif) · [Still frame](screens/motion.png)
+[Five tests](../tests/motion_showcase_tests.blood) cover stagger, overshoot, the loop boundary, delayed timers, pause, seek, reduced motion and focus targets. [Native recording](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/motion.gif) · [Still frame](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/motion.png)
 
 ## Easing
 

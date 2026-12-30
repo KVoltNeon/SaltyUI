@@ -20,11 +20,14 @@ pub struct Style {
     pub clip: bool = false
     pub disabled: bool = false
     pub selected: bool = false
+    /// Show a partially selected checkbox, independent of its binary value.
+    pub mixed: bool = false
     pub hide_label: bool = false
     pub intent: ButtonIntent = .Primary
     pub pulse: bool = false
     pub hover_scale: f32 = 1.0
-    pub press_scale: f32 = 0.965
+    /// At -1 use the control's default. Positive values scale paint only.
+    pub press_scale: f32 = -1.0
     pub text: TextStyle = .{}
     /// Override the foreground on primary controls explicitly.
     pub on_accent: u32 = 0
@@ -35,7 +38,8 @@ pub struct Style {
 priv enum ViewKind {
     Stack, Grid { minimum: f32 }, Actions, Field, Picker, Glyph, Artwork, Badge, VisualButton,
     Reveal { open: bool }, Row, Column, Toolbar, Space, Text, Button, Icon, Checkbox { on: bool }, Switch { on: bool },
-    Slider { value: f32, min: f32, max: f32, step: f32 }
+    Slider { value: f32, min: f32, max: f32, step: f32, scrub: bool }, RangeSlider(SliderRange),
+    Segments, RadioGroup { horizontal: bool }, Radio
 }
 
 /// Owned description. No native resources or stateful event closures.
@@ -43,6 +47,7 @@ pub struct View {
     priv name: str
     priv kind: ViewKind
     priv caption: str = ""
+    priv text_role: AccessibleRole = .Text
     priv path: str = ""
     priv field_data: Option<Field> = .None
     priv picker_data: Option<Picker> = .None
@@ -54,7 +59,6 @@ pub struct View {
     priv message: str = ""
     priv explicit_id: bool = false
     priv layout_curve: Option<Curve> = .None
-    priv segmented: bool = false
     priv logical: str = ""
     priv children: Vec<View> = []
     pub style: Style
@@ -117,7 +121,11 @@ pub fn View.button_with_icon(name: str, label: str, path: str, style: Style = .{
 /// A controlled range. Resolve input with Frame.slider_change or a bound action.
 pub fn View.slider(name: str, caption: str, value: f32, style: Style = .{},
     min: f32 = 0.0, max: f32 = 1.0, step: f32 = 0.01) -> View {
-    View { name: name.clone(), kind: .Slider { value, min, max, step }, caption: caption.clone(), style }
+    slider_view(name,caption,value,style,min,max,step,true)
+}
+
+priv fn slider_view(name: str, caption: str, value: f32, style: Style, min: f32, max: f32, step: f32, scrub: bool) -> View {
+    View { name: name.clone(), kind: .Slider { value, min, max, step, scrub }, caption: caption.clone(), style }
 }
 
 /// A checked state controlled by the app. Changes animate on the window clock.
@@ -142,27 +150,35 @@ pub fn Style.resolve(s: Style, inherited: WidgetStyle) -> WidgetStyle {
     if s.size > 0.0 && s.size.is_finite() { theme.size = s.size }
     if s.radius >= 0.0 { theme.radius = s.radius }
     WidgetStyle { theme, intent: s.intent, disabled: inherited.disabled || s.disabled,
-        pulse: s.pulse, selected: s.selected, hide_label: s.hide_label,
-        hover_scale: s.hover_scale, press_scale: s.press_scale }
+        pulse: s.pulse, selected: s.selected, mixed: s.mixed, hide_label: s.hide_label,
+        hover_scale: s.hover_scale, press_scale: if s.press_scale == -1.0 { WidgetStyle {}.press_scale } else { s.press_scale } }
 }
 
 priv fn render_view(mut f: Frame, v: View, parent: u64, destination: Rect, inherited: WidgetStyle, weight: u32, decorative: bool = false,
     origin_x: f32 = 0.0, origin_y: f32 = 0.0, offset_x: f32 = 0.0, offset_y: f32 = 0.0,
-    track: PanelTrack = .Overlay) -> bool {
+    track: PanelTrack = .Overlay, expanded: Option<bool> = .None, snap_layout: bool = false, group_ink: Option<u32> = .None,
+    marks: [TextMark] = [], selectable: bool = false) -> bool {
     let .Some(key) = claim_view(mut f, parent, v) else { return false }
     let s = v.style
     let widget = s.resolve(inherited)
+    if widget.intent == .Loading {
+        widget.disabled = true
+        widget.theme.disabled = widget.theme.text
+    }
+    if s.press_scale == -1.0 && (v.kind is .Button | .Icon) && button_layers(widget) { widget.press_scale = 1.0 }
     // Lay children out at the destination. Project moving ancestors once.
     let target = destination
     let rect = destination
     let closing = v.kind is .Reveal(false)
+    let wrap_height = 0.0f32
     if s.animate_layout && !closing && track == .Overlay {
         let local = Rect.new(target.x - origin_x,target.y - origin_y,target.w,target.h)
-        if v.layout_curve is .Some(curve) {
-            rect = f.animate_rect(key,314,local,curve)
-        } else {
-            rect = f.animate_rect(key,314,local,.Tween { seconds: widget.theme.motion.layout, easing: .Enter })
-        }
+        let wrap = v.layout_curve.is_none() && v.picker_data is .Some(picker) && picker.multiple
+        if wrap && !snap_layout { wrap_height = inset(target,s.padding).h }
+        let curve = if wrap { Tempo.Snap.curve() }
+            else { v.layout_curve ?? .Tween { seconds: widget.theme.motion.layout, easing: .Enter } }
+        let start = if wrap { control_start(f) } else { 0 }
+        rect = sample_rect(mut f,key,314,local,curve,start,snap_layout)
         rect.x += origin_x
         rect.y += origin_y
     }
@@ -187,7 +203,7 @@ priv fn render_view(mut f: Frame, v: View, parent: u64, destination: Rect, inher
     let original = f.bounds
     let row_clip = f.scroll_clip
     let radius = std.num.max(0.0, s.radius)
-    if s.fill != 0 && !v.segmented { f.scene.fill(rect, s.fill, radius) }
+    if s.fill != 0 && !(v.kind is .Segments | .Badge) { f.scene.fill(rect, s.fill, radius) }
     let sliding = track != .Overlay && reveal is .Some(panel) && panel.progress < 1.0
     if s.clip || sliding {
         f.scene.clip(rect)
@@ -198,15 +214,16 @@ priv fn render_view(mut f: Frame, v: View, parent: u64, destination: Rect, inher
     let visible = f.bounds.intersect(bounds)
     let first_target = f.order.len()
     let deferred = false
-    if f.scrolling && !widget.disabled && v.kind is .Icon | .Button | .VisualButton | .Checkbox(_) | .Switch(_) |
-        .Slider { .. } | .Field | .Picker {
+    if f.scrolling && !widget.disabled && accepts_action(v) {
         let editor = v.kind is .Field
         deferred = scroll_stop(mut f,key,bounds,editor) && editor
     }
     let ok = true
     let fit: Option<TextFit> = .None
-    if v.segmented {
-        ok = draw_segments(mut f,v,key,inset(target,s.padding),bounds,widget)
+    if v.kind is .Segments | .RadioGroup(_) {
+        ok = draw_choices(mut f,v,key,inset(target,s.padding),bounds,widget)
+    } else if v.kind is .RangeSlider(r) {
+        ok = draw_range(mut f,v,key,bounds,widget,r)
     } else if reveal is .Some(pose) {
         ok = draw_panel(mut f,v,key,pose,target,rect,widget,resolved_weight,
             if s.animate_layout { target.x } else { origin_x }, if s.animate_layout { target.y } else { origin_y },full,
@@ -229,15 +246,24 @@ priv fn render_view(mut f: Frame, v: View, parent: u64, destination: Rect, inher
     } else if visible.w > 0.0 && visible.h > 0.0 {
         match v.kind {
             .Text => {
-                fit = .Some(paint_label(mut f, v, bounds, widget, resolved_weight, decorative))
+                let font = view_font(v,widget,resolved_weight,decorative)
+                if !widget.disabled && group_ink is .Some(hot) { font.color = mix_color(font.color,hot,f.group_hover) }
+                let select = if selectable && (!decorative || f.selecting.control != 0) && !f.paint_only && !widget.disabled {
+                    key
+                } else { 0 }
+                fit = .Some(layout_label(mut f,bounds,v.caption,font,true,marks,select,widget.theme.focus))
                 if !decorative && !f.paint_only {
-                    ok = f.access.add(key, .Text, v.caption, "", visible, .{ disabled: widget.disabled })
+                    ok = f.access.add(key, v.text_role, v.caption, "", visible, .{ disabled: widget.disabled })
                 }
             }
-            .Field | .Picker => ok = paint_editor(mut f, v, bounds, widget)
+            .Field | .Picker => ok = paint_editor(mut f, v, bounds, widget, mut fit,wrap_height)
             .Button => {
-                if !v.icon.present() { ok = f.button(key, bounds, v.caption, widget) }
-                else { ok = f.icon_label(key, bounds, v.caption, v.icon, widget, v.hint) }
+                let still = !s.animate_layout && v.layout_curve.is_some()
+                if !v.icon.present() {
+                    ok = text_control(mut f,key,bounds,v.caption,widget,still)
+                    if ok && !widget.disabled && !v.hint.is_empty() { f.tooltip(key,bounds,v.hint,widget.theme,TOOLTIP_DELAY_MS) }
+                }
+                else { ok = icon_control(mut f,key,bounds,v.caption,v.icon,widget,true,v.hint,still) }
             }
             .VisualButton => ok = f.visual_button(key, bounds, v.caption, v.children[0], widget, v.hint)
             .Icon => {
@@ -246,18 +272,21 @@ priv fn render_view(mut f: Frame, v: View, parent: u64, destination: Rect, inher
                 } else { ok = f.icon_action(key, bounds, v.caption, v.icon, widget, v.hint) }
             }
             .Glyph | .Artwork | .Badge => ok = paint_decoration(mut f, key, v, bounds, widget, resolved_weight)
-            .Slider { value, min, max, step } => {
+            .Slider { value, min, max, step, scrub } => {
                 let slider = Slider { key, rect: bounds, min, max, step, style: widget }
-                ok = f.slider(slider, v.caption, value)
+                ok = paint_slider(mut f,slider,v.caption,value,"",v.hint,scrub)
                 if !ok && (bounds.w <= 16.0 || bounds.h < 16.0) && f.failure.is_none() {
                     f.failure = bad_view(v.name,"bounds","Give this slider more than 16 DIPs of width and at least 16 DIPs of height")
                 }
-                if ok && !f.paint_only && !widget.disabled { f.sliders.push(slider) }
             }
             .Checkbox(on) => ok = f.checkbox(key, bounds, v.caption, on, widget)
-            .Switch(on) => ok = f.switch_control(key, bounds, v.caption, on, widget)
-            .Space | .Row | .Column | .Toolbar | .Grid { .. } | .Stack | .Actions | .Reveal { .. } => {}
+            .Switch(on) => ok = paint_switch(mut f,key,bounds,v.caption,on,widget,true)
+            .Space | .Row | .Column | .Toolbar | .Grid { .. } | .Stack | .Actions | .Reveal { .. } |
+                .Segments | .RadioGroup(_) | .Radio | .RangeSlider(_) => {}
         }
+    }
+    if ok && !f.paint_only && expanded is .Some(open) && v.kind is .Button | .Icon | .VisualButton {
+        disclosure(mut f.access,key,open)
     }
     if s.animate_layout && rect != target { mark_moving(mut f,first_target) }
     if f.recording { record_view(mut f,v,key,parent,target,rect,f.bounds,fit,f.paint_only || closing) }
@@ -269,7 +298,7 @@ priv fn render_view(mut f: Frame, v: View, parent: u64, destination: Rect, inher
         f.scroll_clip = row_clip
         f.scene.unclip()
     }
-    if s.border != 0 { f.scene.stroke(rect, s.border, radius, s.border_width) }
+    if s.border != 0 && !(v.kind is .Badge) { f.scene.stroke(rect, s.border, radius, s.border_width) }
     ok
 }
 
@@ -310,8 +339,10 @@ pub fn Frame.path(f: Frame, names: [str]) -> u64 {
 
 /// Use committed geometry for a keyed slider, including after a responsive reflow.
 pub fn Frame.slider_change(f: Frame, key: u64, e: Event, value: f32) -> Option<f32> {
-    for s in f.sliders {
-        if s.key == key { return s.change(f, e, value) }
+    for target in f.sliders {
+        if target.key != key { continue }
+        if target.split is .Some(t) { return split_change(f,key,t,e,value) }
+        return edit_slider(f,target,e,value,target.limit)
     }
     .None
 }

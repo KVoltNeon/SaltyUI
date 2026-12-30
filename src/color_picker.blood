@@ -1,0 +1,482 @@
+namespace salty
+
+// Color and input contracts informed by Rune 4db55851, rune-headless
+// and rune-kit-core color_picker (MIT, copyright 2026 Anomaly, see NOTICE.md).
+
+/// Hue in degrees, saturation and brightness of sRGB channels, and straight
+/// alpha. All channels except hue range from zero to one.
+@derive(Copy, Eq)
+pub struct Hsva {
+    pub h: f32 = 0.0
+    pub s: f32 = 0.0
+    pub v: f32 = 0.0
+    pub a: f32 = 1.0
+}
+
+priv fn color_unit(n: f32) -> f32 {
+    if n.is_nan() { 0.0 } else { std.num.clamp(n,0.0,1.0) }
+}
+
+/// Convert an unpremultiplied 0xRRGGBBAA color.
+pub fn Hsva.from_rgba(rgba: u32) -> Hsva {
+    let r = ((rgba >> 24).to_f32()/255.0).to_f64()
+    let g = (((rgba >> 16) & 255).to_f32()/255.0).to_f64()
+    let b = (((rgba >> 8) & 255).to_f32()/255.0).to_f64()
+    let top = std.num.max(r,std.num.max(g,b))
+    let spread = top-std.num.min(r,std.num.min(g,b))
+    let h = if spread == 0.0 { 0.0 } else if top == r { (g-b)/spread }
+        else if top == g { 2.0+(b-r)/spread } else { 4.0+(r-g)/spread }
+    if h < 0.0 { h += 6.0 }
+    Hsva { h: (60.0*h).to_f32(), s: if top > 0.0 { (spread/top).to_f32() } else { 0.0 },
+        v: top.to_f32(), a: (rgba & 255).to_f32()/255.0 }
+}
+
+priv fn color_byte(n: f64) -> u32 { (color_unit(n.to_f32())*255.0).round().to_u32() }
+
+/// Round to the nearest 8-bit channels. Hue wraps and the remaining channels clamp.
+pub fn Hsva.rgba(c: Hsva) -> u32 {
+    let degrees = if c.h.is_finite() { c.h.to_f64()%360.0 } else { 0.0 }
+    let h = (if degrees < 0.0 { degrees+360.0 } else { degrees })/60.0
+    let high = color_unit(c.v).to_f64()
+    let span = high*color_unit(c.s).to_f64()
+    let low = high-span
+    let x = h-h.floor()
+    let hi = color_byte(high)
+    let lo = color_byte(low)
+    let mid = color_byte(low+span*(if h.to_u32()%2 == 0 { x } else { 1.0-x }))
+    let (r,g,b) = match h.to_u32() {
+        0 => (hi,mid,lo)
+        1 => (mid,hi,lo)
+        2 => (lo,hi,mid)
+        3 => (lo,mid,hi)
+        4 => (mid,lo,hi)
+        _ => (hi,lo,mid)
+    }
+    (r << 24) | (g << 16) | (b << 8) | color_byte(c.a.to_f64())
+}
+
+priv fn parse_color(text: str, alpha: bool) -> Option<u32> {
+    let code = std.text.trim(text)
+    let start: u64 = if code.starts_with("#") { 1 } else { 0 }
+    let n = code.len()-start
+    if n != 3 && n != 6 && !(alpha && (n == 4 || n == 8)) { return .None }
+    let channels = 0u32
+    for i in start..code.len() {
+        let b = code.byte(i).to_u32()
+        let digit = if b >= 48 && b <= 57 { b-48 } else if b >= 65 && b <= 70 { b-55 }
+            else if b >= 97 && b <= 102 { b-87 } else { return .None }
+        channels = if n <= 4 { (channels << 8) | (digit*17) } else { (channels << 4) | digit }
+    }
+    .Some(if n == 3 || n == 6 { (channels << 8) | 255 } else { channels })
+}
+
+/// Read rgb, rgba, rrggbb or rrggbbaa with an optional # and surrounding spaces.
+pub fn Hsva.from_hex(text: str) -> Option<Hsva> {
+    let .Some(rgba) = parse_color(text,true) else { return .None }
+    .Some(Hsva.from_rgba(rgba))
+}
+
+priv fn color_code(rgba: u32, alpha: bool) -> str {
+    let digits = "0123456789abcdef"
+    let text = "#"
+    let bits = rgba
+    for _ in 0..(if alpha { 8u64 } else { 6 }) {
+        let d = (bits >> 28).to_u64()
+        text.push(digits[d..d+1])
+        bits = (bits & 0x0fffffff) << 4
+    }
+    move text
+}
+
+/// Format as #rrggbbaa. Set alpha to false for an opaque #rrggbb field.
+pub fn Hsva.hex(c: Hsva, alpha: bool = true) -> str { color_code(c.rgba(),alpha) }
+
+@derive(Copy, Eq)
+priv enum ColorAxis { Plane, Hue, Alpha }
+
+@derive(Copy)
+priv struct ColorDrag {
+    priv key: u64
+    priv axis: ColorAxis
+    priv start: Hsva
+}
+
+/// Keep this model in the application. Supply four consecutive, window-unique
+/// editor keys starting at first_key for Hex, Red, Green and Blue.
+pub struct ColorPicker {
+    pub disabled: bool = false
+    pub show_alpha: bool = false
+    pub rgb: bool = false
+    priv color: Hsva
+    priv editors: Vec<Field>
+    priv swatches: Vec<u32>
+    priv dirty: Option<u64> = .None
+    priv drag: Option<ColorDrag> = .None
+    priv direct: Option<ColorAxis> = .None
+}
+
+priv fn color_channel(rgba: u32, i: u64) -> u32 {
+    if i == 1 { rgba >> 24 } else if i == 2 { (rgba >> 16) & 255 } else { (rgba >> 8) & 255 }
+}
+
+priv fn color_text(rgba: u32, i: u64) -> str {
+    if i == 0 { color_code(rgba,false) } else { "${color_channel(rgba,i)}" }
+}
+
+priv fn color_field(key: u64, i: u64, text: str) -> Field {
+    let input = Field.new(key,text)
+    input.spin = i != 0
+    move input
+}
+
+/// Suggested swatches replace RGB only. The current alpha is preserved.
+/// Multiple swatches with the same RGB channels make a single choice.
+pub fn ColorPicker.new(first_key: u64, rgba: u32, swatches: [u32] = []) -> ColorPicker {
+    let editors: Vec<Field> = []
+    for i in 0..4u64 {
+        editors.push(color_field(first_key.saturating_add(i),i,color_text(rgba,i)))
+    }
+    let colors: Vec<u32> = []
+    let seen = Set.new<u32>()
+    for sample in swatches {
+        let opaque = sample | 255
+        if seen.insert(opaque) { colors.push(opaque) }
+    }
+    ColorPicker { color: Hsva.from_rgba(rgba),editors: move editors,swatches: move colors }
+}
+
+/// The accepted value with retained hue on gray and retained saturation on black.
+pub fn ColorPicker.value(p: ColorPicker) -> Hsva { p.color }
+
+priv fn color_pending(input: Field) -> bool { input.composing() || input.document.cut_pending }
+
+priv fn sync_colors(mut p: ColorPicker) {
+    let rgba = p.color.rgba()
+    for i in 0..p.editors.len() {
+        let text = color_text(rgba,i)
+        if p.editors[i].document.text() != text || color_pending(p.editors[i]) {
+            let key = p.editors[i].key
+            p.editors[i] = color_field(key,i,text)
+        }
+        p.editors[i].invalid = false
+    }
+    p.dirty = .None
+    p.direct = .None
+}
+
+priv fn keep_hue(c: Hsva, prior: Hsva) -> Hsva {
+    let next = c
+    if c.s == 0.0 { next.h = prior.h }
+    if c.v == 0.0 { next.s = prior.s }
+    next
+}
+
+/// Replace the app value, ending any drag and resetting pending edits.
+pub fn ColorPicker.set(mut p: ColorPicker, rgba: u32) {
+    p.drag = .None
+    p.color = keep_hue(Hsva.from_rgba(rgba),p.color)
+    sync_colors(mut p)
+}
+
+priv fn color_identity(p: ColorPicker) -> str { "color-${p.editors[0].key}" }
+
+priv fn El.color_motion(move e: El, tempo: Tempo) -> El {
+    e.stock_motion = .Some(.Oklab)
+    e.timing = tempo
+    move e
+}
+
+// The fractional spacer follows the measured width. A zero-width anchor
+// keeps the thumb centered over both edges without shortening the range.
+priv fn color_thumb(unit: f32, y: f32, color: u32, tempo: Tempo) -> El {
+    let marker = el().named("thumb").color_motion(tempo).size(12.0,12.0).absolute(-6.0,y-6.0).radius(6.0)
+        .fill(color).border(0xffffffff,2.0).shadow(0x00000073,2.0,0.0)
+    let line = row().align(.Start,.Start)
+    if unit > 0.0 { line.push(el().w_fraction(unit)) }
+    line.child(el().size(0.0,0.0).child(move marker))
+}
+
+priv fn color_axis<T: std.Json>(move e: El, name: str, label: str, move value: str, message: T, disabled: bool, tempo: Tempo) -> El {
+    let track = e.named(name).press(label,message).disabled(disabled).color_motion(tempo).hover(0).press_scale(1.0)
+    track.role = .Some(.Slider)
+    track.value = move value
+    move track
+}
+
+priv fn color_tools<T: std.Json>(p: ColorPicker, message: T, preview: u32, tempo: Tempo) -> El {
+    let tools = row().gap(6.0).align(.Start,.Start)
+        .child(el().named("preview").color_motion(tempo).size(28.0,28.0).radius(4.0).fill(preview).border(0x8080801f).disabled(p.disabled))
+    if p.rgb {
+        let channels = row().grow().gap(4.0)
+        let names = ["Red","Green","Blue"]
+        for i in 0..3u64 {
+            let name = names[i]
+            let input = field(name,p.editors[i+1],name).disabled(p.disabled).h(28.0)
+            let label = text(name[0..1].clone()).center().font(11.0).opacity(if p.disabled { 0.32 } else { 0.64 })
+            label.decorative_label = true
+            channels.push(col().grow().gap(2.0).child(move input).child(move label))
+        }
+        tools.push(move channels)
+    } else {
+        let hex = p.editors[0].clone()
+        hex.read_only = p.disabled
+        tools.push(field("hex",hex,"Hex").disabled(p.disabled).opacity(if p.disabled { 0.5 } else { 1.0 }).grow().h(28.0))
+    }
+    let next = if p.rgb { "Switch to Hex" } else { "Switch to RGB" }
+    tools.child(el().named("format").press(next,message).tooltip(next).disabled(p.disabled)
+        .h(28.0).padding(6.0,0.0).radius(8.0).center().color_motion(.Settle)
+        .child(text(if p.rgb { "RGB" } else { "Hex" }).font(11.0,500)))
+}
+
+priv fn color_swatches<T: std.Json>(p: ColorPicker, message: T, current: u32) -> El {
+    let items: Vec<View> = []
+    for color in p.swatches {
+        let code = color_code(color,false)
+        let item = View.button(code,code,.{ hide_label: true,fill: color,selected: color == current }).on(message)
+        item.kind = .Radio
+        items.push(move item)
+    }
+    measured(View { name: "swatches",kind: .RadioGroup(true),caption: "Suggested colors",
+        children: move items,style: .{ hide_label: true,gap: 6.0,disabled: p.disabled } }).motion(.Settle)
+}
+
+/// Build a responsive color picker. Route events through ColorPicker.handle
+/// before other actions. The application owns the accepted color and editor state.
+pub fn color_picker<T: std.Json>(name: str, model: ColorPicker, message: T, label: str = "Color", height: f32 = 150.0) -> El {
+    let c = model.color
+    let pure = Hsva { h: c.h,s: 1.0,v: 1.0 }.rgba()
+    let rgb = c.rgba() | 255
+    let h = if height.is_finite() { std.num.max(48.0,height) } else { 150.0 }
+    let root = col().named(name).identified(color_identity(model)).gap(10.0).color_motion(.Settle)
+    root.role = .Some(.Group)
+    root.group_state.disabled = model.disabled
+    root.name = label.clone()
+    if model.editors[0].key == 0 || model.editors[3].key >= 0x8000000000000000 {
+        root.binding_error = .Some(.Identity)
+    }
+    // Direct typing and dragging should not stop unrelated in-flight adjustments.
+    let tempo: Tempo = if model.direct is .Some(.Plane) | .Some(.Hue) { .Still } else { .Settle }
+    let hue_tempo: Tempo = if model.direct is .Some(.Hue) { .Still } else { .Settle }
+    let square = el().h(h).radius(4.0).fill(pure)
+        .child(el().gradient(0xffffffff,0xffffff00,false).radius(4.0))
+        .child(el().gradient(0,0x000000ff).radius(4.0))
+        .child(color_thumb(c.s,(1.0-c.v)*h,rgb,tempo))
+    let value = "Saturation ${(c.s*100.0).round().to_u32()}%, brightness ${(c.v*100.0).round().to_u32()}%"
+    root.push(color_axis(move square,"square","Saturation and brightness",move value,message,model.disabled,hue_tempo))
+    let stops: Vec<GradientStop> = []
+    for i in 0..7u32 {
+        let hue = Hsva { h: i.to_f32()*60.0,s: 1.0,v: 1.0 }
+        stops.push(GradientStop.new(i.to_f32()/6.0,hue.rgba()))
+    }
+    let strip = el().h(12.0).radius(6.0).scrim(move stops,false).child(color_thumb(c.h/360.0,6.0,pure,hue_tempo))
+    let hue = color_axis(move strip,"hue","Hue","${c.h.round().to_u32()}°",message,model.disabled,hue_tempo)
+    root.push(el().padding(0.0,1.0).child(move hue))
+    root.push(color_tools(model,message,rgb,tempo))
+    if !model.swatches.is_empty() { root.push(color_swatches(model,message,rgb)) }
+    if model.show_alpha {
+        let alpha_tempo: Tempo = if model.direct.is_some() { .Still } else { .Settle }
+        let strip = el().h(12.0).radius(6.0).gradient(rgb & 0xffffff00,rgb,false).child(color_thumb(c.a,6.0,rgb,alpha_tempo))
+        root.push(color_axis(move strip,"alpha","Alpha","${(c.a*100.0).round().to_u32()}%",message,model.disabled,tempo))
+    }
+    move root
+}
+
+/// Live reports a preview. Commit ends a gesture or accepts text. Cancel
+/// restores the exact value held at pointer down. Consumed only changes UI state.
+@derive(Copy, Eq)
+pub enum ColorReply { Ignored, Consumed, Live, Commit, Cancel }
+
+priv fn picker_axis(p: ColorPicker, f: Frame, root: u64, key: u64) -> Option<ColorAxis> {
+    if key == 0 || f.target_bounds(key).is_none() { return .None }
+    if f.find_key(root,"square") == .Some(key) { return .Some(.Plane) }
+    if f.find_key(root,"hue") == .Some(key) { return .Some(.Hue) }
+    if p.show_alpha && f.find_key(root,"alpha") == .Some(key) { return .Some(.Alpha) }
+    .None
+}
+
+priv fn color_pointer(mut p: ColorPicker, e: Event, track: SemanticEntry, axis: ColorAxis) -> ColorReply {
+    if !e.data.x.is_finite() || !e.data.y.is_finite() {
+        if e.kind == .Up { p.drag = .None; return .Commit }
+        return .Ignored
+    }
+    let x = color_unit((e.data.x-track.x)/track.width)
+    match axis {
+        .Plane => {
+            p.color.s = x
+            p.color.v = 1.0-color_unit((e.data.y-track.y)/track.height)
+        }
+        .Hue => p.color.h = 360.0*x
+        .Alpha => p.color.a = x
+    }
+    sync_colors(mut p)
+    if e.kind != .Down { p.direct = .Some(axis) }
+    if e.kind == .Up { p.drag = .None; return .Commit }
+    .Live
+}
+
+priv fn color_key(mut p: ColorPicker, e: Event, axis: ColorAxis) -> ColorReply {
+    let key = e.data.key
+    let amount: f32 = if e.shift() || key == 33 || key == 34 { 10.0 } else { 1.0 }
+    let delta = match key {
+        37 | 40 | 34 => -amount
+        39 | 38 | 33 => amount
+        35 => 360.0
+        36 => -360.0
+        _ => return .Ignored
+    }
+    let horizontal = key == 37 || key == 39 || key == 35 || key == 36
+    let value = match axis {
+        .Plane => if horizontal { p.color.s } else { p.color.v }
+        .Hue => p.color.h
+        .Alpha => p.color.a
+    }
+    let unit = color_unit(((value+delta*0.01)/0.01).round()*0.01)
+    match axis {
+        .Plane => if horizontal { p.color.s = unit } else { p.color.v = unit }
+        .Hue => p.color.h = std.num.clamp(value.round()+delta,0.0,360.0)
+        .Alpha => p.color.a = unit
+    }
+    sync_colors(mut p)
+    .Commit
+}
+
+priv fn rgb_byte(text: str, commit: bool) -> Option<u32> {
+    let s = std.text.trim(text)
+    let negative = s.starts_with("-")
+    let first = if negative || s.starts_with("+") { 1u64 } else { 0 }
+    if s.len() == first { return .None }
+    let n = 0u32
+    for i in first..s.len() {
+        let digit = s.byte(i).to_u32()
+        if digit < 48 || digit > 57 { return .None }
+        n = std.num.min(256,n*10+(digit-48))
+    }
+    if !commit && (n > 255 || negative && n > 0) { return .None }
+    .Some(if negative { 0 } else { std.num.min(255,n) })
+}
+
+priv fn replace_channel(rgba: u32, i: u64, n: u32) -> u32 {
+    if i == 1 { (rgba & 0x00ffffff) | (n << 24) }
+    else if i == 2 { (rgba & 0xff00ffff) | (n << 16) }
+    else { (rgba & 0xffff00ff) | (n << 8) }
+}
+
+priv fn accept_rgb(mut p: ColorPicker, rgb: u32) -> bool {
+    if p.color.rgba() >> 8 == rgb >> 8 { return false }
+    let next = keep_hue(Hsva.from_rgba(rgb),p.color)
+    next.a = p.color.a
+    p.color = next
+    true
+}
+
+priv fn color_draft(mut p: ColorPicker, i: u64, commit: bool) -> ColorReply {
+    let text = p.editors[i].document.text()
+    let rgba: Option<u32> = if i == 0 { parse_color(text,false) }
+        else if rgb_byte(text,commit) is .Some(n) { .Some(replace_channel(p.color.rgba(),i,n)) }
+        else { .None }
+    if !commit {
+        p.dirty = .Some(i)
+        p.editors[i].invalid = i != 0 && rgba.is_none()
+    }
+    let hue = p.color.h
+    let changed = rgba is .Some(color) && accept_rgb(mut p,color)
+    if changed { p.direct = .Some(if p.color.h == hue { .Plane } else { .Hue }) }
+    if commit {
+        sync_colors(mut p)
+        if rgba.is_some() { return .Commit }
+    }
+    if changed { .Live } else { .Consumed }
+}
+
+priv fn color_editor(mut p: ColorPicker, e: Event, f: Frame, root: u64, mut out: Commands) -> ColorReply {
+    let reply = ColorReply.Ignored
+    if p.dirty is .Some(i) {
+        if p.rgb != (i != 0) { sync_colors(mut p) }
+        else if e.kind == .Blur || !f.has_focus(p.editors[i].key) { reply = color_draft(mut p,i,true) }
+    }
+    let names = ["hex","Red","Green","Blue"]
+    for i in 0..p.editors.len() {
+        let key = p.editors[i].key
+        if e.kind is .Cancel | .Blur || !f.has_focus(key) || p.rgb != (i != 0) ||
+            field_hit(f,key).is_none() || f.find_key(root,names[i]) != .Some(key) {
+            if color_pending(p.editors[i]) {
+                let _ = p.editors[i].handle(.{ kind:.Cancel,data:.{} },f,mut out)
+            }
+            continue
+        }
+        if e.kind == .KeyDown && !live_preedit(p.editors[i],f) && !e.control() && !e.alt() {
+            if e.data.key == 13 {
+                if e.key_repeat() { return .Consumed }
+                return color_draft(mut p,i,true)
+            }
+            if e.data.key == 27 && p.dirty.is_some() { sync_colors(mut p); return .Consumed }
+            if i != 0 {
+                let delta: i32 = match e.data.key { 38 => 1, 40 => -1, 33 => 10, 34 => -10, _ => 0 }
+                if delta != 0 {
+                    let color = p.color.rgba()
+                    let n = std.num.clamp(color_channel(color,i).to_i32()+delta,0,255)
+                    let _ = accept_rgb(mut p,replace_channel(color,i,n.to_u32()))
+                    sync_colors(mut p)
+                    return .Commit
+                }
+            }
+        }
+        let before = p.editors[i].document.text().to_owned()
+        if p.editors[i].handle(e,f,mut out) {
+            if p.editors[i].document.text() != before { return color_draft(mut p,i,false) }
+            if reply == .Ignored { reply = .Consumed }
+        }
+    }
+    reply
+}
+
+/// Consume the active picker's input before handling unrelated actions. Redraw
+/// for every reply except Ignored. Escape and capture loss restore a drag.
+pub fn ColorPicker.handle(mut p: ColorPicker, e: Event, f: Frame, mut out: Commands) -> ColorReply {
+    let root = f.identified(color_identity(p))
+    if p.drag is .Some(drag) {
+        let up = e.kind == .Up && e.data.key == 1
+        if p.disabled || root == 0 || e.kind is .Cancel | .Blur || e.kind == .KeyDown && e.data.key == 27 ||
+            e.kind == .Down && e.data.key == 1 || !f.has_focus(drag.key) || !captured_press(f,drag.key) ||
+            picker_axis(p,f,root,drag.key) != .Some(drag.axis) {
+            p.color = drag.start
+            p.drag = .None
+            sync_colors(mut p)
+            return .Cancel
+        }
+        if (up || e.kind == .Move) && f.access.entry(drag.key) is .Some(track) {
+            return color_pointer(mut p,e,track,drag.axis)
+        }
+        return .Ignored
+    }
+    if p.disabled || root == 0 || !f.access.contains(root) {
+        if p.dirty.is_some() || p.editors.any({ input => color_pending(input) }) { sync_colors(mut p) }
+        return .Ignored
+    }
+    let reply = color_editor(mut p,e,f,root,mut out)
+    if e.kind == .Down && e.data.key == 1 && e.data.x.is_finite() && e.data.y.is_finite() &&
+        picker_axis(p,f,root,f.pressed) is .Some(axis) &&
+        f.access.entry(f.pressed) is .Some(track) {
+        p.drag = .Some(.{ key: f.pressed,axis,start: p.color })
+        return color_pointer(mut p,e,track,axis)
+    }
+    if e.kind == .KeyDown && !e.control() && !e.alt() && f.has_focus(f.focus) &&
+        picker_axis(p,f,root,f.focus) is .Some(axis) { return color_key(mut p,e,axis) }
+    if accepted_press(f,e) {
+        if f.find_key(root,"format") == .Some(e.data.key) {
+            sync_colors(mut p)
+            p.rgb = !p.rgb
+            return .Consumed
+        }
+        if f.find_key(root,"swatches") is .Some(group) {
+            for color in p.swatches {
+                if f.find_key(group,color_code(color,false)) == .Some(e.data.key) {
+                    let _ = accept_rgb(mut p,color)
+                    sync_colors(mut p)
+                    return .Commit
+                }
+            }
+        }
+    }
+    reply
+}

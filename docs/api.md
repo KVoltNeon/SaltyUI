@@ -16,16 +16,18 @@ namespace desk
 @derive(Copy)
 priv struct Model { priv count: u64 = 0 }
 
+@derive(Copy, std.Json)
+priv enum Action { Add }
+
 impl salty.Application for Model {
     fn view(app: Model, mut f: salty.Frame) {
-        let _ = f.mount(salty.View.column("root", [
-            salty.View.text("total", "Count  ${app.count}", .{ length: 38.0 }),
-            salty.View.button("plus", "Add one", .{ length: 36.0 })
-        ], .{ padding: 20.0, gap: 8.0 }))
+        let _ = f.show_actions<Action>(salty.col().named("root").pad(20.0).gap(8.0)
+            .child(salty.label("total","Count  ${app.count}").h(38.0))
+            .child(salty.button("plus","Add one",Action.Add).h(36.0)))
     }
 
     fn event(mut app: Model, e: salty.Event, f: salty.Frame, mut _out: salty.Commands) -> salty.Update {
-        if e.kind == .Activate && e.data.key == f.path(["root", "plus"]) {
+        if f.action<Action>(e) is .Some(.Add) {
             app.count += 1
             return .Redraw
         }
@@ -55,7 +57,9 @@ The optional Windows flags `instant` and `adaptive` are independent and default 
 
 `WindowSpec.min_width` and `min_height` set desktop client resize limits in logical units. Zero leaves that dimension at its platform default. On the window thread, `void sui_window_minimum(uint64_t handle, int32_t width, int32_t height)` borrows a live window handle and copies the limits into window state. Ownership and close behavior stay with the caller.
 
-For a private Windows font, call `salty.install_font(path, tracking, display_at, display_em)` with the Graphics capability before creating windows or measuring text. Tracking is in DIPs. At and above a positive display threshold, spacing becomes the font size times display_em. Drawing, measurement, caret and hit testing share the selection. The native call `uint32_t sui_render_install_font(const char *path, size_t n, float tracking, float display_at, float display_em)` borrows a nonempty UTF-8 path without embedded NUL for the call. A successful selection retains the private DirectWrite collection for the process lifetime. Keep the file available. No system font is installed. Invalid input, unsupported hosts and a second selection return zero and leave the current font in place.
+For a private Windows or Linux font, call `salty.install_font(path, tracking, display_at, display_em)` with the Graphics capability before creating windows or measuring text. Tracking is in DIPs. At and above a positive display threshold, spacing becomes the font size times display_em. Drawing, measurement, caret and hit testing share the selection. The native call `uint32_t sui_render_install_font(const char *path, size_t n, float tracking, float display_at, float display_em)` borrows a nonempty UTF-8 path without embedded NUL for the call. A successful selection retains a private DirectWrite collection or Pango font map with its own Fontconfig configuration for the process lifetime. Keep the file available. A plain install uses the font’s default optical size. Display tracking retains the configured display behavior. On Linux the private selection retains the immutable Cairo font options and a temporary HarfBuzz face supplies the optical default and hint table information. The bridge releases the temporary face and its source data before returning. No system font is installed. Invalid input, unsupported hosts and a second selection return zero and leave the current font in place.
+
+Pass nonzero tracking to `measure_text` or `Frame.label_width` for display text with explicit spacing. It overrides installed tracking. The graphics call `uint32_t sui_render_tracked_metrics(const char *bytes, size_t n, float size, uint32_t weight, float tracking, Metrics *out)` borrows UTF-8 and the output buffer for the call. Zero tracking uses ordinary metrics. It returns one on success. The host shares spacing and shaping with tracked drawing. Editable fields use the font defaults.
 
 Private Windows fonts use grayscale antialiasing and fractional positioning for consistency across opacity layers. DirectWrite rendering parameters live alongside the private collection. The host falls back to the system rendering parameters if creation fails. See [tracked display text and passive frames](premium-api.md#native-contract).
 
@@ -116,7 +120,9 @@ Use `Scene.ime_caret` with the same arguments as `Scene.caret` for the active ed
 
 The desktop runner reads two unsigned 32-bit results on its UI thread. `uint32_t sui_reduced_motion(void)` returns one when the host reports reduced motion and zero otherwise, including unavailable settings. `uint32_t sui_refresh_hz(uint64_t handle)` borrows the live window for this call and returns the display's nominal frequency in whole Hz, or zero if unknown. The [BLOOD scheduler](../src/animation.blood) chooses the fallback cadence. Neither call transfers ownership. The Win32 binding caches the monitor and frequency with the window and invalidates them on display change.
 
-[window.h](../native/window.h) and [Packet](../src/window.blood) describe the same 48-byte record. Position and dimensions are logical pixels. Modifiers use bit 0 for Shift, bit 1 for Control or the mapped platform shortcut, bit 2 for Alt. Wheel values are host-normalized steps. Text and file drops are UTF-8. A slice lowers to a borrowed pointer plus a native size. The host holds a queued payload until take copies and removes it. Size zero from next signals termination. Other sizes equal the payload length plus one. No native provider may retain a borrowed BLOOD buffer after return.
+[window.h](../native/window.h) and [Packet](../src/window.blood) describe the same 48-byte record. Position and dimensions are logical pixels. Modifiers use bit 0 for Shift, bit 1 for Control or the mapped platform shortcut, bit 2 for Alt. On secondary pointer down only, bit 3 requests Windows menu repost. After dismissal, both points must hit the same enabled context target in the original parent scope. The packet remains 48 bytes. Wheel values are host-normalized steps. On Wheel, `key = 1` identifies a precise device even at a full step or more. GTK marks smooth scrolling and AppKit marks precise deltas. Unmarked input keeps the existing sub-step heuristic. Text and file drops are UTF-8. A slice lowers to a borrowed pointer plus a native size. The host holds a queued payload until take copies and removes it. Size zero from next signals termination. Other sizes equal the payload length plus one. No native provider may retain a borrowed BLOOD buffer after return.
+
+The graphics binding `uint32_t sui_render_cursor_stops(const char *bytes, size_t n, float size, uint32_t weight, const uint64_t *offsets, size_t count, float *positions, size_t capacity)` borrows one UTF-8 line, an ordered array of byte boundaries and an output buffer. A successful call returns 1 and supplies one logical x coordinate per offset in the original order. Failure returns 0 and the caller ignores the output. No text or pointer is retained. [Editing](ime.md) describes how BLOOD chooses the next visible caret.
 
 The desktop graphics call `uint32_t sui_render_caret(float w, float h, const char *bytes, size_t n, uint64_t byte, float size, uint32_t weight, SuiCaret *out)` borrows a complete UTF-8 line and a caller-owned output record for the duration of the call. Success returns 1 and writes three consecutive floats for x, y and height in logical pixels relative to the line box. A return value of 0 leaves the output unspecified. DirectWrite uses UTF-16 positions, Core Text uses string indices and Pango uses byte indices. [Geometry tests](../tests/render/caret_tests.blood) and the [Editor focus test](../tests/editor_caret_tests.blood) have local Windows coverage. Linux and macOS placement still need native verification.
 
@@ -127,6 +133,8 @@ The desktop graphics call `uint32_t sui_render_caret(float w, float h, const cha
 | Services | Native clipboard, file chooser, context menu, accessibility snapshot | [Windows services](../native/services_win.cpp), AppKit, GTK and ATK |
 
 The browser and mobile probes use a separate, smaller frame ABI. Their current host is specific to the Lights test. Production desktop applications should use the typed desktop entry point.
+
+The desktop [accessibility snapshot](../src/services.blood) stores a 32-bit state mask on each semantic entry. Its flags are focused (1), disabled (2), checked (4), selected (8), expanded (16), collapsed (32), mixed (64), multiline (128), read only (256), multiselectable (512) and offscreen (1024). Fully clipped entries keep their logical bounds for inspection and publish an empty native rectangle. Hosts reject actions on these entries. Multiline applies to editors. Read-only applies to editors, static column headings and spin buttons. Lists, tables, trees and grids may be multiselectable. Only a checkbox can be mixed. A mixed checkbox clears the checked bit. The bridges publish [ATK indeterminate](https://docs.gtk.org/atk/enum.StateType.html), [MSAA mixed](https://learn.microsoft.com/en-us/windows/win32/winauto/object-state-constants) and [AppKit checkbox](https://developer.apple.com/documentation/appkit/nsaccessibilitycheckbox) value 2. The [host header](../native/window.h) and BLOOD share a 32-byte entry with a 64-bit key, 32-bit role and state, then four 32-bit floats for logical bounds. Roles 1 through 9 retain their original meanings. Additional codes are radio group (10), radio button (11), menu (12), menu item (13), check menu item (14), combo box (15), menu bar (16) and radio menu item (17). The composite roles are table (18), table row (19), column header (20), tree (21), tree item (22), grid (23), grid cell (24), spin button (25), group (26) and table cell (27). Dialog (28), alert dialog (29), switch (30), tab (31), tab list (32), tab panel (33), status (34), alert (35), region (36), toolbar (37), progress bar (38), note (39), description list (40), term (41) and definition (42) use the same layout. Each entry consumes a NUL-terminated UTF-8 label and value in order from the string buffer. Both slices passed to `sui_accessibility_publish` are borrowed only for the duration of the call. Providers copy retained data and reject disabled or obsolete actions. [Services](services.md) describes provider-specific limitations.
 
 ## Inspection and tests
 

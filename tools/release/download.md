@@ -1,4 +1,4 @@
-# SaltyUI 0.4.0
+# SaltyUI 0.5.0
 
 SaltyUI is MIT licensed. See [the notices](Framework/NOTICE.md) for third-party artwork, fonts and libraries.
 

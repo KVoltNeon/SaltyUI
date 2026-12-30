@@ -1,0 +1,408 @@
+namespace salty
+
+// Stack placement and timers follow Rune Kit and rune-headless 4db55851.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+/// A zero timeout keeps a message until dismissal. A fixed progress fraction
+/// takes precedence over the optional timer countdown.
+pub struct ToastStyle {
+    pub description: str = ""
+    pub timeout_ms: u32 = 4000
+    pub close_button: bool = true
+    pub alert: bool = false
+    pub progress: Option<f32> = .None
+    pub countdown: bool = false
+}
+
+priv struct Toast {
+    priv id: u64
+    priv key: str
+    priv revision: u64
+    priv title: str
+    priv action: str
+    priv style: ToastStyle
+    // Deadline while running, remaining nanoseconds while paused.
+    priv time: u64
+}
+
+priv struct Notification<T> {
+    priv card: Toast
+    priv action: Option<T>
+}
+
+/// Keep one stack in application state. Each message may carry a typed action.
+pub struct ToastStack<T> {
+    priv timer: u64
+    priv width: f32
+    priv issued: u64 = 0
+    priv revision: u64 = 0
+    priv items: Vec<Notification<T>> = []
+    priv leaving: Vec<Toast> = []
+    priv visible: bool = true
+    priv expanded: bool = false
+    priv held: bool = false
+    priv paused: bool = false
+    priv restore: u64 = 0
+}
+
+/// Activation returns the typed action once and removes the card. Timeouts
+/// report the IDs that expired in the same tick, oldest first.
+pub enum ToastReply<T> { Ignored, Changed, Action(T), Closed(u64), Expired(Vec<u64>) }
+
+/// Reserve a positive manual control key and the matching After token for
+/// this stack. Other timers are left to the application.
+pub fn ToastStack.new<T>(timer: u64, width: f32 = 320.0) -> ToastStack<T> {
+    ToastStack { timer,width }
+}
+
+priv fn retime_toasts<T>(mut s: ToastStack<T>, now: u64, mut out: Commands, removed: bool = false) {
+    if removed && s.items.len() <= 1 && !s.held { s.expanded = false }
+    if s.items.is_empty() { s.held = false; s.expanded = false; s.restore = 0 }
+    let pause = !s.visible || s.held || s.expanded
+    let due = std.u64.MAX
+    for item in mut s.items {
+        if item.card.style.timeout_ms == 0 { continue }
+        if pause != s.paused {
+            item.card.time = if pause { item.card.time.saturating_sub(now) } else { now.saturating_add(item.card.time) }
+        }
+        due = std.num.min(due,item.card.time)
+    }
+    s.paused = pause
+    if !pause && due != std.u64.MAX { overlay_wake(mut out,s.timer,now,due) }
+}
+
+/// A repeated front key refreshes its deadline and text with the same ID.
+/// A buried key moves to the front with a fresh ID. Invalid input returns zero.
+pub fn ToastStack.show<T: std.Storable>(mut s: ToastStack<T>, key: str, title: str, now_ns: u64, mut out: Commands,
+    style: ToastStyle = .{}, move action: Option<(str,T)> = .None) -> u64 {
+    if s.timer == 0 || s.timer >= 0x8000000000000000 || positive_size(s.width) == 0.0 ||
+        !has_name(key) || key.contains("\u{0}") || !has_name(title) ||
+        title.contains("\u{0}") || style.description.contains("\u{0}") ||
+        (style.progress is .Some(value) && !value.is_finite()) ||
+        (action is .Some(pair) && (!has_name(pair.0) || pair.0.contains("\u{0}"))) { return 0 }
+    let caption = ""
+    let message: Option<T> = .None
+    if action.take() is .Some(pair) {
+        caption = move pair.0
+        message = .Some(move pair.1)
+    }
+    let id = 0u64
+    if s.leaving.find_index({ old => old.key == key }) is .Some(i) { let _ = s.leaving.try_remove(i) }
+    if s.items.find_index({ item => item.card.key == key }) is .Some(i) {
+        if i+1 == s.items.len() { id = s.items[i].card.id }
+        let _ = s.items.try_remove(i)
+    }
+    if id == 0 { s.issued += 1; id = s.issued }
+    s.revision += 1
+    let delay = style.timeout_ms.to_u64()*1000000
+    let card = Toast { id,key:key.clone(),revision:s.revision,title:title.clone(),action:move caption,
+        style:style.clone(),time:if s.paused { delay } else { now_ns.saturating_add(delay) } }
+    s.items.push(.{ card:move card,action:move message })
+    retime_toasts(mut s,now_ns,mut out)
+    id
+}
+
+priv fn withdraw_toast<T>(mut s: ToastStack<T>, at: u64) -> Option<T> {
+    let .Some(item) = s.items.try_remove(at) else { return .None }
+    // An exit keeps the visual content only, never an application message.
+    if s.leaving.len() >= 3 { let _ = s.leaving.try_remove(0) }
+    s.leaving.push(move item.card)
+    move item.action
+}
+
+/// Remove a specific live ID. Stale IDs are harmless.
+pub fn ToastStack.dismiss<T>(mut s: ToastStack<T>, id: u64, now_ns: u64, mut out: Commands) -> bool {
+    let .Some(at) = s.items.find_index({ item => item.card.id == id }) else { return false }
+    let _ = withdraw_toast(mut s,at)
+    retime_toasts(mut s,now_ns,mut out,true)
+    true
+}
+
+/// Suspend delivery and preserve the remaining lifetimes while the page is hidden.
+pub fn ToastStack.set_visible<T>(mut s: ToastStack<T>, visible: bool, now_ns: u64, mut out: Commands) {
+    if s.visible == visible { return }
+    s.visible = visible
+    if !visible { s.held = false; s.expanded = false; s.restore = 0; s.leaving.clear() }
+    retime_toasts(mut s,now_ns,mut out)
+}
+
+priv fn toast_tick<T>(mut s: ToastStack<T>, now: u64, mut out: Commands) -> ToastReply<T> {
+    let ids: Vec<u64> = []
+    let i = 0u64
+    while i < s.items.len() {
+        if s.items[i].card.style.timeout_ms > 0 && s.items[i].card.time <= now.saturating_add(1000000) {
+            ids.push(s.items[i].card.id)
+            let _ = withdraw_toast(mut s,i)
+        } else { i += 1 }
+    }
+    retime_toasts(mut s,now,mut out,!ids.is_empty())
+    if ids.is_empty() { .Ignored } else { .Expired(move ids) }
+}
+
+priv fn toast_button(f: Frame, timer: u64, card: Toast, name: str) -> u64 {
+    let .Some(panel) = f.find_key(timer,"\u{0}toast-${card.key}") else { return 0 }
+    let .Some(body) = f.find_key(panel,"\u{0}revision-${card.revision}") else { return 0 }
+    let key = f.find_key(body,name) ?? 0
+    if f.access.actionable(key) { key } else { 0 }
+}
+
+priv fn toast_at<T>(s: ToastStack<T>, f: Frame, key: u64) -> Option<u64> {
+    if key == 0 { return .None }
+    for i in 0..s.items.len() {
+        let card = s.items[i].card
+        if key == toast_button(f,s.timer,card,"close") || key == toast_button(f,s.timer,card,"action") {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn restore_toast_focus<T>(mut s: ToastStack<T>, f: Frame, mut out: Commands, closing: u64 = std.u64.MAX) {
+    let target = s.restore
+    if target == 0 || !f.order.contains(target) || toast_at(s,f,target).is_some() {
+        target = 0
+        for id in f.tab_order() {
+            if toast_at(s,f,id) is .Some(at) && (closing == std.u64.MAX || at == closing) { break }
+            target = id
+        }
+    }
+    if target != 0 { out.send(.Focus(target)) }
+    s.restore = 0
+}
+
+/// Handle before ordinary page shortcuts. The caller paints on a change,
+/// matches typed actions and forwards ignored events to the rest of the app.
+pub fn ToastStack.handle<T: std.Storable>(mut s: ToastStack<T>, e: Event, f: Frame, mut out: Commands) -> ToastReply<T> {
+    let key = e.data.key
+    let now = e.time_ns
+    if !s.visible || s.items.is_empty() { return .Ignored }
+    if e.kind == .Timeout && key == s.timer && !s.paused { return toast_tick(mut s,now,mut out) }
+    let .Some(landmark) = f.access.entry(s.timer) else {
+        if s.held || s.expanded {
+            s.held = false
+            s.expanded = false
+            s.restore = 0
+            retime_toasts(mut s,now,mut out)
+        }
+        return .Ignored
+    }
+    if landmark.role != semantic_role(.Region) { return .Ignored }
+    if e.kind == .Activate {
+        let .Some(at) = toast_at(s,f,key) else { return .Ignored }
+        let id = s.items[at].card.id
+        let run = key == toast_button(f,s.timer,s.items[at].card,"action")
+        if f.has_focus(key) { restore_toast_focus(mut s,f,mut out,at) }
+        let result = withdraw_toast(mut s,at)
+        retime_toasts(mut s,now,mut out,true)
+        if run && result.take() is .Some(action) { return .Action(move action) }
+        return .Closed(id)
+    }
+    let inside = raw_surface(f,e.data.x,e.data.y) == s.timer
+    let expanded = s.expanded
+    let held = s.held
+    if e.kind == .Down && key == 1 {
+        s.held = inside
+        s.expanded = inside
+        s.restore = 0
+    } else if e.kind == .Up && key == 1 && held {
+        s.held = false
+        s.expanded = inside
+    } else if e.kind == .Blur || e.kind == .Cancel {
+        s.held = false
+        s.expanded = false
+        s.restore = 0
+    } else if e.kind == .Move || e.kind == .Leave {
+        if held || f.pressed != 0 || s.restore != 0 && toast_at(s,f,f.focus).is_some() { return .Ignored }
+        s.expanded = e.kind == .Move && inside
+    } else if e.kind == .KeyDown && !held && !e.control() && !e.key_repeat() && f.composing_field == 0 {
+        if key == 84 && e.alt() && !e.shift() && !expanded {
+            s.expanded = true
+            s.restore = f.focus
+            let card = s.items[s.items.len()-1].card
+            let focus = toast_button(f,s.timer,card,"close")
+            if focus == 0 { focus = toast_button(f,s.timer,card,"action") }
+            if focus != 0 { out.send(.Focus(focus)) }
+        } else if key == 27 && !e.alt() && !e.shift() && expanded {
+            s.expanded = false
+            if toast_at(s,f,f.focus).is_some() { restore_toast_focus(mut s,f,mut out) }
+        } else if key == 9 && !e.alt() {
+            s.expanded = toast_at(s,f,f.focus).is_some()
+            if !s.expanded { s.restore = 0 }
+        }
+    }
+    if expanded == s.expanded && held == s.held { return .Ignored }
+    retime_toasts(mut s,now,mut out)
+    // Raw release stays unconsumed so dispatch can synthesize Activate.
+    if e.kind == .Up && inside && f.releasing != 0 || e.kind == .Down && !inside ||
+        e.kind is .Blur | .Cancel { .Ignored } else { .Changed }
+}
+
+priv fn toast_detail(theme: WidgetTheme) -> TextStyle {
+    TextStyle { size:theme.size,color:theme.muted,line_height:20.0,overflow:.Wrap,vertical:.Start }
+}
+
+priv fn toast_height(mut f: Frame, card: Toast, width: f32, theme: WidgetTheme) -> f32 {
+    let h = if card.action.is_empty() { 44.0f32 } else { 80.0f32 }
+    if card.style.description.is_empty() { return h }
+    let text = width-24.0-if card.style.close_button { 32.0 } else { 0.0 }
+    let room = Rect.new(0.0,0.0,text,std.num.max(0.0,f.bounds.h-h-20.0))
+    let detail = f.fit_text(room,card.style.description,toast_detail(theme))
+    if detail.lines == 0 { h } else { h+4.0+detail.bounds.h }
+}
+
+priv fn toast_progress(mut f: Frame, card: Toast, box: Rect, paused: bool, theme: WidgetTheme) {
+    let amount = 0.0f32
+    if card.style.progress is .Some(part) { amount = std.num.clamp(part,0.0,1.0) }
+    else if card.style.countdown && card.style.timeout_ms > 0 {
+        let left = if paused { card.time } else { card.time.saturating_sub(f.time_ns) }
+        // A running loop snaps to its endpoint in reduced motion. A paused
+        // fraction is a static value and still shows the remaining time.
+        if paused || !f.reduced_motion {
+            amount = std.num.min(1.0,left.to_f32()/(card.style.timeout_ms.to_f32()*1000000.0))
+        }
+        if !paused && amount > 0.0 && !f.paint_only { f.request_animation_frame() }
+    } else { return }
+    let first = f.scene.len()
+    f.scene.fill(Rect.new(box.x,box.bottom()-3.0,box.w,3.0),theme.surface)
+    f.scene.fill(Rect.new(box.x,box.bottom()-3.0,box.w*amount,3.0),theme.focus)
+    f.scene.clip_rounded_from(first,box,8.0)
+}
+
+priv fn toast_content(mut f: Frame, key: u64, card: Toast, box: Rect, paused: bool, theme: WidgetTheme) {
+    let body = f.key(key,"\u{0}revision-${card.revision}") ?? 0
+    let inner = inset(box,12.0)
+    let w = inner.w-if card.style.close_button { 32.0 } else { 0.0 }
+    let h = inner.h-if card.action.is_empty() { 0.0 } else { 36.0 }
+    let _ = f.label(Rect.new(inner.x,inner.y,w,20.0),card.title,
+        .{ size:theme.size,weight:500,line_height:20.0,color:theme.text })
+    if h > 24.0 {
+        let detail = Rect.new(inner.x,inner.y+24.0,w,h-24.0)
+        let _ = f.label(detail,card.style.description,toast_detail(theme))
+    }
+    if card.style.close_button {
+        let id = f.key(body,"close") ?? 0
+        let rect = Rect.new(inner.right()-20.0,inner.y,20.0,20.0)
+        let icon = theme
+        icon.radius = 4.0
+        icon.accent = theme.muted
+        if f.icon_action(id,rect,"Close",close_glyph(),.{ theme:icon,intent:.Quiet,press_scale:1.0 }) && !f.paint_only {
+            f.boxes[f.boxes.len()-1].rect = f.bounds.intersect(Rect.new(rect.x-2.0,rect.y-2.0,24.0,24.0))
+        }
+    }
+    if !card.action.is_empty() {
+        let id = f.key(body,"action") ?? 0
+        let width = std.num.min(inner.w,f.label_width(card.action,theme.size,theme.button_weight)+24.0)
+        let action = Rect.new(inner.x,inner.bottom()-24.0,width,24.0)
+        let _ = f.button(id,action,card.action,.{ theme,intent:.Secondary,press_scale:1.0 })
+    }
+    toast_progress(mut f,card,box,paused,theme)
+}
+
+@derive(Copy)
+priv struct ToastLayer {
+    priv y: f32 = 0.0
+    priv owner: u64
+    priv alpha: f32
+    priv stacked: bool
+    priv paused: bool
+    priv empty: bool
+}
+
+priv fn draw_toast(mut f: Frame, key: u64, card: Toast, target: Rect, theme: WidgetTheme,
+    layer: ToastLayer, content: bool, open: bool) -> bool {
+    let start = control_start(f)
+    // A single dismissal slides through the moving region. If the whole
+    // region fades, preserve each child's slide, including on reentry.
+    let slide = overlay_progress(mut f,key,open || layer.empty)
+    if !open && slide <= 0.0 { return false }
+    let alpha = layer.alpha*if open || layer.empty { 1.0 } else { slide }
+    let curve = if layer.stacked { Curve.Tween { seconds:0.28,easing:.Ease } } else { Tempo.Settle.curve() }
+    let box = sample_rect(mut f,key,558,target,curve,start,!open || el_resized(f))
+    box.y += layer.y+(1.0-slide)*box.h
+    let visible = f.bounds.intersect(box)
+    if visible.is_empty() { return false }
+    let first = f.scene.len()
+    let dark = luminance(theme.subtle) < 0.18
+    f.shadow(box,mix_color(0,theme.shadow,if dark { 0.67 } else { 0.44 }),8.0,8.0,4.0)
+    f.scene.fill(box,theme.subtle,8.0)
+    let edge = control_color(0,theme.text,if dark { 0.055 } else { 0.11 })
+    hairline(mut f,box,edge,8.0)
+    let quiet = f.paint_only
+    f.paint_only = quiet || !open || !content
+    if !f.paint_only {
+        block_pointer(mut f,visible,.None,[],false,layer.owner)
+        let role = if card.style.alert { AccessibleRole.Alert } else { AccessibleRole.Status }
+        if !f.access.add(key,role,card.title,card.style.description,visible) {
+            f.failure = bad_view(card.title,"toast","Use a valid title and description")
+        }
+    }
+    let opacity = f.animate_since(key,559,if content { 1.0 } else { 0.0 },.Tween { seconds:0.4,easing:.Ease },start)
+    if opacity > 0.0 {
+        let begin = f.scene.len()
+        toast_content(mut f,key,card,box,layer.paused,theme)
+        if opacity < 1.0 { f.scene.fade_from(begin,opacity,1.0,box.center()) }
+    }
+    f.paint_only = quiet
+    if alpha < 1.0 { f.scene.fade_from(first,alpha,1.0,box.center()) }
+    true
+}
+
+/// Paint after the page, once per frame including during dismissal. The
+/// three newest cards stack from the lower right and expand on hover or Alt+T.
+/// Set stacked to false for a vertical region showing every card that fits.
+pub fn Frame.toasts<T>(mut f: Frame, s: ToastStack<T>, theme: WidgetTheme = .{}, stacked: bool = true) -> bool {
+    if f.failure.is_some() { return false }
+    if !s.visible || f.popup.is_some() || f.paint_only { return true }
+    f.mounted = true
+    if !editor_slot(mut f.ids.live,s.timer) || positive_size(s.width) == 0.0 {
+        f.failure = bad_view("Notifications","toast","Reserve a unique positive key and finite width")
+        return false
+    }
+    let n = s.items.len()
+    let w = std.num.min(s.width,f.bounds.w-16.0)
+    if w < 60.0 || f.bounds.h < 60.0 { return true }
+    let alpha = overlay_progress(mut f,s.timer,n != 0)
+    if n == 0 && alpha <= 0.0 { return true }
+    let layer = ToastLayer { alpha,stacked,owner:s.timer,paused:s.paused,empty:n == 0 }
+    let x = std.num.max(f.bounds.x+8.0,f.bounds.right()-32.0-w)
+    let first = if stacked { n.saturating_sub(3) } else { 0 }
+    let expanded = !stacked || s.expanded
+    let front = if n == 0 { 0.0f32 } else { toast_height(mut f,s.items[n-1].card,w,theme) }
+    let bottom = std.num.max(f.bounds.y+8.0+front,f.bounds.bottom()-48.0)
+    let boxes: Vec<Rect> = []
+    let top = bottom
+    for i in 0..n-first {
+        let card = s.items[n-1-i].card
+        let h = if i == 0 || !expanded { front } else { toast_height(mut f,card,w,theme) }
+        let shrink = if expanded { 0.0f32 } else { i.to_f32()*0.05 }
+        top = if i == 0 { bottom-front } else if expanded { top-12.0-h } else { top-12.0 }
+        boxes.push(Rect.new(x+w*shrink*0.5,top,w*(1.0-shrink),h*(1.0-shrink)))
+    }
+    let area = Rect.new(x,top,w,bottom-top)
+    if !stacked {
+        if n == 0 { area = f.animated_rect(s.timer,561) ?? area }
+        let start = control_start(f)
+        area = sample_rect(mut f,s.timer,561,area,Tempo.Settle.curve(),start,el_resized(f) || n == 0)
+        layer.y = area.y
+    }
+    for card in s.leaving {
+        let name = "\u{0}toast-${card.key}"
+        if f.find_key(s.timer,name) is .Some(key) && f.animated_rect(key,558) is .Some(box) &&
+            draw_toast(mut f,key,card,box,theme,layer,true,false) { let _ = f.key(s.timer,name) }
+    }
+    if n == 0 { return true }
+    area = f.bounds.intersect(area)
+    if !f.access.add(s.timer,.Region,"Notifications","",area) {
+        f.failure = bad_view("Notifications","toast","Reserve a unique key for the stack")
+        return false
+    }
+    block_pointer(mut f,area,.None,[],false,s.timer)
+    for i in first..n {
+        let card = s.items[i].card
+        let key = f.key(s.timer,"\u{0}toast-${card.key}") ?? 0
+        let target = boxes[n-1-i]
+        if !stacked { target.y -= top }
+        let _ = draw_toast(mut f,key,card,target,theme,layer,expanded || i+1 == n,true)
+    }
+    f.failure.is_none()
+}

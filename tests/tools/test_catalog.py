@@ -61,7 +61,8 @@ class CatalogGenerationTests(unittest.TestCase):
                     self.assertIn(item["source"], files)
         self.assertIn("nonblank", elements["modifiers"]["on_press"]["doc"])
         self.assertIn("reduced motion", elements["modifiers"]["motion"]["doc"])
-        self.assertIn("matched", elements["modifiers"])
+        for modifier in ("aspect_ratio", "fit_font", "w_fraction", "scrim", "group_color", "matched"):
+            self.assertIn(modifier, elements["modifiers"])
         self.assertIn("guarded", elements["modifiers"])
         self.assertEqual([p["name"] for p in elements["modifiers"]["expanded"]["params"]], ["open"])
         scroll = elements["modifiers"]["scroll"]
@@ -74,11 +75,12 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertEqual([p["name"] for p in shown["params"]], ["open", "style"])
         self.assertEqual(doc["defaults"]["presence"], {
             "x": 0.0, "y": 0.0, "enter": "Settle", "exit": "Snap", "fade": True,
-            "fade_after": 0.0, "restore": ""
+            "fade_after": 0.0, "timed": False, "restore": "", "restore_id": ""
         })
         drawer = shown["recipe"]
         self.assertIn(drawer, doc["recipes"])
         self.assertEqual(drawer["symbol"], "print_row")
+        self.assertIn("button", drawer["elements"])
         self.assertIn(".shown(open,", recipes[drawer["file"]].decode())
         self.assertIn(".expanded(open)", recipes[drawer["file"]].decode())
         self.assertIn(elements["recipe"], recipes)
@@ -86,6 +88,15 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertIn(preview, doc["recipes"])
         self.assertIn("visual_button", preview["controls"])
         self.assertEqual(preview["command"], "blood test")
+        transfer = next(item for item in doc["recipes"] if "transfer feedback" in item["test"])
+        self.assertEqual(transfer.get("symbol"), "TransferRecipe.view")
+        controls = {"badge", "progress", "progress_circle", "loader", "spinner", "skeleton",
+                    "callout", "description_list", "accordion", "accordion_item"}
+        self.assertLessEqual(controls, set(transfer["elements"]))
+        self.assertNotIn("accordion_item", preview["elements"])
+        self.assertEqual(doc["enums"]["LoaderMode"], ["Normal", "Paused", "Essential"])
+        self.assertLessEqual({"ProgressBar", "Note", "DescriptionList", "Term", "Definition"},
+                             set(doc["enums"]["AccessibleRole"]))
         source = recipes[preview["file"]].decode()
         self.assertIn(f'test "{preview["test"]}"', source)
         self.assertIn(f'impl salty.Application for {preview["symbol"].split(".")[0]}', source)
@@ -96,6 +107,18 @@ class CatalogGenerationTests(unittest.TestCase):
             mutated[path] = mutated[path].replace(b"pub fn " + target + b"(", b"\npub fn " + target + b"(", 1)
             with self.assertRaisesRegex(ValueError, "Missing element documentation"):
                 catalog.build(version, package.runtime(mutated), recipes, workspace=workspace)
+
+    def test_another_draw_cannot_claim_an_unused_application(self) -> None:
+        version, _files, tar, recipes, workspace = _shipped_inputs()
+        path = "desk/recipes.blood"
+        source, count = re.subn(
+            rb"let app = TransferRecipe \{[^}]*\}",
+            b'let unused = TransferRecipe {}\n        let app = CardPreview {}',
+            recipes[path],
+        )
+        self.assertEqual(count, 1)
+        with self.assertRaisesRegex(ValueError, "Application 'TransferRecipe'.*not exercised"):
+            catalog.build(version, tar, {**recipes, path: source}, workspace=workspace)
 
     def test_catalog_covers_all_shipped_view_constructors_and_builtin_icons_without_exclusions(self) -> None:
         version, _files, tar, recipes, workspace = _shipped_inputs()
@@ -133,15 +156,37 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertIn("form_field", control_names)
         self.assertEqual(doc["icons"]["builtins"], sorted(expected_builtins))
         self.assertEqual(set(doc["elements"]["roots"]),
-                         {"Frame.show", "Frame.show_actions", "Frame.place", "Frame.transition_from"})
+                         {"Frame.show", "Frame.show_actions", "Frame.place", "Frame.place_actions",
+                          "Frame.fit_actions", "Frame.transition_from", "Frame.popover_actions", "Frame.dialog_actions",
+                          "Frame.hover_card_actions", "Frame.sheet_actions", "Frame.context_menu", "Frame.toasts"})
+        self.assertEqual(doc["elements"]["roots"]["Frame.context_menu"]["params"][0]["name"], "trigger")
+        self.assertEqual(doc["elements"]["commands"]["Sheet.handle"]["returns"], "bool")
+        self.assertEqual(doc["elements"]["commands"]["DialogStyle.handle"]["returns"], "bool")
+        self.assertEqual(doc["elements"]["commands"]["HoverCard.new"]["params"][0]["name"], "timer")
+        queries = doc["elements"]["modifiers"]["selectable"]["queries"]
+        self.assertEqual(queries["Frame.selected_text"]["returns"], "Option<str>")
+        self.assertEqual(doc["elements"]["commands"]["ToastStack.new"]["params"][0]["name"], "timer")
+        self.assertEqual(doc["elements"]["commands"]["ToastStack.handle"]["returns"], "ToastReply<T>")
+        self.assertEqual(doc["elements"]["collections"]["TabStrip.handle"]["returns"], "TabReply")
+        navigation = doc["elements"]["navigation"]
+        self.assertEqual(navigation["Navigation.page"]["returns"], "El")
+        self.assertEqual(navigation["AppBar.scroll"]["params"][0]["name"], "offset")
+        self.assertEqual(navigation["SplitPane.element"]["params"][0]["name"], "name")
+        self.assertEqual(doc["defaults"]["toast_style"]["timeout_ms"], 4000)
+        self.assertEqual(doc["defaults"]["text_mark"]["underline"], 0)
         action_root = doc["elements"]["roots"]["Frame.show_actions"]
         self.assertEqual(action_root["returns"], "bool")
         self.assertEqual([p["name"] for p in action_root["params"]], ["root", "theme"])
-        for name, params in (("named", ["name"]), ("press", ["label", "message"])):
+        for name, params in (("named", ["name"]), ("press", ["label", "message"]), ("icon_rotation", ["radians"]),
+                             ("marks", ["marks"]), ("selectable", ["enabled"]), ("keep_selection", [])):
             modifier = doc["elements"]["modifiers"][name]
             self.assertEqual(modifier["returns"], "El")
             self.assertEqual([p["name"] for p in modifier["params"]], params)
-        for name in ("col", "row", "control", "symbol", "image", "text", "page"):
+        for name in ("col", "row", "control", "symbol", "image", "text", "page", "button", "toggle", "checkbox",
+                     "field", "picker", "slider", "segmented", "radio_group", "grid", "toolbar", "paragraph",
+                     "range_slider", "number_field", "color_picker", "calendar", "Frame.date_time_field",
+                     "Frame.table", "Frame.tree", "Frame.tab_strip", "callout", "description_list", "master_detail",
+                     "accordion", "accordion_item", "progress", "progress_circle", "loader", "spinner", "skeleton"):
             self.assertEqual(doc["elements"]["constructors"][name]["returns"], "El")
         self.assertEqual([p["name"] for p in doc["elements"]["modifiers"]["on_press"]["params"]], ["id", "label"])
         self.assertEqual(
@@ -177,7 +222,45 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertEqual(doc["defaults"]["form_field"], {"help": "", "error": "", "required": False})
         self.assertEqual(doc["defaults"]["theme"]["palettes"], ["light", "dark"])
         self.assertEqual(doc["defaults"]["theme"]["comfortable"]["height"], 36.0)
-        self.assertEqual(doc["defaults"]["theme"]["compact"]["height"], 30.0)
+        self.assertEqual(doc["defaults"]["theme"]["compact"]["height"], 24.0)
+        self.assertEqual(doc["defaults"]["theme"]["desktop"]["button_weight"], 500)
+        self.assertEqual(doc["defaults"]["theme"]["desktop"]["height"], 28.0)
+        self.assertEqual(doc["defaults"]["theme"]["desktop"]["caption"], 11)
+        self.assertEqual(doc["defaults"]["theme"]["literal"]["caption"], 12)
+        self.assertNotIn("caption", doc["defaults"]["theme"]["comfortable"])
+        self.assertEqual(doc["defaults"]["menu_item"], {"shortcut": "", "disabled": False, "checked": "None", "radio": False})
+        editors = doc["elements"]["editors"]
+        self.assertEqual(editors["Field.multiline"]["returns"], "Field")
+        self.assertEqual(editors["Field.multiline"]["params"][0]["name"], "key")
+        self.assertEqual(editors["Picker.select_many"]["params"][0]["name"], "ids")
+        self.assertEqual(editors["Picker.selected_ids"]["returns"], "Vec<u64>")
+        self.assertEqual(editors["NumberField.new"]["params"][0]["name"], "key")
+        self.assertEqual(editors["NumberField.value"]["params"], [])
+        self.assertEqual(editors["SliderRange.handle"]["params"][0]["name"], "e")
+        self.assertEqual(editors["ColorPicker.handle"]["returns"], "ColorReply")
+        self.assertEqual(editors["Calendar.preview"]["returns"], "Option<DateRange>")
+        self.assertEqual(editors["DateTimeField.value"]["returns"], "DateTimeValue")
+        self.assertEqual(doc["elements"]["values"]["CivilDate.new"]["params"][0]["name"], "year")
+        self.assertEqual(doc["elements"]["values"]["Hsva.from_hex"]["params"][0]["name"], "text")
+        self.assertEqual(doc["elements"]["collections"]["Tree.add"]["params"][0]["name"], "id")
+        self.assertEqual(doc["elements"]["collections"]["Table.handle"]["returns"], "RowReply")
+        self.assertEqual(doc["elements"]["collections"]["Sortable.handle"]["returns"], "SortReply")
+        self.assertEqual(doc["elements"]["collections"]["SwipeRows.handle"]["returns"], "SwipeReply")
+        self.assertEqual(doc["enums"]["DateTimeKind"], ["Date", "Time", "Both"])
+        self.assertEqual(doc["defaults"]["number_options"]["step"], 1.0)
+        self.assertEqual(doc["defaults"]["date_time_format"]["order"], "YearFirst")
+        self.assertEqual(doc["defaults"]["date_labels"]["month_title"], "")
+        self.assertEqual(doc["defaults"]["slider_range"]["gap"], 0.0)
+        self.assertEqual(doc["defaults"]["popover_style"]["side"], "Below")
+        self.assertEqual(doc["defaults"]["dialog_style"]["placement"], "Center")
+        self.assertEqual(doc["enums"]["DialogPlacement"], ["Center", "Left", "Right"])
+        self.assertEqual(doc["enums"]["MenuReply"], ["Ignored", "Consumed", "Changed", "Run { action: T }"])
+        self.assertNotIn("button_weight", doc["defaults"]["theme"]["color_roles"])
+        self.assertEqual(doc["elements"]["constructors"]["Frame.virtual_rows"]["returns"], "El")
+        self.assertEqual(doc["elements"]["constructors"]["menu"]["returns"], "El")
+        self.assertEqual(doc["elements"]["commands"]["Menu.handle"]["returns"], "MenuReply<T>")
+        self.assertEqual(doc["elements"]["commands"]["MenuBar.handle"]["returns"], "MenuReply<T>")
+        self.assertIn("menu_bar", doc["elements"]["constructors"])
 
         self.assertEqual(doc["motion"]["defaults"]["enter_ms"], 160)
         self.assertEqual(doc["defaults"]["text_style"]["line_height"], 0.0)
@@ -189,7 +272,10 @@ class CatalogGenerationTests(unittest.TestCase):
             self.assertIn(name, doc["motion"]["helpers"])
         self.assertEqual(doc["motion"]["defaults"]["exit_ms"], 110)
         self.assertEqual(doc["defaults"]["style"]["hover_scale"], 1.0)
-        self.assertEqual(doc["defaults"]["style"]["press_scale"], 0.965)
+        self.assertEqual(doc["defaults"]["style"]["press_scale"], -1.0)
+        self.assertEqual(doc["motion"]["button_scale"]["automatic"], -1.0)
+        self.assertEqual(doc["motion"]["button_scale"]["stock_press"], 1.0)
+        self.assertEqual(doc["motion"]["button_scale"]["widget_press"], 0.965)
         self.assertFalse(doc["motion"]["button_scale"]["affects_hit_bounds"])
         helpers = doc["motion"]["helpers"]
         target = helpers["Frame.control_target"]
@@ -211,6 +297,7 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertEqual(doc["motion"]["reveal"]["slot"], 613)
         self.assertEqual(doc["motion"]["toggle"]["slot"], 306)
         self.assertEqual(doc["motion"]["toggle"]["curve"], doc["motion"]["defaults"]["toggle"])
+        self.assertEqual(doc["motion"]["toggle"]["stock_curve"], {"curve": "Spring", "seconds": 0.25, "bounce": 0.0})
         self.assertEqual(doc["motion"]["segmented"]["slot"], 316)
         self.assertEqual(doc["motion"]["segmented"]["default_key"], "tabs")
         self.assertEqual(doc["motion"]["segmented"]["seconds"], 0.18)
@@ -219,7 +306,7 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertIn("fill == true or stroke > 0.0", doc["icons"]["constraints"])
         mount = doc["actions"]["typed_mount"]
         self.assertIn("Frame.mount_actions<T>", mount["signature"])
-        self.assertCountEqual(mount["required_kinds"], ["Button", "VisualButton", "Icon", "Checkbox", "Switch", "Slider"])
+        self.assertCountEqual(mount["required_kinds"], ["Button", "VisualButton", "Icon", "Checkbox", "Switch", "Slider", "Radio"])
         self.assertEqual(doc["motion"]["layout_reflow"]["slot"], 314)
 
         self.assertEqual(doc["limits"]["view"]["max_depth"], 96)
@@ -296,7 +383,7 @@ class CatalogGenerationTests(unittest.TestCase):
         )
         self.assertEqual(
             by_name["form_field"]["children"],
-            {"mode": "one", "allowed_kinds": ["Field", "Picker"], "reserved_names": ["label", "help", "error"]},
+            {"mode": "one", "allowed_kinds": ["Field", "Picker", "Slider"], "reserved_names": ["label", "help", "error"]},
         )
         self.assertFalse(by_name["form_field"]["actions"]["bindable"])
         self.assertFalse(by_name["form_field"]["decorative_in_visual_button"])
@@ -344,6 +431,21 @@ class CatalogGenerationTests(unittest.TestCase):
             self.assertFalse(by_name[non_interactive]["actions"]["bindable"])
 
         self.assertEqual(set(doc["modifiers"].keys()), {"identified", "issue", "on", "valid", "reflow"})
+
+    def test_shared_view_factories_resolve_only_declared_kinds_and_reject_cycles(self) -> None:
+        source = """
+pub fn View.one() -> View { build_two() }
+priv fn build_two() -> View { View.three() }
+pub fn View.three() -> View { View { kind:.Button } }
+"""
+        def resolve(text):
+            factories = {(f"View.{fn.name}" if fn.owner == "View" else fn.name): fn
+                         for fn in catalog._parse_functions(text, "fixture.blood")}
+            return catalog._resolve_view_kind(factories["View.one"], factories, {"Button"})
+        self.assertEqual(resolve(source), "Button")
+        for invalid in ["View.one()", "View.absent()", "unregistered()", "View { kind:.Unsupported }"]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                resolve(source.replace("View { kind:.Button }", invalid))
 
     def test_catalog_tracks_source_validator_and_default_changes(self) -> None:
         version, files, orig_tar, recipes, workspace = _shipped_inputs()
@@ -404,6 +506,11 @@ class CatalogGenerationTests(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(first)) as bundle:
             names = set(bundle.namelist())
             self.assertIn("assets/atlas/README.md", names)
+            for name in ("InterVariable.ttf", "Inter-LICENSE.txt"):
+                self.assertEqual(bundle.read("assets/" + name), (package.ROOT/"assets/sona"/name).read_bytes())
+            self.assertIn("AGENTS.md", names)
+            for name in ("offscreen.py", "scene.blood.in", "bitmap.cpp.in"):
+                self.assertEqual(bundle.read("tools/premium/" + name), package.source_bytes(package.ROOT/"tools/premium"/name))
             for i in range(7):
                 path = f"assets/atlas/{i}.jpg"
                 self.assertEqual(bundle.read(path), (package.ROOT / path).read_bytes())
@@ -456,6 +563,11 @@ class StaleRecipeAndFixtureTests(unittest.TestCase):
             return updated
 
         cases: list[tuple[str, str, str]] = [
+            (
+                "missing_element_message",
+                recipes_text.replace('salty.button("open",title,NoteAction.Open(id))', 'salty.button("open",title)', 1),
+                "salty.button expects 3..4 args, got 2",
+            ),
             (
                 "unknown_view_constructor",
                 recipes_text.replace(

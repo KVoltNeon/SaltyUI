@@ -1,0 +1,288 @@
+namespace salty
+
+@derive(Copy,std.Json)
+priv enum ClipHandle { Start, End, Marker }
+
+@derive(Copy)
+priv struct SliderRangeProbe {
+    priv values: SliderRange = .{ low:25.0,high:75.0,max:100.0,step:5.0,gap:10.0 }
+    priv disabled: bool = false
+    priv scroll: bool = false
+}
+
+impl Application for SliderRangeProbe {
+    fn view(app: SliderRangeProbe, mut f: Frame) {
+        let clip = range_slider("clip","Clip",app.values,ClipHandle.Start,ClipHandle.End,.{ disabled:app.disabled })
+        let content = if app.scroll {
+            col().named("tracks").scroll()
+                .child(button("previous","Previous",ClipHandle.Start).h(24.0))
+                .child(el().h(128.0)).child(clip.h(24.0))
+        } else { col().child(clip.w(f.bounds.w).h(24.0)) }
+        assert f.show_actions<ClipHandle>(move content,WidgetTheme.dark())
+    }
+
+    fn event(mut app: SliderRangeProbe, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if app.values.handle(e,f,ClipHandle.Start,ClipHandle.End) { .Redraw } else { .Quiet }
+    }
+}
+
+priv fn interval_event(mut app: SliderRangeProbe, mut f: Frame, kind: Kind, key: u64, x: f32 = 0.0) {
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,.{ kind, data:.{ x,y:12.0,key } },mut out)
+    let p = Packet { width:f.bounds.w,height:f.bounds.h }
+    let next = f.time_ns+50000000
+    draw_at(app,mut f,p,next)
+}
+
+test "range handles split one rail, retain tab order and respect both keyboard limits" {
+    let app = SliderRangeProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,118.0,32.0))
+    f.focused = true
+    f.set_reduced_motion(true)
+    draw(app,mut f,.{ width:118.0,height:32.0 })
+    let group = f.path(["clip"])
+    let low = f.path(["clip","low"])
+    let high = f.path(["clip","high"])
+    assert f.access.find(group,.Group).is_some() && f.access.find(low,.Slider).is_some()
+    assert f.access.find(high,.Slider).is_some() && f.tab_order() == [low,high]
+    assert f.target_bounds(low) == .Some(Rect.new(0.0,0.0,59.0,24.0))
+    assert f.target_bounds(high) == .Some(Rect.new(59.0,0.0,59.0,24.0))
+    interval_event(mut app,mut f,.KeyDown,9)
+    let end = Event { kind:.KeyDown,data:.{ key:35 } }
+    assert f.change_from(end,ClipHandle.Start,.Range(app.values.low)) is .Some(edit) &&
+        edit.key == low && edit.change is .Range(value) && value == 65.0
+    assert f.change_from(end,ClipHandle.End,.Range(app.values.high)).is_none()
+    interval_event(mut app,mut f,.KeyDown,35)
+    assert f.focus == low && app.values.low == 65.0 && app.values.high == 75.0
+    assert f.target_bounds(high) == .Some(Rect.new(79.0,0.0,39.0,24.0))
+    interval_event(mut app,mut f,.KeyDown,34)
+    assert app.values.low == 15.0
+    interval_event(mut app,mut f,.KeyDown,9)
+    interval_event(mut app,mut f,.KeyDown,36)
+    assert f.focus == high && app.values.high == 25.0
+    interval_event(mut app,mut f,.KeyDown,35)
+    assert app.values.high == 100.0 && app.values.low == 15.0
+    app.disabled = true
+    draw(app,mut f,.{ width:118.0,height:32.0 })
+    assert f.tab_order().is_empty() && f.hit(59.0,12.0) == 0
+    assert f.access.find(group,.Group,.{ disabled:true }).is_some()
+    assert f.access.find(high,.Slider,.{ disabled:true }).is_some()
+}
+
+test "switching range handles before repaint respects the latest accepted pair" {
+    let app = SliderRangeProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,118.0,32.0))
+    let out = Commands.new()
+    draw(app,mut f,.{ width:118.0,height:32.0 })
+    for key in [9u64,35,9,36] {
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key } },mut out)
+    }
+    assert app.values.low == 65.0 && app.values.high == 75.0
+    let keys = Event { kind:.KeyDown,data:.{ key:35 } }
+    assert !app.values.handle(keys,f,ClipHandle.End,ClipHandle.Start)
+    assert app.values.handle(keys,f,ClipHandle.Start,ClipHandle.End)
+    assert app.values.low == 65.0 && app.values.high == 100.0
+}
+
+test "sharing one action cannot edit another range or carry capture to a new pair" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,118.0,64.0))
+    let one = SliderRange { low:25.0,high:75.0,max:100.0,step:5.0 }
+    let two = one
+    let first = range_slider("clip","Clip",one,ClipHandle.Start,ClipHandle.End).w(118.0)
+    let second = range_slider("loop","Loop",two,ClipHandle.Start,ClipHandle.Marker).w(118.0)
+    assert f.show_actions<ClipHandle>(col().child(move first).child(move second))
+    f.commit()
+    let low = f.path(["clip","low"])
+    assert f.request_focus(low)
+    let right = Event { kind:.KeyDown,data:.{ key:39 } }
+    assert !two.handle(right,f,ClipHandle.Start,ClipHandle.Marker)
+    assert one.handle(right,f,ClipHandle.Start,ClipHandle.End)
+    assert one.low == 30.0 && two.low == 25.0
+    let app = SliderRangeProbe {}
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:.{ key:1,x:34.0,y:12.0 } },mut out)
+    assert f.pressed == low
+    f.begin(.{ width:118.0,height:64.0 })
+    let rebound = range_slider("clip","Clip",one,ClipHandle.Start,ClipHandle.Marker).w(118.0)
+    assert f.show_actions<ClipHandle>(col().child(move rebound))
+    f.commit()
+    assert f.pressed == 0 && f.path(["clip","low"]) != low
+    assert !two.handle(.{ kind:.Up,data:.{ key:1,x:85.0,y:12.0 } },f,ClipHandle.Start,ClipHandle.Marker)
+}
+
+test "a partial last step or a step larger than the span cannot reverse an arrow key" {
+    let app = SliderRangeProbe { values:.{ low:2.0,high:9.5,max:10.0,step:3.0 } }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,118.0,32.0))
+    let size = Packet { width:118.0,height:32.0 }
+    draw(app,mut f,size)
+    interval_event(mut app,mut f,.KeyDown,9)
+    interval_event(mut app,mut f,.KeyDown,35)
+    assert app.values.low == 9.0 && app.values.high == 9.5
+    interval_event(mut app,mut f,.KeyDown,9)
+    interval_event(mut app,mut f,.KeyDown,39)
+    assert app.values.high == 9.5
+    interval_event(mut app,mut f,.KeyDown,35)
+    assert app.values.high == 10.0
+    app.values = .{ low:2.0,high:8.0,max:10.0,step:25.0,gap:2.0 }
+    draw(app,mut f,size)
+    interval_event(mut app,mut f,.KeyDown,37)
+    assert app.values.high == 8.0
+    interval_event(mut app,mut f,.KeyDown,36)
+    assert app.values.high == 10.0
+    assert f.request_focus(f.path(["clip","low"]))
+    interval_event(mut app,mut f,.KeyDown,39)
+    assert app.values.low == 2.0
+    interval_event(mut app,mut f,.KeyDown,36)
+    assert app.values.low == 0.0
+}
+
+test "capture cannot reacquire a hover tint while a coincident handle is moving" {
+    let app = SliderRangeProbe { values:.{ low:50.0,high:50.0,max:100.0 } }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,118.0,32.0))
+    draw_at(app,mut f,.{ width:118.0,height:32.0 },1000000000)
+    let low = f.path(["clip","low"])
+    interval_event(mut app,mut f,.Down,1,58.0)
+    interval_event(mut app,mut f,.Move,0,24.0)
+    assert app.values.low == 16.0 && f.pressed == low
+    assert f.animated_target(low,308) == .Some(0.0)
+    interval_event(mut app,mut f,.Up,1,24.0)
+    assert f.animated_target(low,308) == .Some(1.0)
+}
+
+test "a captured handle crosses the rail midpoint without changing sides and restores on Escape" {
+    let app = SliderRangeProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,118.0,32.0))
+    draw_at(app,mut f,.{ width:118.0,height:32.0 },1000000000)
+    let low = f.path(["clip","low"])
+    interval_event(mut app,mut f,.Down,1,40.0)
+    assert app.values.low == 25.0 && f.pressed == low
+    interval_event(mut app,mut f,.Move,0,76.0)
+    assert app.values.low == 60.0 && f.pressed == low && f.animated_value(low,309) == .Some(0.6)
+    interval_event(mut app,mut f,.Move,0,135.0)
+    assert app.values.low == 65.0 && app.values.high == 75.0
+    interval_event(mut app,mut f,.KeyDown,27)
+    assert app.values.low == 25.0 && f.pressed == 0 && f.animating()
+    interval_event(mut app,mut f,.Up,1,97.0)
+    assert app.values.low == 25.0 && app.values.high == 75.0
+    interval_event(mut app,mut f,.Down,1,82.0)
+    interval_event(mut app,mut f,.Move,0,2.0)
+    assert app.values.high == 35.0 && app.values.low == 25.0
+    interval_event(mut app,mut f,.Up,1,97.0)
+    assert app.values.high == 90.0
+}
+
+test "coincident continuous handles keep both tab stops and a nonempty hit on either side" {
+    let app = SliderRangeProbe { values:.{ low:50.0,high:50.0,max:100.0 } }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,118.0,32.0))
+    draw(app,mut f,.{ width:118.0,height:32.0 })
+    let low = f.path(["clip","low"])
+    let high = f.path(["clip","high"])
+    assert f.tab_order() == [low,high] && f.hit(58.9,12.0) == low && f.hit(59.0,12.0) == high
+    interval_event(mut app,mut f,.Down,1,58.0)
+    interval_event(mut app,mut f,.Move,0,47.0)
+    assert app.values.low == 39.0 && app.values.high == 50.0
+    interval_event(mut app,mut f,.Cancel,0)
+    assert app.values.low == 50.0 && f.pressed == 0
+    interval_event(mut app,mut f,.KeyDown,9)
+    interval_event(mut app,mut f,.KeyDown,39)
+    assert f.focus == high && app.values.high == 55.0
+}
+
+test "a range grid starts at a negative minimum and cannot snap through an off-grid limit" {
+    let app = SliderRangeProbe { values:.{ low:-4.0,high:5.0,min:-10.0,max:11.0,step:3.0,gap:1.0 } }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,118.0,32.0))
+    draw(app,mut f,.{ width:118.0,height:32.0 })
+    interval_event(mut app,mut f,.KeyDown,9)
+    interval_event(mut app,mut f,.KeyDown,35)
+    assert app.values.low == 2.0 && app.values.high == 5.0
+    interval_event(mut app,mut f,.KeyDown,9)
+    interval_event(mut app,mut f,.KeyDown,36)
+    assert app.values.high == 5.0
+    interval_event(mut app,mut f,.KeyDown,35)
+    assert app.values.high == 11.0
+}
+
+test "the first moving frame leaves a half pixel in the requested direction" {
+    let app = SliderRangeProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,32.0))
+    draw_at(app,mut f,.{ width:100.0,height:32.0 },1000000000)
+    let low = f.path(["clip","low"])
+    let .Some(initial) = f.animated_value(low,309) else { assert false; return }
+    assert (9.0+82.0*initial-30.0).abs() < 0.0001
+    interval_event(mut app,mut f,.KeyDown,9)
+    interval_event(mut app,mut f,.KeyDown,39)
+    let .Some(progress) = f.animated_value(low,309) else { assert false; return }
+    assert progress > initial && progress < initial+1.0/82.0
+    let .Some(hit) = f.target_bounds(low) else { assert false; return }
+    assert hit.w > 50.0 && hit.w < 50.5
+}
+
+test "editing one out-of-bounds endpoint keeps both accepted values in range" {
+    let app = SliderRangeProbe { values:.{ low:-20.0,high:140.0,max:100.0,step:5.0,gap:10.0 } }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,118.0,32.0))
+    draw(app,mut f,.{ width:118.0,height:32.0 })
+    interval_event(mut app,mut f,.KeyDown,9)
+    interval_event(mut app,mut f,.KeyDown,39)
+    assert app.values.low == 5.0 && app.values.high == 100.0
+}
+
+test "offscreen range handles reveal in order and keep page keys inside the slider" {
+    let app = SliderRangeProbe { scroll:true }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,72.0))
+    f.set_reduced_motion(true)
+    draw(app,mut f,.{ width:180.0,height:72.0 })
+    let low = f.path(["tracks","clip","low"])
+    let high = f.path(["tracks","clip","high"])
+    assert low != 0 && high != 0 && !f.access.contains(low)
+    assert f.request_focus(f.path(["tracks","previous"]))
+    interval_event(mut app,mut f,.KeyDown,9)
+    assert f.focus == low && f.access.contains(low)
+    interval_event(mut app,mut f,.KeyDown,33)
+    assert f.focus == low && app.values.low == 65.0
+    interval_event(mut app,mut f,.KeyDown,9)
+    assert f.focus == high && f.access.contains(high)
+}
+
+test "disabled or removed ranges revoke both scalar actions and a captured release" {
+    for remove in [false,true] {
+        let app = SliderRangeProbe {}
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,118.0,32.0))
+        let size = Packet { width:118.0,height:32.0 }
+        draw(app,mut f,size)
+        interval_event(mut app,mut f,.Down,1,34.0)
+        assert f.pressed == f.path(["clip","low"])
+        f.begin(size)
+        if remove { assert f.show_actions<ClipHandle>(col()) }
+        else { app.disabled = true; app.view(mut f) }
+        f.commit()
+        assert f.pressed == 0 && f.tab_order().is_empty()
+        let up = Event { kind:.Up,data:.{ x:84.0,y:12.0,key:1 } }
+        assert !app.values.handle(up,f,ClipHandle.Start,ClipHandle.End)
+        assert f.change_from(up,ClipHandle.Start,.Range(25.0)).is_none()
+        assert f.change_from(up,ClipHandle.End,.Range(75.0)).is_none()
+        assert f.change<ClipHandle>(.{ kind:.KeyDown,data:.{ key:35 } }).is_none()
+    }
+}
+
+test "a malformed interval cannot displace live handles or publish a partial range" {
+    let app = SliderRangeProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,230.0,40.0))
+    let size = Packet { width:230.0,height:40.0 }
+    draw(app,mut f,size)
+    let low = f.path(["clip","low"])
+    let high = f.path(["clip","high"])
+    for i in 0..5u64 {
+        f.begin(size)
+        let values = app.values
+        if i == 0 { values.step = -1.0 }
+        if i == 1 { values.low = std.f32.NAN }
+        if i == 2 { values.gap = std.f32.INFINITY }
+        let action = if i == 3 { ClipHandle.Start } else { ClipHandle.End }
+        let control = range_slider("clip","Clip",values,ClipHandle.Start,action)
+        if i == 4 { control = control.w(16.0) }
+        assert !f.show_actions<ClipHandle>(col().child(move control))
+        assert f.issue().is_some()
+        f.commit()
+        assert f.tab_order() == [low,high] && f.access.len() == 3
+    }
+}

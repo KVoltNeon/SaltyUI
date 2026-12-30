@@ -1,5 +1,45 @@
 namespace salty
 
+test "batched cursor stops match complete shaped lines and reject incomplete or split input" {
+    provide { Graphics } {
+        let sample = "a🦊ב"
+        let positions = Vec.filled<f32>(4,0.0)
+        let stops: Vec<u64> = [0,1,5,7]
+        assert Graphics.cursor_stops(sample,15.0,400,stops,mut positions) == 1
+        for i in 0..stops.len() {
+            let box = Rect.new(0.0,0.0,420.0,42.0)
+            let .Some(bar) = text_caret(box,sample,stops[i],15.0,400) else { assert false; return }
+            assert (positions[i]-bar.x).abs() < 0.01
+        }
+        assert Graphics.cursor_stops(sample,15.0,400,[0u64,1,2,7],mut positions) == 0
+        assert Graphics.cursor_stops(sample,15.0,400,[0u64,5,1,7],mut positions) == 0
+        assert Graphics.cursor_stops(sample,15.0,400,[0u64,1,5],mut positions) == 0
+        assert Graphics.cursor_stops(sample,15.0,400,[1u64,5,7],mut positions) == 0
+        assert Graphics.cursor_stops(sample,15.0,400,[0u64,1,5,8],mut positions) == 0
+        let short = Vec.filled<f32>(3,0.0)
+        assert Graphics.cursor_stops(sample,15.0,400,stops,mut short) == 0
+        assert Graphics.cursor_stops(sample,std.f32.NAN,400,stops,mut positions) == 0
+        assert Graphics.cursor_stops("a\nb",15.0,400,[0u64,3],mut positions) == 0
+    }
+}
+
+test "primary carets stay on the enclosing line at both edges of a final RTL run" {
+    provide { Graphics } {
+        let value = "a אבג"
+        let offsets: Vec<u64> = [0,1,2,4,6,8]
+        let x = Vec.filled<f32>(offsets.len(),0.0)
+        let .Some(prefix) = measure_text("a ",16.0,400) else { assert false; return }
+        let .Some(line) = measure_text(value,16.0,400) else { assert false; return }
+        assert Graphics.cursor_stops(value,16.0,400,offsets,mut x) == 1
+        assert (x[2]-prefix.width).abs() < 0.1 && (x[5]-line.width).abs() < 0.1
+        assert x[2] < x[4] && x[4] < x[3] && x[3] < x[5]
+        for i in 2..offsets.len() {
+            let .Some(bar) = text_caret(Rect.new(0.0,0.0,420.0,42.0),value,offsets[i],16.0,400) else { assert false; return }
+            assert (bar.x-x[i]).abs() < 0.01 && text_hit(value,16.0,400,bar.x) == .Some(offsets[i])
+        }
+    }
+}
+
 test "native caret shapes complete single lines at UTF-8 byte boundaries" {
     provide { Graphics } {
         let box = Rect.new(35.0, 20.0, 520.0, 56.0)
@@ -51,5 +91,93 @@ test "IME anchor owns its text, follows clipping and resets for modals and new f
         assert frame.scene.ime_bounds() is .Some(_)
         frame.scene.clear()
         assert frame.scene.ime_bounds() is .None
+    }
+}
+
+test "IME anchors track nested group insertion, transforms and visible masks" {
+    provide { Graphics } {
+        let scene = Scene.new()
+        let box = Rect.new(40.0,30.0,180.0,44.0)
+        scene.fill(box,0x223344ff)
+        scene.fade_from(0,0.0)
+        let first = scene.len()
+        scene.ime_caret(box,"abc",1,16.0,0xffffffff,400)
+        let .Some(before) = scene.ime_bounds() else { assert false; return }
+        scene.fade_from(first,0.7,0.5,.{x:20.0,y:20.0})
+        scene.clip_rounded_from(first,Rect.new(10.0,10.0,150.0,100.0),8.0)
+        let .Some(after) = scene.ime_bounds() else { assert false; return }
+        assert scene.ime_target == first+3 && after.w == 0.5
+        assert (after.x-(before.x+20.0)*0.5).abs() < 0.01
+        assert (after.y-(before.y+20.0)*0.5).abs() < 0.01
+        let tail = scene.len()
+        scene.fill(box,0x112233ff)
+        scene.fade_from(tail,0.0)
+        assert scene.ime_bounds() == .Some(after)
+        scene.fade_from(first,0.0)
+        assert scene.ime_bounds().is_none()
+        scene.clear()
+        scene.ime_caret(box,"",0,16.0,0xffffffff,400)
+        let .Some(bar) = scene.ime_bounds() else { assert false; return }
+        scene.clip_rounded_from(0,Rect.new(bar.x,bar.bottom()-1.0,32.0,32.0),16.0)
+        assert scene.ime_bounds().is_none()
+    }
+}
+
+test "stock caret ink snaps in device pixels while the IME anchor keeps full height" {
+    provide { Graphics } {
+        let line = Rect.new(16.3,16.0,300.0,42.0)
+        let .Some(anchor) = text_caret(line,"abc",1,13.0,400) else { assert false; return }
+        for scale in [1.0f32,1.25,2.0] {
+            let .Some(ink) = editor_bar(line,"abc",1,13.0,400,scale) else { assert false; return }
+            assert (ink.x*scale-(anchor.x*scale).round()).abs() < 0.001
+            assert (ink.w*scale-(if scale == 2.0 { 3.0 } else { 2.0 })).abs() < 0.001
+            assert (ink.h-anchor.h*0.8).abs() < 0.001 && (ink.center().y-anchor.center().y).abs() < 0.001
+            let scene = Scene.new()
+            editor_caret(mut scene,line,"abc",1,13.0,0xffffffff,400,false,.None,scale)
+            assert scene.ime_bounds() is .Some(full) && (full.h-anchor.h).abs() < 0.001 && (full.w-ink.w).abs() < 0.001
+            assert scene.editor_scale == scale
+            scene.ime_caret(line,"abc",1,13.0,0xffffffff,400)
+            assert scene.editor_scale == 0.0 && scene.ime_bounds() is .Some(custom) && custom.w == 1.0
+        }
+        assert editor_bar(line,"abc",1,13.0,400,0.0).is_none()
+    }
+}
+
+priv fn caret_page(mut f: Frame, revision: u64, now: u64, origin: f32) {
+    f.begin_at(.{ width:420.0,height:160.0 },now)
+    f.scene.text(f.bounds,"Prefix",14.0,0xffffffff,400)
+    let first = f.scene.len()
+    f.scene.fill(f.bounds,0x112233ff)
+    let side = Rect.new(326.0,64.0,48.0,24.0)
+    f.shadow(side,0x00112255,4.0,6.0,2.0,true)
+    if origin > 0.0 {
+        let card = Rect.new(origin,20.0,120.0,36.0)
+        let content = f.scene.len()
+        f.scene.clip(card)
+        f.scene.ime_caret(card,"e\u{301}🦊",3,16.0,0xffffffff,400)
+        f.scene.unclip()
+        f.scene.clip_rounded_from(content,card,5.0)
+    }
+    f.shadow(side,0x00112255,4.0,4.0,-1.0,true)
+    let viewport = f.bounds
+    f.transition_from(first,70,revision,viewport)
+    f.commit()
+}
+
+test "an interrupted replacement keeps only the incoming editor's IME target" {
+    provide { Graphics } {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,420.0,160.0))
+        let .Some(edge) = text_caret(Rect.new(0.0,0.0,120.0,36.0),"e\u{301}🦊",3,16.0,400) else { assert false; return }
+        caret_page(mut f,1,0,32.0)
+        assert f.scene.ime_bounds() is .Some(a) && a.x == 32.0+edge.x
+        caret_page(mut f,2,10000000,172.0)
+        assert f.animating() && f.scene.ime_bounds().is_none()
+        caret_page(mut f,2,88000000,172.0)
+        assert f.scene.ime_bounds() is .Some(b) && b.x == 172.0+edge.x
+        let picture = f.replacements[0].visible
+        assert picture.ime_bounds().is_none() && !picture.commands.any({ c => c is .Mark {first,last,..} && first == last })
+        caret_page(mut f,3,90000000,0.0)
+        assert f.animating() && f.scene.ime_target == 0 && f.scene.ime_bounds().is_none()
+        assert !f.scene.commands.any({ c => c is .Mark {first,last,..} && first == last })
     }
 }

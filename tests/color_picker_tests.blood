@@ -1,0 +1,536 @@
+namespace salty
+
+test "HSVA round trips sRGB bytes and preserves straight alpha even at zero" {
+    for r in 0..8u32 {
+        for g in 0..8u32 {
+            for b in 0..8u32 {
+                let rgba = (r*36 << 24) | (g*35 << 16) | (b*34 << 8) | (r*g*b & 255)
+                let c = Hsva.from_rgba(rgba)
+                assert c.rgba() == rgba
+                assert Hsva.from_hex(c.hex()) == .Some(c)
+            }
+        }
+    }
+    assert Hsva.from_rgba(0x00ff00ff) == Hsva { h: 120.0, s: 1.0,v: 1.0 }
+    assert Hsva.from_rgba(0x0000ff00) == Hsva { h: 240.0, s: 1.0,v: 1.0,a: 0.0 }
+    assert Hsva { h: -60.0, s: 2.0,v: 1.0,a: 0.5 }.rgba() == 0xff00ff80
+    assert Hsva { h: 360.0, s: 1.0,v: 1.0 }.rgba() == 0xff0000ff
+}
+
+test "color input accepts only complete hexadecimal RGB or RGBA codes" {
+    assert Hsva.from_hex(" #aBc ") is .Some(c) && c.hex() == "#aabbccff"
+    assert Hsva.from_hex("FdA8") is .Some(c) && c.hex() == "#ffddaa88"
+    assert Hsva.from_hex("#AAbbCC77") is .Some(c) && c.hex(false) == "#aabbcc"
+    for bad in ["","#","00","0x1234","12345","1234567","fff ff","##123","éa1","xyz","fffffffff"] {
+        assert Hsva.from_hex(bad).is_none()
+    }
+}
+test "the app can mount an editable HSV color control" {
+    let model = ColorPicker.new(41,0x3366ffff)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    assert f.show_actions<u64>(color_picker("color",model,7u64))
+    f.commit()
+    assert f.access.find(f.path(["color","square"]),.Slider).is_some()
+}
+
+test "color key input follows the active picker without repaint" {
+    let model = ColorPicker.new(41,0x3366ff99)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    assert f.show_actions<u64>(color_picker("color",model,7u64))
+    f.commit()
+    let out = Commands.new()
+    assert f.request_focus(f.path(["color","square"]))
+    assert model.handle(.{ kind: .KeyDown,data: .{ key: 39 } },f,mut out) == .Commit
+    assert model.value().rgba() == 0x3064ff99
+}
+
+test "hue wraps large finite positive and negative powers of two" {
+    let huge = 1152921504606846976.0f32
+    assert Hsva { h:huge,s:1.0,v:1.0 }.rgba() == Hsva { h:136.0,s:1.0,v:1.0 }.rgba()
+    assert Hsva { h:-huge,s:1.0,v:1.0 }.rgba() == Hsva { h:224.0,s:1.0,v:1.0 }.rgba()
+}
+test "malformed pointer coordinates never alter a valid color during capture" {
+    let p = ColorPicker.new(600,0x3366ff99)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    f.begin(.{ width:320.0,height:348.0 })
+    assert f.show_actions<u64>(color_picker("p",p,7u64))
+    f.commit()
+    let key = f.path(["p","square"])
+    f.focus = key
+    f.pressed = key
+    let out = Commands.new()
+    let _ = p.handle(.{ kind:.Down,data:.{ x:130.0,y:80.0,key:1 } },f,mut out)
+    let old = p.value()
+    let _ = p.handle(.{ kind:.Move,data:.{ x:std.f32.NAN,y:80.0 } },f,mut out)
+    assert p.value() == old
+}
+test "a color model with overlapping editor IDs does not silently mount in hex mode" {
+    let p = ColorPicker.new(std.u64.MAX-1,0x3366ff99)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.begin(.{ width:320.0,height:348.0 })
+    assert !f.show_actions<u64>(color_picker("p",p,7u64))
+    assert f.issue().is_some()
+}
+test "alpha only changes preserve the latest nonzero hue through achromatic updates" {
+    let p = ColorPicker.new(600,0x00ff00ff)
+    p.set(0x80808000)
+    assert p.value().h == 120.0 && p.value().s == 0.0
+    p.set(0x000000ff)
+    assert p.value().h == 120.0 && p.value().s == 0.0
+    p.set(0x0000ff00)
+    p.set(0x00000010)
+    assert p.value().h == 240.0 && p.value().s == 1.0
+}
+
+@derive(Copy, Eq, std.Json)
+priv enum ColorAction { Accent, Other }
+
+priv struct ColorCase {
+    priv model: ColorPicker
+    priv reply: ColorReply = .Ignored
+}
+
+impl Application for ColorCase {
+    fn view(app: ColorCase, mut f: Frame) {
+        let root = col().pad(16.0).child(color_picker("accent",app.model,ColorAction.Accent,"Accent"))
+        assert f.show_actions<ColorAction>(move root)
+    }
+
+    fn event(mut app: ColorCase, e: Event, f: Frame, mut out: Commands) -> Update {
+        app.reply = app.model.handle(e,f,mut out)
+        if app.reply == .Ignored { .Quiet } else { .Redraw }
+    }
+}
+
+priv fn color_case(rgb: bool = false) -> ColorCase {
+    let model = ColorPicker.new(41,0x3366ff99,[0x3366ffff,0x3366ff00,0x30a46c01,0x000000ff])
+    model.show_alpha = true
+    model.rgb = rgb
+    ColorCase { model: move model }
+}
+
+priv fn paint_color(app: ColorCase, mut f: Frame, ms: u64 = 1000) {
+    f.begin_at(.{ width:320.0,height:348.0 },ms*1000000)
+    app.view(mut f)
+    f.commit()
+}
+
+priv fn send_color(mut app: ColorCase, mut f: Frame, e: Event) -> ColorReply {
+    let out = Commands.new()
+    app.reply = .Ignored
+    let _ = dispatch(mut app,mut f,e,mut out)
+    app.reply
+}
+
+priv fn color_event_key(mut app: ColorCase, mut f: Frame, key: u64, modifiers: u32 = 0) -> ColorReply {
+    send_color(mut app,mut f,.{ kind:.KeyDown,data:.{ key,modifiers } })
+}
+
+test "color controls expose one swatch tab stop, typed actions and complete disabled state" {
+    let app = color_case()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    paint_color(app,mut f)
+    let square = f.path(["accent","square"])
+    let hue = f.path(["accent","hue"])
+    let format = f.path(["accent","format"])
+    let blue = f.path(["accent","swatches","#3366ff"])
+    let green = f.path(["accent","swatches","#30a46c"])
+    let alpha = f.path(["accent","alpha"])
+    assert f.tab_order() == [square,hue,41,format,blue,alpha]
+    assert f.access.find(f.path(["accent"]),.Group).is_some()
+    assert f.access.find(blue,.RadioButton,.{ checked:true }).is_some()
+    assert f.access.find(green,.RadioButton).is_some()
+    assert f.access.find(41,.Editor).is_some()
+    assert f.access.find(alpha,.Slider).is_some()
+    assert f.action<ColorAction>(.{ kind:.Activate,data:.{ key:green } }) == .Some(.Accent)
+    assert f.request_focus(blue)
+    assert color_event_key(mut app,mut f,39) == .Commit
+    assert app.model.value().rgba() == 0x30a46c99 && f.focus == green
+    app.model.disabled = true
+    paint_color(app,mut f,1017)
+    assert f.tab_order().is_empty()
+    assert f.access.find(f.path(["accent"]),.Group,.{ disabled:true }).is_some()
+    assert f.access.find(green,.RadioButton,.{ checked:true,disabled:true }).is_some()
+    assert f.access.find(41,.Editor,.{ disabled:true,read_only:true }).is_some()
+    assert f.access.find(hue,.Slider,.{ disabled:true }).is_some()
+    assert send_color(mut app,mut f,.{ kind:.Activate,data:.{ key:blue } }) == .Ignored
+    assert app.model.value().rgba() == 0x30a46c99
+}
+
+test "square drag restores the exact value on Escape, capture loss, blur and disable" {
+    for kind in [0u64,1,2,3] {
+        let app = color_case()
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+        f.focused = true
+        paint_color(app,mut f)
+        let prior = app.model.value()
+        assert send_color(mut app,mut f,.{ kind:.Down,data:.{ key:1,x:88.0,y:52.0 } }) == .Live
+        assert app.model.value().s == 0.25
+        assert send_color(mut app,mut f,.{ kind:.Move,data:.{ x:1000.0,y:500.0 } }) == .Live
+        assert app.model.value().s == 1.0 && app.model.value().v == 0.0
+        let reply = match kind {
+            0 => color_event_key(mut app,mut f,27)
+            1 => send_color(mut app,mut f,.{ kind:.Cancel,data:.{} })
+            2 => send_color(mut app,mut f,.{ kind:.Blur,data:.{} })
+            _ => {
+                app.model.disabled = true
+                send_color(mut app,mut f,.{ kind:.Move,data:.{ x:15.0,y:10.0 } })
+            }
+        }
+        assert reply == .Cancel && app.model.value() == prior
+        assert send_color(mut app,mut f,.{ kind:.Up,data:.{ key:1,x:120.0,y:70.0 } }) == .Ignored
+        assert app.model.value() == prior
+    }
+}
+
+test "keyboard adjusts hue, brightness and alpha with modifier and endpoint behavior" {
+    let app = color_case()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    paint_color(app,mut f)
+    assert f.request_focus(f.path(["accent","square"]))
+    assert color_event_key(mut app,mut f,34) == .Commit
+    assert color_event_key(mut app,mut f,36) == .Commit
+    assert app.model.value().s == 0.0 && app.model.value().rgba() == 0xe6e6e699
+    assert f.request_focus(f.path(["accent","hue"]))
+    assert color_event_key(mut app,mut f,39,2) == .Ignored
+    assert color_event_key(mut app,mut f,39,4) == .Ignored
+    assert app.model.value().h == 225.0
+    assert color_event_key(mut app,mut f,39,1) == .Commit
+    assert app.model.value().h == 235.0
+    assert color_event_key(mut app,mut f,35) == .Commit
+    assert app.model.value().h == 360.0
+    assert color_event_key(mut app,mut f,36) == .Commit
+    assert app.model.value().h == 0.0
+    assert f.request_focus(f.path(["accent","alpha"]))
+    assert color_event_key(mut app,mut f,37) == .Commit
+    assert app.model.value().rgba() & 255 == 150
+    assert color_event_key(mut app,mut f,36) == .Commit
+    assert app.model.value().a == 0.0
+    assert send_color(mut app,mut f,.{ kind:.Down,data:.{ key:1,x:40.0,y:274.0 } }) == .Live
+    assert send_color(mut app,mut f,.{ kind:.Up,data:.{ key:1,x:999.0,y:0.0 } }) == .Commit
+    assert app.model.value().a == 1.0
+}
+
+test "Hex commits once on blur, restores invalid drafts and respects IME composition" {
+    let app = color_case()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    paint_color(app,mut f)
+    assert f.request_focus(41)
+    assert color_event_key(mut app,mut f,65,2) == .Consumed
+    assert send_color(mut app,mut f,.{ kind:.Composition,data:.{},text:"#abc" }) == .Consumed
+    assert color_event_key(mut app,mut f,13) == .Consumed
+    assert app.model.value().rgba() == 0x3366ff99
+    assert send_color(mut app,mut f,.{ kind:.Text,data:.{},text:"#abc" }) == .Live
+    assert app.model.value().rgba() == 0xaabbcc99
+    assert color_event_key(mut app,mut f,9) == .Commit
+    assert app.model.editors[0].document.text() == "#aabbcc"
+    assert f.request_focus(41)
+    assert color_event_key(mut app,mut f,65,2) == .Consumed
+    assert send_color(mut app,mut f,.{ kind:.Paste,data:.{},text:"#12345678" }) == .Consumed
+    assert color_event_key(mut app,mut f,13) == .Consumed
+    assert app.model.editors[0].document.text() == "#aabbcc"
+    assert app.model.value().rgba() == 0xaabbcc99
+    assert color_event_key(mut app,mut f,13) == .Commit
+    assert color_event_key(mut app,mut f,9) == .Ignored
+}
+
+test "each RGB caption fits its assigned row without shortening the glyph" {
+    for width in [312.0f32,512.0f32] {
+        let app = color_case(true)
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,348.0))
+        f.enable_inspection(true)
+        f.begin(.{ width,height:348.0 })
+        let height: f32 = if width == 312.0 { 14.0 } else { 16.0 }
+        for letter in ["R","G","B"] {
+            f.set_label_metrics(letter,11.0,400,.{ width:8.0,height,baseline:11.0 })
+        }
+        app.view(mut f)
+        f.commit()
+        let count = 0u64
+        for cmd in f.scene.commands {
+            if cmd is .Text { size,first,last,rect,.. } && size == 11.0 && last == first+1 {
+                let caption = std.text.from_utf8_lossy(f.scene.bytes[first..last])
+                if caption == "R" || caption == "G" || caption == "B" {
+                    assert rect.h == height
+                    count += 1
+                }
+            }
+        }
+        assert count == 3
+        assert !f.snapshot().nodes.any({ n => n.shortened && (n.label == "R" || n.label == "G" || n.label == "B") })
+    }
+}
+
+test "RGB fields step and clamp invalid input without accepting preedit" {
+    let app = color_case(true)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    paint_color(app,mut f)
+    assert f.access.find(42,.SpinButton).is_some() && !f.access.contains(41)
+    assert f.request_focus(42)
+    assert color_event_key(mut app,mut f,38) == .Commit
+    assert color_event_key(mut app,mut f,34) == .Commit
+    assert app.model.value().rgba() == 0x2a66ff99
+    assert color_event_key(mut app,mut f,65,2) == .Consumed
+    assert send_color(mut app,mut f,.{ kind:.Composition,data:.{},text:"200" }) == .Consumed
+    assert color_event_key(mut app,mut f,38) == .Consumed
+    assert color_event_key(mut app,mut f,27) == .Consumed
+    assert app.model.value().rgba() == 0x2a66ff99
+    assert send_color(mut app,mut f,.{ kind:.Text,data:.{},text:"9999999999999" }) == .Consumed
+    assert app.model.editors[1].invalid && app.model.value().rgba() == 0x2a66ff99
+    assert color_event_key(mut app,mut f,13) == .Commit
+    assert app.model.value().rgba() == 0xff66ff99 && !app.model.editors[1].invalid
+    assert color_event_key(mut app,mut f,65,2) == .Consumed
+    assert send_color(mut app,mut f,.{ kind:.Paste,data:.{},text:"bad" }) == .Consumed
+    assert send_color(mut app,mut f,.{ kind:.Blur,data:.{} }) == .Consumed
+    assert app.model.editors[1].document.text() == "255"
+    assert app.model.editors[0].document.text() == "#ff66ff"
+}
+
+priv fn square_center(f: Frame) -> Point {
+    let key = f.path(["accent","square","thumb"])
+    for node in f.snapshot().nodes {
+        if node.key == key { return node.bounds.center() }
+    }
+    assert false
+    Point { x:0.0,y:0.0 }
+}
+
+test "color thumb follows held moves immediately and reverses from the interrupted pose" {
+    for reduced in [false,true] {
+        let app = color_case()
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+        f.enable_inspection(true)
+        f.set_reduced_motion(reduced)
+        f.focused = true
+        paint_color(app,mut f)
+        let initial = square_center(f)
+        assert send_color(mut app,mut f,.{ kind:.Down,data:.{ key:1,x:88.0,y:52.0 } }) == .Live
+        paint_color(app,mut f,1050)
+        let point = square_center(f)
+        if reduced { assert point.x == 88.0 && point.y == 52.0 && !f.animating() }
+        else { assert point.x > 238.6 && point.x < 238.8 && point.y > 17.6 && point.y < 17.9 }
+        assert send_color(mut app,mut f,.{ kind:.Move,data:.{ x:232.0,y:68.0 } }) == .Live
+        paint_color(app,mut f,1100)
+        let moved = square_center(f)
+        assert moved.x == 232.0 && moved.y == 68.0
+        assert color_event_key(mut app,mut f,27) == .Cancel
+        paint_color(app,mut f,1150)
+        let at = square_center(f)
+        if reduced { assert at.x == initial.x && at.y == initial.y && !f.animating() }
+        else { assert at.x > 232.6 && at.x < 232.8 && at.y > 65.4 && at.y < 65.6 }
+    }
+}
+
+test "color models cannot leak activation or edits between different stable picker IDs" {
+    let a = ColorPicker.new(7,0x11111188,[0xff0000ff])
+    let b = ColorPicker.new(11,0x22222277,[0xff0000ff])
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,640.0,348.0))
+    f.focused = true
+    assert f.show_actions<ColorAction>(row()
+        .child(color_picker("one",a,ColorAction.Accent).grow())
+        .child(color_picker("two",b,ColorAction.Other).grow()))
+    f.commit()
+    let out = Commands.new()
+    let key = f.path(["two","swatches","#ff0000"])
+    let event = Event { kind:.Activate,data:.{ key } }
+    assert f.action<ColorAction>(event) == .Some(.Other)
+    assert a.handle(event,f,mut out) == .Ignored
+    assert b.handle(event,f,mut out) == .Commit && b.value().rgba() == 0xff000077
+    assert f.request_focus(11)
+    assert a.handle(.{ kind:.Text,data:.{},text:"fff" },f,mut out) == .Ignored
+    assert a.value().rgba() == 0x11111188
+    f.begin(.{ width:640.0,height:348.0 })
+    assert f.show_actions<ColorAction>(color_picker("one",a,ColorAction.Accent))
+    f.commit()
+    assert a.handle(event,f,mut out) == .Ignored
+    assert b.handle(event,f,mut out) == .Ignored
+    assert a.value().rgba() == 0x11111188
+}
+
+test "pending RGB focus after window blur ignores queued adjustment and plain text events" {
+    let app = color_case(true)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    paint_color(app,mut f)
+    assert f.request_focus(42)
+    assert color_event_key(mut app,mut f,65,2) == .Consumed
+    let start = app.model.value()
+    let _ = send_color(mut app,mut f,.{ kind:.Blur,data:.{} })
+    assert f.focus == 42 && !f.focused
+    let _ = color_event_key(mut app,mut f,38)
+    assert app.model.value() == start
+    let _ = send_color(mut app,mut f,.{ kind:.Text,data:.{},text:"73" })
+    assert app.model.value() == start
+}
+
+test "hidden preedit is discarded when the picker is disabled and later re-enabled" {
+    let app = color_case()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    paint_color(app,mut f)
+    assert f.request_focus(41)
+    let _ = send_color(mut app,mut f,.{ kind:.Composition,data:.{},text:"#abcdef" })
+    assert app.model.editors[0].composing()
+    app.model.disabled = true
+    let _ = send_color(mut app,mut f,.{ kind:.Blur,data:.{} })
+    paint_color(app,mut f,1100)
+    app.model.disabled = false
+    paint_color(app,mut f,1300)
+    assert !app.model.editors[0].composing()
+    assert app.model.value().rgba() == 0x3366ff99
+}
+
+test "external replacement during a captured color drag wins over the pending release" {
+    let app = color_case()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    paint_color(app,mut f)
+    let click = Packet { key:1,x:50.0,y:60.0 }
+    assert send_color(mut app,mut f,.{ kind:.Down,data:click }) == .Live
+    app.model.set(0x55fe0582)
+    let _ = send_color(mut app,mut f,.{ kind:.Move,data:.{ x:12.0,y:80.0 } })
+    let _ = send_color(mut app,mut f,.{ kind:.Up,data:click })
+    assert app.model.value().rgba() == 0x55fe0582
+}
+
+test "changing color format or availability invalidates pending cuts and preedit" {
+    for scenario in 0..4u64 {
+        let app = color_case()
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+        f.focused = true
+        paint_color(app,mut f)
+        assert f.request_focus(41)
+        assert color_event_key(mut app,mut f,65,2) == .Consumed
+        if scenario == 3 {
+            assert send_color(mut app,mut f,.{kind:.Composition,data:.{},text:"#abc"}) == .Consumed
+            assert app.model.editors[0].composing()
+        } else {
+            assert color_event_key(mut app,mut f,88,2) == .Consumed
+            assert app.model.editors[0].document.cut_pending
+        }
+        if scenario == 0 {
+            let key = f.path(["accent","format"])
+            assert send_color(mut app,mut f,.{ kind:.Activate,data:.{ key } }) == .Consumed
+            assert app.model.rgb
+        } else if scenario == 1 { app.model.set(0x3366ff99) }
+        else {
+            app.model.disabled = scenario == 2
+            app.model.rgb = scenario == 3
+            let _ = send_color(mut app,mut f,.{ kind:.Move,data:.{} })
+        }
+        assert !app.model.editors[0].document.cut_pending && !app.model.editors[0].composing()
+        app.model.disabled = false
+        app.model.rgb = false
+        let _ = send_color(mut app,mut f,.{ kind:.Copied,data:.{},text:"#3366ff" })
+        assert app.model.editors[0].document.text() == "#3366ff"
+    }
+}
+
+test "valid live color draft commits once when the window loses focus" {
+    let app = color_case()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    paint_color(app,mut f)
+    assert f.request_focus(41)
+    assert color_event_key(mut app,mut f,65,2) == .Consumed
+    assert send_color(mut app,mut f,.{ kind:.Text,data:.{},text:"abc" }) == .Live
+    assert send_color(mut app,mut f,.{ kind:.Blur,data:.{} }) == .Commit
+    assert send_color(mut app,mut f,.{ kind:.Blur,data:.{} }) == .Ignored
+    assert app.model.value().rgba() == 0xaabbcc99
+    assert app.model.editors[0].document.text() == "#aabbcc"
+}
+
+test "enabling a picker cannot resurrect a stale out of range draft on a timer" {
+    let app = color_case(true)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    paint_color(app,mut f)
+    assert f.request_focus(42)
+    assert color_event_key(mut app,mut f,65,2) == .Consumed
+    assert send_color(mut app,mut f,.{kind:.Paste,data:.{},text:"999"}) == .Consumed
+    assert app.model.value().rgba() == 0x3366ff99
+    app.model.disabled = true
+    paint_color(app,mut f,1050)
+    let _ = send_color(mut app,mut f,.{kind:.Blur,data:.{}})
+    app.model.disabled = false
+    paint_color(app,mut f,1100)
+    let _ = send_color(mut app,mut f,.{kind:.Timeout,data:.{}})
+    assert app.model.value().rgba() == 0x3366ff99
+}
+
+test "input after focus loss never edits a visible Hex field" {
+    let app = color_case()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    paint_color(app,mut f)
+    assert f.request_focus(41)
+    assert color_event_key(mut app,mut f,65,2) == .Consumed
+    let _ = send_color(mut app,mut f,.{kind:.Blur,data:.{}})
+    let _ = send_color(mut app,mut f,.{kind:.Paste,data:.{},text:"#fa4"})
+    assert app.model.value().rgba() == 0x3366ff99
+}
+
+test "a modal restoring a held color axis cannot resume the old drag" {
+    for kind in [Kind.Up,.Down] {
+        let app = color_case()
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+        f.focused = true
+        paint_color(app,mut f)
+        let square = f.path(["accent","square"])
+        let prior = app.model.value()
+        assert send_color(mut app,mut f,.{ kind:.Down,data:.{key:1,x:88.0,y:52.0} }) == .Live
+        f.begin_at(.{width:320.0,height:348.0},1050000000)
+        app.view(mut f)
+        let box = f.dialog(square,999,100.0,48.0)
+        assert f.button(999,box,"Close")
+        f.commit()
+        assert f.has_focus(999) && !f.access.contains(square)
+        assert f.dismiss_popup(square,.{kind:.KeyDown,data:.{key:27}})
+        paint_color(app,mut f,1100)
+        assert f.has_focus(square) && f.pressed == 0
+        assert send_color(mut app,mut f,.{kind,data:.{key:1,x:121.0,y:55.0}}) == .Cancel
+        assert app.model.value() == prior
+        let _ = send_color(mut app,mut f,.{kind:.Up,data:.{key:1,x:121.0,y:55.0}})
+        assert app.model.value() == prior
+    }
+}
+
+test "leaving and immediately restoring RGB focus releases the old composition before Tab" {
+    let app = color_case(true)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    paint_color(app,mut f)
+    assert f.request_focus(42)
+    let _ = send_color(mut app,mut f,.{kind:.Composition,data:.{},text:"未"})
+    assert color_event_key(mut app,mut f,38) == .Consumed
+    for key in [43u64,42] { let _ = send_color(mut app,mut f,.{kind:.Focus,data:.{key}}) }
+    let _ = color_event_key(mut app,mut f,9)
+    assert f.has_focus(43) && app.model.value().rgba() == 0x3366ff99
+}
+
+test "restoring an RGB editor after a modal cannot resurrect preedit or swallow a new adjustment" {
+    let app = color_case(true)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    paint_color(app,mut f)
+    assert f.request_focus(42)
+    let _ = send_color(mut app,mut f,.{kind:.Composition,data:.{},text:"未"})
+    paint_color(app,mut f,1050)
+    assert f.composing_field == 42
+    f.begin_at(.{width:320.0,height:348.0},1100000000)
+    app.view(mut f)
+    let box = f.dialog(42,999,100.0,48.0)
+    assert f.button(999,box,"Close")
+    f.commit()
+    assert f.dismiss_popup(42,.{kind:.KeyDown,data:.{key:27}})
+    paint_color(app,mut f,1150)
+    assert f.has_focus(42) && f.composing_field == 0
+    assert color_event_key(mut app,mut f,38) == .Commit
+    assert app.model.value().rgba() == 0x3466ff99
+}

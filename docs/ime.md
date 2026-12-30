@@ -1,4 +1,67 @@
-# Windows text input verification
+# Text input verification
+
+## Editor replay
+
+For a headless check of the [plain-text field](form-field.md), run `blood test tests/text_area_tests.blood tests/render/caret_tests.blood tests/picker_tests.blood tests/binding_tests.blood --engine native` with BLOOD 0.0.26. The Linux run uses simulated composition events and measured text.
+
+Preedit replaces the displayed selection, including across hard lines. A host `Text` event commits one undoable edit. Escape and focus loss clear preedit. A pointer press sends the displayed line for shaping and maps the resulting byte offset back to the original document. In Rune 4db55851, a pointer press can [finish composition](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-runtime/src/runtime/input/app_ime.rs#L684-L742) by committing preedit. SaltyUI waits for the host commit so an OS result arriving after the press cannot insert the same text twice.
+
+During composition, the editor reserves navigation and Return. Search can receive preedit after its trigger opens and before the first popup paint. Only committed text filters the results. A held Escape cancels composition once and leaves search open. After a window `Blur`, delayed text, paste and ordinary key presses cannot edit or submit a retained form. A `Focus` event restores keyboard input. Headless callers can still assign a plain editor's focus key before the first window event. Numeric drafts require live focus.
+
+The active end of a selection supplies the candidate anchor while the insertion bar is hidden. The anchor follows the clipped row during growth and scroll. A row filling its wrap width uses one DIP of right padding for the caret. A read-only editor or an offscreen row has no anchor. These checks exercise the editor and graphics backend. Windows input contexts require the desktop probe below.
+
+For a `Composition` event, set `data.key` to one plus the UTF-8 byte offset of the preedit cursor. Zero keeps the default position at the end. The offset addresses `Event.text` before field normalization. A partial grapheme snaps to its start. Preedit still covers the whole replacement when the cursor is inside it. If preedit joins a neighboring accent or emoji, its visible range expands to the edges of the combined grapheme. Commit and undo keep the original document range.
+
+In [Preview](authoring.md#preview), supply `--composition-at 100 3 '文🌸'` to place the cursor after the first character at 100 ms. The command uses a zero-based offset. Each sample’s `ime_bounds` is the visible insertion rectangle in DIPs as `[x,y,width,height]`, or `null` when no candidate anchor is available. The input log omits the text. Rendered images still show the field contents.
+
+The candidate rectangle follows the live field through scaled groups and clips. Fully transparent groups, entirely masked bars and outgoing page snapshots supply no anchor. A rounded mask clips to its bounding rectangle and rejects a bar fully outside the curved region. The returned rectangle can include a partially covered corner.
+
+Measured fields use the complete shaped line for scrolling, pointer origins and preedit decoration. A right-to-left line starts at the right edge. One DIP of padding keeps the insertion bar visible there. Left and Right follow the visible insertion positions on the active line. Shift extends the selection. Ctrl+Left and Ctrl+Right choose visual stops using the document’s word classes. At the start of an embedded right-to-left run the backward and forward walks can differ. This follows [Rune’s visual word movement](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-text/src/layout/cursor/selection.rs#L673-L725). Dictionary segmentation, nested isolates and platform-specific word conventions can still differ. Pure replay uses the supplied widths or estimates.
+
+If a modal or a focus switch removes an editor, the next paint and key event must ignore its old preedit. Check this with `blood test tests/color_picker_tests.blood tests/number_field_tests.blood tests/text_area_tests.blood --engine native`. The first Escape belongs to the input method. A restored numeric draft accepts a new increment immediately.
+
+## Native cursor offsets
+
+[GTK](https://docs.gtk.org/gtk3/method.IMContext.get_preedit_string.html) supplies a character index. The [Linux probe](../tests/services/ime_linux.c) injects GTK preedit and commit signals into a private input context. It checks the resulting UTF-8 offsets, payload and candidate position at both scale settings. Run it with the [Linux native tests](../tests/services/picker.sh). It does not open an input method or verify its candidate window.
+
+The Windows bridge converts [Unicode IMM32 composition positions](https://learn.microsoft.com/en-us/windows/win32/intl/composition-string) from UTF-16 to UTF-8. The Mac bridge uses the end of [AppKit’s selection within the inserted text](https://developer.apple.com/documentation/appkit/nstextinputclient/setmarkedtext%28_%3Aselectedrange%3Areplacementrange%3A%29). Runtime validation of those two conversions remains open.
+
+### Shaped cursor stops
+
+`Graphics.cursor_stops` requests the primary horizontal caret positions for a complete single line with the same size, weight and installed face as `Graphics.caret`. The C entry point is
+
+```c
+uint32_t sui_render_cursor_stops(const char *text, size_t bytes, float size,
+    uint32_t weight, const uint64_t *offsets, size_t count,
+    float *positions, size_t capacity);
+```
+
+The caller owns all buffers for this synchronous call. No pointer is retained. Supply valid UTF-8 without line breaks, a positive finite size and strictly increasing byte offsets from zero through the byte length. Capacity counts floats. Success returns 1 and writes one x coordinate in DIPs per offset, in the original byte order. On failure or an unsupported layout, ignore the output and use line direction. The result is 0 in that case.
+
+BLOOD chooses complete grapheme boundaries and maps the physical arrow to a visual neighbor. The native operation only supplies geometry. At a directional boundary the primary caret is the one displayed by the renderer. A secondary caret at the same logical offset is outside this contract.
+
+The Windows bridge compares [leading and trailing hits](https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nf-dwrite-idwritetextlayout-hittesttextposition) at the start of an embedded run. It prefers the [lower bidirectional level](https://learn.microsoft.com/en-us/windows/win32/api/dwrite/ns-dwrite-dwrite_hit_test_metrics) where the two sides disagree. At the end of a single bidirectional line it also checks the outer edges, including [trailing whitespace](https://learn.microsoft.com/en-us/windows/win32/api/dwrite/ns-dwrite-dwrite_text_metrics). Run `blood test tests/render/caret_tests.blood tests/text_area_tests.blood --engine native` on each host. The Windows and macOS mixed-direction paths still need desktop verification.
+
+The editor keeps one mixed-direction line through cursor and selection changes. Replacing that line during measurement retains the previous stops until the paint succeeds. A rejected paint restores them. Above 4,096 graphemes on one visual line it falls back to line direction. Pango can [walk the run list](https://github.com/GNOME/pango/blob/1.56.4/pango/pango-layout.c#L1686-L1740) and [scan the glyphs](https://github.com/GNOME/pango/blob/1.56.4/pango/glyphstring.c#L399-L489) at each requested position. This limit bounds the number of those queries. It leaves typed text, copying and wrapping intact.
+
+## Static selection
+
+Add `.selectable()` to a label or paragraph. On a container it joins visible labels in tree order, with a tab between neighbors on a row and a newline between rows. Use `.selectable(false)` to omit a subtree. A button retains its action and accessible name. To allow dragging text inside it, explicitly mark the child selectable.
+
+```blood
+let note = salty.paragraph("note","Review the change").selectable()
+    .marks([salty.TextMark { first: 0, last: 6, background: 0x49c6bd77 }])
+```
+
+For a Quote or Copy action, use `salty.button("quote","Quote",Intent.Quote).keep_selection()`. You can also call `.keep_selection()` on a row of actions. A primary pointer press on an ordinary button keeps the current focus and selection. When handling the action, read `f.selected_text()`. It returns `.Some(value)` for a nonempty static selection. Fields keep their own text and composition private. Read an editor’s selected text from its `field.document.selected()`. Tab still moves focus. Disclosure buttons and explicit text selection inside a button retain their own gestures.
+
+Drag, double-click a word, triple-click a paragraph or extend with Shift. Ctrl+A selects the group. Ctrl+C copies original bytes including hard line endings, with no extra breaks for wrapping. Static text stays out of the Tab order. The standard event dispatcher handles these gestures. Headless hosts need to answer `.Hit` with the shaped byte offset just as for fields.
+
+Marks use half-open UTF-8 byte ranges. `background`, `underline` and `strike` take RGBA colors and expand partial boundaries to whole graphemes. Keep the default tracking for exact range placement. The native hit and selection calls use the default spacing. The current selection covers mounted, visible labels and has no drag autoscroll or rich clipboard format.
+
+Run `blood test tests/static_text_tests.blood --engine native` for wrapped navigation, joining, click routing, clipping, source changes and modal replacement. The tests replay shaped byte offsets. They do not exercise an operating system clipboard.
+
+## Windows desktop probe
 
 Run the following from the repository root on an interactive Windows desktop.
 

@@ -4,51 +4,51 @@ These tables are a review queue. A package, its declarations and tests overlap. 
 
 See [Rune](rune/README.md) and [GPUI with Zed companions](gpui/README.md) for provenance, limitations, notices and regeneration. Each TSV entry names its source revision and line, status, replacement, test and gap. Missing includes items awaiting manual review. Partial has an identified subset. Implemented requires the full mapped contract. Verified requires a reproducible equivalence check on the relevant platforms.
 
-The generated tables use lossless XZ compression. Python 3.11 or newer reads them directly without installing parser packages. For example, run `python tools/inventory/report.py --find uniform_list --limit 10`. Check the derived report with `python tools/inventory/report.py --check`. Change the evidence TSV first, regenerate its project, then run the report without arguments. Proposed improvements belong on [the board](../BOARD.md).
+The report reads generated tables from the local v0.4.0 Git history. In a shallow clone run `git fetch origin tag v0.4.0` first. Locally regenerated tables take precedence per project. Python 3.11 or newer reads the XZ files without parser packages. For example, run `python tools/inventory/report.py --find uniform_list --limit 10`. Check the derived report with `python tools/inventory/report.py --check`. Change the evidence TSV first, regenerate its project, then run the report without arguments. Proposed improvements belong on [the board](../BOARD.md).
 
 ## Source index
 
 | Table | Rows | Missing | Partial | Implemented | Verified |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [rune/behaviors.tsv](rune/behaviors.tsv.xz) | 35,233 | 35,228 | 5 | 0 | 0 |
-| [rune/bindings.tsv](rune/bindings.tsv.xz) | 3,551 | 3,551 | 0 | 0 | 0 |
-| [rune/builders.tsv](rune/builders.tsv.xz) | 2,111 | 2,086 | 25 | 0 | 0 |
-| [rune/changes.tsv](rune/changes.tsv.xz) | 4,403 | 4,403 | 0 | 0 | 0 |
-| [rune/exports.tsv](rune/exports.tsv.xz) | 21,943 | 21,943 | 0 | 0 | 0 |
-| [rune/features.tsv](rune/features.tsv.xz) | 619 | 619 | 0 | 0 | 0 |
-| [rune/implementations.tsv](rune/implementations.tsv.xz) | 21,216 | 21,216 | 0 | 0 | 0 |
-| [rune/internal-fields.tsv](rune/internal-fields.tsv.xz) | 73,325 | 73,325 | 0 | 0 | 0 |
-| [rune/internal.tsv](rune/internal.tsv.xz) | 121,656 | 121,654 | 2 | 0 | 0 |
-| [rune/macros.tsv](rune/macros.tsv.xz) | 2,926 | 2,926 | 0 | 0 | 0 |
-| [rune/members.tsv](rune/members.tsv.xz) | 60,297 | 60,295 | 1 | 0 | 1 |
-| [rune/packages.tsv](rune/packages.tsv.xz) | 153 | 142 | 11 | 0 | 0 |
-| [rune/platforms.tsv](rune/platforms.tsv.xz) | 13 | 6 | 7 | 0 | 0 |
-| [rune/public.tsv](rune/public.tsv.xz) | 88,884 | 88,838 | 37 | 0 | 9 |
-| [rune/trait-members.tsv](rune/trait-members.tsv.xz) | 16,684 | 16,684 | 0 | 0 | 0 |
-| [rune/widgets.tsv](rune/widgets.tsv.xz) | 3,845 | 3,845 | 0 | 0 | 0 |
-| [gpui/gpui-companions.tsv](gpui/gpui-companions.tsv.xz) | 1,800 | 1,800 | 0 | 0 | 0 |
-| [gpui/gpui-core.tsv](gpui/gpui-core.tsv.xz) | 4,254 | 4,247 | 7 | 0 | 0 |
-| [gpui/gpui-docs.tsv](gpui/gpui-docs.tsv.xz) | 128 | 128 | 0 | 0 | 0 |
-| [gpui/gpui-elements.tsv](gpui/gpui-elements.tsv.xz) | 2,260 | 2,248 | 12 | 0 | 0 |
-| [gpui/gpui-graphics.tsv](gpui/gpui-graphics.tsv.xz) | 1,965 | 1,951 | 14 | 0 | 0 |
-| [gpui/gpui-macros.tsv](gpui/gpui-macros.tsv.xz) | 3,291 | 3,291 | 0 | 0 | 0 |
-| [gpui/gpui-platform-apple.tsv](gpui/gpui-platform-apple.tsv.xz) | 279 | 279 | 0 | 0 | 0 |
-| [gpui/gpui-platform-ios.tsv](gpui/gpui-platform-ios.tsv.xz) | 393 | 392 | 1 | 0 | 0 |
-| [gpui/gpui-platform-linux.tsv](gpui/gpui-platform-linux.tsv.xz) | 1,829 | 1,828 | 1 | 0 | 0 |
-| [gpui/gpui-platform-macos.tsv](gpui/gpui-platform-macos.tsv.xz) | 915 | 914 | 1 | 0 | 0 |
-| [gpui/gpui-platform-web.tsv](gpui/gpui-platform-web.tsv.xz) | 818 | 817 | 1 | 0 | 0 |
-| [gpui/gpui-platform-windows.tsv](gpui/gpui-platform-windows.tsv.xz) | 1,344 | 1,338 | 6 | 0 | 0 |
-| [gpui/gpui-renderers.tsv](gpui/gpui-renderers.tsv.xz) | 1,486 | 1,486 | 0 | 0 | 0 |
-| [gpui/gpui-samples.tsv](gpui/gpui-samples.tsv.xz) | 1,086 | 1,080 | 6 | 0 | 0 |
-| [gpui/gpui-scheduler.tsv](gpui/gpui-scheduler.tsv.xz) | 370 | 370 | 0 | 0 | 0 |
-| [gpui/gpui-style.tsv](gpui/gpui-style.tsv.xz) | 1,386 | 1,367 | 15 | 1 | 3 |
-| [gpui/gpui-visual-tests.tsv](gpui/gpui-visual-tests.tsv.xz) | 557 | 557 | 0 | 0 | 0 |
-| [gpui/gpui-website.tsv](gpui/gpui-website.tsv.xz) | 10 | 10 | 0 | 0 | 0 |
-| [gpui/gpui-window.tsv](gpui/gpui-window.tsv.xz) | 3,709 | 3,684 | 25 | 0 | 0 |
-| [gpui/zed-companions.tsv](gpui/zed-companions.tsv.xz) | 2,765 | 2,765 | 0 | 0 | 0 |
-| [gpui/zed-theme.tsv](gpui/zed-theme.tsv.xz) | 791 | 791 | 0 | 0 | 0 |
-| [gpui/zed-ui.tsv](gpui/zed-ui.tsv.xz) | 3,959 | 3,959 | 0 | 0 | 0 |
-| [gpui/zed-workspace.tsv](gpui/zed-workspace.tsv.xz) | 4,024 | 4,024 | 0 | 0 | 0 |
+| [rune/behaviors.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/rune/behaviors.tsv.xz) | 35,233 | 35,228 | 5 | 0 | 0 |
+| [rune/bindings.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/rune/bindings.tsv.xz) | 3,551 | 3,551 | 0 | 0 | 0 |
+| [rune/builders.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/rune/builders.tsv.xz) | 2,111 | 2,086 | 25 | 0 | 0 |
+| [rune/changes.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/rune/changes.tsv.xz) | 4,403 | 4,403 | 0 | 0 | 0 |
+| [rune/exports.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/rune/exports.tsv.xz) | 21,943 | 21,943 | 0 | 0 | 0 |
+| [rune/features.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/rune/features.tsv.xz) | 619 | 619 | 0 | 0 | 0 |
+| [rune/implementations.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/rune/implementations.tsv.xz) | 21,216 | 21,216 | 0 | 0 | 0 |
+| [rune/internal-fields.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/rune/internal-fields.tsv.xz) | 73,325 | 73,325 | 0 | 0 | 0 |
+| [rune/internal.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/rune/internal.tsv.xz) | 121,656 | 121,654 | 2 | 0 | 0 |
+| [rune/macros.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/rune/macros.tsv.xz) | 2,926 | 2,926 | 0 | 0 | 0 |
+| [rune/members.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/rune/members.tsv.xz) | 60,297 | 60,295 | 1 | 0 | 1 |
+| [rune/packages.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/rune/packages.tsv.xz) | 153 | 142 | 11 | 0 | 0 |
+| [rune/platforms.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/rune/platforms.tsv.xz) | 13 | 6 | 7 | 0 | 0 |
+| [rune/public.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/rune/public.tsv.xz) | 88,884 | 88,838 | 37 | 0 | 9 |
+| [rune/trait-members.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/rune/trait-members.tsv.xz) | 16,684 | 16,684 | 0 | 0 | 0 |
+| [rune/widgets.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/rune/widgets.tsv.xz) | 3,845 | 3,845 | 0 | 0 | 0 |
+| [gpui/gpui-companions.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-companions.tsv.xz) | 1,800 | 1,800 | 0 | 0 | 0 |
+| [gpui/gpui-core.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-core.tsv.xz) | 4,254 | 4,247 | 7 | 0 | 0 |
+| [gpui/gpui-docs.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-docs.tsv.xz) | 128 | 128 | 0 | 0 | 0 |
+| [gpui/gpui-elements.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-elements.tsv.xz) | 2,260 | 2,248 | 12 | 0 | 0 |
+| [gpui/gpui-graphics.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-graphics.tsv.xz) | 1,965 | 1,951 | 14 | 0 | 0 |
+| [gpui/gpui-macros.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-macros.tsv.xz) | 3,291 | 3,291 | 0 | 0 | 0 |
+| [gpui/gpui-platform-apple.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-platform-apple.tsv.xz) | 279 | 279 | 0 | 0 | 0 |
+| [gpui/gpui-platform-ios.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-platform-ios.tsv.xz) | 393 | 392 | 1 | 0 | 0 |
+| [gpui/gpui-platform-linux.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-platform-linux.tsv.xz) | 1,829 | 1,828 | 1 | 0 | 0 |
+| [gpui/gpui-platform-macos.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-platform-macos.tsv.xz) | 915 | 914 | 1 | 0 | 0 |
+| [gpui/gpui-platform-web.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-platform-web.tsv.xz) | 818 | 817 | 1 | 0 | 0 |
+| [gpui/gpui-platform-windows.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-platform-windows.tsv.xz) | 1,344 | 1,338 | 6 | 0 | 0 |
+| [gpui/gpui-renderers.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-renderers.tsv.xz) | 1,486 | 1,486 | 0 | 0 | 0 |
+| [gpui/gpui-samples.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-samples.tsv.xz) | 1,086 | 1,080 | 6 | 0 | 0 |
+| [gpui/gpui-scheduler.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-scheduler.tsv.xz) | 370 | 370 | 0 | 0 | 0 |
+| [gpui/gpui-style.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-style.tsv.xz) | 1,386 | 1,367 | 15 | 1 | 3 |
+| [gpui/gpui-visual-tests.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-visual-tests.tsv.xz) | 557 | 557 | 0 | 0 | 0 |
+| [gpui/gpui-website.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-website.tsv.xz) | 10 | 10 | 0 | 0 | 0 |
+| [gpui/gpui-window.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/gpui-window.tsv.xz) | 3,709 | 3,684 | 25 | 0 | 0 |
+| [gpui/zed-companions.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/zed-companions.tsv.xz) | 2,765 | 2,765 | 0 | 0 | 0 |
+| [gpui/zed-theme.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/zed-theme.tsv.xz) | 791 | 791 | 0 | 0 | 0 |
+| [gpui/zed-ui.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/zed-ui.tsv.xz) | 3,959 | 3,959 | 0 | 0 | 0 |
+| [gpui/zed-workspace.tsv](https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/gpui/zed-workspace.tsv.xz) | 4,024 | 4,024 | 0 | 0 | 0 |
 | Total | 496,278 | 496,087 | 177 | 1 | 13 |
 
 ## Mapped contracts

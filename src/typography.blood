@@ -24,6 +24,8 @@ pub struct TextStyle {
     pub family: FontFamily = .System
     /// Minimum line box in DIPs. Extra leading is shared above and below.
     pub line_height: f32 = 0.0
+    /// Adjust spacing per grapheme in DIPs in both layout and display.
+    pub tracking: f32 = 0.0
     pub role: TextRole = .Body
     pub align: Alignment = .Start
     pub vertical: Alignment = .Center
@@ -33,8 +35,19 @@ pub struct TextStyle {
     pub weight: u32 = 0
 }
 
+/// Resolved type in DIPs before clipping. The weight excludes family bits.
+@derive(Copy, std.Json)
+pub struct TextAppearance {
+    pub size: f32 = 0.0
+    pub weight: u32 = 0
+    pub color: u32 = 0
+    pub tracking: f32 = 0.0
+    pub line_height: f32 = 0.0
+}
+
 @derive(Copy)
 pub struct TextFit {
+    pub font: TextAppearance = .{}
     /// Width before wrapping or shortening, in DIPs.
     pub intrinsic: f32 = 0.0
     /// First visible line's baseline in frame coordinates.
@@ -71,10 +84,11 @@ priv fn view_font(v: View, widget: WidgetStyle, weight: u32, decorative: bool = 
 }
 
 priv fn line_metrics(mut f: Frame, caption: str, font: TextStyle, mut fit: TextFit) -> TextMetrics {
-    let i = request_label(mut f, caption, font.size, font.weight)
+    let i = request_label(mut f, caption, font.size, font.weight, font.tracking)
     if f.metrics.labels[i].estimated { fit.estimated = true }
     let natural = f.metrics.labels[i].height
     let height = if font.line_height.is_finite() { std.num.max(natural,font.line_height) } else { natural }
+    if fit.font.line_height == 0.0 { fit.font.line_height = height }
     TextMetrics { width: f.metrics.labels[i].width, height,
         baseline: f.metrics.labels[i].baseline+(height-natural)*0.5 }
 }
@@ -121,6 +135,8 @@ priv fn shorten_label(mut f: Frame, text: str, width: f32, font: TextStyle, mut 
 }
 
 priv struct FittedLine {
+    priv first: u64
+    priv ellipsis: bool = false
     priv text: str
     priv metrics: TextMetrics
 }
@@ -137,7 +153,7 @@ priv fn break_lines(mut f: Frame, caption: str, bounds: Rect, font: TextStyle,
         let paragraph = caption[start..end].clone()
         let natural = line_metrics(mut f, paragraph, font, mut fit)
         fit.intrinsic = std.num.max(fit.intrinsic, natural.width)
-let offset: u64 = 0
+        let offset: u64 = 0
         loop {
             let more = end < caption.len()
             let last = height + natural.height * 2.0 > bounds.h
@@ -164,23 +180,25 @@ let offset: u64 = 0
                 let piece = paragraph[offset..cut].clone()
                 metrics = line_metrics(mut f, piece, font, mut fit)
                 if metrics.width > bounds.w { fit.shortened = true }
-                lines.push(FittedLine { text: move piece, metrics })
+                lines.push(FittedLine { first: start+offset, text: move piece, metrics })
                 height += metrics.height
                 offset = cut
                 if offset == paragraph.len() { break }
                 continue
             }
             let text = paragraph[offset..].clone()
+            let ellipsis = false
             metrics = line_metrics(mut f, text, font, mut fit)
             if metrics.width > bounds.w || (more && (!wrap || last)) {
                 if font.overflow == .Clip { fit.shortened = true }
                 else {
                     text = shorten_label(mut f, text, bounds.w, font, mut fit)
+                    ellipsis = !text.is_empty()
                     metrics = line_metrics(mut f, text, font, mut fit)
                 }
             }
             if !text.is_empty() || wrap {
-                lines.push(FittedLine { text: move text, metrics })
+                lines.push(FittedLine { first: start+offset, ellipsis, text: move text, metrics })
                 height += metrics.height
             }
             if !wrap || last { return move lines }
@@ -198,7 +216,7 @@ priv fn align_origin(start: f32, slack: f32, align: Alignment) -> f32 {
 }
 
 priv fn place_line(mut f: Frame, bounds: Rect, font: TextStyle, paint: bool, mut fit: TextFit,
-    y: f32, text: str, m: TextMetrics) {
+    y: f32, text: str, m: TextMetrics, first: u64, marks: [TextMark], slot: u64, ellipsis: bool = false) {
     let x = align_origin(bounds.x, bounds.w - m.width, font.align)
     let area = Rect.new(x, y, m.width, m.height)
     if fit.lines == 0 { fit.baseline = y + m.baseline }
@@ -206,14 +224,24 @@ priv fn place_line(mut f: Frame, bounds: Rect, font: TextStyle, paint: bool, mut
     fit.bounds = fit.bounds.join(area.intersect(bounds))
     if paint {
         // Give rasterizers the remainder of the line to absorb fractional overhangs.
-        f.scene.text(Rect.new(x, y, bounds.right() - x, m.height), text, font.size, font.color, font.weight)
+        let line = Rect.new(x, y, bounds.right() - x, m.height)
+        let start = f.scene.bytes.len()
+        if !marks.is_empty() || slot != 0 {
+            mark_line(mut f,line,text,font,m.baseline,first,marks,slot,ellipsis)
+        }
+        if font.tracking != 0.0 && font.tracking.is_finite() {
+            f.scene.tracked_text(line,text,font.size,font.color,font.weight,font.tracking)
+        } else { scene_text(mut f.scene,line,text,font.size,font.color,font.weight,start) }
     }
 }
 
-priv fn layout_label(mut f: Frame, bounds: Rect, caption: str, font: TextStyle, paint: bool) -> TextFit {
+priv fn layout_label(mut f: Frame, bounds: Rect, caption: str, font: TextStyle, paint: bool,
+    marks: [TextMark] = [], select: u64 = 0, focus: u32 = 0) -> TextFit {
     let fit = TextFit { bounds: Rect.new(bounds.x, bounds.y, 0.0, 0.0) }
     if caption.is_empty() || !finite_box(bounds) ||
         !font.size.is_finite() || font.size <= 0.0 { return fit }
+    fit.font = .{ size: font.size, weight: font.weight & 0xfff, color: font.color,
+        tracking: if font.tracking.is_finite() { font.tracking } else { 0.0 } }
     if bounds.is_empty() {
         if !caption.contains("\n") && !caption.contains("\r") {
             fit.intrinsic = line_metrics(mut f, caption, font, mut fit).width
@@ -221,13 +249,15 @@ priv fn layout_label(mut f: Frame, bounds: Rect, caption: str, font: TextStyle, 
         fit.shortened = true
         return fit
     }
+    let slot = if paint && select != 0 { label_slot(mut f,select,bounds,caption,font,focus) } else { 0 }
     // A complete line needs neither a paragraph copy nor a vector of owned lines.
     if !caption.contains("\n") && !caption.contains("\r") {
         let m = line_metrics(mut f, caption, font, mut fit)
         if m.width <= bounds.w && m.height <= bounds.h {
             fit.intrinsic = m.width
             let y = align_origin(bounds.y, bounds.h - m.height, font.vertical)
-            place_line(mut f, bounds, font, paint, mut fit, y, caption, m)
+            place_line(mut f, bounds, font, paint, mut fit, y, caption, m, 0, marks, slot)
+            if slot != 0 { publish_label(mut f,slot) }
             return fit
         }
     }
@@ -238,10 +268,11 @@ priv fn layout_label(mut f: Frame, bounds: Rect, caption: str, font: TextStyle, 
     if total > bounds.h { fit.shortened = true }
     if paint && fit.shortened { f.scene.clip(bounds) }
     for line in lines {
-        place_line(mut f, bounds, font, paint, mut fit, y, line.text, line.metrics)
+        place_line(mut f, bounds, font, paint, mut fit, y, line.text, line.metrics, line.first, marks, slot, line.ellipsis)
         y += line.metrics.height
     }
     if paint && fit.shortened { f.scene.unclip() }
+    if slot != 0 { publish_label(mut f,slot) }
     fit
 }
 
@@ -253,8 +284,4 @@ pub fn Frame.fit_text(mut f: Frame, bounds: Rect, caption: str, style: TextStyle
 /// Shape, align and draw in a single operation. Retain the complete name for semantics.
 pub fn Frame.label(mut f: Frame, bounds: Rect, caption: str, style: TextStyle = .{}, theme: WidgetTheme = .{}) -> TextFit {
     layout_label(mut f, bounds, caption, font_style(style, theme), true)
-}
-
-priv fn paint_label(mut f: Frame, v: View, bounds: Rect, widget: WidgetStyle, weight: u32, decorative: bool) -> TextFit {
-    layout_label(mut f, bounds, v.caption, view_font(v, widget, weight, decorative), true)
 }

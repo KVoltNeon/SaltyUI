@@ -531,19 +531,18 @@ def _resolve_view_kind(fn: _FnDef, ctors_by_name: dict[str, _FnDef], valid_kinds
         if kind not in valid_kinds:
             raise ValueError(f"View.{fn.name} uses unknown ViewKind '.{kind}'")
         return kind
-    delegates = re.findall(r"\bView\.([a-z_][A-Za-z0-9_]*)\s*\(", fn.body)
+    # View and El can share a private factory. Follow only functions known
+    # to return a View and keep those factories out of the public catalog.
+    calls = re.findall(r"(?<![\w.])((?:View\.)?[a-z_][A-Za-z0-9_]*)\s*\(", fn.body)
+    delegates = [name for name in calls if name.startswith("View.") or name in ctors_by_name]
     if not delegates:
         raise ValueError(f"Cannot resolve ViewKind for View.{fn.name}")
     target = delegates[-1]
     visited = set() if seen is None else set(seen)
     if target in visited or target not in ctors_by_name:
-        raise ValueError(f"Cannot resolve delegated View.{target} from View.{fn.name}")
-    visited.add(fn.name)
+        raise ValueError(f"Cannot resolve delegated {target} from {fn.name}")
+    visited.add(target)
     return _resolve_view_kind(ctors_by_name[target], ctors_by_name, valid_kinds, visited)
-
-
-def _is_segmented(fn: _FnDef) -> bool:
-    return re.search(r"\bsegmented\s*(?:=|:)\s*true\b", fn.body) is not None
 
 
 def _is_form_field(fn: _FnDef) -> bool:
@@ -554,8 +553,8 @@ def _extract_validators(fns_by_key: dict[tuple[str | None, str], _FnDef], src_te
     validate_fn = fns_by_key[(None, "validate_tree")]
     visual_fn = fns_by_key[(None, "visual_content")]
     actions_fn = fns_by_key[(None, "valid_actions")]
-    segment_issue_fn = fns_by_key[(None, "segment_issue")]
-    draw_segments_fn = fns_by_key[(None, "draw_segments")]
+    choice_issue_fn = fns_by_key[(None, "choice_issue")]
+    marker_fn = fns_by_key[(None, "segment_marker")]
     form_field_check_fn = fns_by_key[(None, "check_form_field")]
     editor_slot_fn = fns_by_key[(None, "editor_slot")]
     bind_fn = fns_by_key[(None, "bind_action")]
@@ -565,7 +564,7 @@ def _extract_validators(fns_by_key: dict[tuple[str | None, str], _FnDef], src_te
     transition_fn = fns_by_key[("Frame", "transition")]
     reveal_fn = fns_by_key[("Frame", "reveal")]
     panel_pose_fn = fns_by_key.get((None, "panel_pose"))
-    switch_fn = fns_by_key[("Frame", "switch_control")]
+    switch_fn = fns_by_key[(None, "paint_switch")]
     check_bindings = fns_by_key[(None, "check_bindings")]
     render_view_fn = fns_by_key[(None, "render_view")]
     refresh_fn = fns_by_key[("Frame", "set_refresh_rate")]
@@ -581,15 +580,13 @@ def _extract_validators(fns_by_key: dict[tuple[str | None, str], _FnDef], src_te
     draw_measured_fn = fns_by_key[(None, "draw_measured")]
 
     max_depth = int(_require_match(r"if\s+depth\s*>\s*(\d+)", validate_fn.body, "max_depth").group(1))
-    m_label_kinds = _require_match(
-        r"if\s+v\.kind\s+is\s+([^&\n]+?)&&\s*!has_name\(v\.caption\)",
-        validate_fn.body,
-        "nonblank_label_kinds",
-    )
-    nonblank_label_kinds = _extract_kinds(m_label_kinds.group(1))
-    action_bindable_kinds = _extract_negated_kind_expr(
-        validate_fn.body, r"!v\.message\.is_empty\(\)\s*&&\s*!\("
-    )
+    _require_match(r"if requires_action\(v\)", check_bindings.body, "required actions")
+    _require_match(r"if accepts_action\(v\) && !has_name\(v.caption\)", validate_fn.body, "control labels")
+    _require_match(r"!v.message.is_empty\(\) && !accepts_action\(v\)", validate_fn.body, "bindable actions")
+    required_actions = _extract_kinds(fns_by_key[(None, "requires_action")].body)
+    accepts = fns_by_key[(None, "accepts_action")].body
+    _require_match(r"requires_action\(v\) \|\| v.kind is", accepts, "optional editor actions")
+    action_bindable_kinds = required_actions + _extract_kinds(accepts)
     m_icon_line = _require_match(
         r"if\s+\(([^\n]+?)\)\s*&&\s*!v\.icon\.valid\(\)",
         validate_fn.body,
@@ -616,14 +613,14 @@ def _extract_validators(fns_by_key: dict[tuple[str | None, str], _FnDef], src_te
     actions_child_kinds = _extract_negated_kind_expr(actions_fn.body, r"if\s+!\(")
     actions_primary_count = int(_require_match(r"count\s*==\s*(\d+)", actions_fn.body, "actions_primary_count").group(1))
     segmented_child_kinds = _extract_kinds(
-        _require_match(r"\bkind\s+is\s+([^\n)]+)", segment_issue_fn.body, "segmented_child_kinds").group(1)
+        _require_match(r"item\.kind\s+is\s+([^\n)]+)", choice_issue_fn.body, "segmented_child_kinds").group(1)
     )
     segmented_selected_count = int(
-        _require_match(r"count\s*!=\s*(\d+)", segment_issue_fn.body, "segmented_selected_count").group(1)
+        _require_match(r"count\s*!=\s*(\d+)", choice_issue_fn.body, "segmented_selected_count").group(1)
     )
     m_seg_anim = _require_match(
         r"f\.animate\(\s*key\s*,\s*(\d+)\s*,\s*[^,\n]+,\s*([^\n)]+)\)",
-        draw_segments_fn.body,
+        marker_fn.body,
         "segmented_selection",
     )
     segmented_slot = int(m_seg_anim.group(1))
@@ -649,8 +646,10 @@ def _extract_validators(fns_by_key: dict[tuple[str | None, str], _FnDef], src_te
     boolean_action_kinds = _extract_kinds(
         _require_match(r"boolean\s*:\s*v\.kind\s+is\s+([^,\n}]+)", bind_fn.body, "boolean_action_kinds").group(1)
     )
+    _require_match(r"v\.field_data is \.Some\(field\) && !field\.read_only\s*\{\s*route\.multiline", bind_fn.body,
+                   "editable field binding")
     editor_action_kinds = _extract_kinds(
-        _require_match(r"editor\s*:\s*v\.kind\s+is\s+([^,\n}]+)", bind_fn.body, "editor_action_kinds").group(1)
+        _require_match(r"kind\s*:\s*(\.\w+),\s*field_data:", fns_by_key[("View", "field")].body, "editor_action_kinds").group(1)
     )
     range_action_kinds = _extract_kinds(
         _require_match(r"if\s+v\.kind\s+is\s+([^{\n]+)\{[^}]*\}\s*\{\s*route\.range", bind_fn.body, "range_action_kinds").group(1)
@@ -692,20 +691,24 @@ def _extract_validators(fns_by_key: dict[tuple[str | None, str], _FnDef], src_te
     toggle_slot = int(_require_match(
         r"f\.animate\(key,\s*(\d+),[^\n]*\.motion\.toggle\)", switch_fn.body, "toggle_slot"
     ).group(1))
-    required_actions = _extract_kinds(_require_match(
-        r"if\s+v\.kind\s+is\s+([^\n]+?)\s*\{\s*return bad_view", check_bindings.body, "required_actions"
+    toggle_tempo = _require_match(
+        rf"f\.animate_since\(key,\s*{toggle_slot},\s*goal,\s*Tempo\.(\w+)\.curve\(\)",
+        switch_fn.body, "stock toggle tempo",
+    ).group(1)
+    toggle_stock = _parse_literal(_require_match(
+        rf"\.{toggle_tempo}\s*=>\s*(\.\w+\s*\{{[^}}]+\}})", fns_by_key[("Tempo", "curve")].body,
+        "stock toggle curve",
     ).group(1))
     reveal_slide_body = panel_pose_fn.body if panel_pose_fn is not None else reveal_fn.body
     reveal_slide_max = float(
         _require_match(r"std\.num\.min\(([0-9.]+),", reveal_slide_body, "reveal_slide_max").group(1)
     )
-    m_layout_anim = _require_match(
-        r"f\.animate_rect\(key,\s*(\d+),\s*local,\s*(\.Tween[^\n)]+)\)",
-        render_view_fn.body,
-        "layout_reflow",
-    )
-    layout_slot = int(m_layout_anim.group(1))
-    layout_curve = _resolve_curve_expr(m_layout_anim.group(2), motion_defaults)
+    layout_slot = int(_require_match(
+        r"sample_rect\(mut f,\s*key,\s*(\d+),\s*local,\s*curve,", render_view_fn.body, "layout_reflow"
+    ).group(1))
+    layout_curve = _resolve_curve_expr(_require_match(
+        r"v\.layout_curve\s*\?\?\s*(\.Tween[^}]+\})", render_view_fn.body, "layout_default"
+    ).group(1), motion_defaults)
 
     m_hz = _require_match(
         r"hz\s*>=\s*(\d+)\s*&&\s*hz\s*<=\s*(\d+).*?else\s*\{\s*(\d+)",
@@ -734,7 +737,7 @@ def _extract_validators(fns_by_key: dict[tuple[str | None, str], _FnDef], src_te
 
     return {
         "max_depth": max_depth,
-        "nonblank_label_kinds": nonblank_label_kinds,
+        "nonblank_label_kinds": action_bindable_kinds,
         "action_bindable_kinds": action_bindable_kinds,
         "icon_kinds": icon_kinds,
         "reveal_children": reveal_children,
@@ -760,6 +763,7 @@ def _extract_validators(fns_by_key: dict[tuple[str | None, str], _FnDef], src_te
         "transitions": transitions,
         "reveal_slot": reveal_slot,
         "toggle_slot": toggle_slot,
+        "toggle_stock": toggle_stock,
         "required_actions": required_actions,
         "reveal_slide_max": reveal_slide_max,
         "layout_slot": layout_slot,
@@ -809,9 +813,9 @@ def _control_children(fn: _FnDef, kind: str, validators: dict[str, Any]) -> dict
     else:
         info = {"mode": "none"}
 
-    if _is_segmented(fn):
+    if kind == "Segments":
         if info["mode"] != "many":
-            raise ValueError(f"View.{fn.name} child signature disagrees with segment_issue")
+            raise ValueError(f"View.{fn.name} child signature disagrees with choice_issue")
         info["allowed_kinds"] = list(validators["segmented_child_kinds"])
         info["selected_count"] = validators["segmented_selected_count"]
     elif _is_form_field(fn):
@@ -839,7 +843,7 @@ def _control_children(fn: _FnDef, kind: str, validators: dict[str, Any]) -> dict
 
 
 def _control_motion(fn: _FnDef, kind: str) -> list[str]:
-    if _is_segmented(fn):
+    if kind == "Segments":
         return ["feedback", "segmented", "layout_reflow"]
     # A captioned icon is a Button routed through Frame.icon_label.
     if kind == "Icon" or fn.name in ("button_with_icon", "icon_label"):
@@ -887,7 +891,7 @@ def _control_constraints(fn: _FnDef, kind: str, validators: dict[str, Any]) -> l
     if kind == "Actions":
         allowed = ", ".join(validators["actions_child_kinds"])
         notes.append(f"Children must be {allowed} with exactly {validators['actions_primary_count']} .Primary intent")
-    if _is_segmented(fn):
+    if kind == "Segments":
         allowed = ", ".join(validators["segmented_child_kinds"])
         notes.append(
             f"Children must be {allowed} with exactly {validators['segmented_selected_count']} style.selected == true"
@@ -974,6 +978,7 @@ def _validate_form_field_literal(
 def _analyze_recipes(
     recipes: Mapping[str, bytes],
     controls_by_name: dict[str, dict[str, Any]],
+    element_ctors: dict[str, _FnDef],
     view_methods: dict[str, _FnDef],
     icon_fns: dict[str, _FnDef],
     builtin_icons: list[str],
@@ -1025,6 +1030,7 @@ def _analyze_recipes(
 
         # Map each helper function and Application impl to the test(s) that exercise it.
         fn_to_tests: dict[str, list[str]] = {name: [] for name in top_fns}
+        app_tests: dict[str, str] = {}
         for test in tests:
             queue: list[str] = []
             for name in top_fns:
@@ -1041,11 +1047,17 @@ def _analyze_recipes(
                     if nxt not in visited and re.search(rf"\b{re.escape(nxt)}\s*\(", top_fns[current].body):
                         queue.append(nxt)
 
-        app_tests: list[str] = [
-            test["name"]
-            for test in tests
-            if re.search(r"\b(?:salty\.)?(?:draw_at|draw|Application\.view)\s*\(|\.\s*view\s*\(", test["body"])
-        ]
+            # Attribute an Application to the object actually drawn. Recipes
+            # bind it to a struct literal or to a helper returning the type.
+            body = re.sub(r'"(?:\\.|[^"\\])*"', '""', test["body"])
+            bindings = dict(re.findall(r"\blet\s+(\w+)\s*=\s*(\w+)\s*[{(]", body))
+            for arg, receiver in re.findall(
+                r"\b(?:salty\.)?(?:draw_at|draw|Application\.view)\s*\(\s*(\w+)|\b(\w+)\s*\.\s*view\s*\(", body
+            ):
+                name = arg or receiver
+                origin = bindings.get(name, name)
+                kind = top_fns[origin].return_type if origin in top_fns else origin
+                app_tests.setdefault(kind, test["name"])
 
         # Validate explicit salty.Style { ... } literals anywhere in the recipe file.
         for m_style in _STYLE_LIT.finditer(clean):
@@ -1085,35 +1097,25 @@ def _analyze_recipes(
                     return matched_tests[0], fn_name
             for impl in app_impls:
                 if impl["start"] <= offset < impl["end"]:
-                    if not app_tests:
+                    if impl["type"] not in app_tests:
                         raise ValueError(
                             f"Stale recipe {recipe_path}:{line_no}: Application '{impl['type']}' calling {what} is not exercised by any test"
                         )
-                    return app_tests[0], f"{impl['type']}.view"
+                    return app_tests[impl["type"]], f"{impl['type']}.view"
             raise ValueError(
                 f"Stale recipe {recipe_path}:{line_no}: {what} is outside any test-exercised block"
             )
 
-        # First pass: inspect all salty.View.<name>(...) calls, arities, style literals, and chained methods.
-        negative_spans: list[tuple[int, int]] = []
-        view_occurrences: list[dict[str, Any]] = []
-        for m_call in _VIEW_CALL.finditer(clean):
-            name = m_call.group(1)
-            line_no = clean.count("\n", 0, m_call.start()) + 1
-            where = f"{recipe_path}:{line_no}"
-            if name not in controls_by_name:
-                raise ValueError(f"Stale recipe {where}: unknown View constructor 'salty.View.{name}'")
+        def _validate_call(m_call, name, props, where):
             open_paren = m_call.end() - 1
             close_paren = _find_matching(clean, open_paren, "(", ")")
             args_src = clean[open_paren + 1 : close_paren]
             args = _split_top_level(args_src, ",", angles=False) if args_src.strip() else []
-            control = controls_by_name[name]
-            props = control["props"]
             min_args = sum(1 for p in props if p["required"])
             max_args = len(props)
             if not (min_args <= len(args) <= max_args):
                 raise ValueError(
-                    f"Stale recipe {where}: salty.View.{name} expects {min_args}..{max_args} args, got {len(args)}"
+                    f"Stale recipe {where}: salty.{name} expects {min_args}..{max_args} args, got {len(args)}"
                 )
             for idx, prop in enumerate(props):
                 if prop["type"] == "Style" and idx < len(args):
@@ -1128,6 +1130,19 @@ def _analyze_recipes(
                     m_flit = re.fullmatch(r"\.\{(.*)\}", arg_text, re.DOTALL)
                     if m_flit:
                         _validate_form_field_literal(m_flit.group(1), form_field_fields, where)
+            return close_paren
+
+        # First pass: inspect all salty.View.<name>(...) calls, arities, style literals, and chained methods.
+        negative_spans: list[tuple[int, int]] = []
+        view_occurrences: list[dict[str, Any]] = []
+        for m_call in _VIEW_CALL.finditer(clean):
+            name = m_call.group(1)
+            line_no = clean.count("\n", 0, m_call.start()) + 1
+            where = f"{recipe_path}:{line_no}"
+            if name not in controls_by_name:
+                raise ValueError(f"Stale recipe {where}: unknown View constructor 'salty.View.{name}'")
+            control = controls_by_name[name]
+            close_paren = _validate_call(m_call, f"View.{name}", control["props"], where)
 
             # Validate chained methods immediately following this call.
             pos = close_paren + 1
@@ -1214,12 +1229,26 @@ def _analyze_recipes(
                     pointer["symbol"] = occ["symbol"]
                 control_pointers[occ["name"]] = pointer
 
+        # Element recipes can exercise a complete screen without a View call.
+        per_test_elements: dict[str, set[str]] = {t["name"]: set() for t in tests}
+        for call in re.finditer(r"\bsalty\.(\w+)(?:<[^<>]+>)?\s*\(", clean):
+            name = call.group(1)
+            if name not in element_ctors:
+                continue
+            line_no = clean.count("\n", 0, call.start()) + 1
+            _validate_call(call, name, element_ctors[name].params, f"{recipe_path}:{line_no}")
+            owner, symbol = _locate_owner(call.start(), line_no, f"salty.{name}")
+            per_test_elements[owner].add(name)
+            if symbol and not per_test_symbol[owner]:
+                per_test_symbol[owner] = symbol
+
         for test in tests:
             entry: dict[str, Any] = {
                 "file": recipe_path,
                 "test": test["name"],
                 "command": "blood test",
                 "controls": sorted(per_test_controls[test["name"]]),
+                "elements": sorted(per_test_elements[test["name"]]),
             }
             if per_test_symbol[test["name"]]:
                 entry["symbol"] = per_test_symbol[test["name"]]
@@ -1281,15 +1310,23 @@ def build(
         return {key: value for key, (_, value) in fields.items()}
 
     style_defaults = defaults("view", "Style")
+    stock_scale = _require_match(
+        r"button_layers\(widget\)\s*\{\s*widget\.press_scale\s*=\s*([\d.]+)",
+        fns_by_key[(None, "render_view")].body, "stock button press scale",
+    )
     text_style_defaults = defaults("typography", "TextStyle")
     motion_defaults = defaults("widgets", "WidgetMotion")
     form_field_struct = _parse_struct(src_texts["src/form_field.blood"], "FormField")
     theme_struct = _parse_struct(src_texts["src/widgets.blood"], "WidgetTheme")
 
-    comfortable_metrics = {k: v for k, (t, v) in theme_struct.items() if t == "f32"}
-    color_roles = [k for k, (t, _v) in theme_struct.items() if t == "u32"]
-    compact_fn = fns_by_key[("WidgetTheme", "compact")]
-    compact_metrics = {k: float(v) for k, v in re.findall(r"t\.([a-z_]+)\s*=\s*([0-9.]+)", compact_fn.body)}
+    literal_metrics = {k: v for k, (t, v) in theme_struct.items() if t == "f32" or k == "button_weight"}
+    color_roles = [k for k, (t, _v) in theme_struct.items() if t == "u32" and k != "button_weight"]
+    light = fns_by_key[("WidgetTheme", "light")]
+    desktop_metrics = {k: float(v) for k, v in re.findall(r"([a-z_]+):\s*([0-9.]+)\s*[,}]", light.body)}
+    def density(name):
+        body = fns_by_key[("WidgetTheme", name)].body
+        return {k: float(v) for k, v in re.findall(r"t\.([a-z_]+)\s*=\s*([0-9.]+)", body)}
+
     palettes = [
         name for name in ("light", "dark") if ("WidgetTheme", name) in fns_by_key
     ]
@@ -1302,8 +1339,23 @@ def build(
         "Alignment": _parse_enum(src_texts["src/composition.blood"], "Alignment"),
         "IconColor": _parse_enum(src_texts["src/icons.blood"], "IconColor"),
         "Transition": _parse_enum(src_texts["src/transitions.blood"], "Transition"),
+        "LoaderMode": _parse_enum(src_texts["src/loading.blood"], "LoaderMode"),
+        "AccessibleRole": _parse_enum(src_texts["src/services.blood"], "AccessibleRole"),
         "Change": _parse_enum(src_texts["src/actions.blood"], "Change"),
+        "MenuReply": _parse_enum(src_texts["src/menu.blood"], "MenuReply"),
         "PickerReply": _parse_enum(src_texts["src/picker.blood"], "PickerReply"),
+        "CalendarReply": _parse_enum(src_texts["src/calendar.blood"], "CalendarReply"),
+        "ColorReply": _parse_enum(src_texts["src/color_picker.blood"], "ColorReply"),
+        "DateOrder": _parse_enum(src_texts["src/date_time.blood"], "DateOrder"),
+        "DateSeparator": _parse_enum(src_texts["src/date_time.blood"], "DateSeparator"),
+        "DateTimeKind": _parse_enum(src_texts["src/date_field.blood"], "DateTimeKind"),
+        "DateTimeReply": _parse_enum(src_texts["src/date_field.blood"], "DateTimeReply"),
+        "DialogPlacement": _parse_enum(src_texts["src/overlay.blood"], "DialogPlacement"),
+        "PopoverSide": _parse_enum(src_texts["src/composition.blood"], "PopoverSide"),
+        "RowReply": _parse_enum(src_texts["src/table.blood"], "RowReply"),
+        "TabLayout": _parse_enum(src_texts["src/tabs.blood"], "TabLayout"),
+        "TabReply": _parse_enum(src_texts["src/tabs.blood"], "TabReply"),
+        "ToastReply": _parse_enum(src_texts["src/toasts.blood"], "ToastReply"),
     }
     valid_kinds = set(_variant_names(_parse_enum(src_texts["src/view.blood"], "ViewKind")))
 
@@ -1341,13 +1393,17 @@ def build(
     builtin_icons.sort()
     icon_ctors.sort(key=lambda item: item["name"])
 
+    factories = {f"View.{name}": fn for name, fn in view_ctors.items()}
+    factories.update({fn.name: fn for fn in all_fns
+                      if fn.vis == "priv" and not fn.owner and fn.return_type == "View"})
     controls_by_name: dict[str, dict[str, Any]] = {}
     for name in sorted(view_ctors):
         fn = view_ctors[name]
-        kind = _resolve_view_kind(fn, view_ctors, valid_kinds)
+        kind = _resolve_view_kind(fn, factories, valid_kinds)
         entry: dict[str, Any] = {
             "name": name,
-            "kind": kind,
+            # Keep the public v1 row classification for the dedicated segmented layout.
+            "kind": "Row" if kind == "Segments" else kind,
             "source": fn.source,
             "props": fn.params,
             "children": _control_children(fn, kind, validators),
@@ -1355,7 +1411,6 @@ def build(
             "motion": _control_motion(fn, kind),
             "decorative_in_visual_button": (
                 kind in validators["visual_content_kinds"]
-                and not _is_segmented(fn)
                 and not _is_form_field(fn)
             ),
             "constraints": _control_constraints(fn, kind, validators),
@@ -1372,9 +1427,11 @@ def build(
             entry["implicit_style"] = implicit
         controls_by_name[name] = entry
 
+    element_ctors = {fn.name: fn for fn in all_fns if fn.vis == "pub" and fn.owner is None and fn.return_type == "El"}
     recipe_entries, control_pointers = _analyze_recipes(
         recipes,
         controls_by_name,
+        element_ctors,
         view_methods,
         icon_fns,
         builtin_icons,
@@ -1429,11 +1486,29 @@ def build(
            ("artwork", "image", "rotated_image", "pixels", "linear_gradient", "radial_gradient")}
     art["Raster.new"] = describe("Raster", "new", static=True)
     art["Raster.push"] = describe("Raster", "push")
+
+    def model_methods(*owners):
+        methods = {}
+        for fn in all_fns:
+            if fn.vis != "pub" or fn.owner not in owners:
+                continue
+            # Drop only the receiver, including parameterized receivers such as Menu<T>.
+            receiver = fn.params and fn.params[0]["type"].split("<", 1)[0] == fn.owner
+            methods[f"{fn.owner}.{fn.name}"] = describe(fn.owner, fn.name, static=not receiver)
+        return methods
+
     elements = {
         "roots": {f"Frame.{name}": describe("Frame", name) for name in
-                  ("show", "show_actions", "place", "transition_from")},
-        "constructors": {fn.name: describe(None, fn.name) for fn in all_fns
-                         if fn.vis == "pub" and fn.owner is None and fn.return_type == "El"},
+                  ("show", "show_actions", "place", "place_actions", "fit_actions", "transition_from",
+                   "popover_actions", "hover_card_actions", "sheet_actions", "dialog_actions", "context_menu", "toasts")},
+        "constructors": {**{name: describe(None, name) for name in element_ctors},
+                         **{f"Frame.{fn.name}": describe("Frame", fn.name) for fn in all_fns
+                            if fn.vis == "pub" and fn.owner == "Frame" and fn.return_type == "El"}},
+        "commands": model_methods("Menu", "MenuBar", "ToastStack", "HoverCard", "Sheet", "DialogStyle"),
+        "editors": model_methods("Field", "Picker", "NumberField", "SliderRange", "ColorPicker", "Calendar", "DateTimeField"),
+        "collections": model_methods("Table", "Tree", "TabStrip", "Sortable", "SwipeRows"),
+        "navigation": model_methods("Navigation", "AppBar", "SplitPane"),
+        "values": model_methods("DateTimeFormat", "DateRange", "CivilDate", "ClockTime", "Hsva"),
         "modifiers": {fn.name: describe("El", fn.name) for fn in all_fns
                       if fn.vis == "pub" and fn.owner == "El"},
     }
@@ -1451,6 +1526,9 @@ def build(
     elements["modifiers"]["scroll"]["queries"] = {
         "Frame.scroll_info": describe("Frame", "scroll_info"), "ScrollInfo.limit": describe("ScrollInfo", "limit")
     }
+    elements["modifiers"]["selectable"]["queries"] = {
+        "Frame.selected_text": describe("Frame", "selected_text")
+    }
     return {
         "schema": SCHEMA_VERSION,
         "artwork": {"helpers": art, "assets": "assets/atlas/README.md",
@@ -1466,12 +1544,23 @@ def build(
             "scroll": defaults("element_scroll", "Scroll"),
             "style": style_defaults,
             "text_style": text_style_defaults,
+            "text_mark": defaults("text_selection", "TextMark"),
+            "toast_style": defaults("toasts", "ToastStyle"),
             "icon_style": defaults("icons", "IconStyle"),
+            "menu_item": defaults("menu", "MenuItem"),
+            "number_options": defaults("number_field", "NumberOptions"),
+            "slider_range": defaults("range_slider", "SliderRange"),
+            "date_time_format": defaults("date_time", "DateTimeFormat"),
+            "date_labels": defaults("date_labels", "DateLabels"),
+            "popover_style": defaults("overlay", "PopoverStyle"),
+            "dialog_style": defaults("overlay", "DialogStyle"),
             "form_field": {k: v for k, (_, v) in form_field_struct.items()},
             "theme": {
                 "palettes": palettes,
-                "comfortable": comfortable_metrics,
-                "compact": compact_metrics,
+                "literal": literal_metrics,
+                "desktop": {**literal_metrics, **desktop_metrics},
+                "comfortable": density("comfortable"),
+                "compact": density("compact"),
                 "color_roles": color_roles,
             },
         },
@@ -1494,10 +1583,14 @@ def build(
             "defaults": motion_defaults,
             "helpers": motion_helpers,
             "button_scale": {"props": ["style.hover_scale", "style.press_scale"],
+                             "automatic": style_defaults["press_scale"],
+                             "stock_press": float(stock_scale.group(1)),
+                             "widget_press": defaults("widgets", "WidgetStyle")["press_scale"],
                              "affects_layout": False, "affects_hit_bounds": False},
             "playback": {"icons": ["play", "pause"], "keep_key": True, "curve": motion_defaults["playback"]},
             "transitions": validators["transitions"],
-            "toggle": {"slot": validators["toggle_slot"], "curve": motion_defaults["toggle"]},
+            "toggle": {"slot": validators["toggle_slot"], "curve": motion_defaults["toggle"],
+                       "stock_curve": validators["toggle_stock"]},
             "segmented": {
                 "slot": validators["segmented_slot"],
                 **validators["segmented_curve"],

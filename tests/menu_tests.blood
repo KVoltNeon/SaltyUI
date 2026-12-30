@@ -1,0 +1,799 @@
+namespace salty
+
+@derive(Copy, std.Json)
+priv enum FileCommand { New, Export, Locked, Wrap, Close }
+
+priv fn file_menu() -> Menu<FileCommand> {
+    let file = Menu.new<FileCommand>(80)
+    assert file.add(81,"New",FileCommand.New,.{ shortcut: "Ctrl+N" })
+    assert file.add(82,"Export",FileCommand.Export)
+    assert file.add(83,"Locked",FileCommand.Locked,.{ disabled: true })
+    assert file.add(84,"Wrap",FileCommand.Wrap,.{ checked: .Some(true) })
+    assert file.add(85,"Close",FileCommand.Close,.{ shortcut: "Ctrl+W" })
+    move file
+}
+
+priv fn mount_file(mut f: Frame, file: Menu<FileCommand>) {
+    f.begin(.{ width: f.bounds.w,height: f.bounds.h })
+    assert f.show_actions<FileCommand>(col().pad(16.0).align(.Start,.Start)
+        .child(menu("file",file,"File").w(46.0)),WidgetTheme.dark())
+    f.commit()
+}
+
+test "command menu keeps the trigger label, skips disabled commands and runs once" {
+    let file = file_menu()
+    assert !file.add(81,"Duplicate",FileCommand.New)
+    assert !file.add(80,"Trigger",FileCommand.New)
+    assert !file.add(90," ",FileCommand.New)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+    f.focused = true
+    let out = Commands.new()
+    mount_file(mut f,file)
+    assert f.access.actionable(80) && f.request_focus(80)
+    let down = Event { kind: .KeyDown,data: .{ key: 40 } }
+    let enter = Event { kind: .KeyDown,data: .{ key: 13 } }
+    for key in [81u64,82,84] {
+        assert file.handle(down,f,mut out) is .Changed
+        mount_file(mut f,file)
+        assert f.focus == key && !f.access.actionable(83)
+    }
+    assert f.access.find(80,.Menu,.{ expanded: true }).is_some() && !f.access.actionable(80)
+    assert f.access.find(84,.CheckMenuItem,.{ checked: true, focused: true }).is_some()
+    assert f.target_bounds(84) == .Some(Rect.new(18.0,132.0,156.0,28.0))
+    assert file.handle(.{ kind: .Activate,data: .{ key: 83 } },f,mut out) is .Consumed
+    assert file.handle(enter,f,mut out) is .Run(.Wrap)
+    assert file.handle(enter,f,mut out) is .Consumed
+    assert file.update(84,.{ checked: .Some(false) })
+    mount_file(mut f,file)
+    assert f.focus == 80 && f.popup_trigger() == 0 && form_name(f) == "File"
+    assert file.handle(.{kind:.Activate,data:.{key:80}},f,mut out) is .Changed
+    mount_file(mut f,file)
+    assert f.focus == 81 && f.access.find(84,.CheckMenuItem,.{}).is_some()
+    assert file.handle(.{kind:.Activate,data:.{key:85}},f,mut out) is .Run(.Close)
+}
+
+test "a submenu restores its parent, then runs one leaf and restores the root trigger" {
+    let file = Menu.new<FileCommand>(80)
+    let sub = Menu.new<FileCommand>(82)
+    assert file.add(81,"New",FileCommand.New) && sub.add(86,"PDF",FileCommand.Export)
+    assert file.submenu("Export",move sub)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,260.0,200.0))
+    f.focused = true
+    let out = Commands.new()
+    mount_file(mut f,file)
+    assert f.request_focus(80)
+    for key in [40u64,40,39,37,13,27,39] {
+        let old = f.popup_trigger()
+        assert file.handle(.{ kind: .KeyDown,data: .{ key } },f,mut out) is .Changed
+        mount_file(mut f,file)
+        if key == 39 || key == 13 {
+            assert f.popup_trigger() == 82 && f.focus == 86 && !f.access.contains(81)
+            assert f.target_bounds(86) == .Some(Rect.new(176.0,78.0,73.0,28.0))
+        } else {
+            assert f.popup_trigger() == 80 && f.focus == (if old == 0 { 81 } else { 82 })
+            assert f.access.find(82,.MenuItem,.{ focused: old != 0, collapsed: true }).is_some()
+        }
+    }
+    assert file.handle(.{kind:.Activate,data:.{key:86}},f,mut out) is .Run(.Export)
+    mount_file(mut f,file)
+    assert f.focus == 80 && f.popup_trigger() == 0 && !f.access.contains(86)
+}
+
+test "duplicate keys in hidden submenus reject the declaration before paint" {
+    let file = file_menu()
+    let sub = Menu.new<FileCommand>(87)
+    assert sub.add(81,"PDF",FileCommand.Export)
+    assert file.submenu("Export as",move sub)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+    assert !f.show(menu("file",file,"File")) && f.issue().is_some()
+}
+
+priv fn paint_commands(mut f: Frame, file: Menu<u64>) {
+    f.begin(.{ width: 420.0, height: 240.0 })
+    assert f.show(col().pad(16.0).align(.Start,.Start).child(menu("file",file,"File").w(80.0)),WidgetTheme.dark())
+    f.commit()
+}
+
+test "cancel between a submenu request and paint leaves no orphaned branch" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,420.0,240.0))
+    f.focused = true
+    let out = Commands.new()
+    let file = Menu.new<u64>(80)
+    let child = Menu.new<u64>(81)
+    assert child.add(82,"Export PDF",123u64)
+    assert file.submenu("Export",move child)
+    let trigger = Event { kind: .Activate, data: .{ key: 80 } }
+    paint_commands(mut f,file)
+    assert file.handle(trigger,f,mut out) is .Changed
+    paint_commands(mut f,file)
+    assert f.popup_trigger() == 80 && f.focus == 81
+    assert file.handle(.{ kind: .KeyDown, data: .{ key: 39 } },f,mut out) is .Changed
+    let _ = file.handle(.{ kind: .Cancel, data: .{} },f,mut out)
+    paint_commands(mut f,file)
+    assert f.popup_trigger() == 0 && f.focus == 80
+    assert file.handle(trigger,f,mut out) is .Changed
+    paint_commands(mut f,file)
+    assert f.popup_trigger() == 80 && f.focus == 81 && !f.access.contains(82)
+}
+
+test "disabling the focused command cannot redirect a queued Enter to another command" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,420.0,240.0))
+    f.focused = true
+    let out = Commands.new()
+    let file = Menu.new<u64>(80)
+    assert file.add(81,"Save",1u64) && file.add(82,"Delete",2u64)
+    paint_commands(mut f,file)
+    assert file.handle(.{ kind: .Activate, data: .{ key: 80 } },f,mut out) is .Changed
+    paint_commands(mut f,file)
+    assert f.focus == 81 && file.update(81,.{ disabled: true })
+    let enter = Event { kind: .KeyDown, data: .{ key: 13 } }
+    assert !(file.handle(enter,f,mut out) is .Run(_))
+    paint_commands(mut f,file)
+    assert f.focus == 82 && file.handle(enter,f,mut out) is .Run(2)
+}
+
+test "a committed submenu consumes a second Enter until the parent repaints" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,420.0,240.0))
+    f.focused = true
+    let out = Commands.new()
+    let file = Menu.new<u64>(80)
+    let child = Menu.new<u64>(81)
+    assert child.add(82,"Export PDF",123u64)
+    assert file.submenu("Export",move child)
+    paint_commands(mut f,file)
+    assert file.handle(.{ kind: .Activate, data: .{ key: 80 } },f,mut out) is .Changed
+    let enter = Event { kind: .KeyDown, data: .{ key: 13 } }
+    paint_commands(mut f,file)
+    assert file.handle(enter,f,mut out) is .Changed
+    paint_commands(mut f,file)
+    assert f.popup_trigger() == 81 && f.focus == 82
+    assert file.handle(enter,f,mut out) is .Run(123)
+    assert file.handle(enter,f,mut out) is .Consumed
+    paint_commands(mut f,file)
+    assert f.popup_trigger() == 0 && f.focus == 80
+}
+
+test "an action menu filling the window can still expose and activate a command" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,120.0))
+    f.focused = true
+    let out = Commands.new()
+    let file = file_menu()
+    for open in [false,true] {
+        f.begin(.{ width: 180.0,height: 120.0 })
+        assert f.show(menu("file",file,"File"),WidgetTheme.light())
+        f.commit()
+        if !open { assert file.handle(.{kind:.Activate,data:.{key:80}},f,mut out) is .Changed }
+    }
+    assert f.focus == 81 && f.access.actionable(81)
+    assert file.handle(.{kind:.KeyDown,data:.{key:13}},f,mut out) is .Run(.New)
+}
+
+test "radio commands require an explicit checked state and keep their app owned values" {
+    let file = Menu.new<u64>(80)
+    assert !file.add(81,"Draft",1u64,.{ radio:true })
+    assert file.add(81,"Draft",1u64,.{ checked:.Some(false),radio:true })
+    assert file.add(82,"Full",2u64,.{ checked:.Some(true),radio:true })
+    assert !file.update(82,.{ radio:true })
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,420.0,240.0))
+    f.focused = true
+    let out = Commands.new()
+    paint_commands(mut f,file)
+    assert file.handle(.{ kind:.Activate,data:.{ key:80 } },f,mut out) is .Changed
+    paint_commands(mut f,file)
+    assert f.access.find(81,.RadioMenuItem,.{ focused:true }).is_some()
+    assert f.access.find(82,.RadioMenuItem,.{ checked:true }).is_some()
+    assert file.handle(.{ kind:.KeyDown,data:.{ key:32 } },f,mut out) is .Run(1)
+}
+
+priv fn branching_file() -> Menu<u64> {
+    let file = Menu.new<u64>(80)
+    let export = Menu.new<u64>(82)
+    let share = Menu.new<u64>(84)
+    assert file.add(81,"New",1u64)
+    assert export.add(91,"PDF",2u64) && export.add(92,"PNG",3u64)
+    assert share.add(93,"Mail",4u64)
+    assert file.submenu("Export",move export)
+    assert file.add(83,"Locked",5u64,.{ disabled:true })
+    assert file.submenu("Share",move share)
+    move file
+}
+
+priv fn open_branching(mut f: Frame, mut m: Menu<u64>, mut out: Commands) {
+    f.focused = true
+    paint_commands(mut f,m)
+    assert m.handle(.{ kind:.Activate,data:.{ key:80 } },f,mut out) is .Changed
+    paint_commands(mut f,m)
+    assert f.focus == 81
+}
+
+priv fn menu_move(x: f32, y: f32, ms: u64) -> Event {
+    Event { kind:.Move,data:.{ x,y },time_ns:ms*1000000 }
+}
+
+priv fn menu_after(ms: u64) -> Event {
+    Event { kind:.Timeout,data:.{ key:80 },time_ns:ms*1000000 }
+}
+
+test "menu dwell opens a preview, keeps parent focus and rechecks the live command" {
+    let m = branching_file()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,420.0,240.0))
+    let out = Commands.new()
+    open_branching(mut f,mut m,mut out)
+    assert m.handle(menu_move(42.0,90.0,100),f,mut out) is .Changed
+    assert out.items.len() == 1 && out.items[0] is .After { token,ms } && token == 80 && ms == 200
+    paint_commands(mut f,m)
+    assert f.focus == 82
+    let _ = m.handle(menu_move(70.0,87.0,240),f,mut out)
+    assert out.items.len() == 1
+    assert m.handle(menu_after(299),f,mut out) is .Consumed
+    paint_commands(mut f,m)
+    assert !f.access.contains(91)
+    assert m.handle(menu_after(300),f,mut out) is .Changed
+    paint_commands(mut f,m)
+    assert f.access.find(82,.MenuItem,.{ focused:true,expanded:true }).is_some()
+    assert f.focus == 82 && f.access.actionable(91) && f.hit(190.0,90.0) == 91
+    assert m.handle(menu_after(305),f,mut out) is .Ignored
+    assert m.update(91,.{ disabled:true })
+    assert !(m.handle(.{ kind:.Activate,data:.{ key:91 } },f,mut out) is .Run(_))
+    paint_commands(mut f,m)
+    assert m.handle(.{ kind:.Activate,data:.{ key:92 } },f,mut out) is .Run(3)
+    paint_commands(mut f,m)
+    assert f.focus == 80 && f.popup_trigger() == 0 && !f.access.contains(91)
+}
+
+test "menu switch, disabled row and cancelled dwell never dispatch an unintended action" {
+    let m = branching_file()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,420.0,240.0))
+    let out = Commands.new()
+    open_branching(mut f,mut m,mut out)
+    let _ = m.handle(menu_move(60.0,88.0,20),f,mut out)
+    let _ = m.handle(menu_move(60.0,146.0,110),f,mut out)
+    assert m.handle(menu_after(220),f,mut out) is .Consumed
+    paint_commands(mut f,m)
+    assert !f.access.contains(91) && !f.access.contains(93)
+    assert m.handle(menu_after(310),f,mut out) is .Changed
+    paint_commands(mut f,m)
+    assert f.access.actionable(93) && !f.access.contains(91)
+    let _ = m.handle(menu_move(60.0,88.0,320),f,mut out)
+    assert out.items.len() == 3 && out.items[2] is .After { ms,.. } && ms == 100
+    assert m.handle(menu_after(420),f,mut out) is .Changed
+    paint_commands(mut f,m)
+    assert f.access.actionable(91) && !f.access.contains(93)
+    let _ = m.handle(menu_move(60.0,119.0,500),f,mut out)
+    assert m.handle(menu_after(600),f,mut out) is .Changed
+    paint_commands(mut f,m)
+    assert !f.access.contains(91) && !f.access.actionable(83)
+    let _ = m.handle(menu_move(58.0,90.0,700),f,mut out)
+    let _ = m.handle(.{ kind:.Leave,data:.{} },f,mut out)
+    assert m.handle(menu_after(900),f,mut out) is .Ignored
+    let _ = m.handle(menu_move(58.0,90.0,910),f,mut out)
+    assert m.handle(.{ kind:.KeyDown,data:.{ key:27 } },f,mut out) is .Changed
+    paint_commands(mut f,m)
+    assert m.handle(menu_after(1110),f,mut out) is .Ignored
+    assert f.popup_trigger() == 0 && f.focus == 80
+}
+
+test "Enter after moving past a branch to a disabled row uses the focused branch" {
+    let m = branching_file()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,420.0,240.0))
+    let out = Commands.new()
+    open_branching(mut f,mut m,mut out)
+    assert m.handle(menu_move(55.0,94.0,100),f,mut out) is .Changed
+    paint_commands(mut f,m)
+    let _ = m.handle(menu_move(55.0,119.0,200),f,mut out)
+    paint_commands(mut f,m)
+    assert m.handle(menu_after(300),f,mut out) is .Ignored
+    assert f.focus == 82 && f.hover == 0 && !f.access.contains(91)
+    assert m.handle(.{ kind:.KeyDown,data:.{ key:13 } },f,mut out) is .Changed
+    paint_commands(mut f,m)
+    assert f.focus == 91 && f.popup_trigger() == 82
+}
+
+test "menu aim defers a diagonal crossing, transfers focus on entry and returns by keyboard" {
+    let m = branching_file()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,420.0,240.0))
+    let out = Commands.new()
+    open_branching(mut f,mut m,mut out)
+    let _ = m.handle(menu_move(50.0,90.0,50),f,mut out)
+    assert m.handle(menu_after(250),f,mut out) is .Changed
+    paint_commands(mut f,m)
+    let _ = m.handle(menu_move(100.0,105.0,300),f,mut out)
+    let _ = m.handle(menu_move(140.0,112.0,360),f,mut out)
+    assert m.handle(menu_after(400),f,mut out) is .Consumed
+    assert out.items.len() == 3 && out.items[2] is .After { ms,.. } && ms == 60
+    assert m.handle(menu_move(196.0,117.0,431),f,mut out) is .Changed
+    paint_commands(mut f,m)
+    assert f.popup_trigger() == 82 && f.focus == 92 && !f.access.contains(81)
+    assert m.handle(menu_after(460),f,mut out) is .Ignored
+    assert m.handle(.{ kind:.KeyDown,data:.{ key:37 } },f,mut out) is .Changed
+    paint_commands(mut f,m)
+    assert f.focus == 82 && f.popup_trigger() == 80
+}
+
+test "menu aim mirrors on the left, ignores repeated points and bounds continuous motion" {
+    for side in [1.0f32,-1.0] {
+        let box = Rect.new(160.0,10.0,160.0,100.0)
+        let child = Rect.new(160.0+160.0*side,10.0,160.0,100.0)
+        let a = MenuAim { point:.{ x:240.0,y:40.0 } }
+        for i in 0..14u64 {
+            let point = Point { x:240.0+side*(i+1).to_f32(),y:40.0 }
+            menu_aim(mut a,100000000+i*90000000,point,box,child)
+            a.point = point
+            let grace = a.grace
+            menu_aim(mut a,150000000+i*90000000,point,box,child)
+            assert a.grace == grace
+        }
+        assert a.grace == 1100000000 && a.lock == 1100000000
+        menu_aim(mut a,1400000000,.{ x:240.0,y:55.0 },box,child)
+        assert a.grace == 0 && a.lock == 1100000000
+    }
+}
+
+priv struct MenuProbe {
+    priv file: Menu<u64>
+    priv ran: u64 = 0
+    priv primary: u64 = 0
+}
+
+impl Application for MenuProbe {
+    fn view(app: MenuProbe, mut f: Frame) {
+        assert f.show(col().pad(16.0).align(.Start,.Start).child(menu("file",app.file,"File").w(80.0)),WidgetTheme.dark())
+    }
+
+    fn event(mut app: MenuProbe, e: Event, f: Frame, mut out: Commands) -> Update {
+        match app.file.handle(e,f,mut out) {
+            .Changed => .Redraw
+            .Run(id) => { app.ran += id; .Redraw }
+            .Consumed => .Quiet
+            .Ignored => {
+                if e.kind == .Activate && e.data.key == f.path(["record"]) { app.primary += 1 }
+                .Quiet
+            }
+        }
+    }
+}
+
+test "direct press from a submenu into its parent uses the same enabled row on release" {
+    for paint in [false,true] {
+        for y in [146.0f32,60.0,118.0,89.0] {
+            let app = MenuProbe { file:branching_file() }
+            let f = Frame.new(0,0,Rect.new(0.0,0.0,420.0,240.0))
+            let out = Commands.new()
+            open_branching(mut f,mut app.file,mut out)
+            let _ = dispatch(mut app,mut f,menu_move(55.0,94.0,300),mut out)
+            let _ = dispatch(mut app,mut f,menu_after(500),mut out)
+            paint_commands(mut f,app.file)
+            let _ = dispatch(mut app,mut f,menu_move(210.0,94.0,600),mut out)
+            paint_commands(mut f,app.file)
+            assert f.popup_trigger() == 82 && f.focus == 91 && !f.access.contains(81)
+            let down = Packet { key:1,x:55.0,y }
+            let _ = dispatch(mut app,mut f,.{ kind:.Down,data:down,time_ns:700000000 },mut out)
+            assert app.ran == 0
+            if paint { paint_commands(mut f,app.file) }
+            let up = Packet { y:if y == 89.0 { 60.0 } else { y },..down }
+            let _ = dispatch(mut app,mut f,.{ kind:.Up,data:up,time_ns:750000000 },mut out)
+            paint_commands(mut f,app.file)
+            if y == 146.0 {
+                assert f.popup_trigger() == 80 && f.focus == 84 && f.access.actionable(93)
+                assert f.access.find(84,.MenuItem,.{ expanded:true,focused:true }).is_some()
+                let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27 } },mut out)
+                paint_commands(mut f,app.file)
+                assert f.popup_trigger() == 0 && f.focus == 80 && !f.access.contains(93)
+            }
+            if y == 60.0 { assert f.popup_trigger() == 0 && f.focus == 80 }
+            assert app.ran == (if y == 60.0 { 1 } else { 0 })
+        }
+    }
+}
+
+test "an exiting submenu blocks the old footprint without keeping actions and rolls back on invalid layout" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,420.0,240.0))
+    let out = Commands.new()
+    let app = MenuProbe { file:branching_file() }
+    open_branching(mut f,mut app.file,mut out)
+    let _ = app.file.handle(menu_move(55.0,94.0,300),f,mut out)
+    let _ = app.file.handle(menu_after(500),f,mut out)
+    paint_commands(mut f,app.file)
+    assert f.menu_layers.len() == 2
+    f.begin(.{ width:240.0,height:160.0 })
+    assert !f.show(row().named("invalid").scroll())
+    f.commit()
+    assert f.menu_layers.len() == 2 && f.hit(210.0,94.0) == 91
+    let _ = app.file.handle(.{ kind:.KeyDown,data:.{ key:27 } },f,mut out)
+    for now in [600000000u64,650000000,1100000000] {
+        f.begin_at(.{ width:420.0,height:240.0 },now)
+        assert f.button(19,Rect.new(182.0,78.0,140.0,28.0),"Under")
+        app.view(mut f)
+        f.commit()
+        assert f.menu_layers.is_empty() && f.popup_trigger() == 0
+        assert !f.access.contains(91) && f.focus == 80 && f.scene.is_balanced()
+        assert f.hit(210.0,94.0) == (if now == 1100000000 { 19 } else { 0 })
+    }
+    assert !f.animating()
+}
+
+test "a press can reach a new submenu row without an intervening pointer move" {
+    let app = MenuProbe { file:branching_file() }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,420.0,240.0))
+    let out = Commands.new()
+    open_branching(mut f,mut app.file,mut out)
+    let _ = dispatch(mut app,mut f,menu_move(55.0,94.0,300),mut out)
+    let _ = dispatch(mut app,mut f,menu_after(500),mut out)
+    paint_commands(mut f,app.file)
+    let _ = dispatch(mut app,mut f,menu_move(210.0,94.0,600),mut out)
+    paint_commands(mut f,app.file)
+    assert f.focus == 91
+    let press = Packet { key:1,x:210.0,y:118.0 }
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:press,time_ns:700000000 },mut out)
+    paint_commands(mut f,app.file)
+    assert f.focus == 92 && f.pressed == 92 && app.ran == 0
+    assert f.access.find(92,.MenuItem,.{ focused:true }).is_some()
+    let _ = dispatch(mut app,mut f,.{ kind:.Up,data:press,time_ns:750000000 },mut out)
+    paint_commands(mut f,app.file)
+    assert f.focus == 80 && f.popup_trigger() == 0 && app.ran == 3
+}
+
+test "partial commands retain row geometry while host and pointer hits stay inside the viewport" {
+    let file = file_menu()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,260.0,182.0))
+    let out = Commands.new()
+    mount_file(mut f,file)
+    assert file.handle(.{kind:.Activate,data:.{key:80}},f,mut out) is .Changed
+    mount_file(mut f,file)
+    assert f.access.entry(85) is .Some(row) && row.y == 160.0 && row.height == 28.0
+    assert f.target_bounds(85) == .Some(Rect.new(18.0,160.0,156.0,11.0))
+    assert f.hit(32.0,170.0) == 85 && f.hit(32.0,172.0) == 0
+    let published = clipped_entries(f.access)
+    assert published.len() == 6 && published[5].key == 85 && published[5].height == 11.0
+    assert f.access.entry(85) is .Some(unchanged) && unchanged.height == 28.0
+    assert file.handle(.{ kind:.KeyDown,data:.{ key:27 } },f,mut out) is .Changed
+    mount_file(mut f,file)
+    assert f.access.clips.is_empty() && f.access.len() == 1
+}
+
+priv fn context_row(mut f: Frame, file: Menu<u64>, disabled: bool = false) {
+    f.begin_at(.{ width:f.bounds.w,height:f.bounds.h },f.time_ns+16666667)
+    let t = WidgetTheme.dark()
+    assert f.show_actions<u64>(col().pad(16.0).gap(12.0)
+        .child(button("record","Record",77u64,.{ disabled }).h(72.0))
+        .child(button("after","After",78u64)),t)
+    assert f.context_menu(["record"],file,"Actions",t)
+    f.commit()
+}
+
+test "context commands open at the release position and restore the original button" {
+    let app = MenuProbe { file:branching_file() }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,400.0,300.0))
+    let out = Commands.new()
+    f.focused = true
+    context_row(mut f,app.file)
+    let row = f.path(["record"])
+    assert f.access.find(row,.Button).is_some()
+    assert f.action<u64>(.{ kind:.Activate,data:.{ key:row } }) == .Some(77)
+    let press = Packet { key:2,x:32.0,y:30.0 }
+    let up = Event { kind:.Up,data:.{ key:2,x:88.0,y:62.0 } }
+    let _ = dispatch(mut app,mut f,up,mut out)
+    context_row(mut f,app.file)
+    assert f.popup_trigger() == 0
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:press },mut out)
+    context_row(mut f,app.file)
+    assert f.popup_trigger() == 0 && f.focus == 0
+    let _ = dispatch(mut app,mut f,up,mut out)
+    context_row(mut f,app.file)
+    assert f.focus == 81 && f.popup_trigger() == 80 && app.ran == 0
+    assert f.menu_layers[0].box == Rect.new(88.0,62.0,160.0,116.0)
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:13 } },mut out)
+    context_row(mut f,app.file)
+    assert app.ran == 1 && f.has_focus(row) && f.popup_trigger() == 0
+    assert f.pointer_focus == row && f.hit(104.0,74.0) == row
+}
+
+test "only a matching uncancelled secondary press can open a context menu" {
+    for cancel in [Kind.Cancel,.Blur,.Up,.Down] {
+        let app = MenuProbe { file:branching_file() }
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,400.0,300.0))
+        let out = Commands.new()
+        f.focused = true
+        context_row(mut f,app.file)
+        let press = Packet { key:2,x:32.0,y:30.0 }
+        let _ = dispatch(mut app,mut f,.{ kind:.Down,data:press },mut out)
+        if cancel == .Down { context_row(mut f,app.file,true) }
+        let _ = dispatch(mut app,mut f,.{ kind:cancel,data:.{ key:2,x:32.0,y:115.0 } },mut out)
+        f.focused = true
+        context_row(mut f,app.file)
+        let _ = dispatch(mut app,mut f,.{ kind:.Up,data:press },mut out)
+        context_row(mut f,app.file)
+        assert f.popup_trigger() == 0 && app.ran == 0
+    }
+}
+
+test "a secondary press cannot cross an interruption to its context binding" {
+    for change in 0..4 {
+        let app = MenuProbe { file:branching_file() }
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,400.0,300.0))
+        let out = Commands.new()
+        f.focused = true
+        context_row(mut f,app.file)
+        let press = Packet { key:2,x:32.0,y:30.0 }
+        let _ = dispatch(mut app,mut f,.{ kind:.Down,data:press },mut out)
+        if change == 1 {
+            context_row(mut f,app.file,true)
+        } else if change > 1 {
+            f.begin(.{ width:400.0,height:300.0 })
+            assert f.show_actions<u64>(col().pad(16.0).child(button("record","Record",77u64).h(72.0)))
+            if change == 3 {
+                assert f.context_menu(["record"],app.file,"Actions")
+                f.begin_modal()
+            }
+            f.commit()
+        }
+        context_row(mut f,app.file)
+        let _ = dispatch(mut app,mut f,.{ kind:.Up,data:press },mut out)
+        context_row(mut f,app.file)
+        assert f.popup_trigger() == (if change == 0 { 80 } else { 0 })
+        assert app.primary == 0 && app.ran == 0
+    }
+}
+
+test "a pending context menu cannot leak Enter or Space to the invoking button" {
+    let app = MenuProbe { file:branching_file() }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,400.0,300.0))
+    let out = Commands.new()
+    f.focused = true
+    context_row(mut f,app.file)
+    let row = f.path(["record"])
+    assert f.request_focus(row)
+    let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:93}},mut out)
+    for key in [13u64,32] {
+        let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key}},mut out)
+    }
+    let _ = dispatch(mut app,mut f,.{kind:.Activate,data:.{key:row}},mut out)
+    assert app.primary == 0 && app.ran == 0
+    let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:27}},mut out)
+    context_row(mut f,app.file)
+    assert f.popup_trigger() == 0 && f.has_focus(row)
+    let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:13}},mut out)
+    assert app.primary == 1 && app.ran == 0
+}
+
+priv struct RepostProbe {
+    priv first: Menu<u64>
+    priv second: Menu<u64>
+    priv cover: bool = false
+    priv presses: u64 = 0
+    priv releases: u64 = 0
+    priv actions: u64 = 0
+}
+
+impl Application for RepostProbe {
+    fn view(app: RepostProbe, mut f: Frame) {
+        assert f.show_actions<u64>(col().pad(16.0).gap(12.0)
+            .child(button("first","First",1u64).h(48.0))
+            .child(button("second","Second",2u64).h(48.0)))
+        assert f.context_menu(["first"],app.first,"First commands")
+        assert f.context_menu(["second"],app.second,"Second commands")
+        if app.cover { let _ = f.dialog(300,0,240.0,120.0) }
+    }
+
+    fn event(mut app: RepostProbe, e: Event, f: Frame, mut out: Commands) -> Update {
+        if e.kind == .Down { app.presses += 1 }
+        if e.kind == .Up { app.releases += 1 }
+        if e.kind == .Activate { app.actions += 1 }
+        let reply = app.first.handle(e,f,mut out)
+        if reply is .Ignored { reply = app.second.handle(e,f,mut out) }
+        if reply is .Run(_) { app.actions += 1 }
+        if reply is .Changed { .Redraw } else { .Quiet }
+    }
+}
+
+test "Windows secondary dismissal resolves both points against the newly exposed page once" {
+    let size = Packet { width:420.0,height:280.0 }
+    for redraw in [true,false] {
+        for trial in 0..6 {
+            let next = Menu.new<u64>(170)
+            assert next.add(171,"Help",9u64)
+            let app = RepostProbe { first:branching_file(),second:move next }
+            let f = Frame.new(0,0,Rect.new(0.0,0.0,420.0,280.0))
+            let out = Commands.new()
+            f.focused = true
+            draw_at(app,mut f,size,1)
+            for kind in [Kind.Down,.Up] {
+                let _ = dispatch(mut app,mut f,.{kind,data:.{key:2,x:40.0,y:32.0}},mut out)
+            }
+            draw_at(app,mut f,size,50000000)
+            assert f.popup_trigger() == 80
+            let mods = if trial == 1 { 0u32 } else { 8u32 }
+            let down = Packet { key:2,modifiers:mods,x:310.0,y:if trial == 5 { 70.0 } else { 90.0 } }
+            let _ = dispatch(mut app,mut f,.{kind:.Down,data:down,time_ns:100000000},mut out)
+            if trial == 3 { app.cover = true }
+            if trial == 4 { let _ = dispatch(mut app,mut f,.{kind:.Cancel,data:.{}},mut out) }
+            if redraw { draw_at(app,mut f,size,100000000) }
+            let up = Packet { key:2,x:322.0,y:if trial == 2 { 40.0 } else { 102.0 } }
+            let _ = dispatch(mut app,mut f,.{kind:.Up,data:up,time_ns:120000000},mut out)
+            draw_at(app,mut f,size,200000000)
+            assert app.presses == 2 && app.actions == 0
+            assert f.popup_trigger() == (if trial == 0 { 170 } else if trial == 3 { 300 } else { 0 })
+            if trial == 0 {
+                assert f.focus == 171 && app.releases == 2
+                assert f.menu_layers[0].box == Rect.new(162.0,102.0,160.0,32.0)
+            } else if trial != 4 { assert app.releases == 1 }
+        }
+    }
+}
+
+test "Shift F10 and the Menu key anchor to the focused clipped row and support nested commands" {
+    let app = MenuProbe { file:branching_file() }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,236.0,174.0))
+    let out = Commands.new()
+    f.focused = true
+    context_row(mut f,app.file)
+    let row = f.path(["record"])
+    let menu_key = Event { kind:.KeyDown,data:.{ key:93 } }
+    assert app.file.handle(menu_key,f,mut out) is .Ignored
+    assert f.request_focus(row)
+    for mods in [0u32,3,5] {
+        assert app.file.handle(.{ kind:.KeyDown,data:.{ key:121,modifiers:mods } },f,mut out) is .Ignored
+    }
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:121,modifiers:1 } },mut out)
+    context_row(mut f,app.file)
+    assert f.focus == 81 && f.menu_layers[0].box == Rect.new(16.0,9.0,160.0,79.0)
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:9 } },mut out)
+    context_row(mut f,app.file)
+    assert f.focus == 81 && f.popup_trigger() == 80
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27 } },mut out)
+    context_row(mut f,app.file)
+    assert f.has_focus(row)
+    let _ = dispatch(mut app,mut f,menu_key,mut out)
+    context_row(mut f,app.file)
+    for key in [40u64,39,40] {
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key } },mut out)
+        context_row(mut f,app.file)
+    }
+    assert f.focus == 92 && f.access.actionable(81) && f.access.actionable(92)
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:13 } },mut out)
+    context_row(mut f,app.file)
+    assert app.ran == 3 && f.has_focus(row) && f.popup_trigger() == 0
+}
+
+test "losing a context target cancels commands and a duplicate declaration rolls back" {
+    let file = branching_file()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,400.0,300.0))
+    let out = Commands.new()
+    f.focused = true
+    context_row(mut f,file)
+    let row = f.path(["record"])
+    assert f.request_focus(row)
+    let revision = f.revision()
+    f.begin(.{ width:400.0,height:300.0 })
+    assert f.show_actions<u64>(button("record","Record",77u64))
+    assert f.context_menu(["record"],file,"Commands")
+    let other = Menu.new<u64>(200)
+    assert other.add(201,"Save",7u64)
+    assert !f.context_menu(["record"],other,"Other")
+    f.commit()
+    assert f.revision() == revision && f.focus == row
+    assert file.handle(.{ kind:.KeyDown,data:.{ key:93 } },f,mut out) is .Changed
+    context_row(mut f,file)
+    assert f.popup_trigger() == 80
+    context_row(mut f,file,true)
+    assert f.popup_trigger() == 0 && !f.access.actionable(81)
+    context_row(mut f,file)
+    assert f.popup_trigger() == 0
+    assert file.handle(.{ kind:.Activate,data:.{ key:81 } },f,mut out) is .Ignored
+}
+
+priv fn modal_context_row(mut f: Frame, file: Menu<u64>) {
+    f.begin_at(.{width:f.bounds.w,height:f.bounds.h},f.time_ns+16666667)
+    let t = WidgetTheme.dark()
+    f.set_label_metrics("Tools",13.0,500,.{ width:32.0,height:16.0,baseline:12.0 })
+    assert f.show_actions<u64>(col().pad(16.0).child(button("open","Open",7u64).size(72.0,28.0)),t)
+    let body = row().gap(8.0).h(28.0).child(button("apply","Apply",3u64).size(72.0,28.0))
+        .child(button("done","Done",4u64).size(72.0,28.0))
+    assert f.dialog_actions<u64>(["open"],true,"Tools",move body,4u64,t,.{width:224.0,height:132.0})
+    assert f.context_menu(["open","done"],file,"Actions",t)
+    f.commit()
+}
+
+test "Escape from a context menu restores the invoking button inside a dialog" {
+    let app = MenuProbe { file:branching_file() }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,400.0,300.0))
+    let out = Commands.new()
+    f.focused = true
+    modal_context_row(mut f,app.file)
+    let done = f.path(["open","done"])
+    assert f.request_focus(done)
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{key:93} },mut out)
+    modal_context_row(mut f,app.file)
+    assert f.popup_trigger() == 80 && f.has_focus(81)
+    let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:27}},mut out)
+    modal_context_row(mut f,app.file)
+    assert f.popup_trigger() == f.path(["open"])
+    assert f.has_focus(done)
+}
+
+test "nested command can restore a modal context target" {
+    let app = MenuProbe { file:branching_file() }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,400.0,300.0))
+    let out = Commands.new()
+    f.focused = true
+    modal_context_row(mut f,app.file)
+    let done = f.path(["open","done"])
+    assert f.request_focus(done)
+    for key in [93u64,40,39,40] {
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{key} },mut out)
+        modal_context_row(mut f,app.file)
+    }
+    assert f.popup_trigger() == 82 && f.has_focus(92)
+    let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:13}},mut out)
+    modal_context_row(mut f,app.file)
+    assert f.popup_trigger() == f.path(["open"])
+    assert f.has_focus(done)
+}
+
+test "clipped commands keep ordered labels but require a visible row for activation" {
+    let file = file_menu()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,260.0,132.0))
+    let out = Commands.new()
+    f.focused = true
+    mount_file(mut f,file)
+    assert file.handle(.{kind:.Activate,data:.{key:80}},f,mut out) is .Changed
+    mount_file(mut f,file)
+    assert f.access.len() == 6 && f.access.entry(85) is .Some(last) && last.height == 28.0
+    assert f.target_bounds(85).is_none() && !f.access.actionable(85)
+    let native = clipped_entries(f.access)
+    assert native[5].key == 85 && native[5].height == 0.0 && native[5].state == OFFSCREEN
+    // An open popup consumes stale activation. Enter requests a fresh
+    // paint until the new keyboard cursor has a visible command.
+    assert file.handle(.{kind:.Activate,data:.{key:85}},f,mut out) is .Consumed
+    assert file.handle(.{kind:.KeyDown,data:.{key:35}},f,mut out) is .Changed
+    assert file.handle(.{kind:.KeyDown,data:.{key:13}},f,mut out) is .Changed
+    mount_file(mut f,file)
+    assert f.focus == 85 && f.access.actionable(85) && !f.access.actionable(81)
+    assert file.handle(.{kind:.KeyDown,data:.{key:13}},f,mut out) is .Run(.Close)
+}
+
+test "a context menu parent can be invoked while the keyboard cursor is in a submenu" {
+    let app = MenuProbe { file:branching_file() }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,480.0,320.0))
+    let out = Commands.new()
+    f.focused = true
+    context_row(mut f,app.file)
+    assert f.request_focus(f.path(["record"]))
+    for key in [93u64,40,39] {
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{key} },mut out)
+        context_row(mut f,app.file)
+    }
+    assert f.popup_trigger() == 82 && f.has_focus(91) && f.access.actionable(81)
+    let _ = dispatch(mut app,mut f,.{kind:.Activate,data:.{key:81}},mut out)
+    context_row(mut f,app.file)
+    assert f.popup_trigger() == 0 && app.ran == 1
+}
+
+test "reopening at another point during a context exit moves both painting and hits" {
+    for reduced in [false,true] {
+        let a = MenuProbe { file:branching_file() }
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,400.0,300.0))
+        let out = Commands.new()
+        f.focused = true
+        f.set_reduced_motion(reduced)
+        context_row(mut f,a.file)
+        let row = f.path(["record"])
+        assert f.request_focus(row)
+        let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key:93 } },mut out)
+        for i in 0..18 { context_row(mut f,a.file) }
+        assert f.menu_layers[0].box.y == 88.0
+        let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key:27 } },mut out)
+        context_row(mut f,a.file)
+        assert f.has_focus(row) && f.pointer_focus != row
+        for kind in [Kind.Down,.Up] {
+            let _ = dispatch(mut a,mut f,.{ kind,data:.{key:2,x:86.0,y:36.0} },mut out)
+            context_row(mut f,a.file)
+        }
+        let box = f.menu_layers[0].box
+        if reduced { assert box.x == 86.0 && box.y == 36.0 }
+        else { assert (box.x-18.0).abs() < 0.1 && (box.y-86.5).abs() < 0.1 }
+        assert f.hit(box.x+10.0,box.y+12.0) == 81
+        for i in 0..65 { context_row(mut f,a.file) }
+        assert f.menu_layers[0].box == Rect.new(86.0,36.0,160.0,116.0)
+    }
+}

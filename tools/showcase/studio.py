@@ -1,4 +1,4 @@
-"""Build the independent Windows demo collection and replay its visual tests."""
+"""Build the desktop demo collection and replay its visual tests on Windows or Linux."""
 from pathlib import Path
 import argparse
 import hashlib
@@ -50,12 +50,16 @@ def check_tests(output, expected):
 def capture(blood, app, source, tests, dest, work):
     name, w, h, cw, ch, key, interaction = CASES[app]
     stage_renderer(work, w, h)
+    shutil.copyfile(ROOT / "examples/studio/shared.blood", work / "shared.blood")
     shutil.copytree(ROOT / "assets/atlas", work / "assets/atlas")
     driver = (HERE / "studio.blood.in").read_text(encoding="utf8")
     for token, value in dict(W=w, H=h, CW=cw, CH=ch, KEY=key).items():
         driver = driver.replace("@" + token + "@", str(value))
     (work / "app.blood").write_text(source.split("pub fn main()")[0] + driver, encoding="utf8")
-    run([blood, "build", f"salty.studio.{app}.main", "-o", "sample.exe"], work)
+    # The bitmap driver is a different workspace from the caller's package.
+    env = os.environ.copy()
+    env.pop("BLOOD_DB", None)
+    run([blood, "build", f"salty.studio.{app}.main", "-o", "sample.exe"], work, env=env)
     result = run([work / "sample.exe"], work, stdout=subprocess.PIPE)
     trees = [json.loads(line) for line in result.stdout.splitlines()]
     raw = work / "frames.bgra"
@@ -78,6 +82,7 @@ def capture(blood, app, source, tests, dest, work):
     if len({(dest / s["image"]).read_bytes() for s in samples[:-1]}) < 2:
         raise ValueError(f"{app} replay had no visible change")
     report = dict(id=app, name=name, interaction=interaction, tests=tests, samples=samples,
+                  executable=app + ".exe" if os.name == "nt" else "./" + app, host=sys.platform,
                   sha256=hashlib.sha256(source.encode()).hexdigest())
     (dest / f"{app}.json").write_text(json.dumps(report, ensure_ascii=False), encoding="utf8")
     return report
@@ -94,8 +99,12 @@ def main():
     if set(apps) - CASES.keys():
         parser.error("Choose from " + ", ".join(CASES))
     blood = shutil.which(args.blood)
-    if os.name != "nt" or not blood or not shutil.which("llvm-objcopy"):
-        parser.error("Use Windows with BLOOD 0.0.26 and LLVM on PATH")
+    if not blood:
+        parser.error("Use BLOOD 0.0.26 on PATH or specify --blood")
+    if os.name == "nt" and not shutil.which("llvm-objcopy"):
+        parser.error("Windows builds require llvm-objcopy on PATH")
+    if os.name != "nt" and not (sys.platform == "linux" and sys.byteorder == "little"):
+        parser.error("Use Windows or little-endian Linux")
     if args.review and not shutil.which("ffmpeg"):
         parser.error("FFmpeg is required for --review")
     dest = args.out.resolve()
@@ -118,9 +127,10 @@ def main():
         print("Building", app, flush=True)
         with tempfile.TemporaryDirectory(dir=dest, ignore_cleanup_errors=True) as folder:
             work = Path(folder)
-            binary = work / "app.exe"
+            binary = work / "app.exe" if os.name == "nt" else dest / app
             run([blood, "build", f"salty.studio.{app}.main", "-o", binary], ROOT)
-            run(["llvm-objcopy", "--subsystem=windows", binary, dest / (app + ".exe")], ROOT)
+            if os.name == "nt":
+                run(["llvm-objcopy", "--subsystem=windows", binary, dest / (app + ".exe")], ROOT)
             if args.review:
                 reports.append(capture(blood, app, texts[app], tests[app], dest, work))
     if args.review:

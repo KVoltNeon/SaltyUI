@@ -1,0 +1,555 @@
+namespace salty
+
+// Selection, row navigation and divider behavior informed by Rune 4db55851,
+// rune-headless and rune-kit-core (MIT, copyright 2026 Anomaly, see NOTICE.md).
+
+/// A table or tree consumes only events for its own committed controls.
+/// Reorder app data after Sort. Open identifies a stable row, never its position.
+@derive(Copy, Eq)
+pub enum RowReply { Ignored, Changed, Open(u64), Sort { column: u64, descending: bool } }
+
+/// Stable positive IDs. Cursor may be outside the selection after a toggle.
+pub struct RowSelection {
+    pub multiple: bool = false
+    pub selected: Set<u64>
+    pub cursor: u64 = 0
+    priv anchor: u64 = 0
+    priv index: u64 = 0
+    priv anchor_index: u64 = 0
+    priv version: u64 = 0
+    priv last: RowClick = .{}
+}
+
+@derive(Copy)
+priv struct RowClick {
+    priv key: u64 = 0
+    priv at: u64 = 0
+}
+
+priv fn double_click(mut last: RowClick, key: u64, now: u64) -> bool {
+    let twice = now > 0 && last.key == key && now >= last.at && now-last.at <= 400000000
+    last = if twice { .{} } else { RowClick { key,at:now } }
+    twice
+}
+
+priv fn row_selection(multiple: bool) -> RowSelection {
+    RowSelection { multiple,selected: Set.new() }
+}
+
+priv fn row_index_of(id: u64, hint: u64, count: u64, id_at: u64 -> u64) -> Option<u64> {
+    if id == 0 { return .None }
+    if hint < count {
+        if id_at(hint) == id { return .Some(hint) }
+        if id_at(count-1-hint) == id { return .Some(count-1-hint) }
+    }
+    for i in 0..count { if id_at(i) == id { return .Some(i) } }
+    .None
+}
+
+priv fn select_row(mut s: RowSelection, index: u64, count: u64, extend: bool, toggle: bool,
+    reveal: bool, id_at: u64 -> u64) -> RowReply {
+    if index >= count { return .Ignored }
+    let id = id_at(index)
+    if id == 0 { return .Ignored }
+    if s.multiple && extend && row_index_of(s.anchor,s.anchor_index,count,id_at) is .Some(anchor) {
+        s.anchor_index = anchor
+        s.selected.clear()
+        for i in std.num.min(index,anchor)..std.num.max(index,anchor)+1 {
+            let item = id_at(i)
+            if item != 0 { let _ = s.selected.insert(item) }
+        }
+    } else {
+        s.anchor = id
+        s.anchor_index = index
+        if !s.multiple || !toggle { s.selected.clear() }
+        if !s.selected.remove(id) { let _ = s.selected.insert(id) }
+    }
+    s.cursor = id
+    s.index = index
+    if reveal { s.version = s.version.saturating_add(1) }
+    .Changed
+}
+
+// Resolve a mounted row by the geometry committed with its hit. Reject a
+// delayed activation if the app has replaced or reordered those rows.
+priv fn row_input(mut s: RowSelection, e: Event, f: Frame, mut out: Commands,
+    owner: u64, count: u64, id_at: u64 -> u64) -> RowReply {
+    if e.kind is .Blur | .Cancel | .KeyDown | .Wheel || e.kind == .Down && f.pressed != s.last.key { s.last = .{} }
+    let focus = e.kind == .Focus && f.has_focus(e.data.key)
+    let down = e.kind == .Down && e.data.key == 1
+    if !focus && !down && !accepted_press(f,e) { return .Ignored }
+    for pane in f.scrolls {
+        if pane.key != owner || !pane.active { continue }
+        if down {
+            if scroll_owns(pane,f.pressed) { out.send(.Focus(owner)) }
+            break
+        }
+        let .Some(cursor) = pane.cursor else { break }
+        for stop in pane.stops {
+            if stop.key != e.data.key || stop.hidden { continue }
+            let index = (pane.rows.top(stop.row)/cursor.height.to_f64()).round().to_u64()
+            if index >= count { break }
+            let id = id_at(index)
+            if id == 0 || f.find_key(owner,"$id") != .Some(stop.key) { break }
+            out.send(.Focus(owner))
+            if !focus { return select_row(mut s,index,count,e.shift(),e.control(),false,id_at) }
+            // Native focus names a specific child. Keep one keyboard stop,
+            // move the cursor and preserve the user's selection.
+            s.cursor = id
+            s.index = index
+            s.version = s.version.saturating_add(1)
+            if s.anchor == 0 { s.anchor = id; s.anchor_index = index }
+            return .Changed
+        }
+    }
+    .Ignored
+}
+
+priv fn row_key(mut s: RowSelection, e: Event, f: Frame, owner: u64, count: u64,
+    position: Option<u64>, id_at: u64 -> u64) -> RowReply {
+    if !f.has_focus(owner) || e.kind != .KeyDown || e.alt() || count == 0 { return .Ignored }
+    if e.control() {
+        if !s.multiple || e.data.key != 65 || e.shift() { return .Ignored }
+        s.selected.clear()
+        for i in 0..count {
+            let id = id_at(i)
+            if id != 0 { let _ = s.selected.insert(id) }
+        }
+        return .Changed
+    }
+    let key = e.data.key
+    if !(key == 13 || key == 27 || key >= 33 && key <= 36 || key == 38 || key == 40) { return .Ignored }
+    let at = if position.is_some() { position } else { row_index_of(s.cursor,s.index,count,id_at) }
+    if key == 13 {
+        if e.shift() || at.is_none() || id_at(at ?? 0) == 0 { return .Ignored }
+        return if e.key_repeat() { .Changed } else { .Open(s.cursor) }
+    }
+    if key == 27 {
+        if !s.multiple || s.selected.len() <= 1 { return .Ignored }
+        if at is .Some(i) { return select_row(mut s,i,count,false,false,false,id_at) }
+        s.selected.clear()
+        s.cursor = 0
+        s.anchor = 0
+        return .Changed
+    }
+    let page = 1u64
+    for pane in f.scrolls {
+        if pane.key == owner && pane.cursor is .Some(c) {
+            page = std.num.max(1,(pane.info.viewport.h/c.height).floor().to_u64().saturating_sub(1))
+        }
+    }
+    let last = count-1
+    let target = match key {
+        35 => last
+        36 => 0
+        38 => if at is .Some(i) { i.saturating_sub(1) } else { last }
+        40 => std.num.min(last,if at is .Some(i) { i+1 } else { 0 })
+        33 => (at ?? 0).saturating_sub(page)
+        _ => if at is .Some(i) { std.num.min(last,i.saturating_add(page)) } else { 0 }
+    }
+    // Edges move inward, including Home and End on disabled rows.
+    let forward = target == 0 || target < last && (at.is_none() || target >= (at ?? 0))
+    while id_at(target) == 0 {
+        if forward && target < last { target += 1 }
+        else if !forward && target > 0 { target -= 1 }
+        else { return .Changed }
+    }
+    select_row(mut s,target,count,e.shift(),false,true,id_at)
+}
+
+priv fn row_cursor(s: RowSelection, height: f32, header: f32 = 0.0) -> RowCursor {
+    RowCursor { index:s.index,version:s.version,height,header,highlight: if s.multiple { s.cursor } else { 0 } }
+}
+
+priv fn row_pane(move list: El, name: str, role: AccessibleRole, s: RowSelection) -> El {
+    list.name = name.clone()
+    list.role = .Some(role)
+    list.group_state.multiselectable = s.multiple
+    if s.cursor > 0 { list.value = "${s.cursor}" }
+    move list
+}
+
+// Rune's default focus ring uses the system blue at half opacity. The
+// one-DIP row cursor inside the pane uses the palette's full focus color.
+priv fn row_pane_ring(t: WidgetTheme) -> u32 {
+    let dark = luminance(t.surface) < 0.18
+    let base = if dark { WidgetTheme.dark() } else { WidgetTheme.light() }
+    if t.focus != base.focus || t.surface != base.surface || t.highlight != base.highlight {
+        return mix_color(0,t.focus,0.45)
+    }
+    if dark { 0x0a84ff7f } else { 0x007aff7f }
+}
+
+priv fn data_row<T: std.Json>(id: u64, name: str, s: RowSelection, role: AccessibleRole,
+    message: T, t: WidgetTheme) -> El {
+    let selected = s.selected.contains(id)
+    let dark = luminance(t.surface) < 0.18
+    let fill = mix_color(0,t.focus,if dark { 0.24 } else { 0.2 })
+    // TableStyle averages the stripe and selection in straight linear light.
+    // Combine the opaque colors before applying their mean opacity.
+    let hover = if role is .TreeItem { control_hover(t) }
+        else { mix_color(0,mix_color(t.text,t.focus,0.5),if dark { 0.1375 } else { 0.115 }) }
+    let item = row().named("$id").press(name,message).selected(selected).press_scale(1.0)
+        .fill(fill).hover(if selected { 0 } else { hover }).clip()
+    item.stock_motion = .Some(.Linear)
+    if role is .TreeItem { item.timing = .Snap }
+    item.role = .Some(role)
+    item.skip_tab = true
+    move item
+}
+
+/// The track defines flexible weight and limits. A preferred width fixes
+/// the column within those limits until reset or resized by the user.
+pub struct TableColumn {
+    pub id: u64
+    pub title: str
+    pub track: Track
+    pub width: Option<f32> = .None
+    pub sortable: bool = false
+    pub resizable: bool = true
+    pub hidden: bool = false
+    pub align: Alignment = .Start
+}
+
+priv const TABLE_HEADER: f32 = 30.0
+priv const TABLE_ROW: f32 = 28.0
+
+/// Keep column order, sorting and selection in app state. Rows stay in the
+/// application. Supply the same stable ID lookup during rendering and input.
+pub struct Table {
+    pub columns: Vec<TableColumn>
+    pub selection: RowSelection
+    pub sorted: u64 = 0
+    pub descending: bool = false
+    pub keyboard_resize: bool = false
+    priv name: str
+    priv widths: Map<u64,f32>
+    priv resize: Option<Divider> = .None
+    priv release_frame: u64 = 0
+    priv resize_time: u64 = 0
+    priv click: RowClick = .{}
+    priv anchor: u64 = 0
+    priv anchor_version: u64 = 0
+}
+
+/// The table name and each column ID must be unique in their respective scopes.
+pub fn Table.new(name: str, move columns: Vec<TableColumn>, multiple: bool = false) -> Table {
+    Table { name: name.clone(),columns: move columns,selection: row_selection(multiple),widths: Map.new() }
+}
+
+priv fn table_widths(t: Table, width: f32) -> Vec<TrackSpan> {
+    let tracks: Vec<Track> = []
+    for c in t.columns {
+        let track = c.track
+        if c.hidden { track = Track.fixed(0.0) }
+        else if (t.widths.get(c.id) ?? (c.width ?? -1.0)) >= 0.0 {
+            let target = t.widths.get(c.id) ?? (c.width ?? 0.0)
+            track = Track.fixed(std.num.clamp(target.to_f64(),c.track.minimum,c.track.maximum).to_f32())
+        }
+        tracks.push(track)
+    }
+    grid_axis(width,tracks,0.0)
+}
+
+@derive(Copy)
+priv struct Divider {
+    priv key: u64
+    priv left: u64
+    priv right: u64
+    priv a: f32
+    priv b: f32
+    priv min: f32
+    priv max: f32
+    priv restore_a: Option<f32>
+    priv restore_b: Option<f32>
+    priv origin: f32 = 0.0
+    priv held: bool = false
+    priv dragged: bool = false
+}
+
+priv fn next_column(t: Table, from: u64) -> Option<u64> {
+    for j in from+1..t.columns.len() { if !t.columns[j].hidden { return .Some(j) } }
+    .None
+}
+
+priv fn table_divider(t: Table, f: Frame, owner: u64, key: u64) -> Option<Divider> {
+    if key == 0 || !f.order.contains(key) { return .None }
+    let header = f.identified("${t.name}/header")
+    let .Some(pane) = f.scroll_info(owner) else { return .None }
+    for i in 0..t.columns.len() {
+        let left = t.columns[i]
+        if !left.resizable || left.hidden || f.find_key(header,"resize-${left.id}") != .Some(key) { continue }
+        let .Some(j) = next_column(t,i) else { break }
+        let right = t.columns[j]
+        // The line is named for its committed right neighbor. Reject a
+        // stale hit after visibility or order changed before the next paint.
+        if !right.resizable || f.find_key(key,"${right.id}").is_none() { break }
+        let sizes = table_widths(t,pane.viewport.w)
+        let total = sizes[i].size+sizes[j].size
+        return .Some(Divider { key,left:left.id,right:right.id,a:sizes[i].size.to_f32(),b:sizes[j].size.to_f32(),
+            min:std.num.max(left.track.minimum,total-right.track.maximum).to_f32(),
+            max:std.num.min(left.track.maximum,total-right.track.minimum).to_f32(),
+            restore_a:try t.widths.get(left.id),restore_b:try t.widths.get(right.id) })
+    }
+    .None
+}
+
+priv fn set_width(mut t: Table, id: u64, value: Option<f32>) {
+    if value is .Some(w) { let _ = t.widths.insert(id,w) }
+    else { let _ = t.widths.remove(id) }
+}
+
+priv fn set_pair(mut t: Table, d: Divider, width: f32) {
+    if !width.is_finite() || d.min > d.max { return }
+    let w = std.num.clamp(width,d.min,d.max)
+    set_width(mut t,d.left,.Some(w))
+    set_width(mut t,d.right,.Some(d.b+(d.a-w)))
+}
+
+priv fn release_divider(mut t: Table, d: Divider, reset: bool) {
+    set_width(mut t,d.left,if reset { .None } else { d.restore_a })
+    set_width(mut t,d.right,if reset { .None } else { d.restore_b })
+    t.resize = .None
+}
+
+priv fn resize_event(mut t: Table, e: Event, f: Frame, owner: u64) -> bool {
+    let down = e.kind == .Down && e.data.key == 1
+    let up = e.kind == .Up && e.data.key == 1
+    let key = e.kind == .KeyDown && !e.alt() && !e.control()
+    let x = e.data.x
+    if t.resize is .Some(previous) {
+        let d = previous
+        let current = table_divider(t,f,owner,d.key)
+        let same = current is .Some(pair) && pair.left == d.left && pair.right == d.right &&
+            pair.min == d.min && pair.max == d.max
+        if !same || e.kind == .Cancel || e.kind == .Blur || key && e.data.key == 27 && !e.shift() {
+            if d.held || !same || key && e.data.key == 27 {
+                release_divider(mut t,d,false)
+                return true
+            }
+            t.resize = .None
+        } else if d.held {
+            let start = d.origin
+            if down || !f.has_focus(d.key) || !captured_press(f,d.key) || (up || e.kind == .Move) && !x.is_finite() {
+                release_divider(mut t,d,false)
+                return true
+            }
+            if !up && e.kind != .Move { return false }
+            d.dragged = d.dragged || x != start
+            if d.dragged { set_pair(mut t,d,d.a+(x-start)) }
+            else if up && f.hover == d.key {
+                if double_click(mut t.click,d.key,e.time_ns) { release_divider(mut t,d,true) }
+            }
+            if d.dragged {
+                t.click = .{}
+                if up { t.release_frame = f.revision()+1 }
+            }
+            t.resize = if up { .None } else { .Some(d) }
+            return true
+        } else if down || !f.has_focus(d.key) {
+            t.resize = .None
+        }
+    }
+    if down {
+        if f.pressed != t.click.key { t.click = .{} }
+        if x.is_finite() && table_divider(t,f,owner,f.pressed) is .Some(d) {
+            t.resize = .Some(Divider { origin:x,held:true,..d })
+            return true
+        }
+    }
+    if !key || !t.keyboard_resize || !f.has_focus(f.focus) { return false }
+    let .Some(d) = table_divider(t,f,owner,f.focus) else { return false }
+    if !e.shift() && (e.data.key == 13 || e.data.key == 32) {
+        if !e.key_repeat() { release_divider(mut t,d,true) }
+        return true
+    }
+    let step = if e.shift() { 64.0f32 } else { 16.0f32 }
+    let goal = match e.data.key {
+        37 => d.a-step
+        39 => d.a+step
+        35 => d.max
+        36 => d.min
+        _ => return false
+    }
+    if t.resize.is_none() {
+        if e.key_repeat() { return true }
+        t.resize = .Some(d)
+    }
+    set_pair(mut t,d,goal)
+    true
+}
+
+// The grip is beside the header in El so their actions stay independent.
+// It still belongs to the left header for pointer feedback.
+priv fn header_grip(f: Frame, cell: El) -> u64 {
+    if f.hover == 0 || f.hover == cell.id && f.pressed == 0 { return 0 }
+    f.find_key(cell.scope,"resize-${cell.local_name}") ?? 0
+}
+
+priv fn table_header<T: std.Json>(table: Table, width: f32, columns: [TrackSpan], message: T, t: WidgetTheme) -> El {
+    let header = row().named("${table.name}/header").identified("${table.name}/header")
+        .size(width,TABLE_HEADER).motion(.Still).clip()
+    let rule = control_separator(t)
+    for i in 0..columns.len() {
+        let c = table.columns[i]
+        if c.hidden { continue }
+        let w = columns[i].size.to_f32()
+        let sorted = table.sorted == c.id
+        let label = text(c.title).font(t.size,t.button_weight).line_height(t.size*1.5).color(if sorted { t.text } else { t.muted })
+        let cell = row().size(w,TABLE_HEADER).padding(10.0,0.0).gap(2.0).align(c.align,.Center)
+            .named("${c.id}").motion(.Still).clip().child(move label)
+        if c.sortable {
+            cell = cell.press(c.title,message).hover(control_hover(t)).press_scale(1.0)
+            cell.skip_tab = true
+        }
+        cell.role = .Some(.ColumnHeader)
+        cell.name = c.title.clone()
+        if sorted {
+            cell.value = if table.descending { "descending" } else { "ascending" }
+            cell.push(icon(if table.descending { Icon.chevron_down() } else { Icon.chevron_up() },14.0))
+        }
+        header.push(move cell)
+    }
+    header.push(el().size(width,1.0).absolute(0.0,TABLE_HEADER-1.0).fill(rule))
+    for i in 0..columns.len() {
+        let c = table.columns[i]
+        if c.hidden { continue }
+        let x = (columns[i].start+columns[i].size).to_f32()
+        let .Some(j) = next_column(table,i) else { break }
+        if x >= width { continue }
+        if c.resizable && table.columns[j].resizable {
+            let handle = el().named("resize-${c.id}").absolute(x-5.0,6.0).size(9.0,TABLE_HEADER-12.0)
+                .press("Resize ${c.title}",message).press_scale(1.0).motion(.Still).hover(0)
+                .child(el().named("${table.columns[j].id}").motion(.Still).absolute(4.0,0.0)
+                    .size(1.0,TABLE_HEADER-12.0).fill(rule))
+            handle.role = .Some(.Slider)
+            handle.inset_focus = true
+            handle.value = "${columns[i].size.to_f32()}"
+            handle.skip_tab = !table.keyboard_resize
+            header.push(move handle)
+        } else { header.push(el().absolute(x-1.0,8.0).size(1.0,TABLE_HEADER-16.0).fill(rule)) }
+    }
+    move header
+}
+
+/// A virtual table with a fixed header and one keyboard stop. The allocated
+/// width is shared by every row. cell receives stable row and column IDs.
+pub fn Frame.table<T: std.Json>(mut f: Frame, table: Table, count: u64, width: f32, message: T,
+    theme: WidgetTheme, id_at: u64 -> u64, cell: (u64,u64) -> str) -> El {
+    let name = table.name
+    if !width.is_finite() || width < 0.0 {
+        f.failure = bad_view(name,"width","Use a finite nonnegative table width")
+        return el()
+    }
+    let seen = Set.new<u64>()
+    for c in table.columns {
+        if c.id == 0 || !seen.insert(c.id) || !has_name(c.title) || c.title.contains("\u{0}") ||
+            (c.width is .Some(w) && (!w.is_finite() || w < 0.0)) {
+            f.failure = bad_view(name,"columns","Use distinct positive IDs, nonblank titles and finite nonnegative widths")
+            return el()
+        }
+    }
+    let columns = table_widths(table,width)
+    let cursor = row_cursor(table.selection,TABLE_ROW,TABLE_HEADER)
+    // Reduced motion preserves the top row's ID and partial-row offset on
+    // sort. A later navigation request wins. Resolve only on the new paint.
+    if table.anchor != 0 && table.anchor_version == cursor.version {
+        let owner = f.identified(name)
+        for p in f.scrolls {
+            if p.key != owner || p.cursor is .Some(old) && old.version == cursor.version { continue }
+            let row = (p.origin/TABLE_ROW.to_f64()).floor().to_u64()
+            cursor.index = row_index_of(table.anchor,row,count,id_at) ?? row
+            cursor.keep_top = true
+            break
+        }
+    }
+    let rows = virtual_column(mut f,name,count,TABLE_ROW,.Some(cursor)) { index =>
+        let id = id_at(index)
+        let item = data_row(id,"$id",table.selection,.TableRow,message,theme)
+        if id == 0 { item.name = "" }
+        let values = ""
+        for i in 0..columns.len() {
+            let c = table.columns[i]
+            if c.hidden { continue }
+            let value = cell(id,c.id)
+            if !values.is_empty() { values = "$values " }
+            values = "$values$value"
+            let block = el().named("${c.id}").size(columns[i].size.to_f32(),TABLE_ROW)
+                .padding(10.0,0.0).motion(.Still).clip().child(text(value).line_height(theme.size*1.5).align(c.align,.Center))
+            block.role = .Some(.TableCell)
+            block.name = c.title.clone()
+            block.value = move value
+            item.push(move block)
+        }
+        if id != 0 && has_name(values) { item.name = move values }
+        move item
+    }
+    let list = row_pane(move rows,name,.Table,table.selection)
+    // Virtual cells commit to the data width immediately. Divider and
+    // heading feedback can still retarget while a key is held.
+    let header_key = f.identified("$name/header")
+    // A final Up can land past the last Move. Honor that last position
+    // immediately. A rollback starts at its input time even on a late paint.
+    let direct = el_resized(f) || table.release_frame == f.revision()+1 || table.resize is .Some(d) && d.held
+    let changed = if table.resize_time > f.animation.painted_ns && table.resize_time < f.time_ns {
+        table.resize_time
+    } else { control_start(f) }
+    if header_key != 0 {
+        let start = 0.0f64
+        for i in 0..columns.len() {
+            columns[i].start = start
+            let c = table.columns[i]
+            if c.hidden { continue }
+            if f.find_key(header_key,"${c.id}") is .Some(key) {
+                let curve = if direct { Tempo.Still } else { Tempo.Settle }
+                let size = f.animate_since(key,651,columns[i].size.to_f32(),curve.curve(),changed)
+                columns[i].size = size.to_f64()
+            }
+            start += columns[i].size
+        }
+    }
+    let header = table_header(table,width,columns,message,theme)
+    el().w(width).child(col().child(el().h(TABLE_HEADER)).child(list.grow()))
+        .child(header.absolute(0.0,0.0))
+}
+
+/// Give the table each event before handling other shortcuts. Keep id_at
+/// cheap. Navigation rechecks cached positions against the current data.
+pub fn Table.handle(mut t: Table, e: Event, f: Frame, mut out: Commands, count: u64, id_at: u64 -> u64) -> RowReply {
+    let owner = f.identified(t.name)
+    if resize_event(mut t,e,f,owner) { t.resize_time = e.time_ns; return .Changed }
+    if owner == 0 || !f.order.contains(owner) { return .Ignored }
+    let reply = row_input(mut t.selection,e,f,mut out,owner,count,id_at)
+    if reply != .Ignored {
+        if e.kind == .Activate && !e.control() && !e.shift() && double_click(mut t.selection.last,e.data.key,e.time_ns) {
+            return .Open(t.selection.cursor)
+        }
+        return reply
+    }
+    let header = f.identified("${t.name}/header")
+    if e.kind == .Down && e.data.key == 1 {
+        for c in t.columns {
+            if c.sortable && !c.hidden && f.find_key(header,"${c.id}") == .Some(f.pressed) { out.send(.Focus(owner)); break }
+        }
+    }
+    if accepted_press(f,e) {
+        for c in t.columns {
+            if c.sortable && !c.hidden && f.find_key(header,"${c.id}") == .Some(e.data.key) {
+                t.anchor = 0
+                if f.reduced_motion && f.scrolls.find_index({ pane => pane.key == owner }) is .Some(slot) {
+                    let row = (f.scrolls[slot].origin/TABLE_ROW.to_f64()).floor().to_u64()
+                    if row < count {
+                        t.anchor = id_at(row)
+                        t.selection.version = t.selection.version.saturating_add(1)
+                        t.anchor_version = t.selection.version
+                    }
+                }
+                t.descending = c.id == t.sorted && !t.descending
+                t.sorted = c.id
+                out.send(.Focus(owner))
+                return .Sort { column:c.id,descending:t.descending }
+            }
+        }
+    }
+    row_key(mut t.selection,e,f,owner,count,.None,id_at)
+}

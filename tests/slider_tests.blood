@@ -1,0 +1,319 @@
+namespace salty
+
+@derive(Copy,std.Json)
+priv enum GainAction { Level, Trim }
+
+@derive(Copy)
+priv struct GainProbe {
+    priv level: f32 = 50.0
+    priv updates: u64 = 0
+    priv action: GainAction = .Level
+    priv disabled: bool = false
+}
+
+impl Application for GainProbe {
+    fn view(app: GainProbe, mut f: Frame) {
+        let control = slider("gain","Gain",app.level,app.action,0.0,100.0,5.0,.{ disabled:app.disabled })
+        assert f.show_actions<GainAction>(col().child(control.w(f.bounds.w).h(24.0)))
+    }
+    fn event(mut app: GainProbe, e: Event, f: Frame, mut _out: Commands) -> Update {
+        let .Some(edit) = f.change_from(e,app.action,.Range(app.level)) else { return .Quiet }
+        let .Range(value) = edit.change else { assert false; return .Quiet }
+        app.level = value
+        app.updates += 1
+        .Redraw
+    }
+}
+
+priv fn gain_event(mut app: GainProbe, mut f: Frame, kind: Kind, x: f32, key: u64 = 1) {
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,.{ kind, data:.{ x,y:12.0,key } },mut out)
+}
+
+test "a slider captures the knob plus two DIPs and commits the release coordinate once" {
+    let app = GainProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,118.0,24.0))
+    let size = Packet { width:118.0,height:24.0 }
+    draw(app,mut f,size)
+    gain_event(mut app,mut f,.Down,70.0)
+    assert app.level == 50.0 && app.updates == 0
+    gain_event(mut app,mut f,.Move,85.0)
+    assert app.level == 65.0 && app.updates == 1
+    gain_event(mut app,mut f,.Move,85.0)
+    gain_event(mut app,mut f,.Move,std.f32.NAN)
+    gain_event(mut app,mut f,.Up,20.0,2)
+    assert app.level == 65.0 && app.updates == 1
+    draw(app,mut f,size)
+    gain_event(mut app,mut f,.Up,76.0)
+    assert app.level == 56.0 && app.updates == 2 && f.pressed == 0
+    gain_event(mut app,mut f,.Up,118.0)
+    gain_event(mut app,mut f,.Move,1.0)
+    assert app.updates == 2
+    draw(app,mut f,size)
+    gain_event(mut app,mut f,.Down,77.0)
+    assert app.level == 68.0
+    gain_event(mut app,mut f,.Move,-100.0)
+    assert app.level == 0.0
+    gain_event(mut app,mut f,.Up,200.0)
+    assert app.level == 100.0
+}
+
+test "Escape, capture loss and blur restore the value before a drag and suppress late releases" {
+    for kind in [Kind.KeyDown,.Cancel,.Blur] {
+        let app = GainProbe {}
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,118.0,24.0))
+        let size = Packet { width:118.0,height:24.0 }
+        draw(app,mut f,size)
+        gain_event(mut app,mut f,.Down,84.0)
+        draw(app,mut f,size)
+        assert app.level == 75.0
+        gain_event(mut app,mut f,.Move,100.0)
+        assert app.level == 91.0
+        gain_event(mut app,mut f,kind,0.0,27)
+        assert app.level == 50.0 && f.pressed == 0
+        gain_event(mut app,mut f,.Move,110.0)
+        gain_event(mut app,mut f,.Up,110.0)
+        assert app.level == 50.0 && app.updates == 3
+    }
+}
+
+test "slider capture survives a rejected paint and reflow but cannot follow a replacement" {
+    for disabled in [true,false] {
+        let app = GainProbe {}
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,118.0,24.0))
+        draw(app,mut f,.{ width:118.0,height:24.0 })
+        gain_event(mut app,mut f,.Down,64.0)
+        f.begin(.{ width:24.0,height:24.0 })
+        assert !f.mount_actions<GainAction>(View.slider("bad","No action",0.0))
+        f.commit()
+        gain_event(mut app,mut f,.Move,74.0)
+        assert app.level == 60.0
+        draw(app,mut f,.{ width:218.0,height:24.0 })
+        gain_event(mut app,mut f,.Move,94.0)
+        assert app.level == 65.0
+        app.disabled = disabled
+        if !disabled { app.action = .Trim }
+        draw(app,mut f,.{ width:218.0,height:24.0 })
+        assert f.pressed == 0
+        app.disabled = false
+        draw(app,mut f,.{ width:218.0,height:24.0 })
+        gain_event(mut app,mut f,.Move,176.0)
+        gain_event(mut app,mut f,.Up,176.0)
+        assert app.level == 65.0 && app.updates == 2
+    }
+}
+
+test "slider keys move the focus ring with the knob and drags take over the spring" {
+    let app = GainProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,118.0,32.0))
+    f.focused = true
+    let size = Packet { width:118.0,height:32.0 }
+    draw_at(app,mut f,size,1000000000)
+    let key = f.path(["gain"])
+    gain_event(mut app,mut f,.KeyDown,0.0,9)
+    gain_event(mut app,mut f,.KeyDown,0.0,39)
+    draw_at(app,mut f,size,1100000000)
+    assert app.level == 55.0 && f.focus == key && f.animating()
+    let .Some(x) = f.animated_value(key,309) else { assert false; return }
+    assert x > 0.50 && x < 0.51
+    let rings = 0u64
+    for cmd in f.scene.commands {
+        if cmd is .Box { rect,stroke,.. } && stroke > 0.0 {
+            assert rect.w <= 24.0 && (rect.center().x-9.0-x*100.0).abs() < 0.001
+            rings += 1
+        }
+    }
+    assert rings == 2
+    gain_event(mut app,mut f,.Down,80.0)
+    draw_at(app,mut f,size,1150000000)
+    assert app.level == 71.0 && f.animated_value(key,309) is .Some(y) && y < 0.71
+    gain_event(mut app,mut f,.Move,91.0)
+    draw_at(app,mut f,size,1200000000)
+    assert app.level == 82.0 && f.animated_value(key,309) == .Some(0.82)
+    gain_event(mut app,mut f,.Move,80.0)
+    draw_at(app,mut f,size,1225000000)
+    assert app.level == 71.0 && f.animated_value(key,309) == .Some(0.71)
+    gain_event(mut app,mut f,.Up,89.0)
+    draw_at(app,mut f,size,1250000000)
+    assert app.level == 80.0 && f.animated_value(key,309) == .Some(0.8)
+    f.set_reduced_motion(true)
+    gain_event(mut app,mut f,.KeyDown,0.0,36)
+    draw_at(app,mut f,size,1300000000)
+    assert app.level == 0.0 && f.animated_value(key,309) == .Some(0.0) && !f.animating()
+}
+
+test "an explicit slider hint follows the knob and keeps one editable range" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,218.0,100.0))
+    f.focused = true
+    f.set_reduced_motion(true)
+    for i in 0..5u64 {
+        f.begin(.{ width:218.0,height:100.0 })
+        let level = i.to_f32()*25.0
+        let hint = if i == 3 { "" } else { "$level%" }
+        let control = slider("gain","Gain",level,GainAction.Level,0.0,100.0,5.0,.{ disabled:i == 4 })
+        assert f.show_actions<GainAction>(col().child(control.tooltip(hint).w(218.0).h(24.0)))
+        f.commit()
+        let key = f.path(["gain"])
+        assert key != 0 && f.access.len() == 1 &&
+            f.access.find(key,.Slider,.{ focused:i > 0 && i < 4,disabled:i == 4 }).is_some()
+        if i == 0 {
+            f.keyboard = true
+            assert f.request_focus(key)
+        } else if i <= 2 {
+            assert f.hint.visible && f.hint.key == key
+            assert f.scene.commands[f.scene.len()-1] is .Text { rect,first,last,.. } &&
+                (rect.center().x-9.0-2.0*level).abs() <= 1.0 &&
+                std.text.from_utf8_lossy(f.scene.bytes[first..last]) == hint
+        } else { assert !f.hint.visible }
+    }
+}
+
+test "a slider prompt names its editor without replacing or implying a tooltip" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,218.0,100.0))
+    f.focused = true
+    f.set_reduced_motion(true)
+    for i in 0..3u64 {
+        let hint = if i == 2 { "50%" } else { "" }
+        f.begin(.{ width:218.0,height:100.0 })
+        let box = slider("gain","",0.5,GainAction.Level).tooltip(hint).prompt("audio","Volume",.{ help:"Master" })
+        assert f.show_actions<GainAction>(col().child(move box))
+        f.commit()
+        let key = f.path(["audio","gain"])
+        assert f.access.len() == 1 && f.hint.visible == !hint.is_empty()
+        if !hint.is_empty() {
+            assert f.scene.commands[f.scene.len()-1] is .Text { first,last,.. } &&
+                std.text.from_utf8_lossy(f.scene.bytes[first..last]) == hint
+        }
+        if i == 0 {
+            f.keyboard = true
+            assert f.request_focus(key)
+        } else { assert f.focus == key }
+    }
+}
+
+test "scrubbing keeps a live readout in step and maps an absolute press near the playhead" {
+    let app = GainProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,116.0,32.0))
+    for i in 0..3u64 {
+        f.begin_at(.{ width:116.0,height:32.0 },1000000000+i*16666667)
+        let playhead = slider("gain","Position",app.level,GainAction.Level,0.0,100.0,5.0,.{},true)
+        assert f.show_actions<GainAction>(col().child(playhead.w(116.0).h(24.0)))
+        f.commit()
+        let key = f.path(["gain"])
+        assert f.animated_value(key,309).is_none()
+        assert f.scene.commands.any({ cmd => cmd is .Box { rect,.. } && rect.w == 18.0 && rect.h == 18.0 &&
+            rect.center().x == 8.0+app.level })
+        if i == 0 {
+            gain_event(mut app,mut f,.Down,61.0)
+            assert app.level == 53.0
+        } else if i == 1 {
+            gain_event(mut app,mut f,.Up,83.0)
+            assert app.level == 75.0
+        }
+    }
+}
+
+test "a manual key reused for a new role cannot inherit a slider release" {
+    let app = GainProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,116.0,32.0))
+    let s = Slider { key:9, rect:Rect.new(0.0,0.0,116.0,24.0) }
+    assert f.slider(s,"Scale",0.5)
+    f.commit()
+    gain_event(mut app,mut f,.Down,58.0)
+    assert f.pressed == 9
+    f.begin(.{ width:116.0,height:32.0 })
+    assert f.button(9,s.rect,"New")
+    f.commit()
+    assert f.pressed == 0
+    gain_event(mut app,mut f,.Up,64.0)
+    assert app.updates == 0
+}
+
+test "a rejected paint retains divider capture and a new axis revokes it" {
+    let app = GainProbe { level:0.5 }
+    let size = Packet { width:201.0,height:201.0 }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,size.width,size.height))
+    let pane = SplitPane {}
+    f.begin(size)
+    assert f.show_actions<GainAction>(pane.element("panes","Width",size.width,el(),el(),app.action))
+    f.commit()
+    let key = f.path(["panes","grip"])
+    assert key != 0 && f.hit(100.0,12.0) == key
+    gain_event(mut app,mut f,.Down,100.0)
+    assert f.pressed == key
+    pane.vertical = true
+    f.begin(size)
+    assert f.show_actions<GainAction>(pane.element("panes","Height",size.height,el(),el(),app.action))
+    assert !f.show_actions<GainAction>(el().named("panes"))
+    f.commit()
+    assert f.pressed == key && f.hit(100.0,12.0) == key
+    gain_event(mut app,mut f,.Move,150.0)
+    assert app.level == 0.75
+    f.begin(size)
+    assert f.show_actions<GainAction>(pane.element("panes","Height",size.height,el(),el(),app.action))
+    f.commit()
+    assert f.pressed == 0 && f.path(["panes","grip"]) != key
+    gain_event(mut app,mut f,.Up,150.0)
+    assert app.level == 0.75 && app.updates == 1
+}
+
+test "a captured divider shields child hover at a limit and releases it on pointer up" {
+    let app = GainProbe { level:0.5 }
+    let size = Packet { width:201.0,height:80.0 }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,size.width,size.height))
+    let pane = SplitPane { min_second:60.0 }
+    f.begin(size)
+    let body = el().named("child").press("Child",GainAction.Trim)
+    assert f.show_actions<GainAction>(pane.element("panes","Width",size.width,el(),move body,app.action))
+    f.commit()
+    let child = f.path(["panes","child"])
+    let grip = f.path(["panes","grip"])
+    assert child != 0 && f.hit(190.0,12.0) == child
+    gain_event(mut app,mut f,.Down,100.0)
+    gain_event(mut app,mut f,.Move,190.0)
+    assert app.level == 0.7 && f.hover == grip && f.pressed == grip
+    assert !f.recheck_hover()
+    gain_event(mut app,mut f,.Up,190.0)
+    assert f.hover == child && f.pressed == 0 && app.updates == 1
+}
+
+test "wheel input cannot scroll a held divider out of its parent" {
+    let app = GainProbe { level:0.5 }
+    let size = Packet { width:201.0,height:80.0 }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,size.width,size.height))
+    let pane = SplitPane {}
+    f.begin(size)
+    let split = pane.element("panes","Width",size.width,el(),el(),app.action).h(60.0)
+    assert f.show_actions<GainAction>(col().named("log").scroll().child(move split).child(el().named("footer").h(90.0)))
+    f.commit()
+    let key = f.path(["log","panes","grip"])
+    assert key != 0 && f.hit(100.0,12.0) == key
+    let out = Commands.new()
+    let wheel = Event { kind:.Wheel,data:.{ x:100.0,y:12.0,delta:-1.0 } }
+    gain_event(mut app,mut f,.Down,100.0)
+    let _ = dispatch(mut app,mut f,wheel,mut out)
+    assert f.pressed == key
+    gain_event(mut app,mut f,.Move,150.0)
+    assert app.level == 0.75
+    gain_event(mut app,mut f,.Cancel,0.0)
+    assert app.level == 0.5 && f.pressed == 0 && f.hover == 0
+    assert dispatch(mut app,mut f,wheel,mut out) == .Redraw
+}
+
+test "a manual slider cannot inherit a held divider with the same key" {
+    let app = GainProbe { level:0.5 }
+    let size = Packet { width:201.0,height:80.0 }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,size.width,size.height))
+    let pane = SplitPane {}
+    f.begin(size)
+    assert f.show_actions<GainAction>(pane.element("panes","Width",size.width,el(),el(),app.action))
+    f.commit()
+    let key = f.path(["panes","grip"])
+    gain_event(mut app,mut f,.Down,100.0)
+    assert key != 0 && f.pressed == key
+    f.begin(size)
+    assert f.slider(.{ key,rect:Rect.new(0.0,0.0,201.0,24.0) },"Volume",0.5)
+    f.commit()
+    assert f.pressed == 0
+    assert f.slider_change(key,.{ kind:.Up,data:.{ key:1,x:201.0 } },0.5).is_none()
+}

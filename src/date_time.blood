@@ -1,0 +1,310 @@
+namespace salty
+
+// Contracts from Rune 4db55851, rune-headless/date_time and rune-core/locale.
+// Copyright 2026 Anomaly, MIT, see NOTICE.md. No time zone or system clock.
+@derive(Copy, Eq)
+pub enum DateOrder { YearFirst, MonthFirst, DayFirst }
+
+@derive(Copy, Eq)
+pub enum DateSeparator { Dash, Slash, Dot, SpacedDot { trailing: bool } }
+
+/// Numeric date and clock preferences. Sunday is 0. Supply explicit values
+/// when the host's conventions differ from the supported locale presets.
+@derive(Copy, Eq)
+pub struct DateTimeFormat {
+    pub order: DateOrder = .YearFirst
+    pub separator: DateSeparator = .Dash
+    pub pad: bool = true
+    pub first_day: u64 = 0
+    pub twelve_hour: bool = false
+}
+
+// Region defaults and numeric patterns from Rune 4db55851, rune-core
+// locale/{tag,week,date} and hour_cycle (MIT, see NOTICE.md).
+priv fn locale_letters(value: str) -> bool {
+    for c in value.chars() { if c < 97 || c > 122 { return false } }
+    !value.is_empty()
+}
+
+priv fn date_region(lang: str, script: str) -> str {
+    if lang == "zh" { return if script == "hant" { "tw" } else { "cn" } }
+    if lang == "pa" { return if script == "arab" { "pk" } else { "in" } }
+    if lang == "uz" { return if script == "arab" { "af" } else { "uz" } }
+    if lang == "az" { return if script == "arab" { "ir" } else { "az" } }
+    if lang == "fil" || lang == "tl" { return "ph" }
+    if lang == "gsw" { return "ch" }
+    if lang.len() != 2 { return "" }
+    if " bg de es fi fr hr hu id is it lt lv mk mn mt nl no pl ro ru sk th tr ".contains(" $lang ") { return lang.clone() }
+    if " gu hi kn ml mr ta te ".contains(" $lang ") { return "in" }
+    for row in [
+        "af-za am-et ar-eg be-by bn-bd bs-ba ca-es cs-cz cy-gb da-dk dv-mv el-gr en-us et-ee eu-es fa-ir",
+        "ga-ie gl-es he-il hy-am in-id iw-il ja-jp ka-ge kk-kz km-kh ko-kr lo-la ms-my my-mm nb-no ne-np",
+        "nn-no pt-br rm-ch si-lk sl-si sq-al sr-rs sv-se sw-tz uk-ua ur-pk vi-vn"
+    ] {
+        for pair in row.split(" ") { if pair[0..2] == lang { return pair[3..5].clone() } }
+    }
+    ""
+}
+
+priv fn region_week(area: str) -> u64 {
+    if area == "001" { return 1 }
+    if area.len() != 2 { return 0 }
+    if area == "mv" { return 5 }
+    let key = " $area "
+    if " af bh dj dz eg iq ir jo kw ly om qa sd sy ".contains(key) { return 6 }
+    if " ag as bd br bs bt bw bz ca cn co dm do et gt gu hk hn id il in is jm jp ke kh kr la mh mm ".contains(key)
+        || " mo mt mx mz ni np pa pe ph pk pr pt py sa sg sv th tt tw um us ve vi ws ye za zw ".contains(key) { return 0 }
+    1
+}
+
+priv fn region_clock(lang: str, area: str) -> bool {
+    if area.len() != 2 { return false }
+    if area == "ca" { return lang != "fr" }
+    let key = " $area "
+    " au bd bz co cy dm eg fm gd gh gu gy hn in jm jo kh ki kn ky lb lc lr mh mo mp mw my ".contains(key)
+        || " ni nz om pa pg ph pk pr pw sa sb sd sg sl so sv sy tc tt um us vc vg vi ws ye ".contains(key)
+}
+
+priv fn region_date(lang: str, area: str) -> DateTimeFormat {
+    // Some languages keep their own pattern when used in another territory.
+    let r = area.clone()
+    if " cs sk sl hr sr bs hu ko fi de sv lt mn ja ".contains(" $lang ") { r = date_region(lang,"") }
+    if lang == "zh" && r != "hk" && r != "mo" || lang == "eu" { r = "cn" }
+    let key = " $r "
+    if r.is_empty() || " ca se lt mn ".contains(key) { return .{} }
+    if " us ph fm mh pw ".contains(key) { return .{ order:.MonthFirst, separator:.Slash, pad:false } }
+    if r == "hu" || r == "kr" { return .{ separator:.SpacedDot { trailing:true }, pad:r=="hu" } }
+    if " jp cn tw ".contains(key) { return .{ separator:.Slash, pad:r=="jp" } }
+    if " cz sk si hr rs ba ".contains(key) {
+        return .{ order:.DayFirst, separator:.SpacedDot { trailing:" hr rs ba ".contains(key) }, pad:r=="hr" }
+    }
+    if r == "nl" { return .{ order:.DayFirst, pad:false } }
+    if " fi de at ch li dk no is pl ru ua by kz ro bg tr ee lv az ge am uz mk al ".contains(key) {
+        return .{ order:.DayFirst, separator:.Dot, pad:r!="fi" }
+    }
+    .{ order:.DayFirst, separator:.Slash, pad:!" au es hk mo ".contains(key) }
+}
+
+/// Numeric date, first weekday and clock preferences for BCP 47 or POSIX tags.
+/// The date and week can infer a territory. The clock uses an explicit region
+/// or u-hc. Unknown tags fall back to ISO, Sunday and a 24 hour clock.
+pub fn DateTimeFormat.locale(tag: str) -> DateTimeFormat {
+    if tag.len() > 128 || tag.trim().is_empty() { return .{} }
+    let head = std.text.lower(tag.split(".")[0].split("@")[0].trim()).replace("_","-")
+    let tokens = head.split("-")
+    let .Some(first) = tokens.find_index({ token => !token.is_empty() }) else { return .{} }
+    let lang = tokens[first]
+    let script = ""
+    let area = ""
+    let ext = false
+    let unicode = false
+    let private_tag = false
+    let fw = ""
+    let hc = ""
+    for i in first+1..tokens.len() {
+        let part = tokens[i]
+        if part.len() == 1 {
+            ext = true
+            unicode = part == "u"
+            private_tag = private_tag || part == "x"
+        } else if unicode && i+1 < tokens.len() {
+            if !private_tag && part == "fw" { fw = tokens[i+1].clone() }
+            if part == "hc" && hc.is_empty() { hc = tokens[i+1].clone() }
+        } else if !ext && area.is_empty() {
+            if part.len() == 4 && script.is_empty() && locale_letters(part) { script = part.clone() }
+            if part.len() == 2 && locale_letters(part) || numeric_part(part,3,3) >= 0 { area = part.clone() }
+        }
+    }
+    let twelve = hc == "h11" || hc == "h12" || (hc != "h23" && hc != "h24" && region_clock(lang,area))
+    if lang.len() < 2 || lang.len() > 3 || !locale_letters(lang) { return .{ twelve_hour:twelve } }
+    let territory = if area.len() == 2 { area.clone() } else { date_region(lang,script) }
+    let world = lang == "en" && (area == "001" || area == "150")
+    let format = region_date(lang,if world { "gb" } else { territory })
+    let days = ["sun","mon","tue","wed","thu","fri","sat"]
+    format.first_day = days.find_index({ item => item == fw }) ?? region_week(if area.is_empty() { territory } else { area })
+    format.twelve_hour = twelve
+    format
+}
+
+priv fn date_separator(format: DateTimeFormat) -> str {
+    match format.separator { .Dash => "-", .Slash => "/", .Dot => ".", .SpacedDot { .. } => ". " }
+}
+
+priv fn date_suffix(format: DateTimeFormat) -> str {
+    if format.separator is .SpacedDot { trailing } && trailing { "." } else { "" }
+}
+
+priv fn padded_part(n: i32, digits: u64) -> str {
+    let value = "$n"
+    while value.len() < digits { value = "0$value" }
+    move value
+}
+
+// Reject signs, excess digits and non-ASCII bytes before conversion.
+priv fn numeric_part(s: str, minimum: u64, maximum: u64) -> i32 {
+    if s.len() < minimum || s.len() > maximum { return -1 }
+    let n = 0i32
+    for c in s.chars() {
+        if c < 48 || c > 57 { return -1 }
+        n = n*10 + (c-48).to_i32()
+    }
+    n
+}
+
+priv fn civil_input(raw: str) -> str {
+    if raw.len() > 64 { return "" }
+    let cleaned = raw.clone()
+    for mark in ["\u{61c}","\u{200e}","\u{200f}","\u{202a}","\u{202b}","\u{202c}","\u{202d}",
+                 "\u{202e}","\u{2066}","\u{2067}","\u{2068}","\u{2069}","\u{feff}"] {
+        cleaned = cleaned.replace(mark,"")
+    }
+    cleaned.trim()
+}
+
+priv fn month_length(y: i32, m: i32) -> i32 {
+    match m {
+        2 => if y%400 == 0 || (y%4 == 0 && y%100 != 0) { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => if m >= 1 && m <= 12 { 31 } else { 0 }
+    }
+}
+
+/// Validated proleptic Gregorian date. Years run from 1 through 9999.
+@derive(Copy, Eq)
+pub struct CivilDate {
+    priv y: i32
+    priv m: i32
+    priv d: i32
+}
+
+/// Validate a Gregorian date in years 1 through 9999, with months numbered from 1.
+pub fn CivilDate.new(year: i32, month: i32, day: i32) -> Option<CivilDate> {
+    if year < 1 || year > 9999 || day < 1 || day > month_length(year,month) { return .None }
+    .Some(.{ y:year,m:month,d:day })
+}
+
+/// Return the year from 1 through 9999.
+pub fn CivilDate.year(date: CivilDate) -> i32 { date.y }
+/// Return the month number, January through December as 1 through 12.
+pub fn CivilDate.month(date: CivilDate) -> i32 { date.m }
+/// Return the day of the month, starting at 1.
+pub fn CivilDate.day(date: CivilDate) -> i32 { date.d }
+
+priv fn before_year(year: i32) -> i32 {
+    let y = year-1
+    365*y + y/4 - y/100 + y/400
+}
+
+priv fn civil_ordinal(date: CivilDate) -> i32 {
+    let adjust = if date.m < 3 { 0 } else { month_length(date.y,2)-30 }
+    before_year(date.y) + (367*date.m-362)/12 + adjust + date.d
+}
+
+/// Weekday index from Sunday (0) through Saturday (6).
+pub fn CivilDate.weekday(date: CivilDate) -> u64 { (civil_ordinal(date)%7).to_u64() }
+
+/// Move by whole days. Returns None if the result is outside the supported years.
+pub fn CivilDate.add_days(date: CivilDate, delta: i32) -> Option<CivilDate> {
+    let n = civil_ordinal(date)
+    if delta < 1-n || delta > 3652059-n { return .None }
+    let target = n+delta
+    let y = (target-1)/365+1
+    while before_year(y) >= target { y -= 1 }
+    let d = target-before_year(y)
+    let m = 1i32
+    while d > month_length(y,m) { d -= month_length(y,m); m += 1 }
+    .Some(.{ y,m,d })
+}
+
+/// Keep the day of month where possible, otherwise use the last day.
+pub fn CivilDate.add_months(date: CivilDate, delta: i32) -> Option<CivilDate> {
+    let n = (date.y-1)*12 + date.m-1
+    if delta < -n || delta >= 9999*12-n { return .None }
+    let y = (n+delta)/12+1
+    let m = (n+delta)%12+1
+    .Some(.{ y,m,d:std.num.min(date.d,month_length(y,m)) })
+}
+
+/// Format a numeric date using the supplied order, separator and padding.
+pub fn CivilDate.format(date: CivilDate, format: DateTimeFormat = .{}) -> str {
+    let sep = date_separator(format)
+    let suffix = date_suffix(format)
+    let digits = if format.pad { 2u64 } else { 1 }
+    let year = padded_part(date.y,4)
+    let month = padded_part(date.m,digits)
+    let day = padded_part(date.d,digits)
+    match format.order {
+        .YearFirst => "$year$sep$month$sep$day$suffix"
+        .MonthFirst => "$month$sep$day$sep$year$suffix"
+        .DayFirst => "$day$sep$month$sep$year$suffix"
+    }
+}
+
+/// Parse the numeric preset or a complete ISO YYYY-MM-DD date.
+pub fn CivilDate.parse(raw: str, format: DateTimeFormat = .{}) -> Option<CivilDate> {
+    let s = civil_input(raw)
+    let dash = s.contains("-")
+    if !dash && date_suffix(format) == "." && s.ends_with(".") { s = s[0..s.len()-1].trim() }
+    let parts = s.split(if dash { "-" } else { date_separator(format).trim() })
+    if parts.len() != 3 { return .None }
+    let iso = dash && (format.separator != .Dash || parts[0].trim().len() == 4)
+    let order = if iso { DateOrder.YearFirst } else { format.order }
+    let (year,month,day) = match order {
+        .YearFirst => (0u64,1u64,2u64)
+        .MonthFirst => (2u64,0u64,1u64)
+        .DayFirst => (2u64,1u64,0u64)
+    }
+    CivilDate.new(numeric_part(parts[year].trim(),4,4),numeric_part(parts[month].trim(),1,2),numeric_part(parts[day].trim(),1,2))
+}
+
+/// Local clock value in 24 hour form, with seconds from 0 through 59.
+@derive(Copy, Eq)
+pub struct ClockTime {
+    priv h: i32
+    priv min: i32
+    priv sec: i32
+}
+
+/// Validate a 24-hour time. Hours start at zero and minutes and seconds run from 0 through 59.
+pub fn ClockTime.new(hour: i32, minute: i32, second: i32 = 0) -> Option<ClockTime> {
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 { return .None }
+    .Some(.{ h:hour,min:minute,sec:second })
+}
+
+/// Return the hour from 0 through 23, including for a twelve-hour display.
+pub fn ClockTime.hour(time: ClockTime) -> i32 { time.h }
+/// Return the minute within the hour.
+pub fn ClockTime.minute(time: ClockTime) -> i32 { time.min }
+/// Return the second within the minute.
+pub fn ClockTime.second(time: ClockTime) -> i32 { time.sec }
+
+priv fn hour12(hour: i32) -> i32 { (hour+11)%12+1 }
+
+/// Format a twelve- or twenty-four-hour time, optionally including seconds.
+pub fn ClockTime.format(time: ClockTime, format: DateTimeFormat = .{}, seconds: bool = false) -> str {
+    let h = if format.twelve_hour { hour12(time.h) } else { time.h }
+    let value = "${padded_part(h,2)}:${padded_part(time.min,2)}"
+    if seconds { value.push(":${padded_part(time.sec,2)}") }
+    if format.twelve_hour { value.push(if time.h < 12 { " AM" } else { " PM" }) }
+    move value
+}
+
+/// Accept H:MM and H:MM:SS with an optional AM or PM suffix.
+pub fn ClockTime.parse(raw: str) -> Option<ClockTime> {
+    let s = std.text.lower(civil_input(raw))
+    let pm = s.ends_with("pm") || s.ends_with("p.m.")
+    let period = pm || s.ends_with("am") || s.ends_with("a.m.")
+    if period {
+        let n = if s.ends_with(".") { 4u64 } else { 2u64 }
+        s = s[0..s.len()-n].trim()
+    }
+    let parts = s.split(":")
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let h = numeric_part(parts[0],1,2)
+    if period {
+        if h < 1 || h > 12 { return .None }
+        h = h%12 + if pm { 12 } else { 0 }
+    }
+    let sec = if parts.len() == 3 { numeric_part(parts[2],2,2) } else { 0 }
+    ClockTime.new(h,numeric_part(parts[1],2,2),sec)
+}

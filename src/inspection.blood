@@ -22,6 +22,8 @@ pub struct ControlInfo {
     pub focused: bool = false
     pub shortened: bool = false
     pub estimated: bool = false
+    /// A zero size means the node did not report a measured text run.
+    pub font: TextAppearance = .{}
     pub intrinsic: f32 = 0.0
     pub available: f32 = 0.0
     pub source: str = "theme"
@@ -32,6 +34,9 @@ pub struct ControlInfo {
 pub fn ControlInfo.explain(info: ControlInfo) -> str {
     if info.intrinsic <= 0.0 {
         return "${info.name} occupies ${info.bounds.w} by ${info.bounds.h} DIP"
+    }
+    if info.shortened && info.font.line_height > info.bounds.h {
+        return "${info.name} needs ${info.font.line_height} DIP of line height, receives ${info.bounds.h} DIP"
     }
     let method = if info.estimated { "estimated" } else { "measured" }
     let fit = if info.shortened { "shortened" } else { "full text" }
@@ -58,20 +63,28 @@ priv fn same_box(a: Rect, b: Rect) -> bool {
     a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h
 }
 
+priv fn record_fit(mut info: ControlInfo, fit: TextFit, width: f32) {
+    info.font = fit.font
+    info.shortened = fit.shortened
+    info.estimated = fit.estimated
+    info.intrinsic = fit.intrinsic
+    info.available = width
+}
+
 priv fn record_view(mut f: Frame, v: View, key: u64, parent: u64, target: Rect, rect: Rect,
     clip: Rect, fit: Option<TextFit>, exiting: bool) {
     if !f.recording { return }
     let name = if v.explicit_id { v.logical.clone() } else { v.name.clone() }
-    let label = if v.kind is .Field | .Picker { "" } else { v.caption.clone() }
+    let label = if v.kind is .Field | .Picker && !command_menu(v) { "" } else { v.caption.clone() }
     let info = ControlInfo { key, parent, name: move name, label: move label, role: view_role(v),
         target, bounds: rect, hit: Rect.new(0.0,0.0,0.0,0.0), clip, exiting,
         moving: !same_box(target,rect), visible: !clip.intersect(rect).is_empty() }
     if v.style.color != 0 || v.style.fill != 0 || v.style.text.color != 0 { info.source = "override" }
     if fit is .Some(t) {
-        info.shortened = t.shortened
-        info.estimated = t.estimated
-        info.intrinsic = t.intrinsic
-        info.available = inset(rect,v.style.padding).w
+        let w = inset(rect,v.style.padding).w
+        let available = if v.kind is .Picker { picker_text_width(w) }
+            else if v.kind is .Radio { std.num.max(0.0,w-24.0) } else { w }
+        record_fit(mut info,t,available)
     }
     f.details.push(move info)
 }
@@ -86,7 +99,41 @@ priv fn role_name(role: u32) -> str {
         6 => "item"
         7 => "link"
         8 => "slider"
-        _ => "window"
+        9 => "window"
+        10 => "radiogroup"
+        11 => "radio"
+        12 => "menu"
+        13 => "menuitem"
+        14 => "menuitemcheckbox"
+        15 => "combobox"
+        16 => "menubar"
+        17 => "menuitemradio"
+        18 => "table"
+        19 => "row"
+        20 => "columnheader"
+        21 => "tree"
+        22 => "treeitem"
+        23 => "grid"
+        24 => "gridcell"
+        25 => "spinbutton"
+        26 => "group"
+        27 => "cell"
+        28 => "dialog"
+        29 => "alertdialog"
+        30 => "switch"
+        31 => "tab"
+        32 => "tablist"
+        33 => "tabpanel"
+        34 => "status"
+        35 => "alert"
+        36 => "region"
+        37 => "toolbar"
+        38 => "progressbar"
+        39 => "note"
+        40 => "description-list"
+        41 => "term"
+        42 => "definition"
+        _ => "unknown"
     }
 }
 
@@ -101,7 +148,7 @@ priv fn append_direct(mut items: Vec<ControlInfo>, f: Frame) {
         while pos < f.access.strings.len() && f.access.strings.byte(pos) != 0 { pos += 1 }
         pos += 1
         if items.any({ item => item.key == entry.key }) { continue }
-        let label = if entry.role == 3 || start == end { "" }
+        let label = if entry.role == semantic_role(.Editor) || entry.role == semantic_role(.SpinButton) || start == end { "" }
             else { std.text.from_utf8_lossy(f.access.strings.view_of()[start..end]) }
         let box = Rect.new(entry.x,entry.y,entry.width,entry.height)
         items.push(ControlInfo { key: entry.key, name: label.clone(), label: move label,
@@ -116,8 +163,10 @@ priv fn resolve_info(mut info: ControlInfo, f: Frame) {
         info.state = entry.state
         info.enabled = (entry.state & 2) == 0
         if f.access.actionable(key) { info.action = "activate" }
-        else if entry.role == 8 && info.enabled { info.action = "range" }
-        else if entry.role == 3 && info.enabled { info.action = "text" }
+        else if info.enabled && (entry.state & 256) == 0 {
+            if entry.role == semantic_role(.Slider) || entry.role == semantic_role(.SpinButton) { info.action = "range" }
+            if entry.role == semantic_role(.Editor) { info.action = "text" }
+        }
     }
     if info.modal_blocked || info.exiting {
         info.blocked = true
@@ -127,7 +176,7 @@ priv fn resolve_info(mut info: ControlInfo, f: Frame) {
         let p = hit.center()
         info.blocked = hit.is_empty() || f.hit(p.x,p.y) != key
     } else if info.role == "button" || info.role == "switch" || info.role == "checkbox" ||
-        info.role == "slider" || info.role == "editor" || info.role == "picker" {
+        info.role == "slider" || info.role == "spinbutton" || info.role == "editor" || info.role == "picker" || info.role == "radio" {
         info.blocked = true
     }
     // Direct controls may use the animated rectangle for both paint and hit.
@@ -228,6 +277,7 @@ priv fn node_json(n: ControlInfo) -> str {
     s.push(",\"visible\":${n.visible},\"exiting\":${n.exiting},\"moving\":${n.moving},\"focused\":${n.focused}")
     s.push(",\"enabled\":${n.enabled},\"blocked\":${n.blocked},\"modal_blocked\":${n.modal_blocked}")
     s.push(",\"shortened\":${n.shortened},\"estimated\":${n.estimated}")
+    if n.font.size > 0.0 { s.push(",\"font\":${std.json.encode(n.font)}") }
     s.push(",\"intrinsic\":${std.json.encode(n.intrinsic)},\"available\":${std.json.encode(n.available)}")
     s.push(",\"source\":${std.json.encode(n.source)},\"action\":${std.json.encode(n.action)}}")
     move s

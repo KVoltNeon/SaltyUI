@@ -1,13 +1,23 @@
 namespace salty
 
-/// One topmost interaction scope. Earlier layers keep their scene commands
-/// but neither their hit targets nor their semantic children.
+/// A choice or modal replaces input. A modeless surface shares the parent's
+/// Tab order and records where its own targets start for focus restoration.
 @derive(Copy)
 priv struct PopupScope {
     priv trigger: u64
     priv parent: u64
     priv bounds: Rect
     priv modal: bool
+    priv modeless: bool = false
+    priv pass_through: bool = false
+    priv alert: bool = false
+    priv auto_focus: bool = false
+    priv grip: Option<DialogGrip> = .None
+    priv first: u64 = 0
+    priv outside: Option<u64> = .None
+    priv compact_picker: bool = false
+    priv context_target: u64 = 0
+    priv context_pointer: bool = false
     priv before: u64
     priv after: u64
     priv restore: u64
@@ -35,7 +45,8 @@ pub fn Frame.popup_trigger(f: Frame) -> u64 {
 /// Only the top layer should paint a focus cue, even while the background
 /// controls are being rebuilt before their popup is declared.
 pub fn Frame.has_focus(f: Frame, key: u64) -> bool {
-    key != 0 && f.focused && f.focus == key && (f.focus_scope == 0 || f.focus_scope == f.popup_trigger())
+    key != 0 && f.focused && f.focus == key && (f.focus_scope == 0 || f.focus_scope == f.popup_trigger() ||
+        f.last_popup is .Some(old) && old.modeless && f.focus_scope == old.trigger && key == f.last_popup_focus)
 }
 
 priv fn reset_popup(mut f: Frame) {
@@ -43,7 +54,20 @@ priv fn reset_popup(mut f: Frame) {
     if f.popup is .Some(layer) {
         f.last_popup_focus = f.focus
         f.last_popup = .Some(layer)
-        f.focus = layer.restore
+        let inside = layer.modeless && f.focus != 0 && f.staging &&
+            f.saved[0].order.find_index({ id => id == f.focus }) is .Some(i) && i >= layer.first
+        if !layer.modeless || inside {
+            f.focus = if layer.context_target != 0 { layer.context_target } else { layer.restore }
+            // Restore the trigger's original focus cue even if the menu
+            // itself was navigated with a different input device.
+            if layer.context_pointer { f.pointer_focus = layer.context_target }
+            // A typed modal hands the current focus cue back to its owner.
+            // A press on the scrim or a draggable header has no control ID.
+            else if layer.auto_focus && layer.restore != 0 && f.pointer_focus != 0 &&
+                (f.pointer_focus == f.last_popup_focus || f.pointer_focus == layer.trigger) {
+                f.pointer_focus = layer.restore
+            }
+        }
     }
     f.popup = .None
 }
@@ -55,43 +79,79 @@ pub fn Frame.begin_popup(mut f: Frame, trigger: u64, bounds: Rect, initial: u64,
         trigger, parent: f.popup_trigger(), bounds: f.bounds.intersect(bounds), modal, restore: trigger,
         before: scroll_tab(f,f.pending_scrolls,trigger,true), after: scroll_tab(f,f.pending_scrolls,trigger,false)
     }
+    let parent_focus = f.focus
     f.begin_modal()
     f.popup = .Some(layer)
     f.focus = initial
     if f.last_popup is .Some(old) {
-        if old.trigger == trigger && f.last_popup_focus != 0 { f.focus = f.last_popup_focus }
+        if old.trigger == trigger && f.last_popup_focus != 0 {
+            f.focus = f.last_popup_focus
+            if old.auto_focus && old.restore != 0 && f.pointer_focus == old.restore { f.pointer_focus = f.focus }
+        }
         // A child popup restores a target inside its parent. An unrelated
         // replacement has its own initial focus, outside the old layer.
-        if old.parent == trigger { f.focus = old.restore }
+        if old.parent == trigger {
+            // reset_popup already distinguishes a modeless child's own
+            // focus from a live editor in the parent.
+            f.focus = if old.modeless { parent_focus }
+                else if old.context_target != 0 { old.context_target } else { old.restore }
+        }
     }
 }
 
 priv fn commit_popup(mut f: Frame) {
+    if f.last_popup is .Some(old) && old.grip is .Some(g) && g.press.is_some() &&
+        !(f.popup is .Some(active) && active.grip is .Some(next) && next.press.is_some()) &&
+        !f.swallowed.contains(1) { f.swallowed.push(1) }
+    let fallback = f.popup is .Some(layer) && layer.auto_focus && !f.order.contains(f.focus)
+    let after = 0u64
     if f.last_popup is .Some(old) && old.trigger != f.popup_trigger() {
-        if !f.order.contains(f.focus) {
-            f.focus = if f.order.contains(old.after) { old.after } else { next_tab(f, 0, false) }
-            if f.focused {
-                for node in mut f.access.entries {
-                    if node.key == f.focus && (node.state & 2) == 0 {
-                        node.state |= 1
-                        f.access.focused = true
-                    }
-                }
+        if (!old.modeless && old.restore != 0 || f.focus != 0) && !f.order.contains(f.focus) {
+            fallback = true
+            after = old.after
+        }
+        if !old.pass_through { f.pressed = 0 }
+    }
+    if !fallback { return }
+    f.focus = if f.order.contains(after) { after } else { next_tab(f,0,false) }
+    if f.focused {
+        for node in mut f.access.entries {
+            if node.key == f.focus && (node.state & 2) == 0 {
+                node.state |= 1
+                f.access.focused = true
             }
         }
-        f.pressed = 0
     }
 }
 
-/// Ask the top layer first. Choice popups close on Tab and transfer focus,
-/// while dialogs contain Tab and stay open when the window loses focus.
+priv fn popup_contains(f: Frame, layer: PopupScope, x: f32, y: f32) -> bool {
+    if layer.bounds.contains(x,y) { return true }
+    !f.menu_layers.is_empty() && f.menu_layers[0].trigger == layer.restore &&
+        f.menu_layers.any { menu => menu.box.contains(x,y) }
+}
+
+// A held Escape must not cascade through a newly exposed layer. During
+// preedit the focused editor owns navigation and cancellation.
+priv fn popup_key(f: Frame, e: Event, key: u64) -> bool {
+    e.kind == .KeyDown && e.data.key == key && !e.control() && !e.alt() &&
+        (key != 27 || !e.key_repeat()) && (f.composing_field == 0 || f.composing_field != f.focus)
+}
+
+/// Ask the top layer first. Tab leaves a choice popup, traverses a modeless
+/// popover alongside its trigger, and stays inside a modal. Modeless
+/// dismissals consume an outside click unless pass-through is enabled.
 pub fn Frame.dismiss_popup(f: Frame, trigger: u64, e: Event) -> bool {
     let .Some(layer) = f.popup else { return false }
     if layer.trigger != trigger { return false }
-    if e.kind == .Down { return !layer.bounds.contains(e.data.x, e.data.y) }
+    if layer.grip is .Some(g) && g.press.is_some() { return false }
+    if e.kind is .Down | .Up {
+        if e.kind == .Up && f.dismiss_drag == trigger { return !layer.alert }
+        if layer.alert || popup_contains(f,layer,e.data.x,e.data.y) { return false }
+        if layer.modeless && !layer.pass_through { return e.kind == .Up && layer.outside == .Some(e.data.key) }
+        return e.kind == .Down
+    }
     if e.kind == .Blur || e.kind == .Cancel { return !layer.modal }
-    if e.kind != .KeyDown || e.control() || e.alt() { return false }
-    e.data.key == 27 || (e.data.key == 9 && !layer.modal)
+    popup_key(f,e,27) || (!layer.modal && !layer.modeless && popup_key(f,e,9))
 }
 
 /// Center and paint a modal surface. Place its children in the returned rect.
@@ -99,11 +159,8 @@ pub fn Frame.dismiss_popup(f: Frame, trigger: u64, e: Event) -> bool {
 pub fn Frame.dialog(mut f: Frame, trigger: u64, initial: u64, width: f32, height: f32,
     theme: WidgetTheme = .{}) -> Rect {
     let area = inset(f.bounds, 12.0)
-    let w = std.num.min(area.w, positive_size(width))
-    let h = std.num.min(area.h, positive_size(height))
     let t = f.presence(trigger,551,true,160,100)
-    let lift = std.num.min(8.0,(area.h-h)*0.5)*(1.0-t)
-    let box = Rect.new(area.x + (area.w-w)*0.5, area.y + (area.h-h)*0.5 + lift, w, h)
+    let box = dialog_box(area,width,height,1.0-t)
     f.begin_popup(trigger, box, initial, true)
     f.scene.fill(f.bounds, 0x07122c00 | (42.0+70.0*t).round().to_u32())
     let radius = theme.card_radius + 2.0
@@ -111,6 +168,13 @@ pub fn Frame.dialog(mut f: Frame, trigger: u64, initial: u64, width: f32, height
     f.scene.fill(box, theme.surface, radius)
     f.scene.stroke(box, theme.divider, radius, 1.0)
     box
+}
+
+priv fn dialog_box(area: Rect, width: f32, height: f32, lift_amount: f32 = 0.0) -> Rect {
+    let w = std.num.min(area.w,positive_size(width))
+    let h = std.num.min(area.h,positive_size(height))
+    let lift = std.num.min(8.0,(area.h-h)*0.5)*lift_amount
+    Rect.new(area.x+(area.w-w)*0.5,area.y+(area.h-h)*0.5+lift,w,h)
 }
 
 priv fn snap_menu(origin: f32, size: f32, low: f32, high: f32, margin: f32) -> f32 {

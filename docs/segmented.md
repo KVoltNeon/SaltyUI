@@ -1,34 +1,66 @@
-# Segmented choices
+# Segmented choices, radio groups and tabs
 
-Use a segmented group for one choice among a few alternatives. Each child is an ordinary keyed button. Bind the message to the child and derive its selected flag from the app's value on each paint.
+Use `segmented` for a short row of equally sized options. Use `radio_group` when choices need descriptions, a group label or an initially empty selection. Both accept the same typed items. The application owns the value.
 
 ~~~blood
 @derive(std.Json, Copy, Eq)
 enum Period { Day, Week, Month }
 
-fn period_control(value: Period) -> View {
-    View.segmented("period", [
-        View.button("day", "Day", .{ selected: value == .Day }).on(Period.Day),
-        View.button("week", "Week", .{ selected: value == .Week }).on(Period.Week),
-        View.button("month", "Month", .{ selected: value == .Month }).on(Period.Month)
-    ], .{ length: 42.0 })
+fn period_choice(active: Period, detailed: bool) -> El {
+    let items: Vec<Segment<Period>> = [
+        .{ name: "day", label: "Day", selected: active == .Day, message: Period.Day },
+        .{ name: "week", label: "Week", selected: active == .Week, message: Period.Week },
+        .{ name: "month", label: "Month", selected: active == .Month,
+            description: "Last 30 days", message: Period.Month }
+    ]
+    if detailed { return radio_group<Period>("period", "Report period", items) }
+    segmented<Period>("period", items).w(288.0)
 }
 ~~~
 
-Mount with `f.mount_actions<Period>(period_control(app.period))`. In the event handler, use `if f.action<Period>(e) is .Some(value) { app.period = value; return .Redraw }`. Return `.Quiet` for unhandled raw events so dispatch can synthesize activation. A click, Enter, Space and accessible activation all take this route.
+Show the control with `f.show_actions<Period>(col().child(period_choice(app.period, true)), theme)`. Handle `if f.action<Period>(e) is .Some(value) { app.period = value; return .Redraw }` in the event handler. Return `.Quiet` for unhandled raw events so dispatch can synthesize activation. Click, Enter, Space and accessible activation take the same route.
 
-## Sizing and input
+## Layout and semantics
 
-- `View.segmented(name, items, style)` divides its inner width equally. The group owns the track, cell sizing and one raised highlight. Use the group's `fill` to tint the track and `radius` to shape the corners. A stack or toolbar reserves space for the theme control height, larger glyphs and type, plus six DIPs and any outer padding.
-- A toolbar gives every cell room for the widest choice, including the icon, caption and spacing. The group wraps as a single item and shrinks to the row width. Set `length` on the group to request a specific width in a toolbar.
-- Choose `View.button` for short text, `View.icon_label` for a caption that yields to its icon when space runs out, or `View.icon_action` for an icon at every width. Shortened text and hidden captions keep their full button names. The entire cell is the pointer target.
-- Supply exactly one child with `selected: true`. The group reports `selected` on a missing or multiple selection and `children` on an unsupported child. A disabled selection remains visible. Disabled choices have no hit target or activation.
-- Tab enters the selected enabled choice, or the first enabled choice if selection is unavailable. An explicit focus request can target another enabled choice. Tab leaves the group from that cell and returns to the selection from the latest paint.
-- Left and Up move backward. Right and Down move forward. Arrows wrap and skip disabled choices. Home and End reach the first and last enabled cells. Return `.Quiet` on the raw `.KeyDown` to move focus and request activation. If the app handles the key, focus stays put. The app's next paint determines selection.
-- The highlight animates in cell units on the frame clock using `theme.motion.tabs`. Hit targets stay fixed during a slide. Reduced motion settles at the selected slot immediately. Inspection reports the parent role `segmented` and each named child button.
+- A segmented row needs exactly one selected item. The selection marker travels in cell units and preserves spring velocity on reversal. Hover and press affect the unselected cell while targets stay fixed. The stock indicator uses the Snap spring. A nondefault `theme.motion.tabs` duration requests the timed slide instead.
+- A radio group accepts zero or one selected item. Supply a nonempty group label. The default layout stacks rows with a 12 DIP gap. Pass `true` for the fourth argument to lay them out horizontally and wrap to the available width. A custom `Style` replaces the default style. Use `.{ gap: 12.0, hide_label: true }` to keep the group name for accessibility without drawing the heading.
+- The same `Segment.description` is a secondary line on a radio and a tooltip on a segment. Shortened captions retain their full accessible names. Both typed controls publish radio-button children with checked, disabled and focused states. A disabled selection stays visible and cannot activate.
+- The group contributes one Tab stop, preferring the checked enabled item and falling back to the first enabled one. Left and Up move backward. Right and Down move forward. Arrows wrap past disabled options. Home and End reach the first and last enabled choices. Handle a raw key to consume it before navigation.
+- In a scrolling column, moving focus to another radio requests reveal. A clipped item has no live pointer target outside the viewport. A fully hidden option cannot be activated directly. Reduced motion settles selection and disclosure immediately.
 
-## Scope and comparison
+## Document tabs
 
-The design draws on [Rune's SegmentedControl](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-kit-core/src/controls/segmented.rs) and its [keyboard, accessibility and appearance tests](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-kit-core/src/controls/segmented_tests.rs) at the [source pin](../upstream.lock.json). SaltyUI exposes one button per choice with selected, disabled and focus state. Radio-group semantics, RTL navigation, scrollable segments, optional selection and per-choice trailing content remain outside this comparison.
+Use `TabStrip` when a choice names a panel and can move or close. Give the strip a window-unique name. Give each document a stable, nonzero key and a nonempty label. Put pinned items first.
 
-Run `blood test tests/segmented_tests.blood` with [BLOOD 0.0.26](toolchain.md). The [headless tests](../tests/segmented_tests.blood) cover typed actions, focus, compact rendering, selection validation, rollback, resize and reduced motion. The checks inspect scene commands and semantic entries. Live screen-reader behavior remains unverified.
+~~~blood
+let tabs = salty.TabStrip.new("pages",[
+    .{ key:1,label:"Overview",pinned:true },
+    .{ key:2,label:"Report",closable:true }
+])
+~~~
+
+Store `tabs` in app state. Use a stable message such as `Documents.Tabs` and give the strip the width available inside its parent. Mount just the selected content.
+
+~~~blood
+let strip = f.tab_strip(s.tabs,f.bounds.w,Documents.Tabs,t)
+let body = if s.tabs.selected == 2 { "Report" } else { "Overview" }
+let panel = s.tabs.panel(salty.text(body))
+let _ = f.show_actions<Documents>(salty.col().child(move strip).child(move panel),t)
+~~~
+
+Call `let reply = s.tabs.handle(e,f,mut out)` before window shortcuts. Return `.Quiet` on `.Ignored` and `.Redraw` for other replies. Selection and reorder are already reflected in the model. For `.Close(key)`, call `s.tabs.close(key)` when the app accepts the request. A pinned item cannot close. Closing the current item selects an enabled successor or, failing that, a predecessor.
+
+- The default `.Fit` shares available width. `.Scroll` uses measured labels. `.Vertical(height)` stacks rows inside the specified viewport. Oversized lists scroll on wheel input. Give a tab an `icon` for narrow layouts or a `mark` color to signal a change.
+- Tab enters the selected enabled item. Arrow keys select along the strip. Home and End reach the first and last enabled items. Alt and an arrow move a document within its partition. A drag crosses a neighbour's midpoint to reorder. Escape cancels it. Set `tabs.reorder = false` for fixed order.
+- The close button and middle click request closure. On a compact icon-only tab, a pointer selects the document first. Its close action stays available to assistive technology. After a pointer close, the remaining tabs keep their width until the pointer leaves.
+- To group documents, set `tabs.groups = [.{ key:8,label:"Draft",color:0x5aa3ceff }]` and give contiguous unpinned items `group:8`. The header collapses or expands the group. Drag the header to move the entire group, including hidden members. A member dragged on its own stays inside the group. A group move reports the first member's key.
+
+Run `blood test tests/tab_strip_tests.blood tests/tab_motion_tests.blood` in this repository. The [starter recipe](../tests/consumer/recipes.blood.in) also works in a separate app. `Frame.tabs`, `tab_change` and `Frame.tab_panel` retain their original button-based interface.
+
+## View compatibility
+
+`View.segmented(name, items, style)` keeps named buttons and icon actions, their selected states and the slide duration from `theme.motion.tabs`. Use `View.button` for text, `View.icon_label` for a caption that yields to its icon, or `View.icon_action` for an icon at every width. Use the group's `fill` and `radius` to style the track. A toolbar gives every cell room for the widest item and wraps the group as one unit. Set `length` to request a specific width in a toolbar. Supply exactly one selected button. Unsupported child kinds and invalid selection counts reject the paint.
+
+## Comparison
+
+Run `blood test tests/segmented_tests.blood` with [BLOOD 0.0.26](toolchain.md). The [tests](../tests/segmented_tests.blood) cover focus, pointer feedback, interruption, identity, rollback, compact rendering, hidden choices and reduced motion. The study follows [SegmentedControl](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-kit-core/src/controls/segmented/control.rs) and [RadioGroup](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-kit-core/src/controls/radio.rs) at the [study pin](../upstream.lock.json). See [the capability matrix](engineering/rune-parity.md#themes-actions-and-choice-controls) for frame measurements and open differences. Native screen readers, RTL navigation, scrollable segments and per-choice trailing content still need comparison.

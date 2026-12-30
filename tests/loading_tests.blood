@@ -1,0 +1,412 @@
+namespace salty
+
+priv fn loading_test_frame(mut f: Frame, now: u64, move item: El) {
+    f.begin_at(.{ width: 160.0,height: 32.0 },now)
+    assert f.show(row().child(move item))
+    f.commit()
+    assert f.scene.is_balanced()
+}
+
+test "read-only fractions clamp, report immediately, and never take focus" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    f.enable_inspection(true)
+    f.set_reduced_motion(true)
+    for part in [std.f32.NAN,-std.f32.INFINITY,0.375f32,std.f32.INFINITY] {
+        let meter = progress("task","Read",.Some(part))
+        assert meter.value == if part >= 1.0 { "100%" } else if part > 0.0 { "38%" } else { "0%" }
+        loading_test_frame(mut f,0,meter.w(160.0))
+        let key = f.path(["task"])
+        assert f.access.find(key,.ProgressBar).is_some()
+        let width: f32 = if part >= 1.0 { 160.0 } else if part > 0.0 { 60.0 } else { 0.0 }
+        assert f.animated_value(key,703) == .Some(width/160.0)
+        if width == 0.0 { assert f.scene.len() == 2 }
+        else { assert f.scene.commands[2] is .Box { rect,.. } && rect.w == width }
+        assert f.snapshot().json().contains("progressbar")
+        assert !f.access.actionable(key) && f.hit(2.0,2.0) == 0 && !f.animating()
+    }
+    let circle = progress_circle("task","Read",0.5,32.0,.Some(500.0),.None,.None,"2 of 4")
+    assert circle.value == "2 of 4"
+    loading_test_frame(mut f,1,move circle)
+    assert f.scene.len() == 2 && !f.animating()
+    loading_test_frame(mut f,2,progress_circle("task","Read",0.5,32.0,.Some(0.0)))
+    assert f.scene.len() == 0
+    f.begin_at(.{ width: 160.0,height: 32.0 },3)
+    assert !f.show(spinner(""))
+}
+
+test "paused ring holds its position and only visible work keeps a repaint" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    loading_test_frame(mut f,0,loader("a"))
+    assert f.animation_deadline() == .Some(33333333)
+    loading_test_frame(mut f,225000000,loader("a","Wait",16.0,.None,.Paused))
+    let held = f.scene.bytes.clone()
+    assert f.animation_deadline().is_none()
+    loading_test_frame(mut f,900000000,loader("a"))
+    assert f.scene.bytes == held && f.animating()
+    loading_test_frame(mut f,1000000000,loader("a"))
+    assert f.scene.bytes != held
+    loading_test_frame(mut f,1100000000,loader("a").opacity(0.0))
+    assert !f.animating() && f.access.len() == 0
+    loading_test_frame(mut f,1200000000,el().size(4.0,4.0).clip().child(spinner("a").absolute(10.0,10.0)))
+    assert !f.animating() && f.access.len() == 0
+    loading_test_frame(mut f,1300000000,el())
+    assert f.animation_deadline().is_none() && f.animation.clocks.live.is_empty()
+}
+
+test "reduced motion holds a centered sweep, resting radar and full skeleton" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    f.set_reduced_motion(true)
+    loading_test_frame(mut f,0,progress("task","Read",.None).w(160.0))
+    assert !f.animating()
+    assert f.scene.commands.any({ c => c is .Box { rect,.. } && rect.x == 60.0 && rect.w == 40.0 })
+    loading_test_frame(mut f,1,spinner("task"))
+    assert !f.animating() && f.scene.len() == 25
+    loading_test_frame(mut f,2,skeleton().w(40.0))
+    assert f.access.len() == 0 && !f.animating()
+    assert f.scene.commands[0] is .Box { color,.. } && (color & 255) == 255
+    loading_test_frame(mut f,3,loader("task"))
+    assert !f.animating()
+    loading_test_frame(mut f,4,spinner("task","Read",18.0,.None,true,10.0))
+    assert f.animation_deadline() == .Some(100000000)
+}
+
+test "replacement interrupts the sweep and shared placeholder pulses retire on removal" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    loading_test_frame(mut f,0,progress("task","Read",.None).w(160.0))
+    loading_test_frame(mut f,700000000,progress("task","Read",.None).w(160.0))
+    assert f.animating()
+    assert f.scene.commands.any({ c => c is .Box { rect,.. } && (rect.x-60.0).abs() < 0.01 })
+    loading_test_frame(mut f,710000000,progress("task","Read",.Some(1.0)).w(160.0))
+    assert !f.animating() && f.animation.clocks.live.is_empty()
+    loading_test_frame(mut f,1000000000,row().child(skeleton().w(32.0)).child(skeleton().w(40.0)))
+    assert f.animating() && f.access.len() == 0
+    assert f.scene.len() == 2
+    for cmd in f.scene.commands { assert cmd is .Box { color,.. } && (color & 255) == 128 }
+    loading_test_frame(mut f,1000000001,el())
+    assert !f.animating()
+}
+
+test "a caller-owned delay sleeps until reveal and is canceled by early completion" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    for ms in [0u64,80,100,230,250,350] {
+        f.begin_at(.{ width: 160.0,height: 32.0 },ms*1000000)
+        let busy = ms != 80 && ms != 350
+        let ready = busy && !f.play(33,1001,0,.{ delay_ns: 150000000,duration_ns: 1 }).waiting
+        assert f.show(if ready { loader("task") } else { el() })
+        f.commit()
+        assert (f.access.len() == 1) == (ms == 250)
+        if ms == 0 { assert f.animation_deadline() == .Some(150000000) }
+        if ms == 100 || ms == 230 { assert f.animation_deadline() == .Some(250000000) }
+        if !busy { assert f.animation_deadline().is_none() }
+    }
+}
+
+test "invalid sizes are empty and nonfinite stroke never draws" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    for bad in [std.f32.NAN,std.f32.INFINITY,-4.0f32] {
+        loading_test_frame(mut f,0,progress_circle("task","Scan",0.5,32.0,.Some(bad)))
+        assert f.scene.len() == 0
+        loading_test_frame(mut f,1,skeleton(bad).w(30.0))
+        assert f.scene.len() == 0 && !f.animating()
+        loading_test_frame(mut f,2,loader("task","Scan",bad))
+        assert f.scene.len() == 0 && !f.animating()
+    }
+}
+
+test "inactive layers do not request loader wakes" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    loading_test_frame(mut f,0,loader("task").disabled())
+    assert !f.animating()
+    loading_test_frame(mut f,1,el().disabled().child(loader("task")))
+    assert !f.animating() && f.access.len() == 0
+}
+
+test "an exiting loader matches a live ring until its panel retires" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    let steady = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    for ms in [20u64,220,245,270,1200] {
+        let panel = el().named("panel").size(16.0,16.0).shown(ms < 220).child(loader("task"))
+        loading_test_frame(mut f,ms*1000000,el().size(16.0,16.0).child(move panel))
+        loading_test_frame(mut steady,ms*1000000,loader("task"))
+        if ms >= 220 && ms <= 270 {
+            assert f.access.len() == 0 && f.animation.waiting.is_none()
+            assert f.scene.bytes == steady.scene.bytes && f.animation.clocks.live.len() == 1
+        }
+    }
+    assert !f.animating() && f.animation_deadline().is_none() && f.animation.clocks.live.is_empty()
+}
+
+test "changing period preserves the ring angle even if its new origin precedes time zero" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    loading_test_frame(mut f,0,loader("a"))
+    loading_test_frame(mut f,225000000,loader("a"))
+    let quarter = f.scene.bytes.clone()
+    loading_test_frame(mut f,225000000,loader("a","Wait",16.0,.None,.Normal,30.0,1800000000))
+    assert f.scene.bytes == quarter
+    loading_test_frame(mut f,2025000000,loader("a","Wait",16.0,.None,.Paused,30.0,1800000000))
+    assert f.scene.bytes == quarter && !f.animating()
+    loading_test_frame(mut f,2125000000,loader("a"))
+    assert f.scene.bytes == quarter && f.animating()
+    loading_test_frame(mut f,2350000000,loader("a"))
+    assert f.scene.bytes != quarter
+}
+
+test "a slow sampling clock stays independent of ring wraps" {
+    for rate in [1.0f32,0.25f32] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+        for second in 0u64..3 {
+            let prior = f.scene.bytes.clone()
+            loading_test_frame(mut f,second*1000000000,loader("ring","Scan",16.0,.None,.Normal,rate))
+            assert f.animation_deadline() == .Some((second+1)*1000000000)
+            assert f.scene.bytes != prior
+        }
+    }
+}
+
+test "invalid root indicators leave the viewport empty and idle" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    for bad in [std.f32.NAN,std.f32.INFINITY,-4.0f32,0.0f32] {
+        f.begin_at(.{ width: 160.0,height: 32.0 },0)
+        assert f.show(loader("ring","Wait",bad))
+        f.commit()
+        assert f.scene.len() == 0 && !f.animating() && f.access.len() == 0
+    }
+}
+
+test "transparent animation ink leaves a static track without scheduling" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    loading_test_frame(mut f,0,progress("job","Scan",.None,.Some(0)).w(160.0))
+    assert !f.animating() && f.access.len() == 1
+    assert f.scene.commands.any({ cmd => cmd is .Box { color,.. } && color != 0 })
+    loading_test_frame(mut f,1,loader("ring","Scan",16.0,.Some(0),.Essential))
+    assert !f.animating() && f.scene.len() == 0 && f.animation.clocks.live.is_empty()
+}
+
+test "clipped loaders catch up on return and forgotten loaders restart" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    let steady = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    for ms in [0u64,125,300,450] {
+        let clipped = ms == 125 || ms == 300
+        let x: f32 = if clipped { 40.0 } else { 0.0 }
+        let item = el().size(16.0,16.0).clip().child(loader("ring").absolute(x,0.0))
+        loading_test_frame(mut f,ms*1000000,move item)
+        loading_test_frame(mut steady,ms*1000000,loader("ring"))
+        if clipped {
+            assert f.access.len() == 0 && !f.animating() && f.animation_deadline().is_none()
+            assert f.scene.bytes.len() == 0 && f.animation.clocks.live.len() == 1
+        } else { assert f.scene.bytes == steady.scene.bytes }
+    }
+    loading_test_frame(mut f,500000000,el())
+    assert !f.animating() && f.animation.clocks.live.is_empty()
+    loading_test_frame(mut f,525000000,loader("ring"))
+    assert f.animation.clocks.live[0].value.start == 525000000
+}
+
+test "mixed 10 and 30 Hz loaders share the third deadline across both palettes" {
+    for dark in [false,true] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+        let theme = if dark { WidgetTheme.dark() } else { WidgetTheme.light() }
+        let now = 0u64
+        for due in [33333333u64,66666667,100000000,133333333] {
+            f.begin_at(.{ width: 160.0,height: 32.0 },now)
+            let slow = loader("slow","Scan",16.0,.None,.Normal,10.0)
+            assert f.show(row().child(move slow).child(loader("fast"))
+                .child(progress("task","Read",.Some(0.5)).w(80.0)),theme)
+            f.commit()
+            assert f.animation_deadline() == .Some(due)
+            assert f.scene.commands.any({ c => c is .Premium { kind,b,.. } && kind == 4 && b == theme.muted })
+            assert f.scene.commands.any({ c => c is .Box { color,.. } && color == theme.focus })
+            assert f.scene.commands.any({ c => c is .Box { color,.. } && color == theme.selection })
+            assert !f.take_animation_wake(due-1) && f.take_animation_wake(due)
+            now = due
+        }
+    }
+}
+
+test "progress settles from the current width and reverses without a jump" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    loading_test_frame(mut f,0,progress("job","Copy",.Some(0.25)).w(160.0))
+    let key = f.path(["job"])
+    assert !f.animating() && f.scene.commands[2] is .Box { rect,.. } && rect.w == 40.0
+    let more = progress("job","Copy",.Some(0.75))
+    assert more.value == "75%"
+    loading_test_frame(mut f,100000000,more.w(160.0))
+    assert f.animating() && f.animated_value(key,703) == .Some(0.25)
+    loading_test_frame(mut f,224000000,progress("job","Copy",.Some(0.75)).w(160.0))
+    let middle = f.animated_value(key,703) ?? 0.0
+    assert middle > 0.60 && middle < 0.63
+    assert f.scene.commands[2] is .Box { rect,.. } && rect.w == middle*160.0
+    let less = progress("job","Copy",.Some(0.125))
+    assert less.value == "13%"
+    loading_test_frame(mut f,224000000,less.w(160.0))
+    assert f.animated_value(key,703) == .Some(middle) && f.animated_target(key,703) == .Some(0.125)
+    loading_test_frame(mut f,364000000,progress("job","Copy",.Some(0.125)).w(160.0))
+    let returning = f.animated_value(key,703) ?? 0.0
+    assert returning > 0.125 && returning < middle && f.animating()
+    loading_test_frame(mut f,1300000000,progress("job","Copy",.Some(0.125)).w(160.0))
+    assert !f.animating() && f.scene.commands[2] is .Box { rect,.. } && rect.w == 20.0
+    loading_test_frame(mut f,1400000000,progress("job","Copy",.None).w(160.0))
+    assert f.animating() && f.animated_value(key,703).is_none()
+    loading_test_frame(mut f,1500000000,progress("job","Copy",.Some(0.75)).w(160.0))
+    assert !f.animating() && f.animation.clocks.live.is_empty()
+    assert f.scene.commands[2] is .Box { rect,.. } && rect.w == 120.0
+}
+
+test "hidden or transparent progress retires its spring and circles stay direct" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    for i in 0u64..3 {
+        let now = i*100000000
+        loading_test_frame(mut f,now,progress("job","Copy",.Some(0.0)).w(160.0))
+        loading_test_frame(mut f,now+1,progress("job","Copy",.Some(1.0)).w(160.0))
+        assert f.animating()
+        let bar = progress("job","Copy",.Some(1.0)).w(160.0)
+        if i == 0 { loading_test_frame(mut f,now+2,bar.opacity(0.0)) }
+        else if i == 1 { loading_test_frame(mut f,now+2,progress("job","Copy",.Some(1.0),.Some(0)).w(160.0)) }
+        else { loading_test_frame(mut f,now+2,el().size(8.0,8.0).clip().child(bar.absolute(40.0,0.0))) }
+        assert f.animation_deadline().is_none() && f.animated_value(f.path(["job"]),703).is_none()
+    }
+    for part in [0.25f32,0.75f32] {
+        loading_test_frame(mut f,400000000,progress_circle("job","Copy",part))
+        assert !f.animating() && f.animated_value(f.path(["job"]),703).is_none()
+    }
+}
+
+test "feedback defaults share the selected surface and honor explicit colors" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    f.set_reduced_motion(true)
+    for dark in [false,true] {
+        let theme = if dark { WidgetTheme.dark() } else { WidgetTheme.light() }
+        for custom in [false,true] {
+            let ink: Option<u32> = if custom { .Some(0x153075ff) } else { .None }
+            let track: Option<u32> = if custom { .Some(0xdfe7eeff) } else { .None }
+            let fill: Option<u32> = if custom { .Some(0x7389aaff) } else { .None }
+            f.begin_at(.{ width: 160.0,height: 32.0 },0)
+            assert f.show(row().child(progress("task","Read",.Some(0.5),ink,track).w(80.0))
+                .child(skeleton(14.0,fill).w(32.0)),theme)
+            f.commit()
+            assert !f.animating() && f.scene.len() == 4
+            assert f.scene.commands[0] is .Box { color,.. } && color == (track ?? theme.selection)
+            assert f.scene.commands[2] is .Box { color,.. } && color == (ink ?? theme.focus)
+            assert f.scene.commands[3] is .Box { color,.. } && color == (fill ?? theme.selection)
+        }
+    }
+}
+
+test "mixed fractional and whole rates do not split a shared deadline" {
+    // Every fourth 30 Hz tick is also a 7.5 Hz tick. Cover an early
+    // collision and one that crosses an exact second after a long pause.
+    for start in [233333333u64,1966666667] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+        let now = start
+        for _ in 0u64..2 {
+            let slow = loader("slow","Scan",16.0,.None,.Normal,7.5)
+            loading_test_frame(mut f,now,row().child(move slow).child(loader("fast")))
+            let .Some(due) = f.animation_deadline() else { assert false; return }
+            assert due >= now+33333332 && due <= now+33333335
+            assert f.take_animation_wake(due)
+            now = due
+        }
+    }
+}
+
+test "display rate fallbacks stay bounded and a one nanosecond turn stays still" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    f.set_refresh_rate(120)
+    for rate in [0.0f32,-8.0,std.f32.NAN,std.f32.INFINITY,std.f32.MAX] {
+        loading_test_frame(mut f,0,loader("ring","Scan",16.0,.None,.Normal,rate,0))
+        assert f.animation_deadline() == .Some(8333333)
+    }
+    loading_test_frame(mut f,1,loader("ring","Scan",16.0,.None,.Normal,30.0,1))
+    let resting = f.scene.bytes.clone()
+    assert f.scene.len() == 2 && !f.animating() && f.animation_deadline().is_none()
+    loading_test_frame(mut f,875000001,loader("ring","Scan",16.0,.None,.Normal,0.0,1))
+    assert f.scene.bytes == resting && f.animation_deadline().is_none()
+}
+
+test "visible padding alone does not wake a clipped loader" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    for (ms,width) in [(0u64,32.0f32),(100,4.0),(200,32.0)] {
+        let ring = loader("ring","Scan",32.0).pad(8.0).absolute(0.0,0.0)
+        loading_test_frame(mut f,ms*1000000,el().size(width,32.0).clip().child(move ring))
+        assert f.animating() == (width == 32.0)
+        assert f.animation_deadline().is_some() == (width == 32.0)
+    }
+}
+
+test "a paused fractional turn survives a temporary reduced motion preference" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    loading_test_frame(mut f,0,loader("ring","Scan",16.0,.None,.Normal,12.5,750000004))
+    assert f.animation_deadline() == .Some(80000000)
+    let resting = f.scene.bytes.clone()
+    loading_test_frame(mut f,187500001,loader("ring","Scan",16.0,.None,.Paused,12.5,750000004))
+    let held = f.scene.bytes.clone()
+    assert held != resting && !f.animating()
+    f.set_reduced_motion(true)
+    loading_test_frame(mut f,600000000,loader("ring","Scan",16.0,.None,.Paused,12.5,750000004))
+    assert f.scene.bytes == resting && f.animation_deadline().is_none()
+    f.set_reduced_motion(false)
+    loading_test_frame(mut f,900000000,loader("ring","Scan",16.0,.None,.Normal,12.5,750000004))
+    assert f.scene.bytes == held && f.animating()
+    loading_test_frame(mut f,920000000,el())
+    assert !f.animating() && f.animation_deadline().is_none() && f.animation.clocks.live.is_empty()
+}
+
+@derive(Copy)
+priv struct DelayedLoader {
+    priv token: u64 = 0
+    priv busy: bool = false
+    priv visible: bool = false
+}
+
+impl Application for DelayedLoader {
+    fn view(app: DelayedLoader, mut f: Frame) {
+        assert f.show(if app.visible { row().child(loader("task")) } else { el() })
+    }
+    fn event(mut app: DelayedLoader, e: Event, _f: Frame, mut out: Commands) -> Update {
+        if e.kind == .DropFile {
+            app.token += 1
+            app.busy = true
+            app.visible = false
+            out.send(.After { token: app.token,ms: 150 })
+        } else if e.kind == .Timeout && app.busy && e.data.key == app.token {
+            app.visible = true
+        } else if e.kind == .Opened {
+            app.busy = false
+            app.visible = false
+        } else { return .Quiet }
+        .Redraw
+    }
+}
+
+test "an app timer delays loading across replacement even with reduced motion" {
+    for reduced in [false,true] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+        let app = DelayedLoader {}
+        let timers = Timers.new()
+        let packet = Packet { width: 160.0,height: 32.0 }
+        f.set_reduced_motion(reduced)
+        for start in [0u64,80000000] {
+            let out = Commands.new()
+            let _ = dispatch(mut app,mut f,.{ kind: .DropFile,data: packet,time_ns: start },mut out)
+            assert out.items.len() == 1
+            if out.items[0] is .After { token,ms } { timers.set(0,token,start+ms.to_u64()*1000000) }
+            else { assert false; return }
+            draw_at(app,mut f,packet,start)
+            assert f.access.len() == 0 && !f.animating()
+        }
+        let out = Commands.new()
+        for (due,current) in [(150000000u64,false),(230000000,true)] {
+            assert timers.poll(due-1).is_none()
+            let .Some(e) = timers.poll(due) else { assert false; return }
+            assert e.kind == .Timeout && (e.data.key == app.token) == current
+            let update = dispatch(mut app,mut f,e,mut out)
+            assert update == (if current { Update.Redraw } else { Update.Quiet })
+            draw_at(app,mut f,packet,due)
+            assert f.access.find(f.path(["task"]),.ProgressBar).is_some() == current
+            assert f.animation_deadline().is_some() == (current && !reduced)
+        }
+        let _ = dispatch(mut app,mut f,.{ kind: .Opened,data: packet,time_ns: 240000000 },mut out)
+        draw_at(app,mut f,packet,240000000)
+        assert f.access.len() == 0 && !f.animating() && f.animation_deadline().is_none()
+    }
+}

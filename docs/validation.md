@@ -6,6 +6,8 @@ This is an engineering preview. A successful build, an executed host test, a mod
 
 Use `python -B tools/check_changed.py --plan` and `python -B tools/check_changed.py --run` while editing. Use `--base REF` to include committed changes since a revision or `--paths FILE ...` to select specific inputs. Add `--gui` for matched desktop interactions.
 
+The optional source inventory and timing reports read their original inputs from Git history. In a shallow clone, run `git fetch origin tag v0.3.0 tag v0.4.0` before running these reports or the integration suite. Building the framework and running `blood test` need neither tag.
+
 Run integration once on the release sources with BLOOD 0.0.26. On Windows use an unobstructed 96 DPI desktop.
 
 ~~~powershell
@@ -16,6 +18,39 @@ python -B tools/check_changed.py --all --run
 The runner prints elapsed time per check and the three slowest commands. Up to three headless processes can run together. The repository's compiler commands share a single queue. ABI, consumer, release and bridge builds use independent workspaces. Use `--jobs 1` for serial execution and streaming logs. Each bridge test waits for its own build. After a failure the runner drains active commands and returns a nonzero status. `--keep-going` runs the remaining independent checks.
 
 Windows runs each desktop command alone after headless work finishes. To split the run across desktop sessions, use `--all --no-gui --run` followed by `--all --gui-only --run` on the same sources. The desktop pass rebuilds its demos to avoid testing stale binaries. After a successful headless run you can repeat the desktop pass independently. Keep timing measurements separate from compilation and other validation work.
+
+## Local 0.5.0 checks
+
+The 2026-12-29 integration run used Arch Linux x86-64, Clang, GTK 3, the LLVM WebAssembly linker and BLOOD 0.0.26. The source manifest in `../SaltyUI-references/parity-050/series/v02/` starts with SHA-256 `9140c987`. It includes the first menu bar, composite roles and civil values. Later [interaction measurements](engineering/authoring-0.5.0.md#measured-control-follow-up) use separate source snapshots.
+
+- The focused plan passed 24 checks, including the 12 regular demos and two probes. All 11 Linux integration checks passed. BLOOD ran 622 tests. Python ran 106 with two Windows-only skips. The offline starter passed 15 tests and the pinned 0.1.0 application passed one.
+- `python -B tools/showcase/studio.py --review` now runs in both Linux plans. It builds the twelve Studio applications and replays 96 samples through the local renderer. Use `--review --out build/studio` to generate the local review. Independent X11 and Wayland probes passed on private displays, including scale 2 and fairness. The ATK, image cache and private font checks in `tests/services/picker.sh` passed on X11. C++ cross-compilation of the three Windows translation units with MinGW headers passed. Live Windows and AppKit behavior remains unverified.
+- The candidate library TAR had SHA-256 `a58cbe0d09e159c7dc5887579b810fc4c0faf6a14a456443570ed5c6fb6a1b20`. Upgrades from 0.4.0, 0.3.0 and 0.2.0 followed by rollback restored 65, 47 and 39 managed files, respectively. No release was published.
+
+### Starting checkout
+
+Arch Linux x86-64, BLOOD 0.0.26, 2026-12-29. The focused plan passed 23 checks in 18.5 seconds. The full Linux plan passed ten checks in 10.3 seconds with a warm cache. These times cover different selections. The full plan includes the web bridge. The focused run also built all 12 regular desktop demos. Lint completed with advisory findings.
+
+- All 544 BLOOD tests passed, including 13 Studio tests. Python ran 97 tests with 95 passing and two Windows-only skips. All 14 offline starter tests passed. The pinned 0.1.0 consumer also built and passed.
+- All 12 Studio examples built on Linux. The X11 and Wayland probes, X11 scale 2, fairness, GTK accessibility picker and private font probes passed. Linux Cairo previews covered the restored starter and Vesper at three sizes. Windows GUI, Windows package checks, macOS and cross-platform pixel comparisons remain unverified.
+- The restored starter used Inter at 300 × 440, 480 × 458 and 960 × 640. Seven samples per size covered a theme toggle and opening the photo picker. None reported shortened labels. The private GTK Broadway run covered font metrics, mixed-state notifications and cache eviction. The Linux image probe also passed address, undefined behavior and leak checks. See [control comparisons](engineering/authoring-0.5.0.md#rerun-after-the-control-changes) for scope and remaining differences.
+- The local library TAR had SHA-256 `c3ed42b02caac6465e28c2c8236c153bcaa696748a4d10dccdd27e085f941af7`. The 0.4.0 starter passed its 12 tests before upgrade, after upgrade and after rollback. All 65 managed files including its manifest were restored. The same local mirror process restored 47 files for 0.3.0 and 39 for 0.2.0. The two older clients used a temporary compiler pin update.
+
+The next complete Arch Linux run used `series/v04/source.sha256` with SHA-256 `48a1ea79761ca07a796a6bd5b69e33f7d5e25a3cbbf3ec9d8033533425092ed6`. BLOOD passed 750 tests. The focused plan passed 24 checks and the full Linux plan passed 11. Python ran 108 tests with two Windows skips. Both packaged runs passed 21 client tests. The independent pinned 0.1.0 client built. The SDK TAR digest was `8364c7296b35949453e91a19f5f08493009a41257a2a2c475db8ec2a19cebac7`. The three upgrade and rollback runs restored 65, 47 and 39 managed files.
+
+The `v05` check stopped during local resource recovery. Its results do not certify the later changes. The separate `series/sdk7` package check passed 27 consumer tests with both the archive and checkout. This includes a real cross-package style literal, a context menu, a window toolbar, toasts and an interactive hover card. The preceding package failed because private fields prevented clients from constructing the public popover style. The card now keeps its own timing state and shares the popover rendering path.
+
+The Linux plan includes `bash tests/services/picker.sh --headless` for font shaping, image caching and injected GTK preedit callbacks. The display-dependent ATK checks require the full script without `--headless`. See [Linux](linux.md).
+
+The [follow-up control study](engineering/authoring-0.5.0.md#measured-control-follow-up) retains the original 544-test checkout in `../SaltyUI-references/parity-050/baseline/`. In a private Xvfb display, `probe`, `scale2` with `GDK_SCALE=2`, and `fairness` passed. They also passed under a Weston 15 X11 backend with a scale-2 Wayland output, kiosk shell and Pixman renderer. The service probes in `tests/services/picker.sh` passed on X11 and GTK Broadway. They exercise the ATK object interface directly, including roles, mixed states and stale activation. Some runs emitted Breeze theme directory warnings. These checks do not measure live compositor smoothness, physical DPI, a screen reader or a hardware GPU path. Cross-compiling the three Windows C++ units with Clang and MinGW headers checks compilation only.
+
+Run the checks above with BLOOD on PATH. For the local rollback probes fetch the corresponding tags and run the following commands.
+
+~~~sh
+python -B tools/release/upgrade.py
+python -B tools/release/upgrade.py --from-version v0.3.0
+python -B tools/release/upgrade.py --from-version v0.2.0
+~~~
 
 ## Local 0.4.0 checks
 
@@ -94,16 +129,18 @@ python -B tools/check_changed.py --paths @inputsToCheck --jobs 3 --run
 
 For runtime measurements, see [windowless performance checks](quick-perf.md) and [inspection cost on a ten-node panel](inspection-cost.md).
 
-## Replay a packaged application on Windows
+## Replay a packaged application on Windows or Linux
 
-Use [offscreen.py](../tools/premium/offscreen.py) with BLOOD 0.0.26, LLVM and FFmpeg on PATH. The scratch workspace links this checkout's Direct2D software renderer to a 96 DPI WIC bitmap. It uses the [consumer manifest](../tests/consumer/package.blood.in) for downstream applications. Supply the entry source, its sibling BLOOD files and an expression that constructs the initial application. The [motion fixture](../tools/premium/reveal.blood.in) supplies the default `scene()` factory.
+Use [offscreen.py](../tools/premium/offscreen.py) with BLOOD 0.0.26, LLVM and FFmpeg on PATH. A scratch build uses the checkout's Direct2D software renderer on Windows or a Cairo backing surface on little-endian Linux at scale one. It uses the [consumer manifest](../tests/consumer/package.blood.in) for downstream applications. Supply the entry source, its sibling BLOOD files and an expression that constructs the initial application. The [motion fixture](../tools/premium/reveal.blood.in) supplies the default `scene()` factory.
 
 ~~~powershell
 python -B tools/premium/offscreen.py --app tests/consumer/main.blood.in --factory 'Counter {}' --width 220 --height 96 --scene count --times-ms 0 16 80 316 --click 16 35 32
 python -B tools/premium/offscreen.py --app tools/premium/reveal.blood.in --scene reveal --width 280 --height 80 --times-ms 0 16 56 96 136 176 216 316 --click 16 35 32 --watch 42
 ~~~
 
-The runner builds once and samples up to 16 poses starting at zero. Repeat `--click MS X Y` for additional clicks. Each dispatch uses the prior frame for hit testing. The resulting paint happens at the supplied time. Set the initial background in the view. The driver supplies graphics and records queued UI state without starting the desktop host or processing external service replies.
+For a multi-package client pass `--workspace PATH` pointing to a prepared flat workspace and `--app PATH/member/main.blood`. Use `--assets DIR` to supply local assets. Supply a pure fixture constructor and synthetic data. The preview uses this checkout's SaltyUI, replacing the client copy only in scratch. It does not run the regular desktop entry point. If the app processes pending actions in a host loop, supply a fixture that applies the model updates.
+
+The runner builds once per size and samples up to 64 poses starting at zero. Use `--sizes 360x800 768x585 1120x800` instead of a single width and height. A named tap such as `--tap 16 Next` clicks one enabled, unobscured target by name. Ambiguous or missing targets fail that size. Repeat `--click MS X Y` for additional clicks. Each dispatch uses the prior frame for hit testing. The resulting paint happens at the supplied time. Set the initial background in the view. The driver supplies graphics, resolves shaped text hits and fires due timers before sampling. Use `--down`, `--move`, `--up`, `--secondary-down` and `--secondary-up` for pointer gestures. Compare `--wheel 50 24 40 -1` with `--precise-wheel 50 24 40 -1` to exercise a notch and a smooth device at the same normalized distance. Both accept fractional steps. Use `--key`, `--text`, `--composition` and `--composition-at MS BYTE VALUE` for editing. BYTE selects a zero-based UTF-8 boundary in the preedit. Inspect the separate `semantics` array as well as the layout tree when a popup shares a key with a trigger. Editor contents are excluded. This driver does not start the desktop host, use the clipboard or exercise native IME services.
 
 Open `build/offscreen/reveal-280x80-strip.png`. The adjacent JSON pairs each PNG with its control tree, time, bitmap digest, host, font, rendering path and scale. The synthetic clock measures sampled poses. Use separate live measurements for compositor pacing.
 
@@ -111,65 +148,9 @@ Open `build/offscreen/reveal-280x80-strip.png`. The adjacent JSON pairs each PNG
 
 Set `--max-step` in DIPs for the chosen interval. Use `--allow-overshoot` for springs or `--reduced --allow-snap` for an intentional instant change. Inspect the strip for paint-only changes such as tint.
 
-## Published v0.3.0
+## Earlier releases
 
-[SaltyUI v0.3.0](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.3.0) points to [44a17bd](https://github.com/KVoltNeon/SaltyUI/commit/44a17bd4a5e10aa1254263fa40157a950a14751d). All four public downloads matched the staged bytes. [SHA256SUMS](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.3.0/SHA256SUMS) has SHA-256 `f828a9d25016a4669b4c6593b5fda9a4bf6f9bd3c05257e19f59f666c6c5cd5d`.
-
-The release [Windows](https://github.com/KVoltNeon/SaltyUI/actions/runs/52370677693/job/161985782722) and [Linux](https://github.com/KVoltNeon/SaltyUI/actions/runs/52370677693/job/161985782496) jobs each passed 241 BLOOD tests and built all eight demos. Windows tested the extracted demo ZIP, system reduction, the MSAA picker, simulated target loss, resize and shutdown. The hosted Atlas executable matched the binary used for the [final paired measurements](wheel-latency.md). Hosted and local Windows demo ZIPs have different binary hashes. The published ZIP is the locally rebuilt one listed in the release record. Ubuntu passed the ATK picker probe, Wayland 2x, APK signature and WebAssembly checks.
-
-The [macOS 15 job](https://github.com/KVoltNeon/SaltyUI/actions/runs/52370677693/job/161994884738) timed out waiting for an Apple Silicon runner. The [three-host rerun](https://github.com/KVoltNeon/SaltyUI/actions/runs/52374898952) passed at [0e72986](https://github.com/KVoltNeon/SaltyUI/commit/0e7298646deb4bd925f98954ff72adae65e7686d). Only `.github/workflows/desktop.yml` changed from the release tag. To reproduce that matrix, dispatch Desktop with `macos_image=macos-26` and `measure_input=false`. The [paired input measurements](wheel-latency.md) ran separately.
-
-The [macOS 26.7.3 arm64 job](https://github.com/KVoltNeon/SaltyUI/actions/runs/52374898952/job/162000316256) used BLOOD 0.0.25. It passed 241 framework tests with no skips or refusals, 37 Python tests, the native and timer fairness probes, and the [AppKit picker checks](macos.md#building-on-a-mac). All eight demos built, including the final Gallery and Atlas. The iOS 26.5 simulator drew Lights, handled cancellation and activated the switch. VoiceOver and live CJK composition remain unverified.
-
-The [archive comparison](https://github.com/KVoltNeon/SaltyUI/actions/runs/52374898952/job/162009570406) confirmed identical SHA-256 values for the library TAR and starter ZIP on Windows, Ubuntu and macOS. They match the [published files](release-candidate-0.3.0.md#artifacts). The two-file portable manifest hashed to `7c2221cff50f256fbf3d5c86bfe6b78c1eb18b2db768d01b2f3d15eaee5816d5`. The public manifest also includes the Windows demo ZIP.
-
-On Windows 11 build 26200, the public starter installed offline, passed its test and built with BLOOD 0.0.25. The [external MSAA check](../tests/services/picker.ps1) incremented Count, selected Coastal path and confirmed the count was preserved. All eight public demo executables started and closed on a private 96 DPI desktop. Lights and Gallery also passed MSAA checks. Both commands below passed on the release checkout. The original v0.2.0 updater fetched v0.3.0 over HTTPS, tested and rebuilt the existing app, then restored the v0.2.0 lock and all 39 staged files from a cold cache.
-
-~~~powershell
-python -B tools/release/verify.py --published
-python -B tools/release/upgrade.py --published
-~~~
-
-For the separate Windows starter probe, build the downloaded starter as described in [the consumer guide](updates.md). From this checkout, supply the resulting executable to `python -B tools/isolated_windows.py powershell -NoProfile -ExecutionPolicy Bypass -File tests/services/picker.ps1 -Starter -Executable PATH`. The isolated runner requires pywin32.
-
-## 0.3.0 release validation
-
-The [release record](release-candidate-0.3.0.md) identifies the tested source, distributions, host results, current test counts and remaining manual checks. See the [wheel investigation](wheel-latency.md) and [recording procedure](appearance-0.3.md) for raw data and reproduction. The two sections immediately below are historical.
-
-## Refined 0.3.0 build
-
-See [focused commands, environment, test scope and archive digests](refinement-0.3.md#validation-and-artifacts). The [wheel report](wheel-latency.md) distinguishes CPU measurements, bitmap checks and desktop observations. The original integration run below predates these changes.
-
-## Local 0.3.0 candidate
-
-The [candidate report](candidate-0.3.md) separates native timings, captures and the earlier paired comparisons. On Windows 11 x64 build 26200, 96 DPI and BLOOD 0.0.25, the framework suite passed 198 of 198 with zero skips or refusals. All 24 runner tests passed. Lint reported four advisory large copies and one manual loop suggestion. No lint errors blocked the build.
-
-Run `python -B tools/check_changed.py --plan` and `python -B tools/check_changed.py --run` for focused changes. Use `--all --plan` and `--all --run` for integration. Keep the desktop unobstructed. Run the [archive and consumer checks](../tools/release/README.md) and [capture commands](candidate-0.3.md#reproduce) separately.
-
-The Windows probes cover Lights MSAA, Gallery picker expansion, disabled rows, selected-state flags and default actions, UTF-16 input, cancellation, focus, capture, IME message routing, simulated target recovery, cache churn and hardware handoff. The IME probe explicitly skipped nonempty preedit and result strings. Synthetic composition tests include graphemes and suppress inspector shortcuts while composing. These tests do not establish live CJK input or screen-reader behavior. The Linux, macOS and device results below pertain to earlier revisions.
-
-## Published v0.2.0
-
-The [Desktop workflow](https://github.com/KVoltNeon/SaltyUI/actions/runs/52255677709) at [0212979](https://github.com/KVoltNeon/SaltyUI/commit/0212979927d3555d57737a0125dfdc132e838ab9) ran all 148 framework tests and built eight demos on each of Windows, Ubuntu and macOS with BLOOD 0.0.25. All three hosts produced the same [library and starter checksums](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.2.0/SHA256SUMS). The iOS 26.2 simulator reported drawing, cancellation and switch activation. Ubuntu verified the Android APK signature and ran the WebAssembly checks. These mobile and web checks cover Lights only.
-
-On Windows 11 x64 build 26200 at 96 DPI with LLVM 23.1.6, all 21 local integration steps passed. The four [public downloads](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.2.0) matched the staged files. The starter installed offline, passed its headless test and built a Counter that responded to a click. All eight downloaded demos passed. An earlier draft check timed out waiting for an inspector in Workspace. Six isolated repeats passed, as did the full public ZIP check.
-
-To reproduce, check out `v0.2.0` and run `python -B tools/release/verify.py --published` with the pinned compiler on PATH. Follow the [demo ZIP checks](../tools/release/README.md) using the downloaded ZIP. In a separate fresh copy of the [v0.1.0 starter](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.1.0/SaltyUI-Starter-v0.1.0.zip), run the commands below. The upgrade staged all 38 library files, and rollback restored all 34 files from v0.1.0. Both versions passed the Counter test.
-
-~~~sh
-blood run salty.blood -- offline
-blood run salty.blood -- update v0.2.0
-blood test
-blood build desk.main --release -o counter.exe
-blood run salty.blood -- update v0.1.0
-blood test
-~~~
-
-## 0.2.0 reproduction
-
-With the pinned compiler on PATH, run `python -B tools/check_changed.py --all --plan` and then `python -B tools/check_changed.py --all --run`. On Windows this includes rebuilding the WebAssembly and Windows mobile bridges, testing both release paths and exercising the interactive programs serially. Keep the desktop visible at 96 DPI. [Prism](prism.md) has a separate capture option. [Atlas measurements](atlas-0.2.md) require additional pinned executables.
-
-The Windows 11 x64 run executed 148 BLOOD tests with no skips or refusals, plus 24 focused-check runner tests. The IME probe exercised the shaped anchor and message paths. It skipped nonempty preedit and nonempty result strings on the en-US host. The recovery test injects a lost target during a delayed hardware handoff. It does not cause physical device loss.
+[Published 0.3.0 and 0.2.0 results and reproduction steps](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/docs/validation.md#published-v030)
 
 ## Native Windows
 
@@ -205,16 +186,6 @@ Remove-Item Env:SALTY_D2D
 An unpaced occlusion experiment did not observe the next pixel in time. The paced run kept the tested client visible. A separate race in the workspace test was fixed by waiting for presentation before moving both windows. Pixel polling has limits on occluded and composited surfaces.
 
 On the software target, rapid inspector creation sometimes left wallpaper pixels visible after two successful EndDraw calls. The immediate Direct2D window state was normal. A manual invalidation made the pixels appear. The software backend now requests one additional paint after 50 ms on a new surface and cancels the timer on teardown. Five consecutive workspace runs passed per mode, each with five new windows, without test-driven invalidation. The cause of the lost initial presentation is still uncertain. This mitigation changes the early software frame count and needs checking on other hardware.
-
-## SaltyUI v0.1.0
-
-[Desktop run 52227710080](https://github.com/KVoltNeon/SaltyUI/actions/runs/52227710080) on [d7641c2](https://github.com/KVoltNeon/SaltyUI/commit/d7641c2c8d96896be91ac786cdcc7dabc588fa65) passed 90 tests each on Windows, Ubuntu and macOS. The packaged sample on each host passed offline install, local builds, a simulated upgrade, rollback, checksum rejection and edited-file protection. Each host generated the same library SHA-256, `d4e727b84f4c85c0b2183a4b162733d895be4c8d36e61cb342934398a95d843d`. The Android, iOS and web steps exercised the existing Lights hosts. [Release verification commands](../tools/release/README.md)
-
-On Windows, the public release assets matched the local checksums. A cold sync fetched the pinned library. The downloaded starter also installed offline, fetched v0.1.0 metadata, passed its headless event test and built a native executable. All seven downloaded demos passed their [interaction checks](../tools/release/check_demos.py). A repeated Workspace check initially sampled a covered window. Keeping the temporary test windows above unrelated ones fixed that check in six consecutive runs without changing the released applications.
-
-## Atlas build matrix
-
-[Run 52225021901](https://github.com/KVoltNeon/SaltyUI/actions/runs/52225021901) at `1994a4b` passed on Windows, macOS and Linux with Atlas included in the build. The native probe submits a JPEG request, two-stop gradient, path, shadow and mixed-script text. It checks command count and presentation success. Missing images silently leave their placeholder, so cross-host image pixel tests are still needed. The [Windows comparison and checks](atlas.md) use real screens. The iOS, Android and WebAssembly checks on this run cover the smaller Lights hosts. Mobile rejects the new drawing command. The browser supports gradients and vector paths, and refuses local-file images.
 
 ## Other hosts
 

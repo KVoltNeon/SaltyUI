@@ -2,36 +2,36 @@
 
 Atlas is a native photography browser built with the [SaltyUI desktop API](api.md). It uses seven original, locally stored synthetic images. The [BLOOD application](../examples/atlas.blood) draws the hero, cover crops, gradients, curved paths, shadow layers, text, keyboard focus and controls. The Windows version replaces the title bar and starts with [software drawing followed by hardware acceleration](render.md). The other desktop builds retain system window controls.
 
-![Atlas in dark mode](screens/atlas-dark.png)
+![Atlas in dark mode](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/atlas-dark.png)
 
 ## Try it
 
-Wheel notches use a 180 ms ease-out from the input timestamp. Sub-notch deltas track the pointer directly. This is a delta-size heuristic because the portable packet carries no device identity. Scroll limits ignore idle wheel packets. The grid keeps exact content coordinates through fractional movement. See [wheel timing and remaining uncertainty](wheel-latency.md).
+Wheel notches use a 180 ms ease-out from the input timestamp. Sub-notch deltas track the pointer directly. This is a delta-size heuristic because the portable packet carries no device identity. Scroll limits ignore idle wheel packets. The grid keeps exact content coordinates through fractional movement. See [wheel timing and remaining uncertainty](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/docs/wheel-latency.md).
 
-On the 0.3.0 branch, use the magnifier to filter by photograph or location. Try `Morocco`, press Enter, then Escape. The sort menu shares the same selection model without a field. Down moves its highlight. An outside click dismisses the menu and consumes the release. Sorting and filtering animate visible cards by photo ID. Opening a thumbnail uses its displayed bounds, including in the middle of a reorder.
+Use the magnifier to filter by photograph or location. Try `Morocco`, press Enter, then Escape. The sort menu shares the same selection model without a field. Down moves its highlight. An outside click dismisses the menu and consumes the release. Sorting and filtering animate visible cards by photo ID. Opening a thumbnail uses its displayed bounds, including in the middle of a reorder.
 
-Set `SALTY_REDUCED_MOTION=1` for the same six-photo client without motion. Keep `ATLAS_REDUCED=1` for [matched benchmarks](atlas-0.2.md) only. The latter also changes the data size, title bar and controls.
+Set `SALTY_REDUCED_MOTION=1` for the same six-photo client without motion. Keep `ATLAS_REDUCED=1` for [matched benchmarks](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/docs/atlas-0.2.md) only. The latter also changes the data size, title bar and controls.
 
 On Windows, run `./build.ps1 -Demos atlas` and then `./build/atlas.exe` from the repository root. For a console-free local ZIP use `./tools/premium/package.ps1`. Extract it and start Atlas.exe from the folder containing its assets. The binary is unsigned. On the measurement host, the executable inside the ZIP had the same SHA-256 digest as the benchmark executable. An unpacked run with only Windows system directories on PATH loaded the images and exited cleanly. The [toolchain guide](toolchain.md) lists prerequisites.
 
 - Select the heart to save an image, or save the entire series. Open **Saved** to filter the grid. Picks last until exit.
 - Choose **Curated picks** to reverse the order. Resize across the 980 and 620 DIP breakpoints. Use the moon or sun to switch appearance when the header has space.
 - Use **View series**, the wheel or the navigation keys to move through the collection. Click an image, press Left or Right in the preview, then Escape to return. Ctrl+Shift+I shows hit targets.
-- [Light appearance](screens/atlas.png) · [Preview overlay](screens/atlas-detail.png) · [Drawing API](premium-api.md) · [Migration notes](migration.md)
+- [Light appearance](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/atlas.png) · [Preview overlay](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/atlas-detail.png) · [Drawing API](premium-api.md) · [Migration notes](migration.md)
 
 ## Compare the native clients
 
-Open [the slider](screens/compare.html) from a local checkout in a browser. Drag the divider or use the arrow keys. GitHub displays the source of the HTML file. The three full-size captures are also available directly.
+Open [the slider](screens/compare.html) from a local checkout in a browser with internet access to load the archived images. Drag the divider or use the arrow keys. GitHub displays the source of the HTML file. The three full-size captures are also available directly.
 
 | SaltyUI | Rune | GPUI |
 | --- | --- | --- |
-| [![SaltyUI](screens/atlas-adaptive.png)](screens/atlas-adaptive.png) | [![Rune](screens/atlas-rune.png)](screens/atlas-rune.png) | [![GPUI](screens/atlas-gpui.png)](screens/atlas-gpui.png) |
+| [![SaltyUI](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/atlas-adaptive.png)](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/atlas-adaptive.png) | [![Rune](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/atlas-rune.png)](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/atlas-rune.png) | [![GPUI](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/atlas-gpui.png)](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/atlas-gpui.png) |
 
 These are real Windows captures. The layout, photo placement and interactions under test match closely. SaltyUI uses heavier heading weights, an outline around the hero arrows and larger heart controls. Text rasterization, corner pixels and resampling differ. These are observable design differences. A claim about which looks better remains a matter of taste.
 
 ## Measurements
 
-[Run the harnesses](../tools/premium/README.md) · [Launch and input samples](../benchmarks/atlas-windows.json) · [Scroll intervals](../benchmarks/atlas-scroll.json) · [Rendering traces](../benchmarks/atlas-profile.json)
+[Run the harnesses](../tools/premium/README.md) · [Launch and input samples](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/benchmarks/atlas-windows.json) · [Scroll intervals](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/benchmarks/atlas-scroll.json) · [Rendering traces](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/benchmarks/atlas-profile.json)
 
 Windows 11 x64, Ryzen 9 7940HS, GeForce RTX 4060 Laptop GPU, 144 Hz, 96 DPI. Each comparison uses a 1200 × 800 client with 60 cards recycling the same six images below the hero. All programs implement save and scrolling with fixed 96 DIP steps. The two reference apps implement these benchmark interactions only. Atlas disables its custom title bar, animated scrolling, hover shading and appearance switch for this comparison. The regular six-photo demo retains them.
 

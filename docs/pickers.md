@@ -1,8 +1,63 @@
 # Fields, selection lists and popups
 
-Store a `Picker` in your application, one per independently interactive window. Give its trigger, field and each item a different, nonzero key. A key must keep identifying the same action across filtering, reordering and pointer presses. Use zero as the field key for a plain menu. The key of the currently committed item is `selected`. Zero means no selection.
+Store a `Picker` in your application, one per independently interactive window. Give its trigger, field and each item a different positive key below 2⁶³. A key must keep identifying the same action across filtering, reordering and pointer presses. Use zero as the field key for a plain menu. For a single choice, `selected` is the committed ID and zero means no selection. Use `selected_ids()` to read a snapshot in either mode.
 
 If you transfer an item to another inline list, redraw before accepting input there. A row must belong to the same list in the published frame and the current model. A press in the old list cannot complete in its new home.
+
+## Selection or commands
+
+For a plain selection, create `salty.Picker.new(trigger,0,selected)` and mount `salty.picker("sort",app.sort,"Sort tracks")`. The trigger paints the value and retains the label and value in its accessible name. Up and Down open a focused trigger. In an open menu, type a prefix or repeat an initial to cycle matches. Matching uses lowercase committed text, skips disabled rows and resets after one second. Use a search field for persistent filtering.
+
+For commands, retain one [Menu](../src/menu.blood) per window. The button keeps its original label. Give all triggers and entries unique positive keys.
+
+~~~blood
+let file = salty.Menu.new<Intent>(80)
+let _ = file.add(81,"New",Intent.New,.{ shortcut: "Ctrl+N" })
+let export = salty.Menu.new<Intent>(82)
+let _ = export.add(83,"PDF",Intent.ExportPdf)
+let _ = file.submenu("Export",move export)
+let _ = file.add(84,"Wrap",Intent.Wrap,.{ checked: .Some(true) })
+~~~
+
+Place `salty.menu("file",app.file,"File")` in a row or toolbar. Route events to `app.file.handle(e,f,mut out)` first. Run the command on `.Run(action)`, redraw on `.Changed`, return `.Quiet` on `.Consumed` and continue on `.Ignored`. The app owns shortcut bindings and passes current options back with `app.file.update(84,.{ checked: .Some(app.wrap) })`. Right and Enter open the focused submenu. Left or Escape closes the menu that owns keyboard focus. Escape while a child is only previewed dismisses its focused parent too. Tab leaves the chain. See [menu tests](../tests/menu_tests.blood) for dismissal and repeated activation before repaint.
+
+The pointer previews a branch after 200 ms. Moving to a sibling switches or closes it after 100 ms. Travel toward the submenu can extend this grace period for up to a second. Keyboard focus stays on the parent until entry. A disabled command can close a sibling and cannot run. Keep routing `.Timeout` events through the menu. Reserve the root trigger key for its timer in that window. A closing panel drops its actions immediately and blocks presses within its fading footprint.
+
+For mutually exclusive commands, use `.{ radio:true, checked:.Some(selected == id) }` on each item and update the group after `.Run`. Omitting `checked` in this mode rejects the declaration.
+
+### A menu bar
+
+Move the same menus into a [MenuBar](../src/menubar.blood) when several triggers share a row and a single Tab stop. Create it once in the application model.
+
+~~~blood
+let bar = salty.MenuBar.new<Intent>()
+let edit = salty.Menu.new<Intent>(100)
+let _ = edit.add(101,"Undo",Intent.Undo)
+let _ = bar.add("file","File",move file)
+let _ = bar.add("edit","Edit",move edit)
+~~~
+
+Place `salty.menu_bar("commands",app.bar,"Document commands")` in the layout. Call `app.bar.handle(e,f,mut out)` before other shortcuts. Use the same four replies as for a single menu. On `.Consumed`, return `.Quiet` so an ordinary pointer release can still deliver its activation. Call `app.bar.update(101,.{ disabled:!app.can_undo })` when the command changes. Use the trigger key to disable its entire menu. All triggers and nested rows need distinct positive keys below 2⁶³.
+
+Left and Right move between enabled triggers. Down enters the first enabled command, Up enters the last. A focused submenu takes precedence over sibling navigation. A press opens a menu and moving onto another enabled trigger switches menus. A pointer already parked on another trigger does not steal a keyboard opening. The previous menu fades without intercepting clicks on the new one. The [bar tests](../tests/menubar_tests.blood) and the packaged `menu bar` recipe exercise these transitions.
+
+### A context menu
+
+Attach the menu to an existing, named focusable control after painting its tree. The primary button action stays available. Keep the menu model in the app and reserve distinct keys for its trigger and commands.
+
+~~~blood
+let options = salty.Menu.new<Intent>(110)
+let _ = options.add(111,"Copy link",Intent.CopyLink)
+
+// In view, after f.show_actions(...)
+let _ = f.context_menu(["note"],app.options,"Note actions",theme)
+~~~
+
+Declare it on every paint and route events through `app.options.handle(e,f,mut out)` even while closed. The return values are the same as for a command menu. A matching secondary press and release opens at the release point. Disabling the control, detaching its menu, fully clipping it or covering it with a modal cancels a held press. A partially visible target uses its clipped bounds. A pending open consumes Enter and Space until the menu has focus. Menu or Shift+F10 opens below the focused target, subject to available space. Tab stays in the context menu. A command or Escape returns focus to the invoking control, including inside a dialog. A new click after dismissal reaches the page while the old menu fades. See the [independent consumer](../tests/consumer/recipes.blood.in) and [cancellation and restoration tests](../tests/menu_tests.blood).
+
+On Windows, a secondary press outside a dismissible command menu can open a different context menu on release. Both points must hit the same target after dismissal. Moving across controls, cancelling or opening another modal prevents this transfer. Other hosts consume an outside press. The macOS binding maps Control-click to the secondary button through release. Windows and AppKit behavior needs live desktop validation.
+
+An offscreen row keeps its logical name and bounds. Its native clip is empty and it has no default action until revealed. Use the separate [native menu](services.md) command for a host-owned flat list.
 
 ## A searchable choice
 
@@ -15,16 +70,26 @@ let _ = photos.add(102,"Forest trail")
 let _ = photos.add(103,"Coastal path",true)
 ~~~
 
-`add` returns false on a duplicate or reserved key. The third argument disables a row. Pass an optional image path as the fourth argument to draw leading artwork. Draw the trigger with your other controls. Call `picker` after the background, including while closed, so that a closing panel can finish moving.
+`add` returns false on a duplicate or reserved key. The third argument disables a row. Pass an optional image path as the fourth argument to draw leading artwork. Place the control among your other elements. SaltyUI paints its popup after the form.
+
+~~~blood
+let choice = salty.picker("photo",app.photos,"Photo","Find a photo")
+~~~
+
+The closed trigger shows the current value. It exposes the label and value separately to assistive clients. Up and Down open a focused trigger. When open, the editor keeps focus while the list announces the highlighted match. The check indicates the committed value. Pointing at a searchable result leaves the keyboard cursor in place. A plain selection menu moves focus to the enabled row under the pointer.
+
+The search field trims surrounding spaces and matches characters in sequence. It favors contiguous runs and word starts, then source order for ties. For example, `ft` finds Forest trail. Each edit starts at the highest-ranked enabled result. Up and Down wrap between enabled results. Ctrl+P and Ctrl+N move in the same directions. Home and End edit a nonempty query.
+
+For custom drawing, use the existing `Frame` path. Declare the popup last, including while closed, so that its exit can finish.
 
 ~~~blood
 let anchor = salty.Rect.new(20.0,60.0,220.0,36.0)
 let _ = f.dropdown(app.photos,anchor,"Photo",salty.WidgetTheme.light(),"Find a photo",280.0)
 ~~~
 
-`Frame.dropdown` draws a labelled trigger, the current choice, an animated chevron and the popup. Omit the last argument to use the trigger width. Declare it after the rest of the form. For a custom trigger, paint your own action with the picker trigger key and call `f.picker(app.photos,anchor,280.0,"Find a photo")` last. Filtering keeps the original selected label available until a new choice is committed.
+`Frame.dropdown` draws a labelled trigger, the current choice, a chevron and the popup. Omit the last argument to use the trigger width. Declare it after the rest of the form. For a custom trigger, paint your own action with the picker trigger key and call `f.picker(app.photos,anchor,280.0,"Find a photo")` last. Filtering keeps the original selected label available until a new choice is committed.
 
-The keyboard highlight, hover and selection check have separate feedback. Page Up and Page Down cross a viewport and skip disabled choices. Wheel movement preserves fractional offsets. An inline list at a boundary returns `.Ignored` so the page may scroll. A popup returns `.Consumed` and leaves the page still. Inline and popup lists show scroll affordances only on overflow. For an invalid field, set `field.invalid = true` and provide a useful nearby explanation. Composition underlines use measured prefix widths. Complex bidirectional selection remains outside the tested subset.
+Page Up and Page Down skip disabled choices. Wheel movement preserves fractional offsets. An inline list at a boundary returns `.Ignored` so the page may scroll. A popup returns `.Consumed` and leaves the page still. Inline and popup lists show scroll affordances only on overflow. For an invalid field, set `field.invalid = true` and provide a useful nearby explanation. Composition underlines use measured prefix widths. Complex bidirectional selection remains outside the tested subset.
 
 Handle the active popup before other shortcuts, wheel handlers and background actions. For multiple layers, process the top layer first. The return value distinguishes a committed choice from a visual change or consumed input.
 
@@ -40,10 +105,41 @@ match app.photos.handle(e,f,mut out) {
 - Trigger activation calls `show()`. This clears the previous query and starts at the committed choice if enabled, otherwise the first enabled choice.
 - Typing can reach the picker before the opening paint when the window and enabled trigger still hold focus. Only committed text takes that path. Clipboard replies and row activations require mounted targets. Enter cannot commit a choice with no visible row viewport.
 - Up, Down, Home and End move `active()` among enabled rows. Enter chooses. Space also chooses in a plain menu. A searchable picker accepts spaces in the field. Escape cancels the preedit first when composing. Otherwise it closes without committing. Tab or Shift+Tab closes and advances from the trigger. A modal dialog instead contains Tab.
-- Filter with `search(query)`, inspect `query()` and read the match count with `len()`. Search uses a substring match in insertion order, folding ASCII letter case. Other UTF-8 text matches exactly. `reorder(ids)` accepts a complete permutation. `remove(id)` clears the selection when the selected ID disappears. A filter can hide a selected ID without changing the commitment.
-- `max_rows` defaults to six. The picker uses fixed 41 DIP rows and zero overscan. It builds visual, target and semantic records for the visible range only. The model keeps the source choices, search labels and matching indices. A zero-height list mounts no rows. Scrolling adjusts the offset, while keyboard navigation brings the active row into view.
+- Filter with `search(query)`, inspect `query()` and read the match count with `len()`. A standalone single-choice model and the original `Frame` and `View` search paths use a lowercase substring match in source order. Routing events to the mounted `El` control enables ranked search. `reorder(ids)` accepts a complete permutation. `remove(id)` also removes that ID from the selection. Filtering preserves all committed IDs.
+- `max_rows` defaults to six. Searchable `El` popups use a 28 DIP pitch. Plain selections use 30 DIPs. When more results are available, both show part of the next row. Inline lists and the original single-choice `Frame` and `View` search paths use 41 DIPs. The model keeps source choices, search labels and matching indices. It builds row visuals, hit targets and semantics only for the visible range. A zero-height list mounts no rows.
 - For a permanently visible list use `f.selection_list(picker, rect, label, theme)` and `picker.handle_list(e, f)`. It has one Tab stop and shares the same selection and partial-row clipping rules. A separate field can feed `search`.
 - A picker aligns to the right edge of the trigger unless `anchor_left` is true. The [layout helper](layout.md) shrinks it when space is limited. For a custom menu that should retain its requested size and can overlap the anchor, `attached_popover` chooses the side with less overflow and applies a margin only on an overflowing edge. A panel larger than the window shrinks to the available extent.
+
+## Multiple choices
+
+Call `select_many` after adding the available choices. An empty slice enables multiple selection with no initial picks. A plain menu or an unknown ID returns false and leaves the model unchanged. Duplicate IDs keep their first position. Reserve the trigger's child names `chip-<id>` and `remove-<id>` for the framework.
+
+~~~blood
+let tags = salty.Picker.new(10,11)
+assert tags.add(101,"Audio")
+assert tags.add(102,"Design")
+assert tags.add(103,"Video")
+assert tags.select_many([101,102])
+~~~
+
+Mount `salty.picker("tags",app.tags,"Tags","Search tags")` in a column so the trigger can grow as chips wrap. Use the same `handle` route as above. Each `.Chosen(id)` identifies the item just added or removed. Read `app.tags.selected_ids()` for the current order. The single-choice `selected` stays zero. Choosing leaves the popup and its query in place. Escape dismisses without undoing earlier changes.
+
+The same ranked search and keyboard navigation apply to multiple choices.
+
+- Left from a focused trigger or the beginning of the search field moves to the last chip. Left, Right, Home and End move among chips. Right from the last chip returns to search or the trigger. The group uses one Tab stop.
+- Backspace or Delete removes the focused chip. A single Backspace in empty search removes the last choice. Key repeat and active composition suppress removal. Ctrl+C copies the focused chip label or all labels from the closed trigger.
+- A closed chip's remove button deletes just that choice. While open, a pointer press outside the popup dismisses it. An inline `selection_list` uses the same ordered selection and `handle_list` without a trigger or chips.
+
+The [multi-selection tests](../tests/multiselect_tests.blood) cover identity, ordering, refresh between press and repaint, filtering, focus, simulated composition, clipping and interrupted motion. The reference is Rune [combobox chips](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-kit-core/src/overlays/combobox/chips.rs), [search](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-headless/src/combobox/mod.rs) and [glyphs](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-kit-core/src/tokens/glyphs.rs), credited in [NOTICE](../NOTICE.md). The active SaltyUI popup exposes a list, editor, visible items and chip actions. Rune also exposes a dialog, an editable combobox and an active descendant relationship. Native screen-reader announcements, right-to-left chip navigation and custom chip renderers remain outside this coverage.
+
+## Dates, times and colors
+
+Keep editor models with the window. Pass each model the same theme used by the root when it accepts a theme argument. Give each a distinct name. The [schedule recipe](../tests/consumer/recipes.blood.in) applies a calendar selection to a date and time field without replacing the time.
+
+- Construct `CivilDate.new(year,month,day)` and `ClockTime.new(hour,minute,second)` as checked local values. Invalid input returns `.None`. Gregorian years run from 1 through 9999. The app supplies today, the locale and any time-zone conversion.
+- Keep `Calendar.new("dates",day,true)` for range selection. Use `salty.calendar(dates,Intent.Dates,theme)` and forward events to `dates.handle(e,f,mut out)`. Preview the current range with `dates.preview()`. Commit on `.Picked(range)`. Endpoints are inclusive. Use `min`, `max` and `blocked` to limit available dates.
+- Keep `DateTimeField.new("due",.Both,value)` for a date and clock. Use `.Date` or `.Time` for one part. Build `f.date_time_field(field,"Due",Intent.Due,theme)` during view. Its `handle` reports `.Changed`, `.Committed`, `.Invalid` or `.Ignored`. Read `value()` for the last accepted edit. Set `format` from `DateTimeFormat.locale(tag)` or provide explicit numeric preferences. An optional final `DateLabels` argument supplies translated month names, Sunday-first weekday lists and segment labels independently of the numeric order.
+- Reserve four consecutive positive field keys for `ColorPicker.new(first,rgba,swatches)`. Use straight `0xRRGGBBAA` bytes. Mount `salty.color_picker("accent",model,Intent.Accent,"Accent")`. Call `model.handle(e,f,mut out)` before app shortcuts. Preview `model.value().rgba()` on `.Live`, persist on `.Commit`, and restore the preview on `.Cancel`. A swatch changes the RGB channels while retaining the current alpha. Set `show_alpha` for the opacity strip.
 
 ## Text and composition
 
@@ -53,13 +149,105 @@ The [Document](../src/document.blood) owns selection, undo, redo and clipboard t
 
 The field uses a measured prefix for horizontal reveal, full-line shaping for the painted caret and host hit testing for pointer and drag selection. Ligatures or bidirectional runs can make a shaped prefix differ from a complete line. The current field does not expose a marked subrange inside a preedit. Disabled, obscured and absent fields reject stale replies.
 
+## Popovers, dialogs and drawers
+
+Declare an overlay after the tree that paints its named trigger. Keep declaring it while closed so an interrupted fade can reverse from the current frame. The app owns the open state. A trigger and its body share a path, so the action below is available at `f.path(["filters","done"])`.
+
+```blood
+let t = salty.WidgetTheme.light()
+let tools = salty.row()
+    .child(salty.button("filters","Filters",SurfaceAction.Filters))
+assert f.show_actions<SurfaceAction>(salty.col().pad(16.0).child(move tools),t)
+assert f.popover_actions<SurfaceAction>(["filters"],app.current == .Filters,"Filters",
+    salty.button("done","Apply",SurfaceAction.Close),t,.{ align:.Start })
+```
+
+Route dismissal before ordinary actions. The [starter recipe](../tests/consumer/recipes.blood.in) uses one action enum and one current surface. For a nested layer, ask about each trigger from the top down and close just the one that accepted the event.
+
+```blood
+if f.dismiss_popup(f.popup_trigger(),e) {
+    app.current = .Close
+    return .Redraw
+}
+let .Some(action) = f.action<SurfaceAction>(e) else { return .Quiet }
+app.current = action
+.Redraw
+```
+
+- A popover shares the background Tab order. Escape restores the trigger if focus was in the popover. The default outside click dismisses on release and consumes the click. Set `pass_through:true` to dismiss on press and let the underlying control receive the click. A zero width fits content between 200 and 320 DIP. The panel keeps an 8 DIP viewport margin, flips around its trigger and clips excess content. Use a scrolling child for a long body.
+- For a centered modal use `f.dialog_actions<SurfaceAction>(["options"],app.current == .Options,"Options",move body,SurfaceAction.Close,t,.{ width:320.0,height:160.0 })`. The default size is 480 by 368 DIP with a 16 DIP viewport margin. The first enabled control receives focus. Tab stays inside. The close button at `["options","header","close"]` uses the supplied action. Reserve `header` for the title and close button. Set `alert:true` to require a deliberate close action or Escape instead of an outside press.
+- Use `.placement` of `.Left` or `.Right` for a full-height drawer. Its default width is 300 DIP, capped at 85 percent of the viewport. Supply a close action in the body or set `close_button:.Some(true)`. Set `edge_drag:true` on an ordinary drawer with a visible button trigger to open from the outer 24 DIP. The gesture waits for more than 8 DIP of horizontal travel. A click still activates the original control. Drag back toward the edge to dismiss.
+
+All three surfaces release actions and semantics when closing. Escape dismisses only the top layer. While the focused editor has an IME preedit it handles Escape first. A held Escape cannot dismiss a second layer. In a dialog, drawer or modal sheet, a pointer dismissal returns focus without a keyboard ring. Navigating by Tab and then dismissing with Escape keeps the ring visible.
+
+Reduced motion settles immediately, including color fades. During entry a simple popover scales its hits with its painted content. Editors, scrolling regions, sliders and embedded pickers keep their layout throughout the fade. See the [interaction tests](../tests/element_popup_tests.blood) and the pinned [Rune overlays](https://github.com/anomalyco/rune/tree/4db55851f18452a370df9d319540199819501983/crates/rune-kit-core/src/overlays) credited in [NOTICE](../NOTICE.md).
+
+### Responsive sheets
+
+Keep a `salty.Sheet.new()` in app state. After the button named
+`details`, declare the sheet even when it is closed.
+
+```blood
+assert f.sheet_actions<SurfaceAction>(["details"],app.details,"Details",
+    salty.button("done","Done",SurfaceAction.Close).h(28.0),SurfaceAction.Close,t)
+```
+
+Handle `if app.details.handle(e,f,["details"]) { return .Redraw }` before
+matching typed actions. Set `app.details.open` to true for the trigger
+and false for Close. The [starter](../tests/consumer/recipes.blood.in)
+keeps the same `["details","body","done"]` path across sizes.
+
+A compact sheet starts at half height. Press the Resize sheet button,
+or drag it or the header vertically, to move between half height and
+92 percent of the viewport. A downward pull can dismiss an ordinary
+sheet. Escape during a drag cancels the drag. Tab remains in the modal.
+The body scrolls when needed. A body with its own scrolling column
+retains control of scrolling.
+
+At 640 DIP wide the sheet becomes a fitted dialog. Set
+`app.details.desktop` to `.Popover` or `.Sheet` for a different wide layout,
+or change `app.details.desktop_breakpoint`. The final `DialogStyle` argument
+accepts a desktop width, padding, a header close button and alert behavior.
+Alerts remain modal and ignore outside presses and swipe dismissal.
+
+When the host supplies insets, update `safe_top`, `safe_right`, `safe_bottom`,
+`safe_left` and `keyboard_inset` in DIPs. The sheet keeps 12 DIP below
+the top safe edge. Only the portion of the bottom safe area above the
+keyboard adds content padding.
+
+### Hover cards
+
+Use an ordinary tooltip for a short hint. Give an interactive preview a
+`salty.HoverCard.new(62)` in app state and reserve that timer token for it.
+Declare it after its trigger, as in the [starter](../tests/consumer/recipes.blood.in).
+
+```blood
+assert f.hover_card_actions<SurfaceAction>(["inspect"],app.preview,"Preview",
+    salty.button("done","Done",SurfaceAction.Close).h(28.0),t)
+```
+
+Before matching typed actions, call
+`if app.preview.handle(e,f,["inspect"],mut out) { return .Redraw }`.
+Call `app.preview.dismiss()` for the Done action. The trigger keeps its
+own press action. Other controls accept outside presses immediately.
+Change placement on `app.preview.style`, for example
+`app.preview.style.width = 160.0`.
+
+The pointer waits 300 ms on the trigger. Leaving starts a 200 ms grace
+period so it can cross the gap into the card. Escape cancels a pending
+opening or closes the card. Keyboard users should have a direct way to
+reach the same content. With `HoverCard.new(62,300,200,true)`, focusing
+the trigger opens it immediately and Tab into the card keeps it open.
+When focus is inside a closing card it returns to the last preceding
+Tab stop. A menu in the preview handles its own dismissal first.
+
 ## Focus, capture and animation
 
 `Frame.begin_popup(trigger, bounds, initial, modal)` clears earlier hit regions, tab stops, IME placement and semantic nodes while leaving paint in the scene. Use `f.dialog(trigger, initial, width, height, theme)` for a centered modal surface, draw its controls in the returned rectangle and check `f.dismiss_popup(trigger, e)` first in its handler. On dismissal close only the layer named by `f.popup_trigger()`. The application still owns its model and routes its commands. A custom keymap should receive blur and cancellation or call `Keymap.cancel` before routing the popup.
 
 The framework consumes the matching release of an outside press even if a paint exposed new controls between the two events. A trigger normally regains focus. An explicit focus command can choose the next visible control. If the trigger disappears, focus falls forward to its previous successor, then the first enabled stop or the window.
 
-Picker entry moves six DIPs over 160 ms, exit over 110 ms. The first closing frame restores the background Tab order and accessibility tree. While the panel remains visible, its moving rectangle blocks pointer presses on the controls underneath and consumes the matching release. Controls outside it stay reachable. A reopen reverses the motion from the displayed pose. Reduced motion settles immediately.
+Single-choice search enters over 160 ms and exits over 110 ms with six DIPs of travel. A plain menu opens in place. Multiple-choice search fades from 96% scale at the attached edge. Trigger height and chip positions use the Snap spring. The popup follows with the Settle spring and keeps stable hit bounds during scaling. The first closing frame restores the background Tab order and accessibility tree. While the panel remains visible, its rectangle blocks pointer presses on the controls underneath and consumes the matching release. Controls outside it stay reachable. Reopening reverses from the displayed pose. Reduced motion settles immediately.
 
 ## Reproduction and scope
 
@@ -75,7 +263,7 @@ The [headless fixtures](../tests/picker_tests.blood) cover 100 open/filter/choos
 
 The [MSAA probe](../tests/services/picker.ps1) passed on Windows for the collapsed button, expanded list, editor and six list items, a disabled item without a default action and a choice committed via the default action and still selected on reopening.
 
-Separate [AppKit](../tests/services/picker_appkit.m) and [ATK](../tests/services/picker_atk.c) probes passed in [desktop CI](validation.md#published-v030). Both exercise native roles, state, activation and rejection of stale actions after collapse. These checks cover the [semantic ABI](services.md#native-boundary). Screen-reader sessions remain unverified.
+Separate [AppKit](../tests/services/picker_appkit.m) and [ATK](../tests/services/picker_atk.c) probes passed in [desktop CI](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/docs/validation.md#published-v030). Both exercise native roles, state, activation and rejection of stale actions after collapse. These checks cover the [semantic ABI](services.md#native-boundary). Screen-reader sessions remain unverified.
 
 ### Reference cases
 

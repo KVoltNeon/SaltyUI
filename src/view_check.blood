@@ -20,7 +20,7 @@ priv fn style_ok(s: Style) -> bool {
     s.length.is_finite() && s.grow.is_finite() && s.min_size.is_finite() && s.max_size.is_finite() &&
         s.gap.is_finite() && s.padding.is_finite() && s.border_width.is_finite() && s.radius.is_finite() &&
         s.size.is_finite() && s.text.size.is_finite() && s.text.line_height.is_finite() &&
-        s.text.line_height >= 0.0 && s.min_size <= s.max_size &&
+        s.text.tracking.is_finite() && s.text.line_height >= 0.0 && s.min_size <= s.max_size &&
         s.gap >= 0.0 && s.padding >= 0.0 && s.min_size >= 0.0 && s.grow >= 0.0
 }
 
@@ -30,6 +30,17 @@ priv fn reserve_view(mut live: Map<str,u64>, move token: str) -> bool {
     if live.contains(token) { return false }
     // Shared numeric slots hold an element ordinal or zero for a View.
     live.insert(move token,0)
+    true
+}
+
+priv fn choice_slots(mut live: Map<str,u64>, p: Picker, depth: u64) -> bool {
+    if depth > 96 { return false }
+    for choice in p.choices {
+        if !editor_slot(mut live,choice.id) { return false }
+    }
+    for child in p.branches {
+        if !choice_slots(mut live,child,depth+1) { return false }
+    }
     true
 }
 
@@ -49,7 +60,10 @@ priv fn validate_tree(v: View, mut live: Map<str,u64>, depth: u64, interactive: 
         return bad_view(v.name,"label","Remove NUL from the label or hint")
     }
     if !style_ok(v.style) { return bad_view(v.name,"style","Use finite sizes, ordered limits and nonnegative gaps") }
-    if v.kind is .Icon | .VisualButton | .Button | .Checkbox(_) | .Switch(_) | .Slider { .. } | .Field | .Picker && !has_name(v.caption) {
+    if (v.style.intent is .Warning | .Outline | .Loading) && !(v.kind is .Button | .Icon | .VisualButton) {
+        return bad_view(v.name,"intent","Use warning, outline or loading intent on a button")
+    }
+    if accepts_action(v) && !has_name(v.caption) {
         if !(v.kind is .Field | .Picker) || !has_name(v.hint) {
             return bad_view(v.name,"label","Give this control a visible or accessible name")
         }
@@ -67,20 +81,27 @@ priv fn validate_tree(v: View, mut live: Map<str,u64>, depth: u64, interactive: 
         return bad_view(v.name,"artwork","Supply a nonempty local artwork path")
     }
     if v.kind is .Actions && !valid_actions(v) {
-        return bad_view(v.name,"intent","Choose exactly one primary button in an action group")
+        return bad_view(v.name,"intent","Choose exactly one primary button or its loading replacement in an action group")
     }
     if v.form_field {
         let issue = check_form_field(v)
         if issue.is_some() { return move issue }
     }
-    if v.segmented {
-        let issue = segment_issue(v)
+    if v.kind is .Segments | .RadioGroup(_) {
+        let issue = choice_issue(v)
         if issue.is_some() { return move issue }
     }
     if v.kind is .Grid { minimum } && (!minimum.is_finite() || minimum <= 0.0) {
         return bad_view(v.name,"minimum","Use a positive finite minimum column width")
     }
-    if v.kind is .Slider { value, min, max, step } && (!value.is_finite() || !(max-min).is_finite() ||
+    if v.kind is .RangeSlider(r) {
+        if !has_name(v.caption) { return bad_view(v.name,"label","Give this range an accessible name") }
+        if !r.gap.is_finite() { return bad_view(v.name,"gap","Use a finite gap in value units") }
+        if v.children.len() != 2 || v.children[0].message == v.children[1].message {
+            return bad_view(v.name,"action","Give each range handle a distinct action")
+        }
+    }
+    if v.kind is .Slider { value, min, max, step, .. } && (!value.is_finite() || !(max-min).is_finite() ||
         min >= max || !step.is_finite() || step <= 0.0) {
         return bad_view(v.name,"range","Supply a finite value, increasing limits and a positive step")
     }
@@ -102,13 +123,11 @@ priv fn validate_tree(v: View, mut live: Map<str,u64>, depth: u64, interactive: 
         if picker.field.key != 0 && !editor_slot(mut live,picker.field.key) {
             return bad_view(v.name,"key","Give the search field its own app key or use zero for a menu")
         }
-        for choice in picker.choices {
-            if !editor_slot(mut live,choice.id) {
-                return bad_view(v.name,"key","Give each picker choice a unique positive app key")
-            }
+        if !choice_slots(mut live,picker,depth) {
+            return bad_view(v.name,"key","Use unique positive choice keys and at most 96 levels")
         }
     }
-    if !v.message.is_empty() && !(v.kind is .Button | .VisualButton | .Icon | .Checkbox(_) | .Switch(_) | .Slider { .. } | .Field | .Picker) {
+    if !v.message.is_empty() && !accepts_action(v) {
         return bad_view(v.name,"action","Bind an action to the interactive parent")
     }
     if !v.children.is_empty() {
@@ -171,7 +190,14 @@ priv fn claim_identity(mut f: Frame, parent: u64, name: str, role: str, message:
         f.ids.next += 1
     }
     f.ids.live.insert(move token, id)
-    if !logical.is_empty() { f.ids.live.insert(move slot,id) }
+    if !logical.is_empty() {
+        f.ids.live.insert(move slot,id)
+        if f.focus_scope == 0 && !f.paint_only && !f.access.focused && f.popup.is_none() &&
+            f.ids.live.contains("?focus/$logical") {
+            if f.pointer_focus != 0 && f.pointer_focus == f.focus { f.pointer_focus = id }
+            f.focus = id
+        }
+    }
     f.ids.live.insert(move path,id)
     .Some(id)
 }
@@ -185,9 +211,11 @@ priv fn view_role(v: View) -> str {
         .Checkbox(_) => "checkbox"
         .Switch(_) => "switch"
         .Slider { .. } => "slider"
-        .Field => "editor"
-        .Picker => "picker"
-        .Text => "text"
+        .RangeSlider(_) => "group"
+        .Field => if v.field_data is .Some(field) { role_name(semantic_role(field_role(field))) } else { "editor" }
+        .Picker => if v.picker_data is .Some(p) && p.bar { "menuitem" }
+            else if command_menu(v) { "button" } else { "picker" }
+        .Text => role_name(semantic_role(v.text_role))
         .Badge => "badge"
         .Glyph => "glyph"
         .Artwork => "artwork"
@@ -198,6 +226,9 @@ priv fn view_role(v: View) -> str {
         .Toolbar => "toolbar"
         .Actions => "actions"
         .Column => "column"
-        .Row => if v.segmented { "segmented" } else { "row" }
+        .Row => "row"
+        .Segments => if radio_choices(v) { "radiogroup" } else { "segmented" }
+        .RadioGroup(_) => "radiogroup"
+        .Radio => "radio"
     }
 }

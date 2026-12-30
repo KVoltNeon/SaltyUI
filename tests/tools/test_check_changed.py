@@ -43,14 +43,43 @@ class CheckChangedMappingTests(unittest.TestCase):
                 check = next(c for c in plan.checks if c.name == "blood-test")
                 self.assertIn("tests/binding_tests.blood", check.argv)
 
+    def test_composite_controls_recheck_their_shared_routing(self) -> None:
+        for modules, suites in (
+            (("table", "tree", "element_scroll"), ("table", "tree", "element_scroll", "command_queue")),
+            (("date_time", "date_labels", "calendar", "date_field"), ("date_time", "calendar", "date_field", "binding")),
+            (("number_field", "color_picker", "field"), ("number_field", "color_picker", "date_field")),
+            (("range_slider", "widgets", "view"), ("range_slider", "slider", "element_controls", "control_polish")),
+            (("popup", "overlay", "drawer", "picker"), ("element_popup", "picker", "menu", "menubar")),
+            (("disclosure",), ("disclosure", "binding", "element_presence", "element_motion")),
+            (("loading",), ("loading", "feedback", "element_motion")),
+            (("sortable", "swipe_row"), ("sortable", "swipe_row", "dispatch", "element_scroll")),
+            (("dialog", "sheet", "hover_card"), ("element_popup", "dispatch")),
+            (("navigation", "split_pane"), ("split_pane", "page_navigation")),
+        ):
+            for module in modules:
+                with self.subTest(module=module):
+                    plan = self._plan([f"src/{module}.blood"])
+                    self.assertEqual(plan.mode, "focused")
+                    argv = next(c.argv for c in plan.checks if c.name == "blood-test")
+                    for suite in suites:
+                        self.assertIn(f"tests/{suite}_tests.blood", argv)
+
     def test_studio_examples_do_not_build_the_legacy_namesake(self) -> None:
         path = "examples/studio/hello.blood"
         checks = {c.name: c.argv for c in self._plan([path]).checks}
         self.assertEqual(checks["blood-test"], ["blood.exe", "test", path])
         self.assertEqual(checks["studio-review"][-2:], ["--review", "hello"])
         self.assertNotIn("build-demos", checks)
-        for plan in (self._plan([path, "tools/showcase/studio.html"]), self._plan([], run_all=True)):
+        for plan in (self._plan([path, "tools/showcase/studio.html"]), self._plan(["examples/studio/shared.blood"]), self._plan([], run_all=True)):
             self.assertEqual(next(c.argv for c in plan.checks if c.name == "studio-review")[-1], "--review")
+
+    def test_studio_uses_the_same_linux_renderer_gate_as_offscreen(self) -> None:
+        for available in (False, True):
+            with patch.object(cc, "linux_preview", return_value=available):
+                for all_checks in (False, True):
+                    plan = self._plan(["examples/studio/gallery.blood"], is_windows=False, run_all=all_checks)
+                    self.assertEqual("studio-review" in [c.name for c in plan.checks], available)
+                    self.assertEqual("studio-review" in [c.name for c in plan.skipped], not available)
 
     def test_sona_catalog_and_artwork_rebuild_the_app(self) -> None:
         for path in ("examples/sona_catalog.blood", "assets/sona/hero.png", "examples/sona.blood"):
@@ -356,13 +385,44 @@ class CheckChangedMappingTests(unittest.TestCase):
         self.assertIn("tools/premium/offscreen.py", all_check.argv)
         self.assertIn("tools/premium/reveal.blood.in", all_check.argv)
 
+    @patch.object(cc.sys, "platform", "linux")
+    @patch.object(cc.sys, "byteorder", "little")
+    @patch.object(cc.shutil, "which", return_value="/usr/bin/ffmpeg")
+    def test_linux_offscreen_scene(self, which) -> None:
+        for full in (True, False):
+            plan = self._plan(["tools/premium/offscreen.py"], include_gui=False, run_all=full, is_windows=False)
+            self.assertIn("offscreen-scene", {c.name for c in plan.checks})
+
+    @patch.object(cc.sys, "platform", "linux")
+    def test_linux_services_use_the_display_free_probes(self) -> None:
+        for path in ("tests/services/ime_linux.c", "tests/services/picker.sh", "native/desktop_linux.c", "native/window.h"):
+            with self.subTest(path=path):
+                plan = self._plan([path], is_windows=False)
+                steps = [c for c in plan.checks if c.name == "linux-services"]
+                self.assertEqual(len(steps), 1)
+                self.assertEqual(steps[0].argv, ["bash", "tests/services/picker.sh", "--headless"])
+                self.assertIn(path, steps[0].triggers)
+        full = self._plan([], run_all=True, is_windows=False)
+        self.assertEqual(sum(c.name == "linux-services" for c in full.checks), 1)
+        windows = self._plan(["tests/services/ime_linux.c"])
+        self.assertFalse(any(c.name in ("ime-probe", "linux-services") for c in windows.checks))
+        self.assertIn("linux-services", {step.name for step in windows.skipped})
+
+    def test_new_composites_select_their_regressions(self) -> None:
+        plan = self._plan(["src/window_toolbar.blood", "src/hover_card.blood", "src/tabs.blood"])
+        command = next(c for c in plan.checks if c.name == "blood-test")
+        for suite in ("window_toolbar", "tab_motion", "tab_strip", "element_popup", "element_controls"):
+            self.assertIn(f"tests/{suite}_tests.blood", command.argv)
+
+    @patch.object(cc.sys, "platform", "darwin")
+    def test_host_without_offscreen_scene(self) -> None:
         non_windows_all = self._plan([], include_gui=False, run_all=True, is_windows=False)
         self.assertNotIn("offscreen-scene", {c.name for c in non_windows_all.checks})
         self.assertIn("offscreen-scene", {s.name for s in non_windows_all.skipped})
 
         non_windows_focused = self._plan(["tools/premium/reveal.blood.in"], include_gui=False, is_windows=False)
         self.assertEqual([c.name for c in non_windows_focused.checks], ["tools-unittest"])
-        self.assertTrue(any("Direct2D WIC" in note for note in non_windows_focused.notes))
+        self.assertTrue(any("Bitmap previews" in note for note in non_windows_focused.notes))
 
     @unittest.skipUnless(os.name == "nt", "Desktop-only runs require Windows")
     def test_gui_only_rebuilds_prerequisites_and_matches_desktop_suite(self) -> None:
@@ -402,6 +462,8 @@ class CheckChangedMappingTests(unittest.TestCase):
             ],
         )
         self.assertIn("@('preferences')", seg_by_name["build-demos"].argv[-1])
+        self.assertEqual(seg_by_name["blood-test"].argv,
+                         next(c.argv for c in self._plan(["src/radio.blood"]).checks if c.name == "blood-test"))
         self.assertIn("desktop-gui-checks", {s.name for s in segmented.skipped})
 
         form_field = self._plan(["src/form_field.blood"], include_gui=True)
@@ -514,12 +576,15 @@ class CheckChangedMappingTests(unittest.TestCase):
                 self.assertIn("tests/segmented_tests.blood", by_name["blood-test"].argv)
                 self.assertIn("tests/form_field_tests.blood", by_name["blood-test"].argv)
 
-        for path in ("src/field.blood", "src/picker.blood", "src/popup.blood"):
+        for path in ("src/field.blood", "src/picker.blood", "src/popup.blood",
+                     "src/multiselect.blood", "src/text_area.blood", "src/menu.blood", "src/menubar.blood"):
             with self.subTest(editor_module=path):
                 plan = self._plan([path])
                 self.assertEqual(plan.mode, "focused")
                 argv = {c.name: c for c in plan.checks}["blood-test"].argv
                 self.assertIn("tests/form_field_tests.blood", argv)
+                for target in ("menu", "menubar", "multiselect", "text_area"):
+                    self.assertIn(f"tests/{target}_tests.blood", argv)
                 self.assertNotIn("tests/segmented_tests.blood", argv)
                 self.assertNotIn("tests/reflow_tests.blood", argv)
 

@@ -1,0 +1,290 @@
+namespace salty
+
+priv fn toast_frame(mut f: Frame, stack: ToastStack<u64>, ms: u64 = 0) {
+    f.begin_at(.{ width:f.bounds.w,height:f.bounds.h },ms*1000000)
+    assert f.toasts(stack,WidgetTheme.dark())
+    f.commit()
+}
+
+priv fn toast_event(kind: Kind, ms: u64, key: u64 = 0, x: f32 = 0.0, y: f32 = 0.0) -> Event {
+    Event { kind,time_ns:ms*1000000,data:.{ key,x,y } }
+}
+
+test "stack pauses through a held leave and hidden page then expires oldest first" {
+    let s = ToastStack.new<u64>(7)
+    let out = Commands.new()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,640.0,480.0))
+    f.set_reduced_motion(true)
+    assert s.show("one","One",0,mut out,.{ timeout_ms:1000 }) == 1
+    assert s.show("two","Two",100000000,mut out,.{ timeout_ms:2000 }) == 2
+    assert s.show("two","Updated",200000000,mut out,.{ timeout_ms:3000 }) == 2
+    assert s.show("three","Three",300000000,mut out,.{ timeout_ms:0 }) == 3
+    assert s.show("four","Four",400000000,mut out,.{ timeout_ms:2000 }) == 4
+    assert out.items[4] is .After { token,ms } && token == 7 && ms == 600
+    toast_frame(mut f,s,400)
+    assert f.access.find(7,.Region) is .Some(box) && box.y == 364.0 && box.height == 68.0
+    assert f.tab_order().len() == 1 && f.access.len() == 3
+    assert s.handle(toast_event(.Move,500,0,400.0,408.0),f,mut out) is .Changed
+    toast_frame(mut f,s,500)
+    assert f.tab_order().len() == 3 && f.access.len() == 7
+    assert f.access.find(7,.Region) is .Some(area) && area.y == 276.0 && area.height == 156.0
+    assert s.handle(toast_event(.Down,600,1,400.0,408.0),f,mut out) is .Changed
+    let _ = s.handle(toast_event(.Leave,700),f,mut out)
+    assert s.held && s.paused && s.items[0].card.time == 500000000
+    assert s.handle(toast_event(.Up,800,1),f,mut out) is .Changed
+    assert !s.expanded && s.items[0].card.time == 1300000000
+    let tick = Event { kind:.Timeout,time_ns:1299500000,data:.{ key:7 } }
+    assert s.handle(tick,f,mut out) is .Expired(ids) && ids.len() == 1 && ids[0] == 1
+    s.set_visible(false,1400000000,mut out)
+    toast_frame(mut f,s,1400)
+    assert f.access.len() == 0 && !f.animating()
+    assert s.handle(toast_event(.Timeout,20000,7),f,mut out) is .Ignored
+    s.set_visible(true,20100000000,mut out)
+    assert s.items[2].card.time == 21400000000
+    assert s.show("three","Back",20200000000,mut out,.{ timeout_ms:2000 }) == 5
+    toast_frame(mut f,s,20200)
+    assert s.handle(.{ kind:.KeyDown,time_ns:20300000000,data:.{ key:84,modifiers:4 } },f,mut out) is .Changed
+    assert s.handle(toast_event(.KeyDown,20400,27),f,mut out) is .Changed
+    assert !s.dismiss(3,20500000000,mut out) && s.dismiss(4,20500000000,mut out)
+    assert s.handle(toast_event(.Timeout,25000,7),f,mut out) is .Expired(done) &&
+        done.len() == 2 && done[0] == 2 && done[1] == 5
+    assert s.items.is_empty()
+}
+
+test "a replaced action and its stale timer cannot dismiss the replacement before paint" {
+    let s = ToastStack.new<u64>(7)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,280.0))
+    let out = Commands.new()
+    let timed = ToastStyle { timeout_ms:1000 }
+    let first = s.show("edit","Saved",0,mut out,timed,.Some(("Undo",11)))
+    toast_frame(mut f,s)
+    let action = toast_button(f,7,s.items[0].card,"action")
+    assert action != 0 && f.access.actionable(action)
+    let old = toast_event(.Activate,510,action)
+    assert s.show("edit","Changed",500000000,mut out,timed,.Some(("Retry",12))) == first
+    assert s.handle(old,f,mut out) is .Ignored
+    assert s.handle(toast_event(.Timeout,900,6),f,mut out) is .Ignored && out.items.len() == 2
+    assert s.handle(toast_event(.Timeout,1000,7),f,mut out) is .Ignored
+    assert out.items[2] is .After { token,ms } && token == 7 && ms == 500
+    assert s.handle(toast_event(.Timeout,1500,7),f,mut out) is .Expired(ids) && ids[0] == first
+    let next = s.show("edit","Restored",1500000000,mut out,timed,.Some(("Open",13)))
+    assert next != first && !s.dismiss(first,1500000000,mut out)
+    assert s.handle(old,f,mut out) is .Ignored
+    assert s.handle(toast_event(.Timeout,1500,7),f,mut out) is .Ignored
+    toast_frame(mut f,s,1500)
+    let live = toast_button(f,7,s.items[0].card,"action")
+    assert live != 0 && live != action && !f.access.contains(action)
+    let run = toast_event(.Activate,1510,live)
+    assert s.handle(run,f,mut out) is .Action(message) && message == 13
+    assert s.handle(run,f,mut out) is .Ignored
+    toast_frame(mut f,s,1520)
+    assert f.tab_order().is_empty() && f.access.len() == 0
+}
+
+priv struct StackApp {
+    priv stack: ToastStack<u64>
+    priv ran: u64 = 0
+    priv closed: u64 = 0
+}
+
+impl Application for StackApp {
+    fn view(app: StackApp, mut f: Frame) {
+        assert f.show_actions<u64>(button("other","Other",10u64))
+        assert f.toasts(app.stack)
+    }
+    fn event(mut app: StackApp, e: Event, f: Frame, mut out: Commands) -> Update {
+        match app.stack.handle(e,f,mut out) {
+            .Ignored => {
+                if f.action<u64>(e) is .Some(n) { app.ran += n; return .Redraw }
+                .Quiet
+            }
+            .Action(n) => { app.ran += n; .Redraw }
+            .Closed(id) => { app.closed = id; .Redraw }
+            _ => .Redraw
+        }
+    }
+}
+
+priv fn paint_stack(app: StackApp, mut f: Frame, ms: u64 = 0) {
+    f.begin_at(.{ width:f.bounds.w,height:f.bounds.h },ms*1000000)
+    app.view(mut f)
+    f.commit()
+}
+
+test "toast body shields the page and holds timers without a synthetic Tab stop" {
+    let app = StackApp { stack:ToastStack.new<u64>(7) }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,280.0))
+    let out = Commands.new()
+    f.focused = true
+    let _ = app.stack.show("edit","Saved",0,mut out,.{ timeout_ms:1000 },.Some(("Undo",3)))
+    paint_stack(app,mut f)
+    assert f.hit(100.0,180.0) == 0 && f.tab_order().len() == 3
+    let _ = dispatch(mut app,mut f,toast_event(.Down,100,1,100.0,180.0),mut out)
+    assert app.stack.held && app.stack.paused && f.pressed == 0
+    let _ = dispatch(mut app,mut f,toast_event(.Move,180,0,14.0,30.0),mut out)
+    let _ = dispatch(mut app,mut f,toast_event(.Up,300,1,14.0,30.0),mut out)
+    assert !app.stack.paused && !app.stack.held && app.ran == 0
+    assert app.stack.items[0].card.time == 1200000000
+    let _ = dispatch(mut app,mut f,toast_event(.Down,400,1,24.0,205.0),mut out)
+    let _ = dispatch(mut app,mut f,toast_event(.Up,500,1,24.0,205.0),mut out)
+    assert app.ran == 3 && app.stack.items.is_empty() && app.closed == 0
+    paint_stack(app,mut f,500)
+    assert f.animating() && f.tab_order().len() == 1 && f.hit(24.0,205.0) == f.path(["other"])
+    paint_stack(app,mut f,1800)
+    assert !f.animating()
+}
+
+test "Alt T moves focus to close and Escape restores the page without running an action" {
+    let app = StackApp { stack:ToastStack.new<u64>(7) }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,280.0))
+    let out = Commands.new()
+    f.focused = true
+    f.set_reduced_motion(true)
+    let id = app.stack.show("important","Offline",0,mut out,.{ alert:true,description:"Account name",countdown:true })
+    f.enable_inspection(true)
+    paint_stack(app,mut f)
+    let other = f.path(["other"])
+    let close = toast_button(f,7,app.stack.items[0].card,"close")
+    let state = f.snapshot()
+    assert !state.json().contains("Account name")
+    assert state.nodes.any({ n => n.role == "alert" && n.label == "Offline" && n.action.is_empty() })
+    assert f.request_focus(other) && f.hit(295.0,175.0) == close && !f.animating()
+    let hotkey = Event { kind:.KeyDown,data:.{ key:84,modifiers:4 } }
+    let _ = dispatch(mut app,mut f,hotkey,mut out)
+    assert f.has_focus(close) && app.stack.expanded && app.stack.paused
+    let _ = dispatch(mut app,mut f,toast_event(.Leave,50),mut out)
+    assert f.has_focus(close) && app.stack.paused
+    let _ = dispatch(mut app,mut f,toast_event(.KeyDown,100,27),mut out)
+    assert f.has_focus(other) && !app.stack.expanded && app.ran == 0 && app.closed == 0
+    let _ = dispatch(mut app,mut f,hotkey,mut out)
+    let _ = dispatch(mut app,mut f,toast_event(.KeyDown,200,13),mut out)
+    assert app.closed == id && f.has_focus(other) && app.ran == 0
+    paint_stack(app,mut f,200)
+    assert !f.animating() && f.tab_order().len() == 1
+}
+
+test "a modal hides the stack and duplicate keys roll back the committed controls" {
+    let s = ToastStack.new<u64>(7)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,280.0))
+    let out = Commands.new()
+    assert s.show("edit","Saved",0,mut out) != 0
+    toast_frame(mut f,s)
+    let close = toast_button(f,7,s.items[0].card,"close")
+    let revision = f.revision()
+    f.begin(.{ width:360.0,height:280.0 })
+    assert f.toasts(s) && !f.toasts(s)
+    f.commit()
+    assert f.revision() == revision && f.access.actionable(close)
+    f.begin(.{ width:360.0,height:280.0 })
+    f.begin_popup(100,f.bounds,11,true)
+    assert f.toasts(s)
+    f.commit()
+    assert f.access.len() == 0 && !f.access.actionable(close)
+    assert s.handle(toast_event(.Activate,50,close),f,mut out) is .Ignored
+    assert !s.items.is_empty()
+}
+
+test "a vertical region can activate a fourth card and omits fully clipped controls" {
+    let stack = ToastStack.new<u64>(7)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,640.0,400.0))
+    let out = Commands.new()
+    f.set_reduced_motion(true)
+    for i in 0..4u64 { assert stack.show("row-$i","Saved $i",0,mut out) == i+1 }
+    f.begin(.{ width:640.0,height:400.0 })
+    assert f.toasts(stack,.{},false)
+    f.commit()
+    assert f.tab_order().len() == 4 && f.access.len() == 9
+    let first = toast_button(f,7,stack.items[0].card,"close")
+    assert first != 0 && f.hit(586.0,162.0) == first
+    f.begin(.{ width:640.0,height:144.0 })
+    assert f.toasts(stack,.{},false)
+    f.commit()
+    assert !f.access.actionable(first)
+    assert stack.handle(toast_event(.Activate,100,first),f,mut out) is .Ignored
+    f.begin(.{ width:640.0,height:400.0 })
+    assert f.toasts(stack,.{},false)
+    f.commit()
+    let live = toast_button(f,7,stack.items[0].card,"close")
+    assert stack.handle(toast_event(.Activate,120,live),f,mut out) is .Closed(1)
+    toast_frame(mut f,stack,130)
+    assert f.tab_order().len() == 1 && f.access.len() == 3
+}
+
+test "interrupted reentry resumes a settling card without reviving its old action" {
+    let s = ToastStack.new<u64>(7)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,280.0))
+    let out = Commands.new()
+    let id = s.show("edit","Saved",0,mut out,.{},.Some(("Undo",1)))
+    toast_frame(mut f,s)
+    let first = toast_button(f,7,s.items[0].card,"action")
+    assert s.dismiss(id,500000000,mut out)
+    toast_frame(mut f,s,500)
+    toast_frame(mut f,s,600)
+    assert f.animating() && f.access.len() == 0
+    let next = s.show("edit","Saved",650000000,mut out,.{},.Some(("Undo",2)))
+    assert next != id
+    toast_frame(mut f,s,650)
+    let live = toast_button(f,7,s.items[0].card,"action")
+    assert live != 0 && live != first && f.hit(24.0,205.0) == live
+    assert f.animating() && !f.access.actionable(first)
+    assert s.handle(toast_event(.Activate,670,live),f,mut out) is .Action(2)
+}
+
+test "countdown pauses without wakes and releases on cancellation or loss of its layer" {
+    let app = StackApp { stack:ToastStack.new<u64>(7) }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,280.0))
+    let out = Commands.new()
+    let _ = app.stack.show("edit","Saved",0,mut out,.{ timeout_ms:2000,countdown:true })
+    paint_stack(app,mut f)
+    assert f.animating()
+    let _ = dispatch(mut app,mut f,toast_event(.Down,500,1,100.0,205.0),mut out)
+    paint_stack(app,mut f,500)
+    assert app.stack.paused && !f.animating()
+    let _ = dispatch(mut app,mut f,toast_event(.Cancel,700),mut out)
+    assert !app.stack.paused && app.stack.items[0].card.time == 2200000000
+    let _ = dispatch(mut app,mut f,toast_event(.Down,800,1,100.0,205.0),mut out)
+    f.begin_at(.{ width:360.0,height:280.0 },900000000)
+    f.begin_popup(18,f.bounds,19,true)
+    assert f.toasts(app.stack)
+    f.commit()
+    let _ = dispatch(mut app,mut f,toast_event(.Up,1000,1,100.0,205.0),mut out)
+    assert !app.stack.paused && !app.stack.held
+    assert app.stack.items[0].card.time == 2400000000
+}
+
+test "an entering notification owns its moving footprint over a drawer edge" {
+    let app = StackApp { stack:ToastStack.new<u64>(7) }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,280.0))
+    let out = Commands.new()
+    paint_stack(app,mut f)
+    let _ = app.stack.show("edit","Saved",100000000,mut out)
+    f.begin_at(.{ width:360.0,height:280.0 },100000000)
+    assert f.show_actions<u64>(col().pad(16.0).child(button("open","Open",3u64).size(80.0,28.0)))
+    assert f.dialog_actions<u64>(["open"],false,"Tools",button("back","Back",4u64),4u64,.{},
+        .{ placement:.Left,edge_drag:true })
+    assert f.toasts(app.stack)
+    f.commit()
+    assert raw_surface(f,12.0,256.0) == 7 && raw_surface(f,12.0,100.0) == 0
+    for kind in [Kind.Down,.Move,.Up] {
+        let _ = dispatch(mut app,mut f,toast_event(kind,120,1,if kind == .Down { 12.0 } else { 140.0 },256.0),mut out)
+        assert f.drawer_grab.key == 0 && app.ran == 0
+        assert app.stack.held == (kind != .Up)
+    }
+}
+
+test "a reduced timer shows a paused fraction but never runs a visual countdown" {
+    let s = ToastStack.new<u64>(7)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,280.0))
+    let out = Commands.new()
+    f.set_reduced_motion(true)
+    let _ = s.show("save","Saved",0,mut out,.{ timeout_ms:1000,countdown:true })
+    toast_frame(mut f,s)
+    let fill = WidgetTheme.dark().focus
+    assert !f.animating() && !f.scene.commands.any({ c => c is .Box { color,.. } && color == fill })
+    assert s.handle(toast_event(.Move,300,0,100.0,205.0),f,mut out) is .Changed
+    toast_frame(mut f,s,900)
+    assert !f.animating() && f.scene.commands.any({ c => c is .Box { color,rect,.. } && color == fill && rect.w == 224.0 })
+    assert s.handle(toast_event(.Leave,1000),f,mut out) is .Changed
+    toast_frame(mut f,s,1000)
+    assert !f.animating() && !f.scene.commands.any({ c => c is .Box { color,.. } && color == fill })
+}

@@ -1,9 +1,23 @@
 namespace salty
 
+priv fn tracking_width(value: str, tracking: f32) -> f32 {
+    if tracking == 0.0 || !tracking.is_finite() { return 0.0 }
+    let offset = 0u64
+    let extra = 0.0f32
+    while offset < value.len() {
+        offset = std.text.next_grapheme(value,offset)
+        extra += tracking
+    }
+    extra
+}
+
 priv struct LabelWidth {
     priv text: str
     priv size: f32
     priv weight: u32
+    priv tracking: f32
+    // A caret query stores its visual x in width. Ordinary labels use MAX.
+    priv caret: u64 = std.u64.MAX
     priv width: f32
     priv height: f32
     priv baseline: f32
@@ -16,11 +30,32 @@ priv struct LabelWidth {
 priv struct LabelMetrics {
     priv scale: f32 = 1.0
     priv labels: Vec<LabelWidth>
+    priv cursor: CursorLine = .{}
+    priv prior_cursor: Option<CursorLine> = .None
 }
 
 priv fn new_label_metrics() -> LabelMetrics { LabelMetrics { labels: [] } }
 
+// Keep the last published stops if a speculative paint changes the line.
+// Repeated measurement and hover passes belong to the same transaction.
+priv fn discard_cursor(mut m: LabelMetrics) {
+    let old = std.mem.replace(mut m.cursor,CursorLine {})
+    if m.prior_cursor.is_none() { m.prior_cursor = .Some(move old) }
+}
+
+priv fn finish_cursor(mut m: LabelMetrics, accept: bool) {
+    if accept {
+        m.prior_cursor = .None
+        if !m.cursor.used { m.cursor = .{} }
+    } else {
+        if m.prior_cursor.take() is .Some(line) { m.cursor = move line }
+        m.cursor.used = !m.cursor.text.is_empty()
+    }
+}
+
 priv fn begin_label_metrics(mut m: LabelMetrics, scale: f32) {
+    if scale != m.scale { discard_cursor(mut m) }
+    m.cursor.used = false
     if scale != m.scale { m.labels.clear(); m.scale = scale }
     let i: u64 = 0
     while i < m.labels.len() {
@@ -34,37 +69,84 @@ priv fn begin_label_metrics(mut m: LabelMetrics, scale: f32) {
     }
 }
 
-priv fn LabelMetrics.request(mut m: LabelMetrics, label: str, size: f32, weight: u32) -> u64 {
+priv fn LabelMetrics.request(mut m: LabelMetrics, label: str, size: f32, weight: u32, tracking: f32 = 0.0,
+    caret: u64 = std.u64.MAX) -> u64 {
+    let spacing = if tracking.is_finite() { tracking } else { 0.0 }
+    let base: Option<u64> = .None
     for i in 0..m.labels.len() {
-        if m.labels[i].size == size && m.labels[i].weight == weight && m.labels[i].text == label {
+        if m.labels[i].caret != caret || m.labels[i].size != size || m.labels[i].weight != weight || m.labels[i].text != label { continue }
+        if m.labels[i].tracking == spacing {
             m.labels[i].used = true
             return i
         }
+        if m.labels[i].tracking == 0.0 { base = .Some(i) }
     }
-    // Pure replay can supply exact widths. A host unable to shape a string
-    // falls back to a conservative single-line estimate.
-    let width = label.len().to_f32() * size * 0.62
-    m.labels.push(LabelWidth { text: label.clone(), size, weight, width,
-        height: size * 1.4, baseline: size * 1.05 })
+    // In pure replay estimate from supplied base metrics. Native shaping
+    // replaces this estimate, including ligatures and private font spacing.
+    let w = label.len().to_f32()*size*0.62
+    let h = size*1.4
+    let y = size*1.05
+    if base is .Some(i) { w = m.labels[i].width; h = m.labels[i].height; y = m.labels[i].baseline }
+    let width = std.num.max(0.0,w+tracking_width(label,spacing))
+    m.labels.push(LabelWidth { text: label.clone(), size, weight, tracking: spacing, caret, width, height: h, baseline: y })
     m.labels.len() - 1
 }
 
 /// During view, a cache miss queues measurement. Only the resolved pass is presented.
-pub fn Frame.label_width(mut f: Frame, label: str, size: f32, weight: u32) -> f32 {
-    let i = f.metrics.request(label, size, weight)
+pub fn Frame.label_width(mut f: Frame, label: str, size: f32, weight: u32, tracking: f32 = 0.0) -> f32 {
+    let i = f.metrics.request(label, size, weight, tracking)
     f.metrics.labels[i].width
 }
 
-priv fn request_label(mut f: Frame, label: str, size: f32, weight: u32) -> u64 {
-    f.metrics.request(label, size, weight)
+priv fn request_label(mut f: Frame, label: str, size: f32, weight: u32, tracking: f32 = 0.0) -> u64 {
+    f.metrics.request(label, size, weight, tracking)
+}
+
+// A prefix does not carry the joining, ligatures or bidi order of a whole line.
+// In pure replay the caller can still supply deterministic prefix widths.
+priv fn cursor_x(mut f: Frame, text: str, at: u64, size: f32) -> f32 {
+    if text.is_empty() { return 0.0 }
+    if f.metrics.cursor.used && f.metrics.cursor.size == size && f.metrics.cursor.text == text &&
+        f.metrics.cursor.offsets.find_index({ byte => byte == at }) is .Some(stop) {
+        return f.metrics.cursor.positions[stop]
+    }
+    let i = f.metrics.request(text,size,400,0.0,at)
+    if !f.metrics.labels[i].estimated { return f.metrics.labels[i].width }
+    if at == 0 { 0.0 } else { f.label_width(text[..at].clone(),size,400) }
+}
+
+// The first strong ASCII letter already determines the line direction.
+// For other scripts ask the same shaper that places the insertion bar.
+priv fn editor_rtl(mut f: Frame, text: str, width: f32, size: f32) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 128 { return cursor_x(mut f,text,0,size) > width*0.5 }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { return false }
+    }
+    false
+}
+
+// Refresh estimates for other spacing values without replacing resolved native runs.
+priv fn supply_metrics(mut m: LabelMetrics, text: str, size: f32, weight: u32, width: f32, exact: Option<TextMetrics>) {
+    let _ = m.request(text,size,weight)
+    for item in mut m.labels {
+        if item.caret != std.u64.MAX || item.size != size || item.weight != weight || item.text != text { continue }
+        if item.tracking == 0.0 {
+            item.pending = false
+            if exact.is_some() { item.estimated = false }
+        } else if !item.estimated { continue }
+        item.width = std.num.max(0.0,width+tracking_width(text,item.tracking))
+        if exact is .Some(metrics) {
+            item.height = metrics.height
+            item.baseline = metrics.baseline
+        }
+    }
 }
 
 /// Supply deterministic text metrics before layout in a headless frame.
 pub fn Frame.set_label_width(mut f: Frame, label: str, size: f32, weight: u32, width: f32) {
     if !width.is_finite() || width < 0.0 { return }
-    let i = f.metrics.request(label, size, weight)
-    f.metrics.labels[i].width = width
-    f.metrics.labels[i].pending = false
+    supply_metrics(mut f.metrics,label,size,weight,width,.None)
 }
 
 /// Provide complete shaping metrics for deterministic layout and drawing.
@@ -72,20 +154,25 @@ pub fn Frame.set_label_metrics(mut f: Frame, label: str, size: f32, weight: u32,
     if !metrics.width.is_finite() || metrics.width < 0.0 || !metrics.height.is_finite() ||
         metrics.height <= 0.0 || !metrics.baseline.is_finite() || metrics.baseline < 0.0 ||
         metrics.baseline > metrics.height { return }
-    let i = f.metrics.request(label, size, weight)
-    f.metrics.labels[i].width = metrics.width
-    f.metrics.labels[i].height = metrics.height
-    f.metrics.labels[i].baseline = metrics.baseline
-    f.metrics.labels[i].pending = false
-    f.metrics.labels[i].estimated = false
+    supply_metrics(mut f.metrics,label,size,weight,metrics.width,.Some(metrics))
 }
 
 priv fn resolve_labels(mut f: Frame) -> bool needs { Graphics } {
-    let changed = false
+    if !f.hints.is_empty() { prepare_hint(mut f) }
+    let changed = resolve_cursor_line(mut f.metrics.cursor)
     for label in mut f.metrics.labels {
         if !label.pending || !label.used { continue }
         label.pending = false
-        if measure_text(label.text, label.size, label.weight) is .Some(m) {
+        if label.caret != std.u64.MAX {
+            let line = Rect.new(0.0,0.0,1000000.0,1000000.0)
+            if text_caret(line,label.text,label.caret,label.size,label.weight) is .Some(bar) {
+                label.width = bar.x
+                label.estimated = false
+                changed = true
+            }
+            continue
+        }
+        if measure_text(label.text, label.size, label.weight, label.tracking) is .Some(m) {
             if m.width != label.width || m.height != label.height || m.baseline != label.baseline {
                 changed = true
             }

@@ -1,25 +1,22 @@
 namespace salty
 
-priv fn tracking_width(value: str, tracking: f32) -> f32 {
-    if tracking == 0.0 || !tracking.is_finite() { return 0.0 }
-    let offset = 0u64
-    let extra = 0.0f32
-    while offset < value.len() {
-        offset = std.text.next_grapheme(value,offset)
-        extra += tracking
-    }
-    extra
-}
-
 priv fn el_role(e: El) -> str {
+    // A changed axis invalidates a held grip even when the action stays the same.
+    if e.has_press && e.split is .Some(t) { return if t.vertical { "split-y" } else { "split-x" } }
+    if e.role is .Some(role) { return role_name(semantic_role(role)) }
     if e.viewport.is_some() { return "list" }
     if e.has_press { return if e.check.is_some() { "checkbox" } else { "button" } }
     if !e.caption.is_empty() { "text" } else { "group" }
 }
 
+// Sample before paint, while bounds still describe the window rather than a clip.
+priv fn el_resized(f: Frame) -> bool {
+    f.before_paint is .Some(prior) && (prior.bounds != f.bounds || prior.scale != f.scale)
+}
+
 // One sample feeds both measurement passes and paint. Retire a closed track
 // at rest. Ordinary omission also retires it, with no retained picture.
-priv fn prepare_presence(mut f: Frame, mut e: El, hidden: bool) {
+priv fn prepare_presence(mut f: Frame, mut e: El, hidden: bool, theme: WidgetTheme) {
     let .Some(s) = e.presence else { return }
     if e.local_name.is_empty() {
         f.failure = bad_view("shown","shown","Give the disclosure a stable .named(...) address")
@@ -33,25 +30,32 @@ priv fn prepare_presence(mut f: Frame, mut e: El, hidden: bool) {
         f.failure = bad_view(e.local_name,"shown","Set fade_after to a fraction from 0 to less than 1")
         return
     }
+    if !s.restore_id.is_empty() && (!s.restore.is_empty() || !has_name(s.restore_id) || s.restore_id.contains("\u{0}")) {
+        f.failure = bad_view(e.local_name,"shown","Use either restore or a single nonblank restore_id without NUL")
+        return
+    }
     if !s.restore.is_empty() && (!has_name(s.restore) || s.restore.contains("\u{0}")) {
         f.failure = bad_view(e.local_name,"shown","Set restore to a nonblank trigger name without NUL")
         return
     }
     if hidden { return }
     let tempo = if e.open { s.enter } else { s.exit }
-    let resized = f.before_paint is .Some(prior) && (prior.bounds != f.bounds || prior.scale != f.scale)
-    let snap = f.revision == 0 || resized || f.bounds.is_empty() || e.timing == .Still || tempo == .Still
-    let (motion,reflowing) = sample_presence(mut f,e.id,649,e.open,tempo.curve(),snap)
+    let snap = f.revision == 0 || el_resized(f) || f.bounds.is_empty() || e.timing == .Still || tempo == .Still
+    let curve = if s.timed { disclosure_curve(e.open,theme.motion.enter_ms,theme.motion.exit_ms) } else { tempo.curve() }
+    let start = if e.accordion_part is .Panel { control_start(f) } else { 0 }
+    let (motion,reflowing) = sample_presence(mut f,e.id,649,e.open,curve,snap,start)
     if motion.active() { f.presence_active = true }
     e.progress = std.num.clamp(motion.value(),0.0,1.0)
     e.entering = e.open && motion.active()
     e.reflowing = reflowing
     // The list must know about a clipped return target before placing rows.
-    if !e.open && f.focus != 0 && !s.restore.is_empty() {
+    if !e.open && f.focus != 0 && (!s.restore.is_empty() || !s.restore_id.is_empty()) {
         for panel in f.panels {
             if panel.key != e.id || !panel.members.contains(f.focus) { continue }
             let .Some(trigger) = f.ids.keys.lookup(panel.restore) else { continue }
-            if f.scrolls.any({ p => p.active && scroll_owns(p,f.focus) && scroll_owns(p,trigger) }) { f.focus = trigger }
+            // A selected label belongs to the panel without being a tab stop.
+            // Stage the trigger so a previous wheel gesture cannot hide it.
+            if f.scrolls.any({ p => p.active && scroll_owns(p,trigger) }) { let _ = focus_input(mut f,trigger) }
         }
     }
 }
@@ -67,9 +71,34 @@ priv fn el_gap(mut prior: f32, progress: f32, spacing: f32) -> f32 {
 // Declaration checks apply before measurement, even to a fully closed branch.
 priv fn check_element(mut f: Frame, e: El, scrolling: bool) {
     let key = e.id
-    if e.viewport.is_some() && (scrolling || e.axis != .Down || e.local_name.is_empty() ||
+    if e.icon_angle is .Some(turn) && (!turn.is_finite() || !e.glyph.present() || e.other.present()) {
+        f.failure = bad_view(e.local_name,"icon_rotation","Use a finite angle in radians on a single icon")
+        return
+    }
+    if e.aspect is .Some(ratio) && (!ratio.is_finite() || ratio <= 0.0) {
+        f.failure = bad_view(e.local_name,"aspect_ratio","Use a positive finite width to height ratio")
+        return
+    }
+    if e.font_floor is .Some(minimum) && (!minimum.is_finite() || minimum <= 0.0 ||
+        (e.widget is .Some(v) && (!e.intrinsic || !(v.kind is .Text) || v.style.text.overflow == .Wrap))) {
+        f.failure = bad_view(e.local_name,"fit_font","Use a positive finite minimum on single-line text")
+        return
+    }
+    if e.packing is .Some(.Grid(minimum)) && (!minimum.is_finite() || minimum <= 0.0) {
+        f.failure = bad_view(e.local_name,"minimum","Use a positive finite minimum column width")
+        return
+    }
+    if e.packing.is_some() && (!e.spacing.is_finite() || e.spacing < 0.0) {
+        f.failure = bad_view(e.local_name,"gap","Use a finite nonnegative gap")
+        return
+    }
+    if e.viewport.is_some() && (e.packing.is_some() || scrolling || e.axis != .Down || e.local_name.is_empty() ||
         e.has_press || !e.spacing.is_finite() || e.spacing < 0.0) {
         f.failure = bad_view(e.local_name,"scroll","Use a named column with nonnegative gaps outside another scroller. Bind actions on children")
+        return
+    }
+    if !e.spacing_text.is_finite() {
+        f.failure = bad_view(e.local_name,"tracking","Use finite text spacing")
         return
     }
     if !e.rounding.is_finite() || !e.alpha.is_finite() || !e.width.is_finite() || !e.height.is_finite() ||
@@ -86,8 +115,13 @@ priv fn check_element(mut f: Frame, e: El, scrolling: bool) {
         f.failure = bad_view("element[${e.ordinal}]","key","Supply a positive key for this layer")
         return
     }
-    if e.has_press && (!has_name(e.name) || e.name.contains("\u{0}")) {
-        let binding = if e.local_name.is_empty() { "on_press($key)" } else { "press on ${e.local_name}" }
+    if e.has_press && e.role is .Some(role) && (role is .ProgressBar | .Note | .DescriptionList | .Alert | .Group) {
+        f.failure = bad_view(e.local_name,"action","Bind the action to a separate button or a child control")
+        return
+    }
+    if (e.has_press || e.role.is_some()) &&
+        (e.hint.contains("\u{0}") || !has_name(e.name) || e.name.contains("\u{0}") || e.value.contains("\u{0}")) {
+        let binding = if !e.has_press { "group" } else if e.local_name.is_empty() { "on_press($key)" } else { "press on ${e.local_name}" }
         let path = if e.local_name.is_empty() { "element[${e.ordinal}]" } else { e.local_name.clone() }
         f.failure = bad_view(path,"label","Give $binding a nonblank accessible label without NUL")
         return
@@ -103,14 +137,35 @@ priv fn check_element(mut f: Frame, e: El, scrolling: bool) {
     }
 }
 
+priv fn fraction_width(p: RowFraction, width: f32) -> f32 {
+    std.num.clamp(width*p.part,p.minimum,p.maximum)
+}
+
 // Closed descendants use a temporary namespace keyed by declaration order.
 // They never claim persistent paths, measure text or schedule motion.
-priv fn prepare_el(mut f: Frame, mut e: El, font: TextStyle, available: f32, mut names: Set<str>,
-    scope: u64 = 0, root: bool = true, hidden: bool = false, scrolling: bool = false, interactive: bool = true) {
+priv fn prepare_el(mut f: Frame, mut e: El, font: TextStyle, available: f32, mut names: Set<str>, theme: WidgetTheme,
+    scope: u64 = 0, slot: Option<Direction> = .None, hidden: bool = false, scrolling: bool = false, interactive: bool = true, decorative: bool = false) {
     f.element_count += 1
     e.ordinal = f.element_count
     e.scope = scope
-    if e.binding_error || (e.explicit_id && !e.local_name.is_empty()) {
+    if decorative && (e.has_press || e.viewport.is_some() || (e.widget is .Some(v) && !visual_content(v))) {
+        f.failure = bad_view(e.local_name,"children","Keep visual button content decorative and put separate controls beside it")
+        return
+    }
+    if e.intrinsic && e.has_press {
+        f.failure = bad_view(e.name,"action","Bind the control once or place a separate button beside it")
+        return
+    }
+    if e.binding_error is .Some(.Prompt) {
+        f.failure = bad_view(e.local_name,"prompt","Call prompt on a field, picker or slider")
+        return
+    }
+    if e.binding_error is .Some(.Identity) || (!e.logical.is_empty() &&
+        (e.local_name.is_empty() || !reserve_view(mut f.ids.live,"?id/${e.logical}"))) {
+        f.failure = bad_view(e.local_name,"identity","Supply a unique ID on a control or named layer")
+        return
+    }
+    if e.binding_error.is_some() || (e.explicit_id && !e.local_name.is_empty()) {
         f.failure = bad_view(e.local_name,"name","Use one nonblank name without NUL, one press binding and no numeric key")
         return
     }
@@ -126,7 +181,7 @@ priv fn prepare_el(mut f: Frame, mut e: El, font: TextStyle, available: f32, mut
             f.failure = bad_view(e.local_name,"key","Choose a name distinct from the embedded control")
             return
         }
-        let .Some(id) = claim_identity(mut f,scope,e.local_name,el_role(e),e.message) else {
+        let .Some(id) = claim_identity(mut f,scope,e.local_name,el_role(e),e.message,e.logical) else {
             f.failure = bad_view(e.local_name,"name","Choose a unique name within this named parent")
             return
         }
@@ -136,9 +191,23 @@ priv fn prepare_el(mut f: Frame, mut e: El, font: TextStyle, available: f32, mut
         f.failure = bad_view(e.name,"name","Give this press binding a stable .named(...) address")
         return
     }
+    if e.fraction is .Some(p) {
+        if !(slot is .Some(.Across)) || e.pin.is_some() {
+            f.failure = bad_view(e.local_name,"w_fraction","Use a direct, in-flow child of row()")
+            return
+        }
+        if !p.part.is_finite() || p.part <= 0.0 || p.part > 1.0 || !p.minimum.is_finite() ||
+            !p.maximum.is_finite() || p.minimum < 0.0 || p.minimum > p.maximum {
+            f.failure = bad_view(e.local_name,"w_fraction","Use a fraction above zero through one and finite, ordered nonnegative limits")
+            return
+        }
+        // Intrinsic pass only. The allocated row may itself have a grow share.
+        e.width = fraction_width(p,available)
+    }
+    if e.face_intent is .Some(.Loading) { e.inactive = true }
     check_element(mut f,e,scrolling)
     if f.failure.is_some() { return }
-    if e.presence.is_some() { prepare_presence(mut f,mut e,hidden) }
+    if e.presence.is_some() { prepare_presence(mut f,mut e,hidden,theme) }
     if f.failure.is_some() { return }
     let closed = hidden || (!e.open && e.progress == 0.0)
     // An exiting subtree still paints and reserves IDs, but yields its popup.
@@ -164,37 +233,43 @@ priv fn prepare_el(mut f: Frame, mut e: El, font: TextStyle, available: f32, mut
     let x = 0.0f32
     let y = 0.0f32
     if !closed && !e.caption.is_empty() {
-        let index = request_label(mut f,e.caption,e.type_size,face.weight(e.weight))
+        let index = request_label(mut f,e.caption,e.type_size,face.weight(e.weight),e.spacing_text)
         x = f.metrics.labels[index].width
         y = std.num.max(e.leading,f.metrics.labels[index].height)
-        x += tracking_width(e.caption,e.spacing_text)
         // Allow fractional text advances to survive subtraction of the parent's padding.
         x = std.num.max(0.0,x).ceil()
         y = y.ceil()
     }
-    if e.widget.is_some() { x = inner }
+    if e.widget is .Some(v) {
+        x = if e.intrinsic && !closed && e.width < 0.0 && !v.form_field {
+            control_size(mut f,v,.{ theme },400).width
+        } else { inner }
+    }
     let prior = 0.0f32
+    let child_slot = if e.packing.is_some() { Direction.Down } else { e.axis }
     for child in mut e.children {
         if e.viewport.is_some() && child.pin.is_some() {
             f.failure = bad_view(e.local_name,"scroll","Place absolute layers outside the scrolling column")
             return
         }
         prepare_el(mut f,mut child,.{ size: e.type_size, weight: e.weight, family: face },inner,
-            mut names,child_scope,false,closed,scrolling || e.viewport.is_some(),active)
+            mut names,theme,child_scope,.Some(child_slot),closed,scrolling || e.viewport.is_some(),active,decorative || e.face_intent.is_some())
         if f.failure.take() is .Some(issue) {
             f.failure = child_issue(e.local_name,move issue)
             return
         }
         if closed || child.pin.is_some() { continue }
+        if child.fraction.is_some() && el_resized(f) { e.reflowing = true }
         // A change inside a fixed-size group cannot move its siblings.
         let affects_size = child.presence.is_some() || child.width < 0.0 || child.height < 0.0
-        let measured = !root && (e.width < 0.0 || e.height < 0.0)
+        let measured = slot.is_some() && (e.width < 0.0 || e.height < 0.0)
         if child.reflowing && affects_size && (e.axis != .Overlay || measured) { e.reflowing = true }
         let gap = el_gap(mut prior,child.progress,e.spacing)
         let width = child.natural_w*child.progress
         x = if e.axis == .Across { x+gap+width } else { std.num.max(x,width) }
     }
     if closed { return }
+    if !e.has_press && e.split is .Some(t) { prepare_split(mut f,mut e,t,theme,active) }
     e.natural_w = if e.width >= 0.0 { e.width } else { x+2.0*e.px }
     e.natural_h = y
 }
@@ -210,7 +285,12 @@ priv struct ElTracks {
     priv growth: f32 = 0.0
     priv extra: f32 = 0.0
     priv ratio: f32 = 1.0
+    priv fraction_ratio: f32 = 1.0
 }
+
+// Packed cells keep their measured heights. Shrinking only their container
+// would put the next column child on top of the last row.
+priv fn el_reserved_height(c: El) -> bool { c.height >= 0.0 || c.packing.is_some() }
 
 // Flexible children divide the remainder. Preserve explicit extents before
 // shrinking intrinsic labels, including when a measured toolbar gets narrower.
@@ -218,6 +298,7 @@ priv fn el_tracks(e: El, total: f32) -> ElTracks {
     let row_axis = e.axis == .Across
     let overlay = e.axis == .Overlay
     let fixed = 0.0f32
+    let fractions = 0.0f32
     let natural = 0.0f32
     let shares = 0.0f32
     let wide_shares = 0.0f64
@@ -231,12 +312,17 @@ priv fn el_tracks(e: El, total: f32) -> ElTracks {
             shares += c.flex*c.progress
             wide_shares += c.flex.to_f64()*c.progress.to_f64()
             growth = std.num.max(growth,c.progress)
-        } else if (row_axis && c.width >= 0.0) || (!row_axis && c.height >= 0.0) { fixed += length }
+        } else if c.fraction is .Some(p) { fractions += fraction_width(p,total)*c.progress }
+        else if (row_axis && c.width >= 0.0) || (!row_axis && el_reserved_height(c)) { fixed += length }
         else { natural += length }
     }
+    let fraction_ratio = if fractions > 0.0 { std.num.clamp((total-fixed)/fractions,0.0,1.0) } else { 1.0 }
+    fixed += fractions
     let extra = std.num.max(0.0,total-fixed-natural)
-    let ratio = if natural > 0.0 { std.num.clamp((total-fixed)/natural,0.0,1.0) } else { 1.0 }
-    ElTracks { shares,wide_shares,growth,extra,ratio }
+    // Subtracting the header from an exact fit can round a full text line
+    // just below its natural height during disclosure reflow.
+    let ratio = if natural > 0.0 && total < fixed+natural { std.num.clamp((total-fixed)/natural,0.0,1.0) } else { 1.0 }
+    ElTracks { shares,wide_shares,growth,extra,ratio,fraction_ratio }
 }
 
 // Preserve normal layout rounding. Tiny or overflowing intermediates need
@@ -254,9 +340,25 @@ priv fn el_share(t: ElTracks, flex: f32) -> f32 {
 priv fn el_width(c: El, row_axis: bool, stretch: bool, available: f32, tracks: ElTracks) -> f32 {
     if c.pin.is_some() { return c.natural_w }
     if row_axis && c.flex > 0.0 { return el_share(tracks,c.flex) }
+    if c.fraction is .Some(p) { return fraction_width(p,available)*tracks.fraction_ratio }
     if c.width >= 0.0 { return c.natural_w }
     if row_axis { return c.natural_w*tracks.ratio }
     if stretch { available } else { std.num.min(available,c.natural_w) }
+}
+
+// A proportional estimate handles most headings. Remeasure for optical
+// sizing and hinting without an unbounded series of native measurement passes.
+priv fn fitted_size(mut f: Frame, value: str, width: f32, size: f32, weight: u32, minimum: f32, tracking: f32) -> f32 {
+    let result = size
+    for _ in 0..2u64 {
+        if result <= minimum { break }
+        let needed = f.label_width(value,result,weight,tracking)
+        if needed <= width || needed <= 0.0 { break }
+        let extra = tracking_width(value,tracking)
+        if needed <= extra { return minimum }
+        result = std.num.max(minimum,(result*(width-extra)/(needed-extra)).floor())
+    }
+    result
 }
 
 // Widths flow down after intrinsic measurement. Wrapped heights flow up
@@ -265,8 +367,44 @@ priv fn measure_el_height(mut f: Frame, mut e: El, width: f32, theme: WidgetThem
     if !e.open && e.progress == 0.0 { return }
     let gutter = if e.viewport.is_some() { SCROLL_GUTTER } else { 0.0 }
     let inner = std.num.max(0.0,width-2.0*e.px-gutter)
+    let height = if e.height >= 0.0 { e.height } else if e.aspect is .Some(ratio) { width/ratio } else { -1.0 }
+    if !height.is_finite() {
+        f.failure = bad_view(e.local_name,"aspect_ratio","Use a ratio that gives a finite height at this width")
+        return
+    }
+    if e.packing is .Some(packing) {
+        if el_resized(f) { e.reflowing = true }
+        let packed = pack_elements(mut f,mut e,packing,inner,theme)
+        e.natural_h = if height >= 0.0 { height } else { packed+2.0*e.py }
+        return
+    }
     let y = e.natural_h
-    if e.widget is .Some(v) { y = f.content_height(v,inner,theme) }
+    if e.font_floor is .Some(minimum) {
+        if e.widget.take() is .Some(v) {
+            let font = view_font(v,v.style.resolve(.{ theme }),if v.style.weight > 0 { v.style.weight } else { 400 })
+            let space = inner-2.0*v.style.padding
+            v.style.text.size = fitted_size(mut f,v.caption,space,font.size,font.weight,minimum,font.tracking)
+            e.widget = .Some(move v)
+        } else if !e.caption.is_empty() {
+            let weight = (e.face ?? .System).weight(e.weight)
+            e.type_size = fitted_size(mut f,e.caption,inner,e.type_size,weight,minimum,e.spacing_text)
+            let i = request_label(mut f,e.caption,e.type_size,weight,e.spacing_text)
+            y = std.num.max(e.leading,f.metrics.labels[i].height).ceil()
+        }
+    }
+    if e.widget.take() is .Some(v) {
+        let measured: Option<f32> = .None
+        if height < 0.0 && e.timing != .Still {
+            if v.form_field {
+                let slot = std.num.max(0.0,inner-2.0*v.style.padding)
+                if growing_height(mut f,v.children[1],slot,v.style.resolve(.{ theme })) is .Some(h) {
+                    v.children[1].style.length = h
+                }
+            } else { measured = growing_height(mut f,v,inner,.{ theme }) }
+        }
+        y = measured ?? f.content_height(v,inner,theme)
+        e.widget = .Some(move v)
+    }
     let row_axis = e.axis == .Across
     let tracks = if row_axis { el_tracks(e,inner) } else { ElTracks {} }
     let prior = 0.0f32
@@ -276,15 +414,34 @@ priv fn measure_el_height(mut f: Frame, mut e: El, width: f32, theme: WidgetThem
         measure_el_height(mut f,mut c,allocated,theme)
         if c.pin.is_some() { continue }
         let gap = el_gap(mut prior,c.progress,e.spacing)
-        let height = c.natural_h*c.progress
-        y = if e.axis == .Down { y+gap+height } else { std.num.max(y,height) }
+        let occupied = c.natural_h*c.progress
+        y = if e.axis == .Down { y+gap+occupied } else { std.num.max(y,occupied) }
     }
-    e.natural_h = if e.height >= 0.0 { e.height } else { y+2.0*e.py }
+    e.natural_h = if height >= 0.0 { height } else { y+2.0*e.py }
+    // Publish a fully open accordion once the spring's tail is smaller
+    // than half a physical pixel and one alpha step. Never expose a partial hit.
+    if e.accordion_part is .Panel && e.entering && e.progress > 254.0/255.0 &&
+        (1.0-e.progress)*e.natural_h*f.scale < 0.5 {
+        e.entering = false
+        e.progress = 1.0
+    }
+    // accordion_item always places its trigger immediately before its panel.
+    if e.children.len() >= 2 && e.children[1].accordion_part is .Panel {
+        let phase = e.children[1].progress
+        e.children[0].accordion_part = .Header(phase)
+    }
 }
 
 // Keep keyboard reveal and paint on the same allocation, including a child
 // whose preceding siblings just rewrapped or changed presence.
-priv fn el_child_box(e: El, c: El, area: Rect, tracks: ElTracks, mut prior: f32, mut cursor: f32) -> Rect {
+priv fn el_child_box(e: El, i: u64, area: Rect, tracks: ElTracks, mut prior: f32, mut cursor: f32) -> Rect {
+    let c = e.children[i]
+    if !e.cells.is_empty() {
+        let r = e.cells[i]
+        r.x += area.x
+        r.y += area.y
+        return r
+    }
     if c.pin is .Some(pin) { return Rect.new(area.x+pin.x,area.y+pin.y,c.natural_w,c.natural_h) }
     let row_axis = e.axis == .Across
     let r = Rect.new(area.x,area.y,el_width(c,row_axis,e.stretch,area.w,tracks),c.natural_h)
@@ -298,16 +455,17 @@ priv fn el_child_box(e: El, c: El, area: Rect, tracks: ElTracks, mut prior: f32,
     if e.axis == .Down {
         r.y += cursor
         if c.flex > 0.0 { r.h = el_share(tracks,c.flex) }
-        else if c.height < 0.0 { r.h *= tracks.ratio }
+        else if !el_reserved_height(c) { r.h *= tracks.ratio }
         cursor += r.h*c.progress
     } else {
-        if c.height < 0.0 { r.h = if e.stretch { area.h } else { std.num.min(area.h,r.h) } }
+        if c.height < 0.0 { r.h = if e.stretch && c.aspect.is_none() { area.h } else { std.num.min(area.h,r.h) } }
         r.y = align_origin(area.y,area.h-r.h,e.vertical)
     }
     r
 }
 
 priv fn el_flow(e: El, area: Rect) -> (ElTracks,f32) {
+    if e.packing.is_some() { return (ElTracks {},0.0) }
     let across = e.axis == .Across
     let tracks = el_tracks(e,if across { area.w } else { area.h })
     let slack = tracks.extra*(1.0-tracks.growth)
@@ -323,10 +481,62 @@ priv fn el_children(mut f: Frame, e: El, box: Rect, parent: u64, theme: WidgetTh
     }
     let (tracks,cursor) = el_flow(e,area)
     let prior = 0.0f32
-    for c in e.children {
+    for i in 0..e.children.len() {
+        let c = e.children[i]
         if c.progress == 0.0 && (!c.open || (c.pin.is_none() && e.axis != .Overlay)) { continue }
-        let r = el_child_box(e,c,area,tracks,mut prior,mut cursor)
-        let slot = if c.pin.is_some() { Direction.Overlay } else { e.axis }
+        let r = el_child_box(e,i,area,tracks,mut prior,mut cursor)
+        let slot = if c.pin.is_some() { Direction.Overlay } else if e.packing.is_some() { Direction.Down } else { e.axis }
         render_el(mut f,c,r,parent,theme,decorative,origin,offset,mut masks,slot,snap_layout && c.pin.is_none(),parent_fade)
     }
+}
+
+// Compute cells once. Paint and keyboard reveal both read these local rectangles.
+// A hidden item leaves no slot. Absolute children never affect wrapping.
+priv fn pack_elements(mut f: Frame, mut e: El, packing: Packing, width: f32, theme: WidgetTheme) -> f32 {
+    if packing is .WindowToolbar { return pack_window_toolbar(mut f,mut e,width,theme) }
+    let gap = e.spacing
+    let area = Rect.new(0.0,0.0,width,1.0)
+    let (columns,cell) = if packing is .Grid(minimum) {
+        let n = 0u64
+        for c in e.children { if c.progress > 0.0 && c.pin.is_none() { n += 1 } }
+        grid_columns(area,n,minimum,gap)
+    } else { (0u64,width) }
+    let items: Vec<WrapItem> = []
+    let x = 0u64
+    let y = 0.0f32
+    let height = 0.0f32
+    let start = 0u64
+    for i in 0..e.children.len() {
+        let c = e.children[i]
+        let w = if c.pin.is_some() { c.natural_w } else if columns > 0 { cell } else { std.num.min(width,c.natural_w) }
+        measure_el_height(mut f,mut e.children[i],w,theme)
+        let h = e.children[i].natural_h
+        let size = if e.children[i].pin.is_some() { 0.0 } else { h*e.children[i].progress }
+        if columns == 0 {
+            items.push(WrapItem.new(w,size))
+        } else {
+            if size > 0.0 && x == columns {
+                for j in start..i { if e.cells[j].h > 0.0 { e.cells[j].h = height } }
+                start = i
+                y += height + gap
+                height = 0.0
+                x = 0
+            }
+            e.cells.push(Rect.new(x.to_f32()*(cell+gap),y,w,size))
+            if size > 0.0 { x += 1; height = std.num.max(height,size) }
+        }
+    }
+    if packing is .Wrap(justify) {
+        let rows = wrap_rows(area,items,gap,gap,justify,.Center)
+        e.cells = move rows.items
+        height = rows.height
+    } else {
+        for i in start..e.cells.len() { if e.cells[i].h > 0.0 { e.cells[i].h = height } }
+    }
+    for i in 0..e.children.len() {
+        let c = e.children[i]
+        if c.pin is .Some(pin) { e.cells[i] = Rect.new(pin.x,pin.y,c.natural_w,c.natural_h) }
+        else if c.progress < 1.0 || c.aspect.is_some() { e.cells[i].h = c.natural_h }
+    }
+    y+height
 }

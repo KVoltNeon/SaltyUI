@@ -1,0 +1,219 @@
+namespace salty
+
+// Geometry and timing adapted from Rune 4db55851, rune-kit-core feedback
+// and Soft Radar (MIT, copyright 2026 Anomaly, see NOTICE.md).
+@derive(Copy)
+priv enum LoadingKind { Bar, Circle, Radar, Ring, Placeholder }
+
+@derive(Copy)
+priv struct LoadingPaint {
+    priv kind: LoadingKind
+    priv color: Option<u32> = .None
+    priv track: Option<u32> = .None
+    priv thickness: Option<f32> = .None
+    priv fraction: Option<f32> = .None
+    priv period_ns: u64 = 900000000
+    priv fps: f32 = 30.0
+    priv essential: bool = false
+    priv paused: bool = false
+}
+
+priv fn indicator(name: str, label: str, style: LoadingPaint, value_text: str = "") -> El {
+    let value = value_text.clone()
+    let paint = style
+    if paint.fraction is .Some(part) {
+        let ratio = if part > 0.0 { std.num.min(part,1.0) } else { 0.0 }
+        paint.fraction = .Some(ratio)
+        if value.is_empty() { value = "${(ratio*100.0).round().to_u32()}%" }
+    }
+    El { loading: .Some(paint),timing: .Still,name: label.clone(),role: .Some(.ProgressBar),value }.named(name)
+}
+
+/// Supply a fraction or None for ongoing work. Use .h() to change the track height.
+/// Changes settle from the displayed width. Accessibility reports the target immediately.
+pub fn progress(name: str, label: str, value: Option<f32>, color: Option<u32> = .None,
+    track: Option<u32> = .None, value_text: str = "", essential: bool = false) -> El {
+    indicator(name,label,.{ kind: .Bar,color,track,fraction: value,period_ns: 1400000000,essential },value_text).h(8.0)
+}
+
+// The viewport supplies root bounds even for a zero-sized layer. Omit an
+// invalid indicator at construction so it cannot acquire a full-window clock.
+priv fn loading_square(move item: El, size: f32) -> El {
+    let side = positive_size(size)
+    if side == 0.0 {
+        item.loading = .None
+        item.role = .None
+    }
+    item.size(side,side)
+}
+
+/// Clockwise from twelve o'clock. Thickness is in DIPs.
+pub fn progress_circle(name: str, label: str, value: f32, size: f32 = 16.0, thickness: Option<f32> = .None,
+    color: Option<u32> = .None, track: Option<u32> = .None, value_text: str = "") -> El {
+    loading_square(indicator(name,label,.{ kind: .Circle,color,track,fraction: .Some(value),thickness },value_text),size)
+}
+
+/// Paused retains its angle. Reduced motion shows the resting pose unless Essential.
+@derive(Copy)
+pub enum LoaderMode { Normal, Paused, Essential }
+
+/// A rotating arc. Pause holds the current angle until resumed.
+pub fn loader(name: str, label: str = "Loading", size: f32 = 16.0, color: Option<u32> = .None,
+    mode: LoaderMode = .Normal, fps: f32 = 30.0, period_ns: u64 = 900000000) -> El {
+    loading_square(indicator(name,label,.{ kind: .Ring,color,paused: mode is .Paused,essential: mode is .Essential,fps,
+        period_ns: if period_ns == 0 { 900000000 } else { period_ns } }),size)
+}
+
+/// Radar dots share a wall clock. A zero rate uses display cadence.
+pub fn spinner(name: str, label: str = "Loading", size: f32 = 18.0, color: Option<u32> = .None,
+    essential: bool = false, fps: f32 = 30.0) -> El {
+    loading_square(indicator(name,label,.{ kind: .Radar,color,essential,fps,period_ns: 1800000000 }),size)
+}
+
+/// A decorative placeholder. Use .size(d,d).radius(d/2) for an avatar.
+pub fn skeleton(height: f32 = 14.0, color: Option<u32> = .None, fps: f32 = 30.0) -> El {
+    if positive_size(height) == 0.0 { return el().h(0.0) }
+    El { loading: .Some(.{ kind: .Placeholder,color,fps,period_ns: 2000000000 }) }.h(height).radius(4.0)
+}
+
+// Difference modulo a period. Both operands are smaller than the period.
+// Store the origin in one turn so slowing a new loop can move it before time zero.
+priv fn loading_offset(position: u64, origin: u64, period: u64) -> u64 {
+    if position >= origin { position-origin } else { period-(origin-position) }
+}
+
+priv fn loading_phase(mut f: Frame, load: LoadingPaint, key: u64, live: bool) -> f32 {
+    let elapsed = f.time_ns
+    // Wall cycles never retain per-instance state. A mounted loop stores
+    // its origin while playing, or elapsed time while paused.
+    if load.kind is .Ring | .Bar {
+        let property = if load.kind is .Ring { 701u64 } else { 702u64 }
+        elapsed = 0
+        let period = load.period_ns
+        if prior_playback(f,key,property) is .Some(old) && old.revision > 0 {
+            let prior = old.revision
+            elapsed = if old.settled { old.start } else { loading_offset(f.time_ns%prior,old.start,prior) }
+            if prior != period {
+                let scaled = elapsed.to_f64()/prior.to_f64()*period.to_f64()
+                elapsed = if scaled >= period.to_f64() { period-1 } else { std.num.min(period-1,scaled.round().to_u64()) }
+            }
+        }
+        // A traversed exit or clipped control keeps its origin without a repaint request.
+        let start = if load.paused { elapsed } else { loading_offset(f.time_ns%period,elapsed,period) }
+        f.animation.clocks.next.push(.{ key,id: property,value: .{ revision: period,start,settled: load.paused } })
+    }
+    if f.reduced_motion && !load.essential {
+        return if load.kind is .Radar { 0.22 } else if load.kind is .Bar { 0.5 } else { 0.0 }
+    }
+    if live && !load.paused && load.period_ns > 1 {
+        let fps = if load.fps.is_finite() && load.fps > 0.0 { std.num.max(1.0,load.fps) } else { 0.0 }
+        let interval = if fps > 0.0 { (1000000000.0/fps.to_f64()).round().to_u64() } else { 0 }
+        if interval <= f.animation.interval { f.animation.playing = true }
+        else {
+            // Round each absolute tick, never a repeated interval. Split
+            // whole seconds off first to retain precision on long uptimes.
+            let hz = fps.to_f64()
+            let cycles = (f.time_ns/1000000000).to_f64()*hz
+            let phase = cycles-cycles.floor()
+            let ns = f.time_ns%1000000000
+            let tick = (phase+ns.to_f64()*hz/1000000000.0).floor()+1.0
+            let next = ((tick-phase)*1000000000.0/hz).round().to_u64()
+            // A tick just ahead of now can round to this same nanosecond.
+            if next <= ns { next = ((tick+1.0-phase)*1000000000.0/hz).round().to_u64() }
+            let due = f.time_ns.saturating_add(next-ns)
+            if due > f.time_ns { f.animation.waiting = .Some(std.num.min(due,f.animation.waiting ?? due)) }
+        }
+    }
+    Timeline { duration_ns: load.period_ns,cycles: 0 }.at(elapsed).progress
+}
+
+priv fn loading_ink(color: u32, alpha: f32) -> u32 {
+    (color & 0xffffff00) | ((color & 255).to_f32()*alpha).round().to_u32()
+}
+
+// Clockwise phase in thousandths, starting at twelve. Each square ring
+// has uneven angular steps except for the eight dots nearest the centre.
+priv fn radar_alpha(i: u64, phase: f32) -> f32 {
+    if i == 12 { return 0.64 }
+    let angles: [f32;25] = [875.0,926.0,0.0,74.0,125.0,
+        824.0,875.0,0.0,125.0,176.0,750.0,750.0,0.0,250.0,250.0,
+        676.0,625.0,500.0,375.0,324.0,625.0,574.0,500.0,426.0,375.0]
+    let at = angles[i]
+    let inner = i%5 > 0 && i%5 < 4 && i/5 > 0 && i/5 < 4
+    let sector = at.to_u64()%250
+    let behind = if inner { 62.5 } else if sector == 0 || sector == 74 { 37.0 } else { 25.5 }
+    let ahead = if inner { 62.5 } else if sector == 0 || sector == 176 { 37.0 } else { 25.5 }
+    let t = phase*1000.0-at
+    if t < 0.0 { t += 1000.0 }
+    if t <= ahead || t >= 1000.0-behind { return 1.0 }
+    if t > 985.0-behind { return 0.2+0.8*(t-(985.0-behind))/15.0 }
+    if t >= 480.0 { return 0.2 }
+    let fade: [f32;13] = [0.64,0.634,0.611,0.558,0.464,0.369,0.305,0.263,0.235,0.218,0.207,0.202,0.2]
+    let p = std.num.max(t,ahead+15.0)/40.0
+    let j = p.to_u64()
+    let trail = fade[j]+(fade[j+1]-fade[j])*(p-j.to_f32())
+    1.0+(trail-1.0)*std.num.min(1.0,(t-ahead)/15.0)
+}
+
+priv fn loading_arc(mut f: Frame, center: Point, radius: f32, width: f32, ink: u32, start: f32, part: f32) {
+    if part <= 0.0 || width <= 0.0 || (ink & 255) == 0 { return }
+    let path = VectorPath.new()
+    path.arc(center,radius,radius,(start-0.25)*6.283185307,part*6.283185307)
+    if part >= 1.0 { path.close() }
+    let _ = f.draw_path(path,0,ink,width)
+}
+
+priv fn paint_loading(mut f: Frame, load: LoadingPaint, key: u64, area: Rect, theme: WidgetTheme, live: bool, rounding: f32, draw: bool) {
+    let default_ink = match load.kind {
+        .Bar => theme.focus
+        .Radar => theme.text
+        .Placeholder => theme.selection
+        .Circle | .Ring => theme.muted
+    }
+    let ink = load.color ?? default_ink
+    let phase = if load.fraction.is_some() || (ink & 255) == 0 { 0.0 } else { loading_phase(mut f,load,key,live && draw) }
+    if !draw { return }
+    let size = std.num.min(area.w,area.h)
+    let center = area.center()
+    match load.kind {
+        .Bar => {
+            let r = area.h*0.5
+            f.scene.fill(area,load.track ?? theme.selection,r)
+            f.scene.stroke(inset(area,0.5),theme.divider,std.num.max(0.0,r-0.5),1.0)
+            // Only successive visible fractions share a spring. A sweep, a hidden
+            // bar or an unmount retires it, so the next fraction mounts at rest.
+            let part = load.fraction ?? 0.25
+            if load.fraction.is_some() && live && (ink & 255) != 0 {
+                part = std.num.clamp(f.animate(key,703,part,Tempo.Settle.curve()),0.0,1.0)
+            }
+            let width = area.w*part
+            let x = if load.fraction.is_some() { area.x } else { area.x+width*(5.0*Easing.EaseInOut.eval(phase)-1.0) }
+            if load.fraction.is_none() { f.scene.clip(area) }
+            f.scene.fill(Rect.new(x,area.y,width,area.h),ink,r)
+            if load.fraction.is_none() { f.scene.unclip() }
+        }
+        .Radar => {
+            let u = size/16.0
+            for i in 0u64..25 {
+                let x = center.x+((i%5).to_f32()*3.0-7.0)*u
+                let y = center.y+((i/5).to_f32()*3.0-7.0)*u
+                f.scene.fill(Rect.new(x,y,2.0*u,2.0*u),loading_ink(ink,radar_alpha(i,phase)),0.48*u)
+            }
+        }
+        .Placeholder => {
+            let levels: [f32;9] = [1.0,0.981,0.927,0.846,0.75,0.654,0.573,0.519,0.5]
+            let p = std.num.min(phase,1.0-phase)*16.0
+            let i = std.num.min(7u64,p.to_u64())
+            let alpha = levels[i]+(levels[i+1]-levels[i])*(p-i.to_f32())
+            f.scene.fill(area,loading_ink(ink,alpha),rounding)
+        }
+        .Circle | .Ring => {
+            let outer = size*0.4375
+            let width = std.num.min(outer,positive_size(load.thickness ?? size*0.125))
+            if width <= 0.0 { return }
+            let radius = outer-width*0.5
+            loading_arc(mut f,center,radius,width,load.track ?? loading_ink(ink,0.2),0.0,1.0)
+            loading_arc(mut f,center,radius,width,ink,phase,load.fraction ?? 0.33)
+        }
+    }
+}

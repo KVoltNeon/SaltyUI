@@ -1,0 +1,256 @@
+namespace salty
+
+// Chip gestures, glyphs and search scoring adapted from Rune 4db55851,
+// rune-kit-core and rune-headless (MIT, copyright 2026 Anomaly, see NOTICE.md).
+
+// Rune's search-list ranking gives priority to contiguous runs and word
+// starts. Walk scalars so each skipped character costs one even in UTF-8.
+priv fn choice_score(query: str, label: str) -> Option<i64> {
+    let needle = std.text.chars(query)
+    let target = needle.next()
+    let chars = std.text.chars(label)
+    let adjacent = false
+    let boundary = true
+    let score: i64 = 0
+    while chars.next() is .Some(c) {
+        if target is .Some(want) && std.text.lower_char(want) == std.text.lower_char(c) {
+            score += 10
+            if adjacent { score += 12 }
+            if boundary { score += 8 }
+            target = needle.next()
+            adjacent = true
+        } else {
+            score -= 1
+            adjacent = false
+        }
+        boundary = !std.text.is_alphanumeric(c)
+    }
+    if target.is_none() { .Some(score) } else { .None }
+}
+
+priv fn rank_choices(choices: [Choice], query: str) -> Vec<u64> {
+    let ranked: Vec<(i64,u64)> = []
+    for i in 0..choices.len() {
+        if choice_score(query,choices[i].label) is .Some(score) { ranked.push((-score,i)) }
+    }
+    ranked.sort_by_key { pair => pair.0 }
+    [pair.1 for pair in ranked]
+}
+
+priv fn toggle_choice(mut p: Picker, id: u64) -> PickerReply {
+    if p.picked.find_index({ key => key == id }) is .Some(i) {
+        let _ = p.picked.try_remove(i)
+    } else { p.picked.push(id) }
+    .Chosen(id)
+}
+
+priv fn chip_rows(mut f: Frame, p: Picker, width: f32, t: WidgetTheme) -> WrappedRows {
+    let items: Vec<WrapItem> = []
+    for id in p.picked {
+        let i = p.positions.lookup(id) ?? 0
+        items.push(WrapItem.new(f.label_width(p.choices[i].label,t.caption,500)+26.0,std.num.max(20.0,t.caption+8.0)))
+    }
+    wrap_rows(Rect.new(0.0,0.0,std.num.max(0.0,width-36.0),t.height),items,4.0,4.0)
+}
+
+priv fn picker_chip_height(mut f: Frame, p: Picker, width: f32, t: WidgetTheme) -> f32 {
+    chip_rows(mut f,p,width,t).height+6.0
+}
+
+priv fn chip_value(p: Picker) -> str {
+    let value = ""
+    for id in p.picked {
+        if !value.is_empty() { value.push(", ") }
+        let index = p.positions.lookup(id) ?? 0
+        value.push(p.choices[index].label)
+    }
+    move value
+}
+
+priv fn chip_index(f: Frame, p: Picker, key: u64) -> Option<u64> {
+    if key < 0x8000000000000000 { return .None }
+    p.picked.find_index { id => f.find_key(p.trigger,"chip-$id") == .Some(key) }
+}
+
+// Only the remove button takes a pointer hit. The rest of the pill toggles
+// the trigger. Publish one measured layout in the active input scope.
+@derive(Copy)
+priv struct ChipTarget {
+    priv id: u64
+    priv key: u64
+    priv button: u64
+    priv pill: Rect
+    priv close: Rect
+}
+
+priv fn mount_chips(mut f: Frame, p: Picker, targets: [ChipTarget], disabled: bool) -> bool {
+    let first = f.access.len()
+    let empty = Rect.new(0.0,0.0,0.0,0.0)
+    for chip in targets {
+        let index = p.positions.lookup(chip.id) ?? 0
+        let label = p.choices[index].label
+        let hit = if p.open { empty } else { chip.close }
+        if !register_control(mut f,chip.key,chip.pill,.ListItem,label,"",.{ disabled },.Some(empty)) ||
+            !register_control(mut f,chip.button,chip.close,.Button,"Remove $label","",.{ disabled },.Some(hit)) {
+            return false
+        }
+        f.skip_tab(chip.key)
+        f.skip_tab(chip.button)
+    }
+    if f.access.len() > first { f.access.lists.push(ListSpan { trigger: p.trigger,first,end: f.access.len() }) }
+    true
+}
+
+priv fn picker_fade(mut f: Frame, key: u64, property: u64, visible: bool, snap: bool = false) -> f32 {
+    let curve = if visible { Tempo.Settle.curve() } else { Curve.Spring { seconds: 0.24,bounce: 0.0 } }
+    let start = control_start(f)
+    let (motion,_) = sample_presence(mut f,key,property,visible,curve,snap,start)
+    std.num.clamp(motion.value(),0.0,1.0)
+}
+
+priv fn picker_chips(mut f: Frame, p: Picker, anchor: Rect, style: WidgetStyle,
+    mut targets: Vec<ChipTarget>, height: f32) -> Option<TextFit> {
+    let t = style.theme
+    let rows = chip_rows(mut f,p,anchor.w,t)
+    let fit = TextFit { bounds: anchor, lines: rows.rows }
+    let clip = f.bounds.intersect(anchor)
+    let snap = f.paint_only || f.animated_target(p.trigger,522).is_none()
+    let start = control_start(f)
+    let h = if height > 0.0 { height } else { anchor.h }
+    let inset_y = if p.picked.is_empty() { 4.0 } else { std.num.max(0.0,(h-rows.height)*0.5) }
+    let y = anchor.y+f.animate_since(p.trigger,522,inset_y,Tempo.Snap.curve(),start)
+    let dark = luminance(t.surface) < 0.18
+    let fill = mix_color(0,t.track,if dark { 0.59 } else { 0.54 })
+    let border = if dark { fill } else { 0x0000001au32 }
+    let focus = if p.open && f.last_popup is .Some(layer) && layer.trigger == p.trigger {
+        f.last_popup_focus
+    } else { f.focus }
+    // Exits retain geometry, never input or labels from a deleted source.
+    let ids = p.picked.clone()
+    if !snap && !f.reduced_motion {
+        for old in f.animation.boxes.live {
+            if old.id == 520 && p.positions.contains(old.key) && !ids.contains(old.key) { ids.push(old.key) }
+        }
+    }
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let live = i < p.picked.len()
+        let amount = picker_fade(mut f,id,521,live,snap)
+        if !live && amount <= 0.0 { continue }
+        let index = p.positions.lookup(id) ?? 0
+        let label = p.choices[index].label
+        let local = if live { rows.items[i] } else { f.animated_rect(id,520) ?? Rect.new(0.0,0.0,0.0,0.0) }
+        let r = f.animate_rect_since(id,520,local,Tempo.Snap.curve(),start)
+        r.x += anchor.x+4.0
+        r.y += y
+        let visible = r.intersect(clip)
+        if r.w < 24.0 || visible.is_empty() { fit.shortened = fit.shortened || live; continue }
+        let remove = Rect.new(r.right()-18.0,r.center().y-8.0,16.0,16.0)
+        let key = 0u64
+        let button = 0u64
+        if live && !f.paint_only {
+            let .Some(body) = f.key(p.trigger,"chip-$id") else { return .None }
+            let .Some(close) = f.key(p.trigger,"remove-$id") else { return .None }
+            key = body
+            button = close
+            targets.push(ChipTarget { id,key,button,pill: visible,close: remove.intersect(clip) })
+        }
+        let focused = !style.disabled && f.focused && key != 0 && key == focus && focus != f.pointer_focus
+        let first = f.scene.len()
+        f.scene.clip(clip)
+        f.scene.fill(r,fill,4.0)
+        if focused { f.scene.stroke(r,t.focus,4.0,1.5) }
+        else { f.scene.stroke(inset(r,0.5),border,3.5,1.0) }
+        let line = Rect.new(r.x+6.0,r.y,std.num.max(0.0,r.w-26.0),r.h)
+        let text = f.label(line,label,.{ size: t.caption, weight: 500, color: t.text },t)
+        if live {
+            fit.font = text.font
+            fit.intrinsic = std.num.max(fit.intrinsic,text.intrinsic)
+            fit.estimated = fit.estimated || text.estimated
+            fit.shortened = fit.shortened || text.shortened || visible.h < r.h
+        }
+        if !style.disabled && !p.open && button != 0 {
+            let hover = f.hover_progress(button)
+            if hover > 0.0 { f.scene.fill(remove,mix_color(0,t.track,hover*0.3),4.0) }
+        }
+        f.vector(inset(remove,3.0),"M4.25 11.75 L11.75 4.25 M11.75 11.75 L4.25 4.25",0,t.muted,0.625,16.0)
+        f.scene.unclip()
+        if amount < 1.0 { f.scene.fade_from(first,amount) }
+    }
+    if (!p.open || style.disabled) && !mount_chips(mut f,p,targets,style.disabled) { return .None }
+    .Some(fit)
+}
+
+priv fn focus_chip(p: Picker, f: Frame, index: u64, mut out: Commands) {
+    let next = if p.open { p.field.key } else { p.trigger }
+    if index < p.picked.len() {
+        let id = p.picked[index]
+        if f.find_key(p.trigger,"chip-$id") is .Some(key) && f.access.actionable(key) { next = key }
+    }
+    out.send(.Focus(next))
+}
+
+priv fn chip_input(mut p: Picker, e: Event, f: Frame, mut out: Commands) -> PickerReply {
+    let key = e.data.key
+    let count = p.picked.len()
+    if count == 0 || p.open != f.popup.is_some() { return .Ignored }
+    if e.kind == .Activate && key >= 0x8000000000000000 && f.access.actionable(key) {
+        if chip_index(f,p,key).is_some() {
+            if p.open { p.close() } else { p.show() }
+            return .Changed
+        }
+        for i in 0..count {
+            let id = p.picked[i]
+            if f.find_key(p.trigger,"remove-$id") == .Some(key) {
+                focus_chip(p,f,count,mut out)
+                return toggle_choice(mut p,id)
+            }
+        }
+    }
+    if e.kind != .KeyDown || !f.focused || e.alt() || e.shift() || p.field.composing() { return .Ignored }
+    let input = if p.open { p.field.key } else { p.trigger }
+    if f.has_focus(input) {
+        if e.control() {
+            if p.open || key != 67 { return .Ignored }
+            out.send(.Copy(chip_value(p)))
+            return .Consumed
+        }
+        if key == 37 && (!p.open || p.field.document.last() == 0) {
+            focus_chip(p,f,count-1,mut out)
+            return .Changed
+        }
+        if p.open && key == 8 && p.query().is_empty() && field_hit(f,p.field.key).is_some() {
+            if e.key_repeat() { return .Consumed }
+            let last = p.picked[count-1]
+            return toggle_choice(mut p,last)
+        }
+        return .Ignored
+    }
+    let .Some(i) = chip_index(f,p,f.focus) else { return .Ignored }
+    let id = p.picked[i]
+    if e.control() {
+        if key != 67 { return .Ignored }
+        let index = p.positions.lookup(id) ?? 0
+        out.send(.Copy(p.choices[index].label.clone()))
+        return .Consumed
+    }
+    let next = match key {
+        37 => i.saturating_sub(1)
+        39 => i+1
+        36 => 0
+        35 => count-1
+        8 | 46 => {
+            if e.key_repeat() { return .Consumed }
+            focus_chip(p,f,if i == 0 { 1 } else { i-1 },mut out)
+            return toggle_choice(mut p,id)
+        }
+        13 | 32 => {
+            if e.key_repeat() { return .Consumed }
+            if p.open { p.close() } else { p.show() }
+            return .Changed
+        }
+        _ => return .Ignored
+    }
+    focus_chip(p,f,next,mut out)
+    .Changed
+}

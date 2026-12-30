@@ -1,0 +1,341 @@
+namespace salty
+
+// Interaction and geometry from Rune 4db55851, date_picker and date_time.
+// Copyright 2026 Anomaly, MIT, see NOTICE.md.
+
+/// Inclusive dates in chronological order. A single date has equal endpoints.
+@derive(Copy, Eq)
+pub struct DateRange {
+    pub start: CivilDate
+    pub end: CivilDate
+}
+
+/// Order two endpoints so a backwards selection produces the same range.
+pub fn DateRange.new(a: CivilDate, b: CivilDate) -> DateRange {
+    if civil_ordinal(a) <= civil_ordinal(b) { .{ start:a, end:b } } else { .{ start:b, end:a } }
+}
+
+/// Test membership including both endpoints.
+pub fn DateRange.contains(range: DateRange, date: CivilDate) -> bool {
+    let n = civil_ordinal(date)
+    n >= civil_ordinal(range.start) && n <= civil_ordinal(range.end)
+}
+
+/// A controlled calendar. Supply today's date explicitly for deterministic replay.
+/// Range selection keeps the previous commitment until the second pick.
+pub struct Calendar {
+    priv name: str
+    priv range: bool
+    pub cursor: CivilDate
+    pub selected: Option<DateRange> = .None
+    pub format: DateTimeFormat = .{}
+    pub today: Option<CivilDate> = .None
+    pub min: Option<CivilDate> = .None
+    pub max: Option<CivilDate> = .None
+    pub blocked: Vec<CivilDate> = []
+    pub disabled: bool = false
+    priv anchor: Option<CivilDate> = .None
+    priv hover: Option<CivilDate> = .None
+    priv held: Option<CivilDate> = .None
+    priv pending: Option<CivilDate> = .None
+}
+
+@derive(Copy, Eq)
+pub enum CalendarReply { Ignored, Changed, Picked(DateRange), Dismiss }
+
+/// Give the calendar a window-unique control name. One Tab stop roves among days.
+pub fn Calendar.new(name: str, cursor: CivilDate, range: bool = false) -> Calendar {
+    Calendar { name:name.clone(), cursor, range }
+}
+
+priv fn civil_limit(date: CivilDate, min: Option<CivilDate>, max: Option<CivilDate>) -> CivilDate {
+    if min is .Some(low) && civil_ordinal(date) < civil_ordinal(low) { return low }
+    if max is .Some(high) && civil_ordinal(date) > civil_ordinal(high) { return high }
+    date
+}
+
+priv fn selectable(c: Calendar, date: CivilDate) -> bool {
+    civil_limit(date,c.min,c.max) == date && !c.blocked.contains(date)
+}
+
+priv fn week_offset(date: CivilDate, format: DateTimeFormat) -> i32 {
+    ((date.weekday()+7-format.first_day%7)%7).to_i32()
+}
+
+/// Row-major index 0 through 41, including adjacent months where representable.
+pub fn Calendar.day(c: Calendar, index: u64) -> Option<CivilDate> {
+    if index >= 42 { return .None }
+    let start = CivilDate { d:1, ..c.cursor }
+    start.add_days(index.to_i32()-week_offset(start,c.format))
+}
+
+/// Pending range only. A disabled interior day is not selected or actionable.
+pub fn Calendar.preview(c: Calendar) -> Option<DateRange> {
+    let .Some(anchor) = c.anchor else { return .None }
+    if !selectable(c,anchor) { return .None }
+    let target = c.hover ?? c.cursor
+    .Some(DateRange.new(anchor,if selectable(c,target) { target } else { anchor }))
+}
+
+priv fn calendar_status(c: Calendar, labels: DateLabels) -> str {
+    if !c.range { return "" }
+    if c.anchor is .Some(date) && selectable(c,date) { return "Range start ${civil_label(date,labels)}, select end date" }
+    if c.selected is .Some(r) {
+        if r.start == r.end { return "Selected range ${civil_label(r.start,labels)}" }
+        return "Selected range ${civil_label(r.start,labels)} to ${civil_label(r.end,labels)}"
+    }
+    ""
+}
+
+priv fn calendar_cursor(c: Calendar) -> str { "calendar/${c.name}/cursor" }
+
+// Keep one enabled Tab stop in a partially blocked grid. Prefer the next
+// day on ties. Never move a disabled cell into the event target list.
+priv fn calendar_roving(c: Calendar) -> Option<CivilDate> {
+    if selectable(c,c.cursor) { return .Some(c.cursor) }
+    let best: Option<CivilDate> = .None
+    let distance = 42i32
+    let cursor = civil_ordinal(c.cursor)
+    for i in 0..42 {
+        let .Some(date) = c.day(i) else { continue }
+        let delta = (civil_ordinal(date)-cursor).abs()
+        if delta <= distance && selectable(c,date) { best = .Some(date); distance = delta }
+    }
+    best
+}
+
+priv fn calendar_key(c: Calendar, f: Frame, group: u64, key: u64) -> Option<CivilDate> {
+    if key == 0 || group == 0 { return .None }
+    if f.identified(calendar_cursor(c)) == key {
+        let .Some(date) = calendar_roving(c) else { return .None }
+        if f.find_key(group,"day-${date.format()}") != .Some(key) { return .None }
+        return .Some(date)
+    }
+    for i in 0..42 {
+        if c.day(i) is .Some(date) && f.find_key(group,"day-${date.format()}") == .Some(key) { return .Some(date) }
+    }
+    .None
+}
+
+priv fn calendar_header(months: i32) -> str {
+    match months { -12 => "prev-year", -1 => "prev-month", 1 => "next-month", _ => "next-year" }
+}
+
+priv fn calendar_page(c: Calendar, months: i32) -> Option<CivilDate> {
+    let .Some(date) = c.cursor.add_months(months) else { return .None }
+    let next = civil_limit(date,c.min,c.max)
+    if next.y != date.y || next.m != date.m { return .None }
+    .Some(next)
+}
+
+// Disabled cells cannot own native focus. Skip a run in the direction of travel.
+priv fn calendar_target(c: Calendar, date: CivilDate, step: i32) -> Option<CivilDate> {
+    let next = civil_limit(date,c.min,c.max)
+    for _ in 0..c.blocked.len()+1 {
+        if selectable(c,next) { return .Some(next) }
+        let .Some(day) = next.add_days(step) else { return .None }
+        if civil_limit(day,c.min,c.max) != day { return .None }
+        next = day
+    }
+    .None
+}
+
+priv fn calendar_pick(mut c: Calendar, date: CivilDate) -> CalendarReply {
+    if !selectable(c,date) { return .Ignored }
+    c.cursor = date
+    c.hover = .None
+    if c.range {
+        if c.anchor.take() is .Some(start) && selectable(c,start) {
+            let range = DateRange.new(start,date)
+            c.selected = .Some(range)
+            return .Picked(range)
+        }
+        c.anchor = .Some(date)
+        return .Changed
+    }
+    let range = DateRange.new(date,date)
+    c.selected = .Some(range)
+    .Picked(range)
+}
+
+/// Route before unrelated shortcuts. Enter, Space, pointer release and assistive
+/// activation share one committed action. Escape cancels an anchor before dismissal.
+pub fn Calendar.handle(mut c: Calendar, e: Event, f: Frame, mut out: Commands) -> CalendarReply {
+    let id = f.identified(c.name)
+    if c.disabled || id == 0 || (e.kind is .Cancel | .Blur | .Down) {
+        c.held = .None
+        c.pending = .None
+    }
+    if c.disabled || id == 0 { c.hover = .None; return .Ignored }
+    if !f.focused && (e.kind is .KeyDown | .Activate) { return .Ignored }
+    let group = f.find_key(id,"grid") ?? 0
+    if group == 0 || !f.access.contains(group) { return .Ignored }
+    let cursor = f.identified(calendar_cursor(c))
+    // The roving focus key survives month changes. A pointer press belongs
+    // to its original civil date even if the client changes the cursor.
+    if e.kind == .Down && e.data.key == 1 && f.pressed == cursor {
+        c.held = calendar_key(c,f,group,cursor)
+    }
+    if e.kind == .Up && e.data.key == 1 {
+        let held = c.held.take()
+        if cursor != 0 && f.hover == cursor && (held.is_none() || held != calendar_key(c,f,group,cursor)) { return .Changed }
+    }
+    if e.kind is .Move | .Leave | .Blur | .Cancel {
+        if c.anchor.is_none() { return .Ignored }
+        let hover: Option<CivilDate> = if e.kind == .Move { calendar_key(c,f,group,f.hover) } else { .None }
+        if hover == c.hover { return .Ignored }
+        c.hover = hover
+        return .Changed
+    }
+    if e.kind == .Activate && f.pressed == 0 && f.access.actionable(e.data.key) {
+        for months in [-12i32,-1,1,12] {
+            let name = calendar_header(months)
+            if f.find_key(id,name) != .Some(e.data.key) { continue }
+            let .Some(date) = calendar_page(c,months) else { return .Ignored }
+            c.cursor = calendar_target(c,date,1) ?? calendar_target(c,date,-1) ?? date
+            c.hover = .None
+            return .Changed
+        }
+        // Several keys can arrive before paint. Only our own pending keyboard
+        // move can select a day whose new path has not been published yet.
+        let moved = c.pending.take()
+        let target = if e.data.key == cursor && f.has_focus(cursor) && moved == .Some(c.cursor) { moved }
+            else { calendar_key(c,f,group,e.data.key) }
+        let .Some(date) = target else { return .Ignored }
+        let reply = calendar_pick(mut c,date)
+        if reply != .Ignored && cursor != 0 && cursor != f.focus { out.send(.Focus { key:cursor }) }
+        return reply
+    }
+    if e.kind != .KeyDown || !f.has_focus(f.focus) || e.alt() || e.control() || f.pressed != 0 { return .Ignored }
+    // Multiple directional keystrokes may arrive before the next paint.
+    let focused = if cursor != 0 && f.focus == cursor { calendar_roving(c) } else { calendar_key(c,f,group,f.focus) }
+    let .Some(day) = focused else { return .Ignored }
+    if e.data.key == 27 {
+        c.hover = .None
+        return if c.anchor.take().is_some() { .Changed } else { .Dismiss }
+    }
+    let page = if e.shift() { 12i32 } else { 1 }
+    let weekday = week_offset(day,c.format)
+    let raw = match e.data.key {
+        37 => day.add_days(-1)
+        39 => day.add_days(1)
+        38 => day.add_days(-7)
+        40 => day.add_days(7)
+        36 => day.add_days(-weekday)
+        35 => day.add_days(6-weekday)
+        33 => day.add_months(-page)
+        34 => day.add_months(page)
+        _ => return .Ignored
+    }
+    let back = e.data.key == 37 || e.data.key == 38 || e.data.key == 36 || e.data.key == 33
+    let limit = if back { CivilDate { y:1,m:1,d:1 } } else { CivilDate { y:9999,m:12,d:31 } }
+    c.cursor = calendar_target(c,raw ?? limit,if back { -1 } else { 1 }) ?? day
+    c.pending = .Some(c.cursor)
+    c.hover = .None
+    if cursor != 0 && cursor != f.focus { out.send(.Focus { key:cursor }) }
+    .Changed
+}
+
+priv fn day_button<T: std.Json>(c: Calendar, date: CivilDate, roving: Option<CivilDate>, action: T, t: WidgetTheme, labels: DateLabels) -> El {
+    let active = selectable(c,date)
+    let preview = c.preview()
+    let range = if preview.is_some() { preview } else { c.selected }
+    let inside = range is .Some(r) && r.contains(date)
+    let end = inside && range is .Some(r) && (date == r.start || date == r.end)
+    let selected = active && if preview.is_some() { c.anchor == .Some(date) } else { inside }
+    let today = c.today == .Some(date)
+    let strong = active && (end || today)
+    let ink = if active && (date.m == c.cursor.m || strong) { t.text } else { mix_color(0,t.muted,0.8) }
+    let cell = text("${date.d}").named("day-${date.format()}").grow().h(28.0).center()
+        .press(civil_label(date,labels),action).selected(selected).disabled(c.disabled || !active).press_scale(1.0)
+        .font(t.size,if strong { 500 } else { 400 }).line_height(if strong { 20.0 } else { 16.0 })
+        .hover(control_hover(t))
+    cell.role = .Some(.GridCell)
+    cell.skip_tab = roving != .Some(date)
+    // Range fills can animate on fixed days. The roving key and adjacent
+    // months must never slide a number or a pointer target between weeks.
+    if !cell.skip_tab || date.m != c.cursor.m { cell = cell.motion(.Still) }
+    if !cell.skip_tab { cell = cell.identified(calendar_cursor(c)) }
+    let border = today && active && !end
+    if !inside || end { cell = cell.radius(4.0) }
+    if end && selected {
+        cell = cell.fill(t.accent)
+        ink = t.on_accent
+    } else if end && active {
+        cell = cell.fill(mix_color(0,t.accent,0.24))
+        border = true
+    } else if inside {
+        let amount = if preview.is_some() { if active { 0.08f32 } else { 0.05 } }
+            else { if active { 0.14f32 } else { 0.08 } }
+        cell = cell.fill(mix_color(0,t.accent,amount))
+    }
+    if border { cell = cell.border(t.focus) }
+    if c.range && range is .Some(r) && inside {
+        let pending = preview.is_some() && r.start != r.end
+        cell.value = if date == r.start { if pending { "Range start preview" } else { "Range start" } }
+            else if date == r.end { if pending { "Range end preview" } else { "Range end" } }
+            else if pending { "In range preview" } else { "In selected range" }
+    }
+    if today {
+        if !cell.value.is_empty() { cell.value.push(", ") }
+        cell.value.push("Today")
+    }
+    cell.color(ink)
+}
+
+/// A fixed six-week calendar. Supply the same palette as Frame.show_actions.
+pub fn calendar<T: std.Json>(model: Calendar, action: T, theme: WidgetTheme = .{}, labels: DateLabels = .{}) -> El {
+    let title = civil_label(model.cursor,labels,true)
+    let label_alpha = if model.disabled { 0.5f32 } else { 1.0 }
+    let head = row().h(24.0).gap(2.0)
+    for months in [-12i32,-1,1,12] {
+        if months == 1 {
+            head.push(text(title).grow().h(20.0).center().font(theme.size,500).line_height(20.0).color(theme.text).opacity(label_alpha))
+        }
+        let name = calendar_header(months)
+        let label = match months {
+            -12 => date_word(labels.prev_year,"Previous year")
+            -1 => date_word(labels.prev_month,"Previous month")
+            1 => date_word(labels.next_month,"Next month")
+            _ => date_word(labels.next_year,"Next year")
+        }
+        let glyph = match months {
+            -12 => Icon.outline("M12 6 L6 12 L12 18 M18 6 L12 12 L18 18")
+            -1 => Icon.chevron_left()
+            1 => Icon.chevron_right()
+            _ => Icon.outline("M6 6 L12 12 L6 18 M12 6 L18 12 L12 18")
+        }
+        glyph.style.stroke = 1.0
+        let available = calendar_page(model,months).is_some()
+        let ink = if available { theme.muted } else { mix_color(0,theme.muted,0.7) }
+        head.push(el().named(name).press(label,action).size(24.0,24.0).center().radius(4.0)
+            .child(icon(move glyph,10.0)).color(ink).press_scale(1.0).hover(control_hover(theme))
+            .disabled(model.disabled || !available))
+    }
+    let weekdays = row().h(22.0).gap(2.0).opacity(label_alpha)
+    for i in 0..7 {
+        let index = model.format.first_day%7+i
+        let column = text(weekday_name(index,labels,true)).named("weekday-$i").h(22.0).grow().center()
+            .font(theme.caption,500).line_height(12.0).color(theme.muted)
+        column.name = weekday_name(index,labels)
+        column.role = .Some(.ColumnHeader)
+        column.group_state.disabled = model.disabled
+        weekdays.push(move column)
+    }
+    let days = col().named("grid").gap(2.0).child(move weekdays)
+    days.role = .Some(.Grid)
+    days.name = "${date_word(labels.calendar,"Calendar")}, $title"
+    days.value = calendar_status(model,labels)
+    days.group_state.multiselectable = model.range
+    days.group_state.disabled = model.disabled
+    let roving = calendar_roving(model)
+    for week in 0..6 {
+        let line = row().gap(2.0).h(28.0)
+        for i in 0..7 {
+            if model.day(week*7+i) is .Some(date) { line.push(day_button(model,date,roving,action,theme,labels)) }
+            else { line.push(spacer()) }
+        }
+        days.push(move line)
+    }
+    col().named(model.name).identified(model.name).w(236.0).gap(6.0).child(move head).child(move days)
+}

@@ -191,7 +191,7 @@ extern "C" uint32_t sui_render_install_font(const char *path, size_t n, float tr
     IDWriteFontSetBuilder2 *builder = nullptr;
     IDWriteFontSet *set = nullptr;
     IDWriteFontCollection2 *collection = nullptr;
-    IDWriteFontFamily *family = nullptr;
+    IDWriteFontFamily2 *family = nullptr;
     IDWriteLocalizedStrings *names = nullptr;
     bool ok = write && SUCCEEDED(write->QueryInterface(IID_PPV_ARGS(&factory))) &&
         SUCCEEDED(factory->CreateFontSetBuilder(&builder)) &&
@@ -231,7 +231,11 @@ void applyFace(IDWriteTextLayout *layout, float size, uint32_t weight) {
         {DWRITE_FONT_AXIS_TAG_WEIGHT, (float)weight},
         {DWRITE_FONT_AXIS_TAG_OPTICAL_SIZE, size}
     };
-    variable->SetFontAxisValues(axes, 2, all);
+    // Plain installations use the font's design default. Configured display
+    // faces keep their size-dependent optical axis and spacing.
+    bool display = face.tracking != 0 || face.displayAt != 0 || face.displayEm != 0;
+    if (!display) variable->SetAutomaticFontAxes(DWRITE_AUTOMATIC_FONT_AXES_NONE);
+    variable->SetFontAxisValues(axes, display ? 2 : 1, all);
     float delta = face.displayAt > 0 && size >= face.displayAt ? size * face.displayEm : face.tracking;
     if (delta != 0) variable->SetCharacterSpacing(0, delta, 0, all);
     drop(variable);
@@ -499,9 +503,30 @@ struct Measure {
     ~Measure() { drop(layout); drop(font); }
 };
 
-bool caretPosition(IDWriteTextLayout *layout, UINT32 at, float w, SuiCaret &caret) {
+bool caretPosition(IDWriteTextLayout *layout, UINT32 at, UINT32 length, float w, SuiCaret &caret) {
     DWRITE_HIT_TEST_METRICS hit = {};
     if (FAILED(layout->HitTestTextPosition(at, FALSE, &caret.x, &caret.y, &hit))) return false;
+    // At an embedded run's start the following glyph's leading edge can
+    // be the weak caret. Use the enclosing run's trailing edge instead.
+    if (at && at < length && hit.bidiLevel && hit.textPosition == at) {
+        DWRITE_HIT_TEST_METRICS prior = {};
+        FLOAT x, y;
+        if (SUCCEEDED(layout->HitTestTextPosition(at - 1, TRUE, &x, &y, &prior)) &&
+            prior.textPosition + prior.length == at && prior.top == hit.top &&
+            prior.bidiLevel < hit.bidiLevel) caret.x = x;
+    } else if (at && at == length) {
+        // A final embedded run has no following glyph. If the first caret
+        // is at an outer edge, the primary end is the other outer edge.
+        DWRITE_TEXT_METRICS line;
+        DWRITE_HIT_TEST_METRICS first = {};
+        FLOAT start, y;
+        if (SUCCEEDED(layout->GetMetrics(&line)) && line.lineCount == 1 && line.maxBidiReorderingDepth > 1 &&
+            SUCCEEDED(layout->HitTestTextPosition(0, FALSE, &start, &y, &first))) {
+            float right = line.left + line.widthIncludingTrailingWhitespace;
+            if (fabsf(start - line.left) < 0.01f) caret.x = right;
+            else if (fabsf(start - right) < 0.01f) caret.x = line.left;
+        }
+    }
     if (w >= 1.f && caret.x > w - 1.f && caret.x <= w) caret.x = w - 1.f;
     caret.height = hit.height;
     return true;
@@ -618,6 +643,14 @@ extern "C" void sui_render_line(uint64_t hwnd, float x, float y, float x2, float
     s->target->DrawLine(D2D1::Point2F(x,y), D2D1::Point2F(x2,y2), s->brush, stroke);
 }
 
+static void applyTracking(IDWriteTextLayout *layout, float tracking) {
+    IDWriteTextLayout1 *spaced = nullptr;
+    if (SUCCEEDED(layout->QueryInterface(IID_PPV_ARGS(&spaced)))) {
+        spaced->SetCharacterSpacing(0,tracking,0,{0,UINT32_MAX});
+        drop(spaced);
+    }
+}
+
 static void drawLabel(uint64_t hwnd, float x, float y, float w, float h,
         const char *bytes, size_t n, float size, uint32_t color, uint32_t weight, const float *tracking) {
     Surface *s = surface(hwnd);
@@ -652,13 +685,7 @@ static void drawLabel(uint64_t hwnd, float x, float y, float w, float h,
         IDWriteTextLayout *layout = nullptr;
         if (SUCCEEDED(s->write->CreateTextLayout(value.ptr, value.len, font, w, h, &layout))) {
             applyFace(layout, size, weight);
-            if (tracking) {
-                IDWriteTextLayout1 *spaced = nullptr;
-                if (SUCCEEDED(layout->QueryInterface(IID_PPV_ARGS(&spaced)))) {
-                    spaced->SetCharacterSpacing(0,*tracking,0,{0,UINT32_MAX});
-                    drop(spaced);
-                }
-            }
+            if (tracking) applyTracking(layout,*tracking);
             if (!cache) {
                 s->target->DrawTextLayout(origin, layout, s->brush, flags);
                 drop(layout);
@@ -701,16 +728,24 @@ extern "C" void sui_render_unclip(uint64_t hwnd) {
     --s->depth;
 }
 
-extern "C" uint32_t sui_render_metrics(const char *bytes, size_t n, float size, uint32_t weight, Metrics *out) {
+extern "C" uint32_t sui_render_tracked_metrics(const char *bytes, size_t n, float size, uint32_t weight,
+        float tracking, Metrics *out) {
+    if (!out || !isfinite(tracking)) return 0;
     Wide value(bytes, n);
     Measure m(value, size, weight);
+    if (!m.layout) return 0;
+    if (tracking != 0) applyTracking(m.layout,tracking);
     DWRITE_TEXT_METRICS text;
     DWRITE_LINE_METRICS line;
     UINT32 count;
-    if (!out || !m.layout || FAILED(m.layout->GetMetrics(&text)) ||
+    if (FAILED(m.layout->GetMetrics(&text)) ||
         FAILED(m.layout->GetLineMetrics(&line, 1, &count)) || count != 1) return 0;
     *out = {text.widthIncludingTrailingWhitespace, text.height, line.baseline};
     return 1;
+}
+
+extern "C" uint32_t sui_render_metrics(const char *bytes, size_t n, float size, uint32_t weight, Metrics *out) {
+    return sui_render_tracked_metrics(bytes,n,size,weight,0,out);
 }
 
 extern "C" uint64_t sui_render_hit(const char *bytes, size_t n, float size, uint32_t weight, float x) {
@@ -737,7 +772,24 @@ extern "C" uint32_t sui_render_caret(float w, float h, const char *bytes, size_t
     Measure m(value, size, weight, w, h, true);
     if (!m.layout) return 0;
     UINT32 at = byte ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes, (int)byte, nullptr, 0) : 0;
-    return (!byte || at) && caretPosition(m.layout, at, w, *out);
+    return (!byte || at) && caretPosition(m.layout, at, value.len, w, *out);
+}
+
+extern "C" uint32_t sui_render_cursor_stops(const char *s, size_t n, float size, uint32_t weight,
+        const uint64_t *offsets, size_t count, float *positions, size_t capacity) {
+    if (!sui_cursor_request(s,n,size,offsets,count,positions,capacity)) return 0;
+    Wide value(s,n);
+    Measure m(value,size,weight);
+    DWRITE_TEXT_METRICS line;
+    if (!m.layout || FAILED(m.layout->GetMetrics(&line)) || line.lineCount != 1) return 0;
+    UINT32 at = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (i) at += sui_utf16_units(s,offsets[i-1],offsets[i]);
+        SuiCaret bar;
+        if (at > value.len || !caretPosition(m.layout,at,value.len,1000000.f,bar)) return 0;
+        positions[i] = bar.x;
+    }
+    return 1;
 }
 
 extern "C" void sui_render_mark(uint64_t hwnd, float x, float y, float w, float h,
@@ -760,7 +812,7 @@ extern "C" void sui_render_mark(uint64_t hwnd, float x, float y, float w, float 
     s->target->PushAxisAlignedClip(D2D1::RectF(x, y, x + w, y + h), D2D1_ANTIALIAS_MODE_ALIASED);
     if (a == b) {
         SuiCaret caret = {};
-        if (caretPosition(layout, a, w, caret)) {
+        if (caretPosition(layout, a, value.len, w, caret)) {
             float left = x + caret.x, top = y + caret.y;
             s->target->FillRectangle(D2D1::RectF(left, top, left + 1.f, top + caret.height), s->brush);
         } else s->error = true;

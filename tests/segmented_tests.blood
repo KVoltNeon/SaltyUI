@@ -45,10 +45,10 @@ test "toolbar segments measure the widest mixed caption, wrap as one item and re
     let group = calendar_range(.Day)
     group.style.padding = 2.0
     let tools = View.toolbar("tools",[move group,View.button("more","More")])
-    let theme = WidgetTheme.light()
+    let theme = WidgetTheme {}
     f.set_label_width("Month",theme.size,600,40.0)
-    let cell = 40.0 + Icon.heart().diameter(theme) + theme.gap + theme.padding + 6.0
-    let h = theme.height + 6.0 + 4.0
+    let cell = 40.0 + Icon.heart().diameter(theme) + theme.gap + theme.padding
+    let h = theme.height + 4.0
     assert f.toolbar_height(tools,600.0) == h
     assert f.mount(tools)
     f.commit()
@@ -68,6 +68,91 @@ test "toolbar segments measure the widest mixed caption, wrap as one item and re
     assert f.mount(View.toolbar("tools",[move fixed]))
     f.commit()
     assert f.target_bounds(month) is .Some(narrow) && narrow.w == 60.0
+}
+
+test "typed segments share the theme height and skip a disabled choice in compact layouts" {
+    for theme in [WidgetTheme.light(),WidgetTheme.dark()] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,40.0))
+        f.enable_inspection(true)
+        assert f.show_actions<RangeChoice>(col().child(segmented<RangeChoice>("range",[
+            .{ name: "day", label: "Day", message: RangeChoice.Day },
+            .{ name: "week", label: "Week", disabled: true, message: RangeChoice.Week },
+            .{ name: "month", label: "Month", selected: true, message: RangeChoice.Month }
+        ]).w(180.0)),theme)
+        f.commit()
+        let day = f.path(["range","day"])
+        let week = f.path(["range","week"])
+        let month = f.path(["range","month"])
+        let group = f.path(["range"])
+        assert f.access.find(group,.RadioGroup).is_some() && !f.access.actionable(group)
+        assert f.access.find(month,.RadioButton,.{ checked:true }).is_some()
+        assert f.snapshot().nodes.any({ node => node.key == month && node.role == "radio" && node.label == "Month" })
+        assert f.snapshot().nodes.any({ node => node.key == group && node.role == "radiogroup" })
+        assert f.access.entry(week) is .Some(node) && node.state == 2 && f.hit(90.0,14.0) == 0
+        assert f.action<RangeChoice>(.{kind:.Activate,data:.{key:week}}).is_none()
+        assert f.tab_order() == [month]
+        f.focus = day
+        assert segment_step(f,39) == .Some(month)
+        let .Some(hit) = f.target_bounds(month) else { assert false; return }
+        assert hit.w == 60.0 && hit.h == theme.height
+        assert f.scene.commands.any({ c => c is .Box { rect, color, stroke, .. } &&
+            rect == hit && color == theme.surface && stroke == 0.0 })
+    }
+}
+
+priv fn period_marker(mut f: Frame, ms: u64, selected: u64, theme: WidgetTheme) -> f32 {
+    f.begin_at(.{ width:320.0,height:84.0 },ms*1000000)
+    let periods = segmented<u64>("period",[
+        .{ name:"day", label:"Day", selected:selected==0, message:0 },
+        .{ name:"week", label:"Week", selected:selected==1, message:1 },
+        .{ name:"month", label:"Month", selected:selected==2, message:2 }
+    ]).w(288.0)
+    assert f.show_actions<u64>(col().pad(16.0).child(move periods),theme)
+    f.commit()
+    16.0 + 96.0*(f.animated_value(f.path(["period"]),316) ?? -1.0)
+}
+
+test "typed segment motion follows two quick changes and a reversal with focus inside the hit cell" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,84.0))
+    f.focused = true
+    let theme = WidgetTheme.dark()
+    assert period_marker(mut f,0,0,theme) == 16.0
+    let week = f.path(["period","week"])
+    f.focus = week
+    // Neutral Kit, fixed width 288, 60 Hz. The tree rounds position to hundredths.
+    assert (period_marker(mut f,350,1,theme)-22.41).abs() < 0.02
+    let .Some(cell) = f.target_bounds(week) else { assert false; return }
+    assert f.scene.commands.any({ c => c is .Box { rect, stroke, color, .. } &&
+        color == theme.focus && stroke == 2.0 && rect == inset(cell,1.0) })
+    assert (period_marker(mut f,400,2,theme)-70.31).abs() < 0.02
+    assert (period_marker(mut f,450,1,theme)-133.41).abs() < 0.02
+    assert f.target_bounds(week) == .Some(cell) && f.hit(cell.x+1.0,cell.y+1.0) == week
+    f.set_reduced_motion(true)
+    assert period_marker(mut f,500,0,theme) == 16.0 && !f.animating()
+    f.set_reduced_motion(false)
+    theme.motion.tabs = 0.0
+    assert period_marker(mut f,550,1,theme) == 112.0
+}
+
+test "stock segment hover lights the cell immediately and leaving during a press clears both layers" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,84.0))
+    let theme = WidgetTheme.light()
+    let _ = period_marker(mut f,0,0,theme)
+    let week = f.path(["period","week"])
+    let .Some(cell) = f.target_bounds(week) else { assert false; return }
+    let resting = f.animation_count()
+    f.hover = week
+    let _ = period_marker(mut f,100,0,theme)
+    assert f.scene.commands.any({ c => c is .Box { rect, color, .. } && rect == cell && color == control_hover(theme) })
+    f.pressed = week
+    let _ = period_marker(mut f,350,0,theme)
+    assert f.animation_count() == resting+2
+    f.hover = 0
+    let _ = period_marker(mut f,450,0,theme)
+    assert f.animating() && f.hit(cell.center().x,cell.center().y) == week
+    f.pressed = 0
+    assert period_marker(mut f,1200,0,theme) == 16.0
+    assert !f.animating() && f.animation_count() == resting
 }
 
 test "a segmented group has a single tab stop and wraps past disabled choices" {
@@ -236,7 +321,8 @@ priv fn selection_at(mut f: Frame, time_ns: u64, width: f32, active: RangeChoice
     f.begin_at(Packet { width, height: 36.0 },time_ns)
     assert f.mount(calendar_range(active))
     f.commit()
-    let .Box { rect, .. } = f.scene.commands[2] else { assert false; return -1.0 }
+    let .Box { rect, stroke, .. } = f.scene.commands[3] else { assert false; return -1.0 }
+    assert stroke == 0.0
     rect.center().x
 }
 
@@ -250,4 +336,163 @@ test "one sliding highlight follows resizing and interruption while hit boxes st
     assert selection_at(mut f,300000000,150.0,.Day) == 25.0 && f.animation_deadline().is_none()
     f.set_reduced_motion(true)
     assert selection_at(mut f,320000000,150.0,.Month) == 125.0 && !f.animating()
+}
+
+priv fn radio_range(active: RangeChoice, horizontal: bool = false, disabled: bool = false) -> El {
+    radio_group<RangeChoice>("period","Report period",[
+        .{ name: "day", label: "Day", selected: active == .Day, message: RangeChoice.Day },
+        .{ name: "week", label: "Week", selected: active == .Week, disabled: true, message: RangeChoice.Week },
+        .{ name: "month", label: "Month", selected: active == .Month, message: RangeChoice.Month, description: "Last 30 days" }
+    ],horizontal,.{ gap: 12.0, disabled })
+}
+
+test "radios report checked state, allow an empty selection and share one tab stop" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,200.0))
+    f.focused = true
+    f.enable_inspection(true)
+    let app = CalendarProbe { choice: .More }
+    for active in [RangeChoice.More,RangeChoice.Month,RangeChoice.Week] {
+        f.begin(.{ width:200.0,height:200.0 })
+        app.choice = active
+        assert f.show_actions<RangeChoice>(col().child(radio_range(active))
+            .child(button("more","More",RangeChoice.More)),WidgetTheme.dark())
+        f.commit()
+        let day = f.path(["period","day"])
+        let week = f.path(["period","week"])
+        let month = f.path(["period","month"])
+        let more = f.path(["more"])
+        let group = f.path(["period"])
+        assert f.access.find(group,.RadioGroup).is_some() && !f.access.actionable(group)
+        assert f.access.find(week,.RadioButton,.{ disabled:true,checked:active == .Week }).is_some()
+        assert f.access.find(month,.RadioButton,.{ checked:active == .Month }).is_some()
+        assert f.access.actionable(day) && f.access.is_button(month) && !f.access.actionable(week)
+        assert f.action<RangeChoice>(.{ kind:.Activate,data:.{ key:week } }).is_none()
+        assert f.tab_order() == [if active == .Month { month } else { day },more]
+        assert f.target_bounds(month) == .Some(Rect.new(0.0,83.0,200.0,37.0))
+        assert f.hit(160.0,110.0) == month && f.hit(10.0,55.0) == 0
+        assert f.snapshot().nodes.any({ n => n.key == month && n.role == "radio" && n.label == "Month" })
+        f.focus = day
+        choice_key(mut app,mut f,40)
+        assert f.focus == month && app.choice == .Month
+        choice_key(mut app,mut f,39)
+        assert f.focus == day && app.choice == .Day
+        choice_key(mut app,mut f,35)
+        assert f.focus == month && app.choice == .Month
+        choice_key(mut app,mut f,9)
+        assert f.focus == more
+    }
+}
+
+test "a radio group wraps at its offered width and a disabled group cannot activate" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,440.0,200.0))
+    for width in [440.0f32,82.0,440.0] {
+        f.begin(.{ width,height:320.0 })
+        assert f.show(col().child(radio_range(.Day,true)),WidgetTheme.light())
+        f.commit()
+        let .Some(day) = f.target_bounds(f.path(["period","day"])) else { assert false; return }
+        let .Some(month) = f.target_bounds(f.path(["period","month"])) else { assert false; return }
+        if width < 100.0 { assert month.y > day.bottom() && month.h > 37.0 }
+        else { assert month.y == day.y && day.right() < month.x }
+        assert month.right() <= width && f.scene.is_balanced()
+    }
+    f.begin(.{ width: 320.0,height: 200.0 })
+    assert f.show(col().child(radio_range(.Day,false,true)))
+    f.commit()
+    assert f.tab_order().is_empty() && f.access.len() == 4
+    assert f.access.find(f.path(["period","day"]),.RadioButton,.{ checked:true,disabled:true }).is_some()
+}
+
+test "radio selection reverses without a jump and multiple checks roll back the frame" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,260.0,180.0))
+    let packet = Packet { width:260.0,height:180.0 }
+    let last = 0.0f32
+    for i in 0..5u64 {
+        let at = [0u64,100,150,150,182]
+        f.begin_at(packet,at[i]*1000000)
+        if i == 4 { f.set_reduced_motion(true) }
+        assert f.show(col().child(radio_range(if i == 1 || i == 2 { .Month } else { .Day })))
+        f.commit()
+        let day = f.path(["period","day"])
+        let .Some(value) = f.animated_value(day,317) else { assert false; return }
+        if i == 2 { assert value > 0.0 && value < 1.0 }
+        if i == 3 { assert value == last }
+        if i == 4 { assert value == 1.0 && !f.animating() }
+        last = value
+    }
+    let key = f.path(["period","day"])
+    let revision = f.revision
+    f.begin(packet)
+    assert !f.show(radio_group<u64>("bad","Mode",[
+        .{ name:"one", label:"One", message:1, selected:true },
+        .{ name:"two", label:"Two", message:2, selected:true }]))
+    assert f.issue() is .Some(issue) && issue.property == "selected"
+    f.commit()
+    assert f.revision == revision && f.access.actionable(key)
+    f.begin(packet)
+    assert !f.show(radio_group<u64>("empty","Empty",[]))
+    assert f.issue() is .Some(issue) && issue.property == "children"
+}
+
+test "arrows reveal offscreen radios without giving hidden choices a live action" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,60.0))
+    let app = CalendarProbe {}
+    let packet = Packet { width:200.0,height:60.0 }
+    for i in 0..3u64 {
+        f.begin(packet)
+        assert f.show_actions<RangeChoice>(col().named("list").scroll()
+            .child(radio_range(app.choice)).child(button("more","More",RangeChoice.More)),WidgetTheme.light())
+        f.commit()
+        let day = f.path(["list","period","day"])
+        let month = f.path(["list","period","month"])
+        let more = f.path(["list","more"])
+        let hidden = if i == 1 { day } else { month }
+        let direct = Event { kind:.Activate,data:.{ key:hidden } }
+        assert !f.access.contains(hidden) && f.target_bounds(hidden).is_none()
+        assert f.action<RangeChoice>(direct).is_none() && f.change<RangeChoice>(direct).is_none()
+        if i == 0 {
+            choice_key(mut app,mut f,9)
+            assert f.focus == day
+            choice_key(mut app,mut f,40)
+            assert f.focus == month && app.choice == .Month && app.activations == 1
+            assert f.action<RangeChoice>(direct).is_none() && f.change<RangeChoice>(direct).is_none()
+            choice_key(mut app,mut f,32)
+            assert app.activations == 1
+        } else if i == 1 {
+            assert f.focus == month && f.access.actionable(month)
+            choice_key(mut app,mut f,38)
+            assert f.focus == day && app.choice == .Day
+            choice_key(mut app,mut f,40)
+            assert f.focus == month && app.choice == .Month
+            choice_key(mut app,mut f,38)
+            assert f.focus == day && app.choice == .Day
+        } else {
+            assert f.focus == day && f.access.actionable(day)
+            choice_key(mut app,mut f,40)
+            choice_key(mut app,mut f,9)
+            assert f.focus == more
+        }
+    }
+}
+
+test "Tab reveals a checked radio below a short viewport before its first activation" {
+    let p = Packet { width:106.0,height:24.0 }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,p.width,p.height))
+    let app = CalendarProbe { choice:.Month }
+    for i in 0..2u64 {
+        f.begin(p)
+        assert f.show_actions<RangeChoice>(col().named("list").scroll()
+            .child(radio_range(app.choice,true)).child(button("more","More",RangeChoice.More)),WidgetTheme.light())
+        f.commit()
+        let month = f.path(["list","period","month"])
+        if i == 0 {
+            assert !f.access.contains(month)
+            choice_key(mut app,mut f,9)
+            choice_key(mut app,mut f,32)
+            assert app.activations == 0
+        } else {
+            assert f.focus == month && f.access.actionable(month) && f.hit(8.0,10.0) == month
+            choice_key(mut app,mut f,32)
+            assert app.activations == 1
+        }
+    }
 }

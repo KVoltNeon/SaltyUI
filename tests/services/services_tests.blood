@@ -9,6 +9,8 @@ test "accessible identities and focus are unique per window frame" {
     assert !tree.add(1, .Button, "Duplicate", "", rect)
     assert !tree.add(2, .Button, "Save", "", rect, .{ focused: true })
     assert !tree.add(2, .Text, "invalid\u{0}label", "", rect)
+    assert !tree.add(2, .Button, "All", "", rect, .{ mixed: true })
+    assert !tree.add(2, .CheckBox, "All", "", rect, .{ checked: true, mixed: true })
     assert tree.add(2, .CheckBox, "Visible", "", rect, .{ checked: true })
     assert tree.len() == 2
     tree.clear()
@@ -26,5 +28,153 @@ test "invalid window handles and embedded NUL leave host data unchanged" {
         let labels: Vec<str> = ["Open", "Close"]
         assert context_menu(0, labels) == 0
         assert !AccessibilityTree.new().publish(0)
+    }
+}
+
+test "editor and list flags are role specific and native actions honor disabled choices" {
+    let tree = AccessibilityTree.new()
+    let r = Rect.new(1.0,2.0,30.0,20.0)
+    assert !tree.add(1,.List,"Items","",r,.{ multiline:true })
+    assert !tree.add(1,.RadioButton,"Hidden","",r,.{ read_only:true })
+    assert !tree.add(1,.Editor,"Notes","",r,.{ multiselectable:true })
+    assert tree.add(1,.Editor,"Notes","",r,.{ multiline:true,read_only:true })
+    assert tree.entry(1) is .Some(editor) && editor.state == 384 && !tree.actionable(1)
+    assert tree.add(2,.List,"Items","",r,.{ multiselectable:true,expanded:true })
+    assert tree.entry(2) is .Some(list) && list.state == 528 && !tree.actionable(2)
+    let key = 10u64
+    for role in [AccessibleRole.RadioGroup,.RadioButton,.Menu,.MenuItem,.CheckMenuItem,.ComboBox,.MenuBar,.RadioMenuItem] {
+        assert tree.add(key,role,"Choice","",r)
+        assert tree.entry(key) is .Some(node) && node.role.to_u64() == key
+        assert tree.actionable(key) == !(role is .RadioGroup | .Menu | .MenuBar)
+        assert tree.add(key+8,role,"Disabled","",r,.{ disabled:true })
+        assert !tree.actionable(key+8)
+        key += 1
+    }
+}
+
+test "data and dialog roles preserve wire IDs and restrict selection and activation" {
+    let tree = AccessibilityTree.new()
+    let bounds = Rect.new(0.0,0.0,60.0,24.0)
+    let key = 18u64
+    for role in [AccessibleRole.Table,.TableRow,.ColumnHeader,.Tree,.TreeItem,.Grid,.GridCell,.SpinButton,.Group,.TableCell,
+        .Dialog,.AlertDialog] {
+        let multi = role is .Table | .Tree | .Grid
+        if !multi { assert !tree.add(key,role,"Item","",bounds,.{ multiselectable: true }) }
+        assert tree.add(key,role,"Item","",bounds,.{ multiselectable: multi })
+        assert tree.entry(key) is .Some(entry) && entry.role.to_u64() == key
+        assert tree.actionable(key) == (role is .TableRow | .ColumnHeader | .TreeItem | .GridCell)
+        assert tree.add(key+100,role,"Unavailable","",bounds,.{ disabled: true })
+        assert !tree.actionable(key+100)
+        key += 1
+    }
+}
+
+test "only enabled tabs in a strip expose a default action" {
+    let box = Rect.new(0.0,0.0,90.0,28.0)
+    let f = Frame.new(0,0,box)
+    f.enable_inspection(true)
+    f.begin(.{ width:90.0,height:28.0 })
+    assert f.access.add(1,.TabList,"Tabs","",box)
+    assert f.control_target(2,box,"Files",.Tab,.{ selected:true })
+    assert f.control_target(3,box,"Logs",.Tab,.{ disabled:true })
+    assert f.access.add(4,.TabPanel,"Details","",box)
+    assert f.access.add(5,.Toolbar,"Document actions","",box)
+    f.commit()
+    assert f.access.find(1,.TabList) is .Some(group) && group.role == 32
+    assert f.access.find(2,.Tab,.{ selected:true }) is .Some(tab) && tab.role == 31
+    assert f.access.find(4,.TabPanel) is .Some(panel) && panel.role == 33
+    assert f.access.find(5,.Toolbar) is .Some(band) && band.role == 37
+    for k in [1u64,2,3,4,5] { assert f.access.actionable(k) == (k == 2) }
+    let state = f.snapshot()
+    assert state.nodes.any({ n => n.role == "tablist" && n.action.is_empty() })
+    assert state.nodes.any({ n => n.role == "tab" && n.state == 8 && n.action == "activate" })
+    assert state.nodes.any({ n => n.role == "tabpanel" && n.action.is_empty() })
+    assert state.nodes.any({ n => n.role == "toolbar" && n.action.is_empty() })
+}
+
+test "notifications publish live labels without dumping details or claiming activation" {
+    let box = Rect.new(0.0,0.0,320.0,104.0)
+    let f = Frame.new(0,0,box)
+    f.enable_inspection(true)
+    f.begin(.{ width:320.0,height:104.0 })
+    assert f.access.add(1,.Region,"Notifications","",box)
+    assert f.access.add(2,.Status,"Saved","Private file name",box)
+    assert f.access.add(3,.Alert,"Offline","Private account",box)
+    f.commit()
+    assert f.access.find(1,.Region) is .Some(group) && group.role == 36
+    assert f.access.find(2,.Status) is .Some(status) && status.role == 34
+    assert f.access.find(3,.Alert) is .Some(alert) && alert.role == 35
+    for k in [1u64,2,3] { assert !f.access.actionable(k) }
+    let state = f.snapshot()
+    assert state.nodes.any({ n => n.role == "region" && n.action.is_empty() })
+    assert state.nodes.any({ n => n.role == "status" && n.label == "Saved" && n.action.is_empty() })
+    assert state.nodes.any({ n => n.role == "alert" && n.label == "Offline" && n.action.is_empty() })
+    assert !state.json().contains("Private")
+}
+
+@derive(Copy)
+priv struct SwitchActions { priv changes: u64 = 0 }
+
+impl Application for SwitchActions {
+    fn view(_app: SwitchActions, mut _f: Frame) {}
+    fn event(mut app: SwitchActions, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if e.kind == .Activate && f.access.actionable(e.data.key) { app.changes += 1 }
+        .Quiet
+    }
+}
+
+test "dialog inspection omits values and a binary switch takes keyboard and host activation" {
+    let box = Rect.new(0.0,0.0,200.0,80.0)
+    let f = Frame.new(0,0,box)
+    f.enable_inspection(true)
+    f.begin(.{ width:200.0,height:80.0 })
+    assert f.access.add(1,.Dialog,"Tools","Private notes",box)
+    assert f.access.add(2,.AlertDialog,"Warning","Private notes",box)
+    assert !f.access.add(3,.Switch,"Offline","",box,.{ mixed:true })
+    assert f.control_target(3,box,"Offline",.Switch,.{ checked:true })
+    assert f.control_target(4,box,"Locked",.Switch,.{ disabled:true })
+    f.commit()
+    assert f.access.find(3,.Switch,.{ checked:true }) is .Some(node) && node.role == 30
+    assert f.tab_order().len() == 1 && f.hit(40.0,20.0) == 3
+    let state = f.snapshot()
+    assert state.nodes.any({ n => n.role == "dialog" && n.label == "Tools" && n.action.is_empty() })
+    assert state.nodes.any({ n => n.role == "alertdialog" && n.label == "Warning" && n.action.is_empty() })
+    assert state.nodes.any({ n => n.role == "switch" && n.state == 4 && n.action == "activate" })
+    assert !state.json().contains("Private notes")
+    let app = SwitchActions {}
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:9 } },mut out)
+    assert f.focus == 3
+    for key in [13u64,32] { let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key } },mut out) }
+    assert app.changes == 2
+    for key in [1u64,2,3,4] { let _ = dispatch(mut app,mut f,.{ kind:.Activate,data:.{ key } },mut out) }
+    assert app.changes == 3
+}
+
+test "progress indicators expose a stable role and no activation or range action" {
+    let box = Rect.new(8.0,8.0,180.0,8.0)
+    let f = Frame.new(0,0,box)
+    f.enable_inspection(true)
+    for value in ["63%",""] {
+        f.begin(.{ width:200.0,height:24.0 })
+        if value.is_empty() { assert f.access.add(1,.ProgressBar,"Transfer",value,box) }
+        else { assert f.progress(1,box,"Transfer",0.63) }
+        assert f.hit(70.0,10.0) == 0
+        f.commit()
+        assert f.access.find(1,.ProgressBar) is .Some(bar) && bar.role == 38
+        assert !f.access.actionable(1)
+        let state = f.snapshot()
+        assert state.nodes.any({ n => n.role == "progressbar" && n.label == "Transfer" && n.action.is_empty() })
+    }
+}
+
+test "static notes and description lists keep distinct noninteractive wire roles" {
+    let tree = AccessibilityTree.new()
+    let key = 39u64
+    for role in [AccessibleRole.Note,.DescriptionList,.Term,.Definition] {
+        assert tree.add(key,role,"Details","",Rect.new(0.0,0.0,60.0,20.0))
+        assert tree.find(key,role) is .Some(entry) && entry.role.to_u64() == key
+        assert !tree.actionable(key)
+        key += 1
     }
 }

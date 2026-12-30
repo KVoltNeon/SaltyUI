@@ -1,0 +1,173 @@
+namespace salty
+
+// Reveal thresholds and flick sampling follow Rune 4db55851 rune-headless
+// swipe_row. MIT copyright 2026 Anomaly, see NOTICE.md.
+
+/// Supply the identified foreground button and available tray widths in DIPs.
+/// Zero disables a side. Keep action buttons separate from the moving foreground.
+@derive(Copy, Eq)
+pub struct SwipeRow {
+    pub handle: u64
+    pub leading: f32
+    pub trailing: f32
+    pub rtl: bool = false
+}
+
+priv struct SwipeDrag {
+    priv row: SwipeRow
+    priv start: f32
+    priv presented: f32
+    priv down: Point
+    priv active: bool = false
+    priv sample: u64
+    priv moved: u64
+    priv x: f32 = 0.0
+    priv speed: Option<f32> = .None
+}
+
+@derive(Copy, Eq)
+pub enum SwipeReply { Ignored, Changed, Revealed(u64), Closed(u64) }
+
+/// One open row per list. A swipe only reveals actions. Invoke them through
+/// their ordinary typed buttons, with app confirmation for destructive work.
+pub struct SwipeRows {
+    priv shown: Option<SwipeRow> = .None
+    priv shift: f32 = 0.0
+    priv grab: Option<SwipeDrag> = .None
+    priv cancelled: u64 = 0
+}
+
+/// Start with every action tray closed.
+pub fn SwipeRows.new() -> SwipeRows { SwipeRows {} }
+
+/// Target x displacement in DIPs, including a drag in progress.
+pub fn SwipeRows.offset(s: SwipeRows, handle: u64) -> f32 {
+    if s.shown is .Some(r) && r.handle == handle { s.shift } else { 0.0 }
+}
+
+/// Sample once per paint for an absolute, clipped foreground with .motion(.Still).
+/// Follow the pointer directly and settle from the last presented position.
+pub fn SwipeRows.position(s: SwipeRows, mut f: Frame, handle: u64) -> f32 {
+    if handle == 0 { return 0.0 }
+    let x = s.offset(handle)
+    if s.grab is .Some(d) && d.row.handle == handle && (d.active || d.start != d.presented) {
+        return f.scroll_offset(handle,4731,if d.active { x } else { d.presented },0,true)
+    }
+    let start = control_start(f)
+    f.animate_since(handle,4731,x,Tempo.Snap.curve(),start)
+}
+
+/// Interactive width of a released tray. Clip the buttons to this exposed
+/// strip. A foreground press anywhere in the list suspends all tray actions.
+/// A closing tray or a spring on the opposite side exposes no actions.
+pub fn SwipeRows.exposed(s: SwipeRows, handle: u64, position: f32) -> f32 {
+    let target = s.offset(handle)
+    if !position.is_finite() || s.grab.is_some() || (position < 0.0) != (target < 0.0) { return 0.0 }
+    std.num.min(position.abs(),target.abs())
+}
+
+priv fn swipe_set(mut s: SwipeRows, row: SwipeRow, x: f32) -> SwipeReply {
+    s.shown = if x == 0.0 { .None } else { .Some(row) }
+    s.shift = x
+    if x == 0.0 { .Closed(row.handle) } else { .Revealed(row.handle) }
+}
+
+priv fn swipe_sample(mut d: SwipeDrag, dx: f32, now: u64) {
+    if now <= d.sample { return }
+    if now-d.moved > 120000000 { d.speed = .None }
+    let elapsed = now-d.sample
+    if elapsed < 100000 { return }
+    if dx != d.x {
+        let v = (dx-d.x)*1000000000.0/elapsed.to_f32()
+        d.speed = .Some(if d.speed is .Some(old) { 0.65*v+0.35*old } else { v })
+        d.x = dx
+        d.moved = now
+    }
+    d.sample = now
+}
+
+priv fn swipe_valid(row: SwipeRow, f: Frame, rows: [SwipeRow]) -> bool {
+    f.access.actionable(row.handle) && rows.any({ r => r == row })
+}
+
+/// Route before normal row activation. Return Redraw for handled events.
+/// Horizontal flicks open or close one tray. Vertical drags leave scroll
+/// ownership alone. Escape restores a drag or dismisses a resting tray.
+pub fn SwipeRows.handle(mut s: SwipeRows, e: Event, f: Frame, rows: [SwipeRow]) -> SwipeReply {
+    let down = e.kind == .Down && e.data.key == 1
+    let up = e.kind == .Up && e.data.key == 1
+    let escape = e.kind == .KeyDown && e.data.key == 27
+    if down || e.kind is .Blur | .Cancel { s.cancelled = 0 }
+    if up && s.cancelled != 0 && f.releasing == s.cancelled { s.cancelled = 0; return .Changed }
+    if pressed_activation(e,f) && (s.cancelled == f.pressed ||
+        s.grab is .Some(grab) && grab.row.handle == f.pressed) { return .Changed }
+    if s.grab.take() is .Some(active) {
+        let d = move active
+        let id = d.row.handle
+        // The previously revealed row may disappear while a second
+        // foreground is held below the drag threshold.
+        if s.shown is .Some(row) && row.handle != id && !swipe_valid(row,f,rows) {
+            let _ = swipe_set(mut s,row,0.0)
+        }
+        let valid = swipe_valid(d.row,f,rows)
+        if !valid || !captured_press(f,id) || escape || down || e.kind is .Blur | .Cancel ||
+            ((up || e.kind == .Move) && (!e.data.x.is_finite() || !e.data.y.is_finite())) {
+            if f.pressed == id && !down { s.cancelled = id }
+            if d.active || (!valid && s.shown is .Some(row) && row.handle == id) {
+                let _ = swipe_set(mut s,d.row,if valid { d.start } else { 0.0 })
+            }
+            return .Changed
+        }
+        if !up && e.kind != .Move { s.grab = .Some(move d); return .Ignored }
+        let dx = e.data.x-d.down.x
+        let dy = e.data.y-d.down.y
+        if !dx.is_finite() || !dy.is_finite() || !(d.presented+dx).is_finite() {
+            if !up { s.cancelled = id }
+            if d.active { let _ = swipe_set(mut s,d.row,d.start) }
+            return .Changed
+        }
+        if !d.active {
+            if dx.abs() < 4.0 && dy.abs() < 4.0 {
+                if !up { s.grab = .Some(move d) }
+                return .Ignored
+            }
+            if dy.abs() >= dx.abs() {
+                if !up { s.cancelled = id }
+                return .Changed
+            }
+            d.active = true
+        }
+        // A late up can have a new coordinate. Its final sample must not
+        // turn a paused gesture back into a fast swipe.
+        let paused = up && e.time_ns.saturating_sub(d.moved) > 120000000
+        if !paused { swipe_sample(mut d,dx,e.time_ns) }
+        let raw = d.presented+dx
+        let sign = if raw < 0.0 { -1.0f32 } else { 1.0 }
+        let tray = if (raw < 0.0) == d.row.rtl { d.row.leading } else { d.row.trailing }
+        if up {
+            let v = if paused { 0.0f32 } else { sign*(d.speed ?? 0.0) }
+            let open = raw != 0.0 && (v >= 300.0 || (v > -300.0 && raw.abs() >= tray*0.45))
+            return swipe_set(mut s,d.row,if open { sign*tray } else { 0.0 })
+        }
+        let excess = std.num.max(0.0f32,raw.abs()-tray)
+        s.shown = .Some(d.row)
+        s.shift = if tray == 0.0 { 0.0 } else { sign*(std.num.min(raw.abs(),tray)+48.0*(excess/(excess+48.0))) }
+        s.grab = .Some(move d)
+        return .Changed
+    }
+    if s.shown is .Some(row) && (escape || !swipe_valid(row,f,rows)) {
+        return swipe_set(mut s,row,0.0)
+    }
+    if !down || !e.data.x.is_finite() || !e.data.y.is_finite() || !f.access.actionable(f.pressed) { return .Ignored }
+    for r in rows {
+        if r.handle != f.pressed || !r.leading.is_finite() || !r.trailing.is_finite() ||
+            r.leading < 0.0 || r.trailing < 0.0 || (r.leading == 0.0 && r.trailing == 0.0) { continue }
+        let start = s.offset(r.handle)
+        let presented = if f.animated_target(r.handle,4731) == .Some(start) {
+            f.animated_value(r.handle,4731) ?? start
+        } else { start }
+        s.grab = .Some(.{ row:r,start,presented,down:.{ x:e.data.x,y:e.data.y },sample:e.time_ns,moved:e.time_ns })
+        return .Changed
+    }
+    .Ignored
+}

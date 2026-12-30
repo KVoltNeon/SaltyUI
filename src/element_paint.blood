@@ -5,30 +5,34 @@ priv fn el_label(mut f: Frame, e: El, rect: Rect, theme: WidgetTheme, parent: u6
     let weight = family.weight(e.weight)
     // Anonymous captions must never consume a legal app path segment.
     let key = if e.id != 0 { e.id } else { f.key(parent,"\u{0}text-${e.ordinal}") ?? 0 }
+    let font = TextStyle { size: e.type_size, family, weight: e.weight, color: theme.text,
+        align: e.horizontal, vertical: e.vertical, line_height: e.leading, tracking: e.spacing_text }
     let fit = TextFit { bounds: rect }
-    if e.id != 0 && e.horizontal == .Center && e.timing != .Still && !e.caption.contains("\n") {
-        f.changing_label(key,rect,e.caption,e.type_size,theme.text,weight,e.spacing_text)
-    } else if e.spacing_text != 0.0 && e.natural_w <= rect.w+2.0*e.px+0.01 {
-        let x = align_origin(rect.x,rect.w-e.natural_w+2.0*e.px,e.horizontal)
-        f.scene.clip(rect)
-        f.scene.tracked_text(Rect.new(x,rect.y,rect.right()-x,rect.h),e.caption,e.type_size,theme.text,weight,e.spacing_text)
-        f.scene.unclip()
-    } else {
-        fit = f.label(rect,e.caption,.{ size: e.type_size, family, weight: e.weight, color: theme.text,
-            align: e.horizontal, vertical: e.vertical, line_height: e.leading })
-    }
     let visible = f.bounds.intersect(rect)
     let shown = el_visible(visible,masks)
-    let exposed = !decorative && !f.paint_only && shown
+    let exposed = !decorative && !e.decorative_label && e.role.is_none() && !f.paint_only && shown
+    let inside = f.selecting.control != 0 && !e.decorative_label && !f.paint_only && shown
+    let select = if (exposed || inside) && f.selecting.group != 0 { key } else { 0 }
+    // Replace edited digits immediately, even while focus ink is moving.
+    if select != 0 || !e.marks.is_empty() {
+        fit = layout_label(mut f,rect,e.caption,font_style(font,theme),true,e.marks,select,theme.focus)
+    } else if e.id != 0 && e.horizontal == .Center && e.timing != .Still &&
+        !(e.role is .Some(.SpinButton)) && !e.caption.contains("\n") {
+        f.changing_label(key,rect,e.caption,e.type_size,theme.text,weight,e.spacing_text)
+        if f.recording { fit = f.fit_text(rect,e.caption,font) }
+    } else { fit = f.label(rect,e.caption,font) }
     if exposed { let _ = f.access.add(key,.Text,e.caption,"",visible,.{}) }
     let named = !e.local_name.is_empty()
-    if f.recording && (exposed || (named && !e.has_press)) {
+    if !f.recording { return }
+    // A clipped decorative caption still needs a diagnostic. Keep its
+    // button as the only actionable and accessible node.
+    if !e.has_press && e.role.is_none() && (named || exposed || (shown && fit.shortened)) {
         f.details.push(ControlInfo { key,parent: if named { e.scope } else { parent },
             name: if named { e.local_name.clone() } else { "text" },role: "text",label: e.caption.clone(),
-            bounds: rect,target: rect,hit: visible,clip: f.bounds,shortened: fit.shortened,
-            visible: shown,exiting: f.paint_only,
-            estimated: fit.estimated,intrinsic: fit.intrinsic,available: rect.w })
-    }
+            bounds: rect,target: rect,hit: visible,clip: f.bounds,visible: shown,exiting: f.paint_only })
+    } else if !named || (!e.has_press && e.role.is_none()) { return }
+    // A named press target or cell already has a record from paint_el.
+    record_fit(mut f.details[f.details.len()-1],fit,rect.w)
 }
 
 @derive(Copy)
@@ -100,7 +104,7 @@ priv fn render_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Wid
     if f.failure.is_some() || !e.open && e.progress == 0.0 { return }
     // The sampled allocation already moves siblings. Applying a second
     // rectangle spring would separate their edges from the growing clip.
-    let resolved = snap_layout || e.reflowing || e.viewport.is_some()
+    let resolved = snap_layout || e.reflowing || e.direct_layout || e.viewport.is_some()
     let .Some(s) = e.presence else {
         paint_el(mut f,e,target,parent,inherited,decorative,origin,offset,mut masks,resolved,parent_fade)
         return
@@ -138,10 +142,10 @@ priv fn render_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Wid
     if moving { f.scene.unclip() }
     f.paint_only = passive
     f.bounds = previous
-    if !s.restore.is_empty() && first < f.order.len() {
+    if (!s.restore.is_empty() || !s.restore_id.is_empty()) && first < f.order.len() {
         let members = f.order.slice(first,f.order.len())
         f.pending_panels.push(Panel { key: e.id,target,bounds: target,members: move members,
-            restore: "${e.scope}/${s.restore}" })
+            restore: if s.restore_id.is_empty() { "${e.scope}/${s.restore}" } else { "@${s.restore_id}" } })
     }
 }
 
@@ -164,19 +168,40 @@ priv fn mark_reflow_hits(mut f: Frame, first: u64) {
     }
 }
 
+// Only walk the group under the pointer. Use the actual hit so that a
+// sibling above it wins, and keep the group out of the focus and hit lists.
+priv fn view_owns_hover(f: Frame, v: View, parent: u64) -> bool {
+    if v.style.disabled || v.kind is .Reveal(false) { return false }
+    let id = if v.logical.is_empty() { f.find_key(parent,v.name) ?? 0 } else { f.identified(v.logical) }
+    id != 0 && (id == f.hover || v.children.any({ child => view_owns_hover(f,child,id) }))
+}
+
+priv fn el_owns_hover(f: Frame, e: El) -> bool {
+    if !e.open || e.entering || e.inactive || e.alpha <= 0.0 { return false }
+    if e.has_press && e.id == f.hover { return true }
+    if e.widget is .Some(v) && view_owns_hover(f,v,if e.local_name.is_empty() { e.scope } else { e.id }) { return true }
+    e.children.any({ child => el_owns_hover(f,child) })
+}
+
 priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: WidgetTheme,
     decorative: bool, origin: Point, offset: Point, mut masks: Vec<ElMask>, snap_layout: bool, parent_fade: f32) {
     if f.failure.is_some() { return }
     let key = e.id
     let interactive = e.has_press
+    let header = e.accordion_part is .Header(_)
     if !finite_rect(target) {
         f.failure = bad_view(e.name,"bounds","Use finite dimensions and paint values")
         return
     }
-    let moving = key != 0 && e.timing != .Still
+    // Direct input still seeds stock bounds and fill for the next animated retarget.
+    let snap = e.timing == .Still
+    let moving = key != 0 && (!snap || e.stock_motion.is_some())
+    let start = if e.stock_motion.is_some() { control_start(f) } else { 0 }
+    let perceptual = e.stock_motion is .Some(.Oklab)
     let curve = e.timing.curve()
     let box = target
-    let bg = e.background
+    let data = e.role is .Some(.TreeItem) || e.role is .Some(.TableRow)
+    let bg = if data && !e.chosen { 0 } else { e.background }
     let ink = e.ink
     let radius = e.rounding
     let alpha = e.alpha
@@ -186,19 +211,20 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
         if e.window_motion {
             let carried = snap_layout && e.presence.is_some()
             let window = if carried { Rect.new(target.x+offset.x,target.y+offset.y,target.w,target.h) } else { target }
-            box = sample_rect(mut f,key,648,window,curve,0,carried)
+            box = sample_rect(mut f,key,648,window,curve,start,carried || snap)
         } else {
             let local = Rect.new(target.x-origin.x,target.y-origin.y,target.w,target.h)
-            box = sample_rect(mut f,key,640,local,curve,0,snap_layout)
+            box = sample_rect(mut f,key,640,local,curve,start,snap_layout || snap)
             box.x += origin.x
             box.y += origin.y
         }
-        bg = f.animate_color(key,641,bg,curve)
-        radius = f.animate(key,642,radius,curve)
-        alpha = f.animate(key,643,alpha,curve)
-        zoom = f.animate(key,646,zoom,curve)
-        outline = f.animate_color(key,647,outline,curve)
-        if ink != 0 { ink = f.animate_color(key,644,ink,curve) }
+        if !snap {
+            radius = f.animate(key,642,radius,curve)
+            alpha = f.animate(key,643,alpha,curve)
+            zoom = f.animate(key,646,zoom,curve)
+            outline = f.animate_color(key,647,outline,curve)
+            if ink != 0 { ink = f.animate_color(key,644,ink,curve) }
+        }
     }
     if !moving || !e.window_motion {
         box.x += offset.x
@@ -207,9 +233,20 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     radius = std.num.clamp(radius,0.0,std.num.min(box.w,box.h)*0.5)
     let theme = inherited
     if ink != 0 { theme.text = ink }
+    if !e.intrinsic && !e.inactive && e.group_ink is .Some(hot) {
+        theme.text = mix_color(theme.text,hot,f.group_hover)
+    }
     let style = WidgetStyle { theme, disabled: e.inactive, selected: e.chosen, hover_scale: e.over, press_scale: e.down_scale }
     style.theme.radius = radius
     let visible = el_visible(f.bounds.intersect(box),masks)
+    // A clipped overscan row keeps no selected ink. Reduced motion retains
+    // only a transparent starting point for a fresh keyboard selection.
+    if moving && data && f.reduced_motion && !snap {
+        if visible { bg = mix_color(0,e.background,reduced_row_progress(mut f,key,641,e.chosen,start)) }
+        else if !e.chosen { let _ = reduced_row_progress(mut f,key,641,false,start,0.0) }
+    } else if moving && (!data || visible) {
+        bg = palette_tint(mut f,key,641,bg,curve,0,start,snap,perceptual)
+    }
     let prior_passive = f.paint_only
     let first_target = f.order.len()
     let replacement: Option<Replacement> = .None
@@ -223,24 +260,64 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     }
     let group = f.group_hover
     if e.fade is .Some(range) { alpha *= range.x+(range.y-range.x)*group }
-    let active = interactive && visible && alpha > 0.0 && e.alpha > 0.0 && !f.paint_only
+    // Preserve the roving stop during reorder and after a manual scroll.
+    // Pressing Tab reveals that key again. Its pointer hit stays clipped.
+    let arriving = e.role is .Some(.Tab) && !e.skip_tab && !e.inactive && (e.chosen || f.has_focus(key)) &&
+        !f.bounds.is_empty() && !box.is_empty()
+    let live = (visible || arriving) && alpha > 0.0 && e.alpha > 0.0 && !f.paint_only
+    let active = interactive && live
+    let hover_group = !interactive && key != 0 && (e.hot_bg.is_some() || e.hot_line.is_some())
     if f.scrolling && interactive && !e.inactive && alpha > 0.0 && e.alpha > 0.0 &&
-        (visible || scroll_candidate(f,box,masks)) { let _ = scroll_stop(mut f,key,box) }
+        (visible || scroll_candidate(f,box,masks)) {
+        let _ = scroll_stop(mut f,key,box,false,if header { e.scope } else { 0 })
+    }
     let over = 0.0f32
     let pressure = 0.0f32
+    if e.skip_tab && !f.paint_only && !e.inactive { f.skip_tab(key) }
+    // Data cells describe a pressable row but never add nested input targets.
+    if live && !interactive && e.viewport.is_none() && e.role is .Some(role) &&
+        (!decorative || role is .TableCell) {
+        let state = e.group_state
+        if role is .ColumnHeader { state.read_only = true }
+        state.disabled = state.disabled || e.inactive
+        if !f.access.add(key,role,e.name,e.value,f.bounds.intersect(box),state) {
+            f.failure = bad_view(e.name,"key","Give the group a unique name and valid state")
+            return
+        }
+    }
     if active {
-        let role: AccessibleRole = if e.check.is_some() { .CheckBox } else { .Button }
-        if !register_widget(mut f,key,box,e.name,style,role,"",e.check ?? false,e.expanded_state) {
+        let role: AccessibleRole = e.role ?? (if e.check.is_some() { .CheckBox } else { .Button })
+        if !register_widget(mut f,key,box,e.name,style,role,e.value,e.check ?? false,e.expanded_state,
+            false,(role is .Slider | .Tab) && e.split.is_none(),e.group_state.read_only) {
             f.failure = bad_view(e.name,"key","Check the control name and duplicate targets")
             return
         }
         if !e.inactive && !f.paint_only {
+            if header { f.boxes[first_target].accordion = e.scope }
             if !e.message.is_empty() {
-                f.routes.push(Route { key,message: e.message.clone(),boolean: e.check.is_some() })
+                let route = Route { key,message: e.message.clone(),boolean: e.check.is_some() }
+                if e.split is .Some(t) {
+                    route.range = .Some(t.preferred)
+                    f.sliders.push(.{ key,rect:box,min:t.low,max:t.high,step:0.02,value:t.ratio,scrub:false,split:e.split })
+                }
+                f.routes.push(move route)
             }
-            over = f.hover_progress(key)
-            pressure = f.press_progress(key)
+            if data || role is .ColumnHeader {
+                if !e.chosen {
+                    let proxy = if role is .ColumnHeader { header_grip(f,e) } else { 0 }
+                    let hot = control_hovered(f,key,false,proxy)
+                    over = if data && f.reduced_motion && !snap {
+                        reduced_row_progress(mut f,key,319,hot,start,if hot { 0.0 } else { theme.motion.hover })
+                    } else { control_hover_progress(mut f,key,theme,control_start(f),hot) }
+                }
+            } else {
+                over = f.hover_progress(key)
+                pressure = f.press_progress(key)
+            }
         }
+    } else if hover_group && live && !e.inactive {
+        let hot = f.hover != 0 && (f.pointer.is_none() || f.pointer is .Some(p) && box.contains(p.x,p.y)) && el_owns_hover(f,e)
+        over = sample_hover(mut f,key,hot)
     }
     if e.hot_bg is .Some(hot) { bg = mix_color(bg,hot,over) }
     if e.hot_line is .Some(line) { outline = mix_color(outline,line,over) }
@@ -251,16 +328,21 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
         (shifted || f.moving_hits) {
         block_pointer(mut f,box,.Some(.{ box,radius }),masks,shifted)
     }
-    if interactive { f.group_hover = over }
+    if interactive || hover_group { f.group_hover = over }
     let first = f.scene.len()
     let previous = f.bounds
     let row_clip = f.scroll_clip
     if f.scrolling && e.mask { f.scroll_clip = .Some((row_clip ?? box).intersect(box)) }
     if e.shade != 0 { f.shadow(box,e.shade,radius,e.blur,e.drop) }
     let inside = f.scene.len()
+    let first_ring = f.panel_rings.len()
     if e.mask { f.bounds = previous.intersect(box) }
-    if e.stop is .Some(end) {
-        let stop = if moving { f.animate_color(key,645,end,curve) } else { end }
+    if e.face_intent is .Some(intent) {
+        style.intent = intent
+        let (fg,_) = button_face(mut f,key,box,style,true)
+        theme.text = fg
+    } else if e.stop is .Some(end) {
+        let stop = if moving { palette_tint(mut f,key,645,end,curve,0,start,snap,perceptual) } else { end }
         f.gradient(box,bg,stop,radius,e.down)
     } else { f.scene.fill(box,bg,radius) }
     if !e.picture.is_empty() {
@@ -268,16 +350,40 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
         crop.radius = radius
         let _ = f.artwork(box,e.picture,crop)
     }
+    if !e.scrim_stops.is_empty() {
+        let end = if e.scrim_down { Point { x: box.x,y: box.bottom() } } else { Point { x: box.right(),y: box.y } }
+        f.linear_gradient(box,.{ x: box.x,y: box.y },end,e.scrim_stops,radius)
+    }
     let area = el_content(e,box)
-    if f.recording && !e.local_name.is_empty() && (interactive || e.caption.is_empty()) {
-        f.details.push(ControlInfo { key,parent: e.scope,name: e.local_name.clone(),role: el_role(e),
+    if visible && e.accordion_part is .Header(phase) { accordion_arrow(mut f,area,phase,theme.muted) }
+    if e.loading is .Some(load) {
+        let draw = visible && el_visible(f.bounds.intersect(area),masks)
+        paint_loading(mut f,load,key,area,theme,live && !e.inactive,radius,draw)
+    }
+    if f.recording && !e.local_name.is_empty() && (interactive || e.role.is_some() || e.caption.is_empty()) {
+        f.details.push(ControlInfo { key,parent: e.scope,name: if e.logical.is_empty() { e.local_name.clone() } else { e.logical.clone() },role: el_role(e),
             label: e.name.clone(),bounds: box,target,hit: f.bounds.intersect(box),clip: f.bounds,
             visible: visible && alpha > 0.0,exiting: f.paint_only,moving: !same_box(target,box) })
     }
     f.paint_only = f.paint_only || e.alpha <= 0.0 || alpha <= 0.0 || e.inactive
+    let prior_selection = f.selecting
+    if interactive {
+        // Reads inside an interactive row are opt-in. A click belongs to
+        // its original action. A drag belongs to the text.
+        f.selecting = .{ control: if live && e.role.is_none() && e.check.is_none() { key } else { 0 } }
+    }
+    if e.selects is .Some(enabled) {
+        if !enabled { f.selecting = .{ control: f.selecting.control } }
+        else if f.selecting.group == 0 {
+            f.selecting.group = if key != 0 { key } else { f.key(parent,"\u{0}selection-${e.ordinal}") ?? 0 }
+        }
+    }
     if !e.caption.is_empty() { el_label(mut f,e,area,theme,parent,decorative || interactive,masks) }
     if e.other.present() {
         let _ = f.symbol(key,area,e.on,e.glyph,e.other,style)
+    } else if e.icon_angle is .Some(turn) {
+        let angle = if key == 0 { turn } else { f.animate_since(key,619,turn,curve,control_start(f)) }
+        let _ = paint_icon(mut f,area,e.glyph,style,theme.text,1.0,0,angle)
     } else if e.glyph.present() {
         let _ = paint_icon(mut f,area,e.glyph,style,theme.text,1.0,key)
     }
@@ -286,9 +392,15 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
         let clipped = f.bounds.intersect(area)
         if !masks.is_empty() && !el_visible(clipped,masks) && !scroll_candidate(f,area,masks) { f.paint_only = true }
         let scope = if e.local_name.is_empty() { e.scope } else { key }
-        let local_y = if f.scrolling { area.y } else { 0.0 }
-        if f.failure.is_none() && !render_view(mut f,view,scope,area,WidgetStyle { theme,disabled: e.inactive },
-            400,decorative || interactive,0.0,local_y) && f.failure.is_none() {
+        // A measured control follows its moving parent once. A named outer
+        // layer already owns the motion, as do scrolling and disclosure slots.
+        let local = e.intrinsic && !moving
+        let anchor = if local { origin }
+            else { Point { x: 0.0,y: if f.scrolling { area.y } else { 0.0 } } }
+        let dest = if local { el_content(e,target) } else { area }
+        if f.failure.is_none() && !render_view(mut f,view,scope,dest,WidgetStyle { theme,disabled: e.inactive },
+            400,decorative || interactive,anchor.x,anchor.y,area.x-dest.x,area.y-dest.y,.Overlay,e.expanded_state,
+            e.intrinsic && (moving || snap_layout || f.scrolling),e.group_ink,e.marks,f.selecting.group != 0) && f.failure.is_none() {
             f.failure = bad_view(view.name,"key","Check the embedded control and its key")
         }
         f.paint_only = passive
@@ -301,42 +413,72 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
         if guarded_mask { masks.push(ElMask { box,radius }) }
         el_children(mut f,e,target,if key != 0 { key } else { parent },theme,decorative || interactive,
             next_origin,.{ x: box.x-target.x,y: box.y-target.y },mut masks,snap_layout,parent_fade)
+        if live && e.role is .Some(.MenuBar) { bar_targets(mut f,e,f.bounds.intersect(box)) }
         if guarded_mask { let _ = try masks.pop() }
+    }
+    if prior_selection.group != f.selecting.group || prior_selection.control != f.selecting.control {
+        f.selecting = prior_selection
+    }
+    if e.keeps_selection && first_target < f.boxes.len() {
+        for i in first_target..f.boxes.len() { f.boxes[i].keep_selection = true }
     }
     f.paint_only = prior_passive
     f.group_hover = group
     f.scroll_clip = row_clip
     f.bounds = previous
-    if over > 0.0 && e.wash != 0 { f.scene.fill(box,mix_color(0,e.wash,over),radius) }
-    if e.mask { f.scene.clip_rounded_from(inside,box,radius) }
+    if interactive && over > 0.0 && e.wash != 0 { f.scene.fill(box,mix_color(0,e.wash,over),radius) }
+    if e.mask {
+        f.scene.clip_rounded_from(inside,box,radius)
+        if radius > 0.0 {
+            for i in first_ring..f.panel_rings.len() { f.panel_rings[i].masks.push(ElMask { box,radius }) }
+        }
+    }
     if outline != 0 { f.scene.stroke(box,outline,radius,e.stroke) }
     if active && !f.reduced_motion { apply_button_scale(mut f,first,box,style,over,pressure) }
-    if e.inactive { alpha *= 0.48 }
+    if e.inactive && !(e.face_intent is .Some(.Loading)) && !(e.role is .Some(.TreeItem)) { alpha *= 0.48 }
     if alpha < 1.0 || zoom != 1.0 { f.scene.fade_from(first,alpha,std.num.max(0.001,zoom),box.center()) }
     if replacement.take() is .Some(next) {
         paint_replacement(mut f,first,move next,(bg & 255) == 255 && alpha >= 1.0)
     }
-    if e.guard_input && f.pressed != 0 && e.revision is .Some(revision) &&
-        f.replacements.any({ old => old.key == key && old.revision != revision }) &&
+    if f.pressed != 0 && e.revision is .Some(revision) &&
+        (e.cancel_held || e.guard_input && f.replacements.any({ old => old.key == key && old.revision != revision })) &&
         first_target < f.order.len() && f.order[first_target..].any({ id => id == f.pressed }) {
         f.pressed = 0
     }
-    if active && key != f.pointer_focus { end_button(mut f,key,box,style) }
+    if active { end_button(mut f,key,box,style,e.hint,e.inset_focus) }
 }
 
 /// Place a composed root in an exact viewport. The frame owns measurement,
 /// input, the accessibility tree and the animation clock.
 pub fn Frame.place(mut f: Frame, bounds: Rect, move root: El, theme: WidgetTheme = .{}) -> bool {
-    if f.failure.is_some() { return false }
+    place_root(mut f,bounds,move root,theme,false).is_some()
+}
+
+priv fn place_root(mut f: Frame, bounds: Rect, move root: El, theme: WidgetTheme, fit: bool) -> Option<f32> {
+    if f.failure.is_some() { return .None }
+    if !finite_rect(bounds) || bounds.w < 0.0 || bounds.h < 0.0 {
+        f.failure = bad_view(root.local_name,"bounds","Supply finite bounds with nonnegative extents")
+        return .None
+    }
+    prepare_root(mut f,mut root,bounds.w,theme)
+    if f.failure.is_some() { return .None }
+    measure_el_height(mut f,mut root,bounds.w,theme)
+    let area = Rect.new(bounds.x,bounds.y,bounds.w,if fit { root.natural_h } else { bounds.h })
+    render_root(mut f,root,area,theme)
+    if f.failure.is_none() { .Some(area.h) } else { .None }
+}
+
+priv fn prepare_root(mut f: Frame, mut root: El, width: f32, theme: WidgetTheme, scope: u64 = 0) {
     f.mounted = true
     let declarations = Set.new<str>()
-    prepare_el(mut f,mut root,.{ size: theme.size, weight: 400 },bounds.w,mut declarations)
-    if f.failure.is_some() { return false }
-    measure_el_height(mut f,mut root,bounds.w,theme)
+    prepare_el(mut f,mut root,.{ size: theme.size, weight: 400 },width,mut declarations,theme,
+        scope,.None,false,false,!f.paint_only)
+}
+
+priv fn render_root(mut f: Frame, root: El, area: Rect, theme: WidgetTheme, scope: u64 = 0) {
     let masks: Vec<ElMask> = []
-    render_el(mut f,root,bounds,0,theme,false,.{ x: 0.0,y: 0.0 },.{ x: 0.0,y: 0.0 },mut masks)
+    render_el(mut f,root,area,scope,theme,false,.{ x: 0.0,y: 0.0 },.{ x: 0.0,y: 0.0 },mut masks)
     if f.failure.is_none() { finish_picker(mut f) }
-    f.failure.is_none()
 }
 
 /// Fill the window with a composed root.
@@ -348,8 +490,23 @@ pub fn Frame.show(mut f: Frame, move root: El, theme: WidgetTheme = .{}) -> bool
 /// Fill the window and require typed press bindings throughout the tree,
 /// including embedded View controls. Read committed actions with Frame.action<T>.
 pub fn Frame.show_actions<T: std.Json>(mut f: Frame, move root: El, theme: WidgetTheme = .{}) -> bool {
-    if f.failure.is_some() { return false }
+    let bounds = f.bounds
+    f.place_actions<T>(bounds,move root,theme)
+}
+
+/// Check typed actions across the whole tree and place it in a custom viewport.
+pub fn Frame.place_actions<T: std.Json>(mut f: Frame, bounds: Rect, move root: El, theme: WidgetTheme = .{}) -> bool {
+    typed_root<T>(mut f,bounds,move root,theme,false).is_some()
+}
+
+/// Draw a typed tree at the supplied x, y and width, returning its natural height.
+/// Use this when positioning custom artwork below a wrapping header. The supplied height is ignored.
+pub fn Frame.fit_actions<T: std.Json>(mut f: Frame, bounds: Rect, move root: El, theme: WidgetTheme = .{}) -> Option<f32> {
+    typed_root<T>(mut f,Rect.new(bounds.x,bounds.y,bounds.w,0.0),move root,theme,true)
+}
+
+priv fn typed_root<T: std.Json>(mut f: Frame, bounds: Rect, move root: El, theme: WidgetTheme, fit: bool) -> Option<f32> {
+    if f.failure.is_some() { return .None }
     f.failure = check_el_bindings<T>(root,0)
-    if f.failure.is_some() { return false }
-    f.show(move root,theme)
+    place_root(mut f,bounds,move root,theme,fit)
 }

@@ -4,7 +4,7 @@
 interfaces to AppKit, Core Graphics, Core Text and QuartzCore. The
 [macOS 26.7.3 arm64 job](https://github.com/KVoltNeon/SaltyUI/actions/runs/52374898952/job/162000316256)
 passed 241 BLOOD tests, the native and timer fairness probes and the AppKit picker
-probe. It built all eight v0.3.0 demos. See the [release verification record](validation.md#published-v030)
+probe. It built all eight v0.3.0 demos. See the [release verification record](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/docs/validation.md#published-v030)
 for the source revision and cross-platform archive comparison.
 
 ## Building on a Mac

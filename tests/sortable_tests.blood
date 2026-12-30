@@ -1,0 +1,508 @@
+namespace salty
+
+@derive(Copy,std.Json)
+priv enum Reorder { Handle(u64) }
+
+priv struct SortCase {
+    priv sort: Sortable = Sortable.new()
+    priv ids: Vec<u64> = [1,2,3,4]
+    priv locked: bool = false
+    priv dark: bool = false
+    priv step_ns: u64 = 0
+}
+
+priv fn sort_groups(p: SortCase, f: Frame) -> Vec<SortGroup> {
+    let rows: Vec<SortRow> = []
+    for i in 0..p.ids.len() {
+        rows.push(.{ handle:f.identified("handle-${p.ids[i]}"),bounds:Rect.new(0.0,i.to_f32()*40.0,f.bounds.w,40.0) })
+    }
+    [SortGroup { id:1,bounds:Rect.new(0.0,0.0,f.bounds.w,160.0),rows:move rows,locked:p.locked }]
+}
+
+impl Application for SortCase {
+    fn view(p: SortCase, mut f: Frame) {
+        f.set_background(if p.dark { 0x202020ff } else { 0xffffffff })
+        let groups = sort_groups(p,f)
+        let root = el()
+        let lifted: Option<El> = .None
+        for i in 0..p.ids.len() {
+            let id = p.ids[i]
+            let (dy,active) = p.sort.displacement(mut f,groups[0],i)
+            let handle = el().named("grip").identified("handle-$id").motion(.Still).size(28.0,40.0).fill(0x4477bbff)
+                .press("Move $id",Reorder.Handle(id))
+            let shade = if p.dark { 0x303030ff } else { 0xf0f0f0ff }
+            let body = row().named("row-$id").motion(.Still).absolute(0.0,groups[0].rows[i].bounds.y+dy)
+                .size(f.bounds.w,40.0).fill(shade).child(move handle)
+                .child(el().size(id.to_f32()*24.0,8.0).fill(0x77aa99ff))
+            if active { lifted = .Some(body.shadow()) } else { root.push(move body) }
+        }
+        let pointer = lifted.is_some()
+        if lifted.take() is .Some(body) { root.push(move body) }
+        let theme = if p.dark { WidgetTheme.dark() } else { WidgetTheme.light() }
+        if !pointer && p.sort.indicator(groups) is .Some(line) {
+            let bar = f.animate_rect_since(1,1,line,Tempo.Snap.curve(),p.step_ns)
+            root.push(el().named("destination").absolute(bar.x,bar.y).size(bar.w,bar.h)
+                .motion(.Still).radius(1.0).fill(theme.focus))
+        }
+        let _ = f.show_actions<Reorder>(move root,theme)
+    }
+    fn event(mut p: SortCase, e: Event, f: Frame, mut out: Commands) -> Update {
+        let groups = sort_groups(p,f)
+        match p.sort.handle(e,f,groups) {
+            .Ignored => return .Quiet
+            .Changed => p.step_ns = f.time_ns
+            .Move(m) => {
+                let .Some(i) = groups[0].rows.find_index({ r => r.handle == m.handle }) else { return .Quiet }
+                while i != m.index {
+                    let next = if i < m.index { i+1 } else { i-1 }
+                    p.ids.swap(i,next)
+                    i = next
+                }
+            }
+        }
+        .Redraw
+    }
+}
+
+priv fn sort_frame(p: SortCase) -> Frame {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,200.0))
+    f.focused = true
+    draw_at(p,mut f,.{ width:200.0,height:200.0 },1)
+    assert f.issue().is_none()
+    move f
+}
+
+priv fn sort_event(mut p: SortCase, mut f: Frame, kind: Kind, key: u64, y: f32 = 15.0, x: f32 = 10.0) {
+    let out = Commands.new()
+    let _ = dispatch(mut p,mut f,.{ kind,data:.{ key,x,y } },mut out)
+}
+
+test "reorder a dedicated handle past two row midpoints and stop scrolling at release" {
+    let p = SortCase {}
+    let f = sort_frame(p)
+    assert f.access.find(f.identified("handle-1"),.Button,.{}).is_some()
+    sort_event(mut p,mut f,.Down,1,15.0,100.0)
+    sort_event(mut p,mut f,.Move,0,110.0)
+    sort_event(mut p,mut f,.Up,1,110.0)
+    assert p.ids[0] == 1
+    sort_event(mut p,mut f,.Down,1)
+    sort_event(mut p,mut f,.Move,0,17.0,11.0)
+    assert p.sort.indicator(sort_groups(p,f)).is_none()
+    sort_event(mut p,mut f,.Move,0,110.0)
+    assert p.sort.indicator(sort_groups(p,f)) == .Some(Rect.new(0.0,119.0,200.0,2.0))
+    assert p.sort.auto_scroll(f.bounds,100.0,50.0,300.0,0.016).is_none()
+    assert p.sort.auto_scroll(f.bounds,0.0,0.0,300.0,0.016).is_none()
+    assert p.sort.auto_scroll(f.bounds,210.0,50.0,300.0,1.0) == .Some(80.0)
+    assert p.sort.auto_scroll(f.bounds,210.0,295.0,300.0,0.05) == .Some(300.0)
+    sort_event(mut p,mut f,.Up,1,110.0)
+    assert p.ids[2] == 1 && p.ids[0] == 2 && p.ids[3] == 4
+    assert p.sort.auto_scroll(f.bounds,210.0,50.0,300.0,0.016).is_none()
+}
+
+test "space and enter lift and drop, escape restores order and focus follows stable handle" {
+    let p = SortCase {}
+    let f = sort_frame(p)
+    for k in [9u64,9,32,40,35,13] { sort_event(mut p,mut f,.KeyDown,k) }
+    assert p.ids[3] == 2
+    draw_at(p,mut f,.{ width:200.0,height:200.0 },100000000)
+    assert f.has_focus(f.identified("handle-2"))
+    for k in [13u64,36,27] { sort_event(mut p,mut f,.KeyDown,k) }
+    assert p.ids[3] == 2 && p.sort.indicator(sort_groups(p,f)).is_none()
+}
+
+test "locking the origin during a drag prevents the pending release" {
+    let p = SortCase {}
+    let f = sort_frame(p)
+    sort_event(mut p,mut f,.Down,1)
+    sort_event(mut p,mut f,.Move,0,110.0)
+    p.locked = true
+    sort_event(mut p,mut f,.Up,1,110.0)
+    assert p.ids[0] == 1 && p.sort.indicator(sort_groups(p,f)).is_none()
+}
+
+test "moving into an empty list skips locked groups and rejects a late lock" {
+    let p = SortCase {}
+    let f = sort_frame(p)
+    let groups = sort_groups(p,f)
+    groups.push(.{ id:2,bounds:Rect.new(0.0,160.0,200.0,20.0),rows:[],locked:true })
+    groups.push(.{ id:3,bounds:Rect.new(0.0,180.0,200.0,20.0),rows:[] })
+    let id = f.identified("handle-1")
+    f.focus = id
+    for key in [32u64,39] { assert p.sort.handle(.{ kind:.KeyDown,data:.{ key } },f,groups) == .Changed }
+    assert p.sort.indicator(groups) == .Some(Rect.new(0.0,179.0,200.0,2.0))
+    groups[2].locked = true
+    assert p.sort.handle(.{ kind:.KeyDown,data:.{ key:13 } },f,groups) == .Changed
+    groups[2].locked = false
+    f.pressed = id
+    let start = Event { kind:.Down,data:.{ key:1,x:10.0,y:15.0 } }
+    let over = Event { kind:.Move,data:.{ x:10.0,y:190.0 } }
+    assert p.sort.handle(start,f,groups) == .Changed
+    assert p.sort.handle(over,f,groups) == .Changed
+    f.pressed = 0
+    f.releasing = id
+    let drop = Event { kind:.Up,data:.{ key:1,x:10.0,y:190.0 } }
+    assert p.sort.handle(drop,f,groups) == .Move(.{ handle:id,group:3,index:0 })
+}
+
+test "tab away cancels a lift and alt down moves the newly focused row" {
+    let p = SortCase {}
+    let f = sort_frame(p)
+    for k in [9u64,32,35,9] { sort_event(mut p,mut f,.KeyDown,k) }
+    assert p.sort.indicator(sort_groups(p,f)).is_none()
+    let out = Commands.new()
+    let _ = dispatch(mut p,mut f,.{ kind:.KeyDown,data:.{ key:40,modifiers:4 } },mut out)
+    assert p.ids[0] == 1 && p.ids[2] == 2
+}
+
+test "invalid release and interruption cancel without moving or retaining the indicator" {
+    for kind in [Kind.Up,Kind.Cancel,Kind.Blur,Kind.KeyDown] {
+        let p = SortCase {}
+        let f = sort_frame(p)
+        sort_event(mut p,mut f,.Down,1)
+        sort_event(mut p,mut f,.Move,0,145.0)
+        assert p.sort.indicator(sort_groups(p,f)).is_some()
+        sort_event(mut p,mut f,kind,if kind == .KeyDown { 27 } else { 1 },std.f32.NAN)
+        sort_event(mut p,mut f,.Up,1,145.0)
+        assert p.ids[0] == 1 && p.sort.indicator(sort_groups(p,f)).is_none()
+    }
+}
+
+test "lift follows a new press on a returning row and reduced motion settles its neighbors" {
+    let p = SortCase {}
+    let f = sort_frame(p)
+    let size = Packet { width:200.0,height:200.0 }
+    let id = f.identified("handle-1")
+    let next = f.identified("handle-2")
+    sort_event(mut p,mut f,.Down,1)
+    draw_at(p,mut f,size,50000000)
+    sort_event(mut p,mut f,.Move,0,110.0)
+    draw_at(p,mut f,size,100000000)
+    assert f.target_bounds(id) is .Some(r) && r.y == 95.0 && f.hit(10.0,110.0) == id
+    assert f.target_bounds(next) is .Some(r) && r.y > 0.0 && r.y < 40.0
+    sort_event(mut p,mut f,.KeyDown,27)
+    sort_event(mut p,mut f,.Up,1,110.0)
+    draw_at(p,mut f,size,150000000)
+    draw_at(p,mut f,size,250000000)
+    let .Some(box) = f.target_bounds(id) else { assert false; return }
+    assert box.y > 0.0 && box.y < 35.0
+    sort_event(mut p,mut f,.Down,1,box.y+2.0)
+    sort_event(mut p,mut f,.Move,0,box.y+82.0)
+    f.set_reduced_motion(true)
+    draw_at(p,mut f,size,300000000)
+    assert f.target_bounds(id) is .Some(r) && (r.y-box.y-80.0).abs() < 0.01
+    assert f.target_bounds(next) is .Some(r) && r.y == 0.0
+    sort_event(mut p,mut f,.Cancel,0)
+    draw_at(p,mut f,size,350000000)
+    assert f.target_bounds(id) is .Some(r) && r.y == 0.0
+    assert p.ids[0] == 1 && f.issue().is_none()
+}
+
+test "unequal rows yield by the lifted height and the adjacent gap in both directions" {
+    let p = SortCase {}
+    let f = sort_frame(p)
+    let groups = sort_groups(p,f)
+    groups[0].rows[0].bounds = Rect.new(0.0,0.0,200.0,20.0)
+    groups[0].rows[1].bounds = Rect.new(0.0,24.0,200.0,50.0)
+    groups[0].rows[2].bounds = Rect.new(0.0,80.0,200.0,40.0)
+    f.set_reduced_motion(true)
+    f.pressed = groups[0].rows[1].handle
+    assert p.sort.handle(.{ kind:.Down,data:.{ key:1,x:10.0,y:55.0 } },f,groups) == .Changed
+    assert p.sort.handle(.{ kind:.Move,data:.{ x:10.0,y:110.0 } },f,groups) == .Changed
+    let (down,lifted) = p.sort.displacement(mut f,groups[0],2)
+    assert !lifted && down == -56.0
+    assert p.sort.handle(.{ kind:.Move,data:.{ x:10.0,y:2.0 } },f,groups) == .Changed
+    let (up,active) = p.sort.displacement(mut f,groups[0],0)
+    assert !active && up == 54.0
+}
+
+test "grouped drag rechecks a stationary pointer after an edge scroll" {
+    for mode in [0u64,1,2] {
+        let p = SortCase {}
+        let f = sort_frame(p)
+        let groups = sort_groups(p,f)
+        groups.push(.{ id:2,bounds:Rect.new(0.0,160.0,200.0,20.0),rows:[],locked:true })
+        groups.push(.{ id:3,bounds:Rect.new(0.0,180.0,200.0,40.0),rows:[] })
+        if mode == 2 { groups[2].rows.push(.{ handle:5,bounds:Rect.new(0.0,180.0,200.0,40.0) }) }
+        let id = f.identified("handle-1")
+        f.pressed = id
+        let y = if mode == 0 { 170.0f32 } else { 190.0 }
+        let pointer = Event { kind:.Move,data:.{ x:10.0,y } }
+        assert p.sort.handle(.{ kind:.Down,data:.{ key:1,x:10.0,y:15.0 } },f,groups) == .Changed
+        assert p.sort.handle(pointer,f,groups) == .Changed
+        if mode == 0 {
+            assert p.sort.indicator(groups).is_none()
+            assert p.sort.auto_scroll(f.bounds,y,50.0,300.0,0.05).is_none()
+        } else {
+            assert p.sort.indicator(groups) == .Some(Rect.new(0.0,179.0,200.0,2.0))
+        }
+        if mode == 2 {
+            assert p.sort.auto_scroll(f.bounds,24.0,50.0,300.0,0.05) == .Some(40.25)
+            assert p.sort.auto_scroll(f.bounds,176.0,50.0,300.0,0.05) == .Some(59.75)
+            assert p.sort.auto_scroll(f.bounds,std.f32.NAN,50.0,300.0,0.05).is_none()
+            assert p.sort.auto_scroll(f.bounds,y,50.0,300.0,0.0).is_none()
+            let .Some(next) = p.sort.auto_scroll(f.bounds,y,50.0,300.0,0.05) else { assert false; return }
+            assert (next-69.921875).abs() < 0.0001
+            for g in mut groups {
+                g.bounds.y -= next-50.0
+                for r in mut g.rows { r.bounds.y -= next-50.0 }
+            }
+            assert p.sort.handle(pointer,f,groups) == .Changed
+            assert p.sort.indicator(groups) is .Some(rect) && (rect.y-199.078125).abs() < 0.0001
+        }
+        f.pressed = 0
+        f.releasing = id
+        let reply = p.sort.handle(.{ kind:.Up,data:.{ key:1,x:10.0,y } },f,groups)
+        if mode == 0 { assert reply == .Changed }
+        else { assert reply == .Move(.{ handle:id,group:3,index:mode-1 }) }
+        assert p.sort.indicator(groups).is_none()
+    }
+}
+
+test "the drop line disappears when the source is replaced before another event" {
+    let p = SortCase {}
+    let f = sort_frame(p)
+    sort_event(mut p,mut f,.Down,1)
+    sort_event(mut p,mut f,.Move,0,110.0)
+    let groups = sort_groups(p,f)
+    assert p.sort.indicator(groups).is_some()
+    groups[0].rows[0].handle = 5
+    assert p.sort.indicator(groups).is_none()
+    f.releasing = f.pressed
+    f.pressed = 0
+    assert p.sort.handle(.{ kind:.Up,data:.{ key:1,x:10.0,y:110.0 } },f,groups) == .Changed
+}
+
+test "nonfinite source, group and destination row geometry cannot commit a move" {
+    for mode in [0u64,1,2] {
+        let p = SortCase {}
+        let f = sort_frame(p)
+        let groups = sort_groups(p,f)
+        groups.push(.{ id:2,bounds:Rect.new(0.0,160.0,200.0,40.0),
+            rows:[SortRow { handle:5,bounds:Rect.new(0.0,160.0,200.0,40.0) }] })
+        let id = f.identified("handle-1")
+        f.pressed = id
+        let pointer = Event { kind:.Move,data:.{ x:10.0,y:190.0 } }
+        assert p.sort.handle(.{ kind:.Down,data:.{ key:1,x:10.0,y:15.0 } },f,groups) == .Changed
+        assert p.sort.handle(pointer,f,groups) == .Changed
+        assert p.sort.indicator(groups).is_some()
+        if mode == 0 { groups[0].rows[0].bounds.y = std.f32.NAN }
+        if mode == 1 { groups[1].bounds.w = std.f32.INFINITY }
+        if mode == 2 { groups[1].rows[0].bounds.h = std.f32.NAN }
+        assert p.sort.indicator(groups).is_none()
+        f.pressed = 0
+        f.releasing = id
+        assert p.sort.handle(.{ kind:.Up,data:.{ key:1,x:10.0,y:190.0 } },f,groups) == .Changed
+    }
+}
+
+priv struct GroupTransfer {
+    priv sort: Sortable = Sortable.new()
+    priv moved: bool = false
+}
+
+priv fn transfer_groups(p: GroupTransfer, f: Frame) -> Vec<SortGroup> {
+    let groups: Vec<SortGroup> = []
+    for id in [1u64,3] {
+        let bounds = Rect.new(0.0,if id == 1 { 0.0 } else { 180.0 },200.0,40.0)
+        let rows: Vec<SortRow> = []
+        if (id == 3) == p.moved { rows.push(.{ handle:f.identified("moving-grip"),bounds }) }
+        groups.push(.{ id,bounds,rows:move rows })
+    }
+    move groups
+}
+
+impl Application for GroupTransfer {
+    fn view(p: GroupTransfer, mut f: Frame) {
+        let groups = transfer_groups(p,f)
+        let index = if p.moved { 1u64 } else { 0u64 }
+        let (dy,_) = p.sort.displacement(mut f,groups[index],0)
+        let grip = el().named("grip").identified("moving-grip").motion(.Still)
+            .absolute(0.0,groups[index].bounds.y+dy).size(28.0,40.0).press("Move",Reorder.Handle(1))
+        let _ = f.show_actions<Reorder>(el().child(move grip))
+    }
+    fn event(mut p: GroupTransfer, e: Event, f: Frame, mut out: Commands) -> Update {
+        let groups = transfer_groups(p,f)
+        match p.sort.handle(e,f,groups) {
+            .Ignored => return .Quiet
+            .Changed => {}
+            .Move(m) => p.moved = m.group == 3 && m.index == 0 && m.handle == f.identified("moving-grip")
+        }
+        .Redraw
+    }
+}
+
+test "first paint after transfer to the same index in another group clears the old drag offset" {
+    let p = GroupTransfer {}
+    let size = Packet { width:200.0,height:400.0 }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,size.width,size.height))
+    f.focused = true
+    let out = Commands.new()
+    draw_at(p,mut f,size,1)
+    let id = f.identified("moving-grip")
+    assert id != 0 && f.hit(10.0,15.0) == id
+    let _ = dispatch(mut p,mut f,.{ kind:.Down,data:.{ key:1,x:10.0,y:15.0 } },mut out)
+    draw_at(p,mut f,size,50000000)
+    let _ = dispatch(mut p,mut f,.{ kind:.Move,data:.{ x:10.0,y:190.0 } },mut out)
+    draw_at(p,mut f,size,100000000)
+    assert f.target_bounds(id) == .Some(Rect.new(0.0,175.0,28.0,40.0)) && f.pressed == id
+    let _ = dispatch(mut p,mut f,.{ kind:.Up,data:.{ key:1,x:10.0,y:190.0 } },mut out)
+    assert p.moved
+    draw_at(p,mut f,size,150000000)
+    assert f.target_bounds(id) == .Some(Rect.new(0.0,180.0,28.0,40.0))
+    assert f.hit(10.0,190.0) == id && f.has_focus(id) && f.issue().is_none()
+}
+
+test "a drag before the second paint animates newly identified neighbors from their resting slots" {
+    let p = SortCase {}
+    let f = sort_frame(p)
+    let next = f.identified("handle-2")
+    assert f.target_bounds(next) is .Some(rest) && rest.y == 40.0
+    sort_event(mut p,mut f,.Down,1)
+    sort_event(mut p,mut f,.Move,0,110.0)
+    let size = Packet { width:200.0,height:200.0 }
+    draw_at(p,mut f,size,50000000)
+    assert f.target_bounds(f.identified("handle-1")) is .Some(held) && held.y == 95.0
+    let .Some(first) = f.target_bounds(next) else { assert false; return }
+    assert first.y > 0.0 && first.y < 40.0
+    draw_at(p,mut f,size,100000000)
+    assert f.target_bounds(next) is .Some(second) && second.y > 0.0 && second.y < first.y
+}
+
+test "keyboard insertion hides the current slot and keeps the two outer positions visible" {
+    let p = SortCase {}
+    let f = sort_frame(p)
+    let groups = sort_groups(p,f)
+    for k in [9u64,9,32] { sort_event(mut p,mut f,.KeyDown,k) }
+    assert p.sort.indicator(groups).is_none()
+    sort_event(mut p,mut f,.KeyDown,36)
+    assert p.sort.indicator(groups) == .Some(Rect.new(0.0,0.0,200.0,2.0))
+    sort_event(mut p,mut f,.KeyDown,35)
+    assert p.sort.indicator(groups) == .Some(Rect.new(0.0,158.0,200.0,2.0))
+    sort_event(mut p,mut f,.KeyDown,27)
+    assert p.sort.indicator(groups).is_none() && p.ids == [1u64,2,3,4]
+}
+
+// Exercise dispatch's synthesized Activate path as well as the reorder reply.
+priv struct SortButtons {
+    priv sort: Sortable = Sortable.new()
+    priv fallback: u64 = 0
+    priv ordinary: u64 = 0
+    priv moves: u64 = 0
+}
+
+impl Application for SortButtons {
+    fn view(p: SortButtons, mut f: Frame) {
+        let list = col()
+        for id in [1u64,2,3] {
+            list.push(el().named("button-$id").identified("button-$id").size(100.0,40.0).press("Button $id",id))
+        }
+        let _ = f.show_actions<u64>(move list)
+    }
+    fn event(mut p: SortButtons, e: Event, f: Frame, mut out: Commands) -> Update {
+        let rows: Vec<SortRow> = []
+        for id in [1u64,2] {
+            rows.push(.{ handle:f.identified("button-$id"),bounds:Rect.new(0.0,(id-1).to_f32()*40.0,100.0,40.0) })
+        }
+        let groups = [SortGroup { id:1,bounds:Rect.new(0.0,0.0,100.0,80.0),rows:move rows }]
+        match p.sort.handle(e,f,groups) {
+            .Changed => {}
+            .Move(_) => p.moves += 1
+            .Ignored => {
+                let .Some(id) = f.action<u64>(e) else { return .Quiet }
+                if id == 3 { p.ordinary += 1 } else { p.fallback += 1 }
+            }
+        }
+        .Redraw
+    }
+}
+
+priv fn sort_button_event(mut p: SortButtons, mut f: Frame, kind: Kind, key: u64, y: f32 = 15.0) {
+    let out = Commands.new()
+    let _ = dispatch(mut p,mut f,.{ kind,data:.{ key,x:10.0,y } },mut out)
+}
+
+test "pointer capture on a sortable button consumes Enter and Space without activating its fallback" {
+    let p = SortButtons {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,120.0))
+    f.focused = true
+    draw_at(p,mut f,.{ width:100.0,height:120.0 },1)
+    sort_button_event(mut p,mut f,.Down,1)
+    assert f.pressed != 0 && f.pressed == f.identified("button-1") && f.has_focus(f.pressed)
+    sort_button_event(mut p,mut f,.KeyDown,13)
+    sort_button_event(mut p,mut f,.Move,0,70.0)
+    sort_button_event(mut p,mut f,.KeyDown,32)
+    sort_button_event(mut p,mut f,.Up,1,70.0)
+    assert p.fallback == 0 && p.moves == 1 && p.ordinary == 0
+}
+
+test "press on another sortable button cancels a keyboard lift without leaking a click" {
+    let p = SortButtons {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,120.0))
+    f.focused = true
+    draw_at(p,mut f,.{ width:100.0,height:120.0 },1)
+    for key in [9u64,32,40] { sort_button_event(mut p,mut f,.KeyDown,key) }
+    sort_button_event(mut p,mut f,.Down,1,55.0)
+    assert f.pressed != 0 && f.pressed == f.identified("button-2")
+    sort_button_event(mut p,mut f,.Up,1,55.0)
+    assert p.moves == 0 && p.fallback == 0 && p.ordinary == 0
+    sort_button_event(mut p,mut f,.KeyDown,9)
+    assert f.has_focus(f.identified("button-3"))
+    for key in [13u64,32] { sort_button_event(mut p,mut f,.KeyDown,key) }
+    assert p.ordinary == 2 && p.moves == 0 && p.fallback == 0
+}
+
+test "vertical keyboard steps traverse ready groups and leave page keys to scrolling" {
+    let p = SortCase {}
+    let f = sort_frame(p)
+    let a = f.identified("handle-2")
+    let b = f.identified("handle-3")
+    let groups: Vec<SortGroup> = []
+    for id in [1u64,2,3] {
+        let top = if id == 3 { 100.0f32 } else { 0.0f32 }
+        if id == 2 {
+            groups.push(.{ id,bounds:Rect.new(0.0,80.0,200.0,20.0),rows:[],locked:true })
+            continue
+        }
+        let rows: Vec<SortRow> = []
+        for j in 0..2 {
+            rows.push(.{ handle:f.identified("handle-${id+j}"),bounds:Rect.new(0.0,top+j.to_f32()*40.0,200.0,40.0) })
+        }
+        groups.push(.{ id,bounds:Rect.new(0.0,top,200.0,80.0),rows:move rows })
+    }
+    f.focus = a
+    let keys = [32u64,40,34,33,38,35,40,36,38,35,27]
+    let positions = [-1.0f32,100.0,100.0,100.0,-1.0,178.0,178.0,0.0,0.0,178.0,-1.0]
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let reply = p.sort.handle(.{ kind:.KeyDown,data:.{ key } },f,groups)
+        if key == 33 || key == 34 { assert reply == .Ignored } else { assert reply == .Changed }
+        let line = p.sort.indicator(groups)
+        if positions[i] < 0.0 { assert line.is_none() }
+        else { assert line == .Some(Rect.new(0.0,positions[i],200.0,2.0)) }
+    }
+    for key in [13u64,35] { assert p.sort.handle(.{ kind:.KeyDown,data:.{ key } },f,groups) == .Changed }
+    assert p.sort.handle(.{ kind:.KeyDown,data:.{ key:13 } },f,groups) == .Move(.{ handle:a,group:3,index:2 })
+    assert p.sort.handle(.{ kind:.KeyDown,data:.{ key:40,modifiers:4 } },f,groups) == .Move(.{ handle:a,group:3,index:0 })
+    f.focus = b
+    assert p.sort.handle(.{ kind:.KeyDown,data:.{ key:38,modifiers:4 } },f,groups) == .Move(.{ handle:b,group:1,index:2 })
+    assert p.sort.indicator(groups).is_none()
+}
+
+test "keyboard insertion line retargets over the rows and reduced motion reaches the edge immediately" {
+    for reduced in [false,true] {
+        let p = SortCase {}
+        let f = sort_frame(p)
+        f.set_reduced_motion(reduced)
+        for key in [9u64,9,32,40] { sort_event(mut p,mut f,.KeyDown,key) }
+        draw_at(p,mut f,.{ width:200.0,height:200.0 },50000000)
+        assert f.animated_rect(1,1) == .Some(Rect.new(0.0,119.0,200.0,2.0))
+        sort_event(mut p,mut f,.KeyDown,35)
+        draw_at(p,mut f,.{ width:200.0,height:200.0 },100000000)
+        let .Some(line) = f.animated_rect(1,1) else { assert false; return }
+        if reduced { assert line.y == 158.0 } else { assert line.y > 119.0 && line.y < 158.0 }
+        assert f.hit(12.0,line.y) == f.identified("handle-4")
+        sort_event(mut p,mut f,.KeyDown,27)
+        draw_at(p,mut f,.{ width:200.0,height:200.0 },150000000)
+        assert f.animated_rect(1,1).is_none() && f.has_focus(f.identified("handle-2"))
+    }
+}

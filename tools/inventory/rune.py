@@ -14,6 +14,10 @@ import subprocess
 import tarfile
 import tempfile
 import tomllib
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from archived import inventory_tables
 
 from tree_sitter import Language, Parser
 import tree_sitter_rust
@@ -296,13 +300,13 @@ def main():
     if not options.check:
         return generate(options.checkout.resolve())
     expected = OUT
-    with tempfile.TemporaryDirectory() as temp:
+    with tempfile.TemporaryDirectory() as temp, inventory_tables("rune") as tables:
         OUT = Path(temp)
         generate(options.checkout.resolve())
         for file in sorted(OUT.iterdir()):
             original = expected / file.name
             if file.suffix == ".xz":
-                same = lzma.decompress(file.read_bytes()) == lzma.decompress(original.read_bytes())
+                same = lzma.decompress(file.read_bytes()) == lzma.decompress((tables / file.name).read_bytes())
             else:
                 same = file.read_bytes() == original.read_bytes()
             if not same:

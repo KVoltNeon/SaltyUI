@@ -1,21 +1,103 @@
 // GTK 3 platform bindings, for one GLib main context on the UI thread.
 // BLOOD owns state, input routing, composition, layout and the display list.
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "window.h"
 #include <gtk/gtk.h>
 #include <gtk/gtk-a11y.h>
 #include <pango/pangocairo.h>
+#include <pango/pangofc-fontmap.h>
+#include <hb-ot.h>
+#include <cairo-ft.h>
+#include <freetype/ftdriver.h>
+#include <freetype/ftmodapi.h>
+#include <math.h>
 #include <limits.h>
 #include <string.h>
 
+// Keep the app font and its fallback configuration private to SaltyUI.
+// Do not change the process default font map used by native GTK dialogs.
+static struct {
+    PangoFontMap *map;
+    cairo_font_options_t *options;
+    FcCharSet *coverage;
+    char *family, *variable_file;
+    float tracking, display_at, display_em, optical;
+    gboolean in_use;
+} face;
+
+// A host can provide static faces with the same family name. Prefer the
+// requested weight-variable file on our map and retain system fallback.
+static void prefer_variable_file(FcPattern *pattern, gpointer file) {
+    FcPatternDel(pattern,FC_FILE);
+    FcPatternAddString(pattern,FC_FILE,file);
+}
+
+// Pango otherwise derives opsz from point size. Use the font's own default
+// for plain installation and reserve automatic optical sizing for authored
+// tracking. Only fonts with TrueType instructions get full grid fitting.
+static void font_defaults(hb_face_t *font) {
+    hb_ot_var_axis_info_t axis;
+    if (hb_ot_var_find_axis_info(font,HB_OT_TAG_VAR_AXIS_OPTICAL_SIZE,&axis))
+        face.optical = axis.default_value;
+    hb_blob_t *program = hb_face_reference_table(font,HB_TAG('f','p','g','m'));
+    gboolean hinted = hb_blob_get_length(program) > 0;
+    face.options = cairo_font_options_create();
+    cairo_font_options_set_hint_metrics(face.options,CAIRO_HINT_METRICS_OFF);
+    cairo_font_options_set_hint_style(face.options,hinted ? CAIRO_HINT_STYLE_FULL : CAIRO_HINT_STYLE_SLIGHT);
+    hb_blob_destroy(program);
+}
+
+static void font_info(const char *file) {
+    hb_blob_t *blob = hb_blob_create_from_file(file);
+    hb_face_t *font = hb_face_create(blob,0);
+    hb_ot_var_axis_info_t weight;
+    if (hb_ot_var_find_axis_info(font,HB_OT_TAG_VAR_AXIS_WEIGHT,&weight)) {
+        face.variable_file = g_canonicalize_filename(file,NULL);
+        pango_fc_font_map_set_default_substitute(PANGO_FC_FONT_MAP(face.map),
+            prefer_variable_file,face.variable_file,NULL);
+    }
+    if (!face.tracking && !face.display_at && !face.display_em) font_defaults(font);
+    hb_face_destroy(font);
+    hb_blob_destroy(blob);
+}
+
 uint32_t sui_render_install_font(const char *path, size_t n, float tracking, float at, float em) {
-    (void)path; (void)n; (void)tracking; (void)at; (void)em;
-    return 0;
+    if (face.in_use || face.map || !path || !n || n >= 32768 || !g_utf8_validate(path,n,NULL) ||
+        !isfinite(tracking) || !isfinite(at) || !isfinite(em) || at < 0) return 0;
+    char *file = g_strndup(path,n);
+    FcConfig *config = FcInitLoadConfigAndFonts();
+    FcFontSet *fonts = config && FcConfigAppFontAddFile(config,(const FcChar8 *)file)
+        ? FcConfigGetFonts(config,FcSetApplication) : NULL;
+    FcChar8 *family = NULL;
+    if (fonts && fonts->nfont && FcPatternGetString(fonts->fonts[0],FC_FAMILY,0,&family) == FcResultMatch) {
+        PangoFontMap *map = pango_cairo_font_map_new_for_font_type(CAIRO_FONT_TYPE_FT);
+        if (map) {
+            pango_fc_font_map_set_config(PANGO_FC_FONT_MAP(map),config);
+            face.map = map;
+            face.family = g_strdup((const char *)family);
+            face.tracking = tracking;
+            face.display_at = at;
+            face.display_em = em;
+            font_info(file);
+            // The private map retains the application font configuration.
+            FcCharSet *coverage;
+            if (face.options && FcPatternGetCharSet(fonts->fonts[0],FC_CHARSET,0,&coverage) == FcResultMatch &&
+                FcCharSetHasChar(coverage,' ')) face.coverage = coverage;
+        }
+    }
+    g_free(file);
+    if (config) FcConfigDestroy(config);
+    return face.map != NULL;
 }
 
 typedef struct {
     uint64_t id;
     GtkWidget *win, *area;
     GHashTable *pictures;
+    GQueue recent_pictures;
+    gsize picture_bytes;
     GtkIMContext *im;
     gboolean composing;
     cairo_surface_t *surface;
@@ -24,8 +106,8 @@ typedef struct {
     GdkEvent *trigger;
 } Window;
 typedef struct { SuiEvent packet; uint32_t length; char bytes[]; } Message;
-typedef struct { uint64_t key; uint32_t role, state; float x, y, width, height; } Semantic;
-uint32_t sui_accessibility_publish(uint64_t id, const Semantic *items, size_t count, const char *strings, size_t n);
+_Static_assert(sizeof(SemanticEntry) == 32, "SemanticEntry ABI");
+uint32_t sui_accessibility_publish(uint64_t id, const SemanticEntry *items, size_t count, const char *strings, size_t n);
 static GQueue queue = G_QUEUE_INIT;
 static GHashTable *windows;
 static uint64_t next_id;
@@ -106,6 +188,7 @@ static uint64_t key_code(guint code) {
     case GDK_KEY_Down: return 40;
     case GDK_KEY_Insert: return 45;
     case GDK_KEY_Delete: return 46;
+    case GDK_KEY_Menu: return 93;
     // Keep printable punctuation separate from navigation and editing commands.
     case ';': case ':': return 186;
     case '=': case '+': return 187;
@@ -162,7 +245,7 @@ static gboolean input(GtkWidget *widget, GdkEvent *event, Window *w) {
         GdkEventScroll *e = &event->scroll;
         double dy = e->direction == GDK_SCROLL_SMOOTH ? -e->delta_y :
                     e->direction == GDK_SCROLL_UP ? 1 : e->direction == GDK_SCROLL_DOWN ? -1 : 0;
-        if (dy) emit(w, WHEEL, 0, x, y, dy, mods, NULL);
+        if (dy) emit(w, WHEEL, e->direction == GDK_SCROLL_SMOOTH, x, y, dy, mods, NULL);
         break;
     }
     default: return FALSE;
@@ -172,9 +255,14 @@ static gboolean input(GtkWidget *widget, GdkEvent *event, Window *w) {
 
 static void preedit(GtkIMContext *im, Window *w) {
     char *text = NULL;
-    gtk_im_context_get_preedit_string(im, &text, NULL, NULL);
+    gint cursor = -1;
+    gtk_im_context_get_preedit_string(im, &text, NULL, &cursor);
     w->composing = text && *text;
-    emit(w, COMPOSING, 0, 0, 0, 0, 0, text);
+    // GTK counts characters. Zero in the packet means no cursor was supplied.
+    uint64_t key = 0;
+    if (w->composing && cursor >= 0 && cursor <= g_utf8_strlen(text,-1))
+        key = (uint64_t)(g_utf8_offset_to_pointer(text,cursor)-text) + 1;
+    emit(w, COMPOSING, key, 0, 0, 0, 0, text);
     g_free(text);
 }
 static void commit(GtkIMContext *im, const char *text, Window *w) {
@@ -210,6 +298,7 @@ int32_t sui_start(void) {
 uint64_t sui_open(const char *title, size_t len, int width, int height) {
     if (!windows || width <= 0 || height <= 0 || len > INT_MAX) return 0;
     Window *w = g_new0(Window, 1);
+    face.in_use = TRUE;
     w->id = ++next_id;
     g_hash_table_insert(windows, GSIZE_TO_POINTER((gsize)w->id), w);
     w->win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
@@ -388,7 +477,125 @@ static void round_box(cairo_t *cr, float x, float y, float w, float h, float r) 
         cairo_close_path(cr);
     } else cairo_rectangle(cr, x, y, w, h);
 }
-static PangoLayout *layout(cairo_t *cr, const char *s, size_t n, float size, unsigned weight);
+static void track_layout(PangoLayout *line, double width) {
+    PangoAttrList *attrs = pango_attr_list_new();
+    int spacing = (int)CLAMP(width*PANGO_SCALE, G_MININT, G_MAXINT);
+    pango_attr_list_insert(attrs,pango_attr_letter_spacing_new(spacing));
+    pango_layout_set_attributes(line,attrs);
+    pango_attr_list_unref(attrs);
+}
+
+// A neighboring fallback run can give ordinary spaces a different advance.
+// Keep the installed face for those spaces without changing the script run.
+static void primary_spaces(PangoLayout *line, const char *s, size_t n) {
+    PangoAttrList *attrs = NULL;
+    for (size_t i = 1; i < n; ++i) {
+        if (s[i] != ' ' || (unsigned char)s[i-1] < 128) continue;
+        const char *prev = g_utf8_find_prev_char(s,s+i);
+        if (!prev) continue;
+        gunichar c = g_utf8_get_char_validated(prev,s+i-prev);
+        if (c > 0x10ffff || FcCharSetHasChar(face.coverage,c)) continue;
+        size_t first = i;
+        while (i+1 < n && s[i+1] == ' ') ++i;
+        if (i+1 < n && (unsigned char)s[i+1] >= 128) {
+            // Do not put an attribute boundary inside a marked space.
+            gunichar next = g_utf8_get_char_validated(s+i+1,n-i-1);
+            if (next > 0x10ffff || g_unichar_ismark(next) || next == 0x200d) continue;
+        }
+        PangoAttribute *space = pango_attr_fallback_new(FALSE);
+        space->start_index = first;
+        space->end_index = i+1;
+        if (!attrs) attrs = pango_attr_list_new();
+        pango_attr_list_insert(attrs,space);
+    }
+    if (attrs) {
+        pango_layout_set_attributes(line,attrs);
+        pango_attr_list_unref(attrs);
+    }
+}
+
+static PangoLayout *layout(cairo_t *cr, const char *s, size_t n, float size, unsigned weight, const float *tracking);
+
+// Respect the original GTK and explicit serif/mono contexts.
+static gboolean grid_text(PangoLayout *line) {
+    return face.options && pango_context_get_font_map(pango_layout_get_context(line)) == face.map;
+}
+
+// Rune 4db55851 (MIT) rounds ascent and descent independently and floors
+// the half-leading. Keep fallback glyphs on the primary face's baseline.
+static void primary_metrics(PangoLayout *line, double scale, double *ascent, double *descent) {
+    PangoFontMetrics *m = pango_context_get_metrics(pango_layout_get_context(line),
+        pango_layout_get_font_description(line),NULL);
+    *ascent = round(pango_font_metrics_get_ascent(m)*scale/PANGO_SCALE);
+    *descent = round(pango_font_metrics_get_descent(m)*scale/PANGO_SCALE);
+    pango_font_metrics_unref(m);
+}
+
+static double label_top(cairo_t *cr, PangoLayout *line, double y, double h, double height) {
+    if (!grid_text(line)) return y + (h-height)*0.5;
+    double sx,sy,ascent,descent;
+    cairo_surface_get_device_scale(cairo_get_target(cr),&sx,&sy);
+    primary_metrics(line,sy,&ascent,&descent);
+    double leading = floor((h*sy-ascent-descent)*0.5);
+    double base = pango_layout_get_baseline(line)/(double)PANGO_SCALE;
+    double pixel = round(y*sy)+ascent+leading;
+    // Tight line boxes can cut off accents or a taller fallback script.
+    PangoRectangle ink;
+    pango_layout_get_extents(line,&ink,NULL);
+    double first = round(y*sy) + ceil((base - ink.y/(double)PANGO_SCALE)*sy);
+    double last = round((y+h)*sy) + floor((base - (ink.y+ink.height)/(double)PANGO_SCALE)*sy);
+    pixel = first <= last ? CLAMP(pixel,first,last) : round((first+last)*0.5);
+    return pixel/sy-base;
+}
+
+// FreeType's increase-x-height example uses 14 pixels per em. At 13 px the
+// bundled Inter variable face otherwise loses two rows on capitals.
+enum { SMALL_PPEM_LIMIT = 14 };
+
+// Cairo may share a FreeType face across font maps. Restrict the adjustment
+// to the installed file, excluding fallback runs, and restore it after paint.
+static cairo_scaled_font_t *small_face(PangoLayout *layout) {
+    if (!face.variable_file || !grid_text(layout) || face.optical <= 0 ||
+        cairo_font_options_get_hint_style(face.options) != CAIRO_HINT_STYLE_SLIGHT ||
+        pango_font_description_get_size(pango_layout_get_font_description(layout)) > SMALL_PPEM_LIMIT*PANGO_SCALE)
+        return NULL;
+    PangoLayoutLine *line = pango_layout_get_line_readonly(layout,0);
+    for (GSList *run = line ? line->runs : NULL; run; run = run->next) {
+        PangoFont *font = ((PangoLayoutRun *)run->data)->item->analysis.font;
+        FcPattern *pattern = pango_fc_font_get_pattern(PANGO_FC_FONT(font));
+        FcChar8 *file = NULL;
+        if (pattern && FcPatternGetString(pattern,FC_FILE,0,&file) == FcResultMatch &&
+            !strcmp((const char *)file,face.variable_file))
+            return pango_cairo_font_get_scaled_font(PANGO_CAIRO_FONT(font));
+    }
+    return NULL;
+}
+
+static gboolean x_height(cairo_scaled_font_t *font, FT_UInt limit, FT_UInt *old) {
+    FT_Face ft = cairo_ft_scaled_font_lock_face(font);
+    if (!ft) return FALSE;
+    FT_Prop_IncreaseXHeight x = {ft,0};
+    FT_Library lib = ft->glyph->library;
+    gboolean ok = !old || !FT_Property_Get(lib,"autofitter","increase-x-height",&x);
+    if (ok) {
+        if (old) *old = x.limit;
+        x.limit = limit;
+        ok = !FT_Property_Set(lib,"autofitter","increase-x-height",&x);
+    }
+    cairo_ft_scaled_font_unlock_face(font);
+    return ok;
+}
+
+static void show_label(cairo_t *cr, PangoLayout *line, double x, double y, double h, int height) {
+    cairo_move_to(cr,x,label_top(cr,line,y,h,height/(double)PANGO_SCALE));
+    cairo_scaled_font_t *font = small_face(line);
+    FT_UInt old;
+    gboolean changed = font && x_height(font,SMALL_PPEM_LIMIT,&old);
+    pango_cairo_show_layout(cr,line);
+    if (changed) x_height(font,old,NULL);
+    cairo_new_path(cr);
+}
+
 #include "premium_linux.inc"
 void sui_render_box(uint64_t id, float x, float y, float w, float h, uint32_t c, float r, float stroke) {
     cairo_t *cr = context(id);
@@ -408,21 +615,38 @@ void sui_render_line(uint64_t id, float x, float y, float x2, float y2, uint32_t
     cairo_stroke(cr);
 }
 
-static PangoLayout *layout(cairo_t *cr, const char *s, size_t n, float size, unsigned weight) {
+static PangoLayout *layout(cairo_t *cr, const char *s, size_t n, float size, unsigned weight, const float *tracking) {
     if (n > INT_MAX || !(size > 0) || size > 100000) return NULL;
-    PangoLayout *l;
-    if (cr) l = pango_cairo_create_layout(cr);
-    else {
-        PangoContext *ctx = pango_font_map_create_context(pango_cairo_font_map_get_default());
-        l = pango_layout_new(ctx);
-        g_object_unref(ctx);
-    }
-    PangoFontDescription *font = pango_font_description_new();
+    face.in_use = TRUE;
     const unsigned family = weight & 0xfffff000u;
-    pango_font_description_set_family(font, family == 0x53551000u ? "serif" :
-        family == 0x53552000u ? "monospace" : "sans-serif");
-    if (family == 0x53551000u || family == 0x53552000u) weight &= 0xfffu;
-    pango_font_description_set_weight(font, weight > 0 && weight <= 999 ? (PangoWeight)weight : PANGO_WEIGHT_NORMAL);
+    const gboolean serif = family == 0x53551000u, mono = family == 0x53552000u;
+    const gboolean custom = face.map && !serif && !mono;
+    PangoContext *ctx = pango_font_map_create_context(custom ? face.map : pango_cairo_font_map_get_default());
+    if (cr) pango_cairo_update_context(cr,ctx);
+    if (custom) {
+        pango_context_set_round_glyph_positions(ctx,FALSE);
+        if (face.options) pango_cairo_context_set_font_options(ctx,face.options);
+    }
+    PangoLayout *l = pango_layout_new(ctx);
+    g_object_unref(ctx);
+    PangoFontDescription *font = pango_font_description_new();
+    pango_font_description_set_family(font,serif ? "serif" : mono ? "monospace" : custom ? face.family : "sans-serif");
+    if (serif || mono) weight &= 0xfffu;
+    if (!weight || weight > 999) weight = PANGO_WEIGHT_NORMAL;
+    pango_font_description_set_weight(font,(PangoWeight)weight);
+    if (custom) {
+        char axes[64], optical[G_ASCII_DTOSTR_BUF_SIZE];
+        g_ascii_dtostr(optical,sizeof optical,face.optical > 0 ? face.optical : size);
+        g_snprintf(axes,sizeof axes,"wght=%u,opsz=%s",weight,optical);
+        pango_font_description_set_variations(font,axes);
+    }
+    // Explicit spacing replaces the face default, as in DirectWrite.
+    if (tracking) track_layout(l,*tracking);
+    else if (custom) {
+        double spacing = face.display_at > 0 && size >= face.display_at ? (double)size * face.display_em : face.tracking;
+        if (spacing != 0) track_layout(l,spacing);
+        else if (face.coverage && s) primary_spaces(l,s,n);
+    }
     pango_font_description_set_absolute_size(font, size * PANGO_SCALE);
     pango_layout_set_font_description(l, font);
     pango_font_description_free(font);
@@ -431,20 +655,28 @@ static PangoLayout *layout(cairo_t *cr, const char *s, size_t n, float size, uns
 }
 
 typedef struct { float width, height, baseline; } Metrics;
-uint32_t sui_render_metrics(const char *s, size_t n, float size, unsigned weight, Metrics *out) {
-    PangoLayout *l = layout(NULL, s, n, size, weight);
+uint32_t sui_render_tracked_metrics(const char *s, size_t n, float size, uint32_t weight, float tracking, Metrics *out) {
+    if (!isfinite(tracking)) return 0;
+    PangoLayout *l = layout(NULL, s, n, size, weight, tracking != 0 ? &tracking : NULL);
     if (!l) return 0;
     gboolean ok = out && pango_layout_get_line_count(l) == 1;
     if (ok) {
         int w, h;
         pango_layout_get_size(l, &w, &h);
         *out = (Metrics){w / (float)PANGO_SCALE, h / (float)PANGO_SCALE, pango_layout_get_baseline(l) / (float)PANGO_SCALE};
+        if (grid_text(l) && out->baseline >= 0.5f) {
+            out->height = roundf(out->baseline) + roundf(out->height-out->baseline);
+            out->baseline = roundf(out->baseline);
+        }
     }
     g_object_unref(l);
     return ok;
 }
+uint32_t sui_render_metrics(const char *s, size_t n, float size, unsigned weight, Metrics *out) {
+    return sui_render_tracked_metrics(s,n,size,weight,0,out);
+}
 uint64_t sui_render_hit(const char *s, size_t n, float size, unsigned weight, float x) {
-    PangoLayout *l = layout(NULL, s, n, size, weight);
+    PangoLayout *l = layout(NULL, s, n, size, weight, NULL);
     if (!l) return UINT64_MAX;
     uint64_t result = UINT64_MAX;
     if (pango_layout_get_line_count(l) == 1 && x == x) {
@@ -456,30 +688,64 @@ uint64_t sui_render_hit(const char *s, size_t n, float size, unsigned weight, fl
     g_object_unref(l);
     return result;
 }
+// Keep the insertion bar and candidate anchor stable when a cursor crosses
+// a fallback run. Geometry is in DIPs on both the paint and measurement paths.
+static SuiCaret insertion_bar(PangoLayout *line, int byte, float h, int height) {
+    PangoRectangle r;
+    pango_layout_get_cursor_pos(line,byte,&r,NULL);
+    SuiCaret bar = {r.x/(float)PANGO_SCALE,
+        (h-height/(float)PANGO_SCALE)*0.5f+r.y/(float)PANGO_SCALE,r.height/(float)PANGO_SCALE};
+    if (grid_text(line) && pango_layout_get_line_count(line) == 1) {
+        double ascent,descent;
+        primary_metrics(line,1,&ascent,&descent);
+        // A fallback can reserve far more space than its actual glyphs use.
+        // Extend the primary line only for ink outside its ascent or descent.
+        PangoRectangle ink;
+        pango_layout_get_extents(line,&ink,NULL);
+        double base = pango_layout_get_baseline(line);
+        double extent = fmax(ascent,ceil((base-ink.y)/PANGO_SCALE)) +
+            fmax(descent,ceil((ink.y-base+ink.height)/PANGO_SCALE));
+        if (extent > 0) { bar.height = extent; bar.y = (h-bar.height)*0.5f; }
+    }
+    return bar;
+}
+
 uint32_t sui_render_caret(float w, float h, const char *s, size_t n, uint64_t byte,
                           float size, uint32_t weight, SuiCaret *out) {
     if (!out || (!s && n) || !(w > 0) || !(h > 0) || byte > n || n > INT_MAX ||
         (byte < n && ((unsigned char)s[byte] & 192) == 128)) return 0;
-    PangoLayout *l = layout(NULL, s, n, size, weight);
+    PangoLayout *l = layout(NULL, s, n, size, weight, NULL);
     if (!l) return 0;
     gboolean ok = pango_layout_get_line_count(l) == 1 && byte <= strlen(pango_layout_get_text(l));
     if (ok) {
         int height;
-        PangoRectangle r;
         pango_layout_get_size(l, NULL, &height);
-        pango_layout_get_cursor_pos(l, (int)byte, &r, NULL);
-        out->x = r.x / (float)PANGO_SCALE;
-        out->y = (h - height / (float)PANGO_SCALE) * 0.5f + r.y / (float)PANGO_SCALE;
-        out->height = r.height / (float)PANGO_SCALE;
+        *out = insertion_bar(l,(int)byte,h,height);
     }
     g_object_unref(l);
     return ok;
 }
+uint32_t sui_render_cursor_stops(const char *s, size_t n, float size, unsigned weight,
+        const uint64_t *offsets, size_t count, float *positions, size_t capacity) {
+    if (!sui_cursor_request(s,n,size,offsets,count,positions,capacity) ||
+        !g_utf8_validate(n ? s : "",n,NULL)) return 0;
+    PangoLayout *line = layout(NULL,s,n,size,weight,NULL);
+    if (!line) return 0;
+    gboolean ok = pango_layout_get_line_count(line) == 1;
+    for (size_t i = 0; ok && i < count; ++i) {
+        PangoRectangle bar;
+        pango_layout_get_cursor_pos(line,(int)offsets[i],&bar,NULL);
+        positions[i] = bar.x / (float)PANGO_SCALE;
+    }
+    g_object_unref(line);
+    return ok;
+}
+
 static void paint_text(uint64_t id, float x, float y, float w, float h, const char *s, size_t n,
                        uint64_t a, uint64_t b, float size, uint32_t c, unsigned weight) {
     cairo_t *cr = context(id);
     if (!cr) return;
-    PangoLayout *l = layout(cr, s, n, size, weight);
+    PangoLayout *l = layout(cr, s, n, size, weight, NULL);
     if (!l) return;
     int height;
     pango_layout_get_size(l, NULL, &height);
@@ -487,13 +753,10 @@ static void paint_text(uint64_t id, float x, float y, float w, float h, const ch
     sui_render_clip(id, x, y, w, h);
     color(cr, c);
     if (a == UINT64_MAX) {
-        cairo_move_to(cr, x, top);
-        pango_cairo_show_layout(cr, l);
-        cairo_new_path(cr);
+        show_label(cr,l,x,y,h,height);
     } else if (a == b && b <= n) {
-        PangoRectangle r;
-        pango_layout_get_cursor_pos(l, (int)a, &r, NULL);
-        cairo_rectangle(cr, x + r.x / (double)PANGO_SCALE, top + r.y / (double)PANGO_SCALE, 1, r.height / (double)PANGO_SCALE);
+        SuiCaret bar = insertion_bar(l,(int)a,h,height);
+        cairo_rectangle(cr,x+bar.x,y+bar.y,1,bar.height);
         cairo_fill(cr);
     } else if (a < b && b <= n) {
         int *ranges = NULL, count = 0;
@@ -581,7 +844,7 @@ uint32_t sui_context_menu(uint64_t id, const char *labels, size_t n) {
 }
 
 // The accessibility objects are children of the drawing area, independent of pixels.
-typedef struct { AtkObject parent; Semantic data; uint64_t id; gint index; } SuiNode;
+typedef struct { AtkObject parent; SemanticEntry data; uint64_t id; gint index; } SuiNode;
 typedef AtkObjectClass SuiNodeClass;
 typedef struct { GtkWidgetAccessible parent; GPtrArray *children; } SuiAccessible;
 typedef GtkWidgetAccessibleClass SuiAccessibleClass;
@@ -590,8 +853,7 @@ typedef GtkDrawingAreaClass SuiAreaClass;
 
 static gint actions(AtkAction *action) {
     SuiNode *n = (SuiNode *)action;
-    return n->id && !(n->data.state & 2) &&
-           (n->data.role == 1 || n->data.role == 4 || n->data.role == 6 || n->data.role == 7);
+    return n->id && sui_actionable(&n->data);
 }
 static const gchar *action_name(AtkAction *action, gint i) { return !i && actions(action) ? "activate" : NULL; }
 static gboolean activate(AtkAction *action, gint i) {
@@ -617,28 +879,60 @@ static void extents(AtkComponent *component, gint *x, gint *y, gint *width, gint
     if (width) *width = node->data.width;
     if (height) *height = node->data.height;
 }
-static void component_init(AtkComponentIface *iface) { iface->get_extents = extents; }
+static gboolean can_focus(const SemanticEntry *item) {
+    if (item->state & SUI_OFFSCREEN) return FALSE;
+    return sui_actionable(item) || (!(item->state & 2) &&
+        (item->role == SUI_EDITOR || item->role == SUI_SLIDER || item->role == SUI_SPIN_BUTTON ||
+         item->role == SUI_TABLE || item->role == SUI_TREE ||
+         (item->role == SUI_LIST && !(item->state & 16))));
+}
+static gboolean grab_target(AtkComponent *component) {
+    SuiNode *node = (SuiNode *)component;
+    Window *w = lookup(node->id);
+    if (!w || !can_focus(&node->data)) return FALSE;
+    gtk_widget_grab_focus(w->area);
+    if (!node->id || !lookup(node->id)) return FALSE;
+    emit(w, FOCUS_IN, node->data.key, 0, 0, 0, 0, NULL);
+    return TRUE;
+}
+static void component_init(AtkComponentIface *iface) {
+    iface->get_extents = extents;
+    iface->grab_focus = grab_target;
+}
 G_DEFINE_TYPE_WITH_CODE(SuiNode, sui_node, ATK_TYPE_OBJECT,
                         G_IMPLEMENT_INTERFACE(ATK_TYPE_ACTION, action_init)
                         G_IMPLEMENT_INTERFACE(ATK_TYPE_COMPONENT, component_init))
 G_DEFINE_TYPE(SuiAccessible, sui_accessible, GTK_TYPE_WIDGET_ACCESSIBLE)
 G_DEFINE_TYPE(SuiArea, sui_area, GTK_TYPE_DRAWING_AREA)
+// State queries and notifications must agree when a keyed child changes role.
+static void node_states(const SemanticEntry *entry, guint8 *set) {
+    uint32_t bits = entry->state;
+    set[ATK_STATE_ENABLED] = set[ATK_STATE_SENSITIVE] = !(bits & 2);
+    set[ATK_STATE_FOCUSED] = !!(bits & 1);
+    set[ATK_STATE_CHECKED] = !!(bits & 4);
+    set[ATK_STATE_INDETERMINATE] = !!(bits & 64);
+    set[ATK_STATE_SELECTED] = !!(bits & 8);
+    set[ATK_STATE_EXPANDABLE] = !!(bits & 48);
+    set[ATK_STATE_EXPANDED] = !!(bits & 16);
+    set[ATK_STATE_SELECTABLE] = sui_selectable(entry);
+    if (entry->role == SUI_EDITOR)
+        set[bits & 128 ? ATK_STATE_MULTI_LINE : ATK_STATE_SINGLE_LINE] = 1;
+    if (entry->role == SUI_EDITOR || entry->role == SUI_SPIN_BUTTON)
+        set[ATK_STATE_EDITABLE] = !(bits & (2 | 256));
+    set[ATK_STATE_READ_ONLY] = !!(bits & 256);
+    set[ATK_STATE_MULTISELECTABLE] = !!(bits & 512);
+    set[ATK_STATE_SHOWING] = !(bits & SUI_OFFSCREEN);
+    set[ATK_STATE_FOCUSABLE] = can_focus(entry);
+}
 static AtkStateSet *states(AtkObject *obj) {
     SuiNode *node = (SuiNode *)obj;
     AtkStateSet *s = atk_state_set_new();
     if (!node->id) { atk_state_set_add_state(s, ATK_STATE_DEFUNCT); return s; }
     atk_state_set_add_state(s, ATK_STATE_VISIBLE);
-    atk_state_set_add_state(s, ATK_STATE_SHOWING);
-    if (!(node->data.state & 2)) {
-        atk_state_set_add_state(s, ATK_STATE_ENABLED);
-        atk_state_set_add_state(s, ATK_STATE_SENSITIVE);
-    }
-    if (node->data.state & 1) atk_state_set_add_state(s, ATK_STATE_FOCUSED);
-    if (node->data.state & 4) atk_state_set_add_state(s, ATK_STATE_CHECKED);
-    if (node->data.state & 8) atk_state_set_add_state(s, ATK_STATE_SELECTED);
-    if (node->data.state & 48) atk_state_set_add_state(s, ATK_STATE_EXPANDABLE);
-    if (node->data.state & 16) atk_state_set_add_state(s, ATK_STATE_EXPANDED);
-    if (node->data.role == 6 && !(node->data.state & 2)) atk_state_set_add_state(s, ATK_STATE_SELECTABLE);
+    guint8 current[ATK_STATE_LAST_DEFINED] = {0};
+    node_states(&node->data, current);
+    for (int i = 0; i < ATK_STATE_LAST_DEFINED; ++i)
+        if (current[i]) atk_state_set_add_state(s, i);
     return s;
 }
 static gint node_index(AtkObject *obj) { return ((SuiNode *)obj)->index; }
@@ -676,10 +970,35 @@ static void remove_child(SuiAccessible *root, unsigned i) {
     node->id = 0;
     node->index = -1;
     atk_object_set_parent(ATK_OBJECT(node), NULL);
+    atk_object_notify_state_change(ATK_OBJECT(node), ATK_STATE_DEFUNCT, TRUE);
     g_signal_emit_by_name(root, "children-changed::remove", i, node);
     g_object_unref(node);
 }
-uint32_t sui_accessibility_publish(uint64_t id, const Semantic *items, size_t count, const char *strings, size_t n) {
+#if ATK_CHECK_VERSION(2,46,0)
+// Compare by key before positional child reuse. Moving an existing toast must
+// not re-announce its text, even when a sibling was inserted ahead of it.
+static guint8 *live_changes(SuiAccessible *root, const SemanticEntry *items, size_t count, const char *p) {
+    guint8 *changed = NULL;
+    for (size_t i = 0; i < count; ++i) {
+        const char *label = p;
+        const char *detail = label + strlen(label) + 1;
+        p = detail + strlen(detail) + 1;
+        if (!sui_live(&items[i])) continue;
+        SuiNode *prior = NULL;
+        for (guint j = 0; j < root->children->len; ++j) {
+            SuiNode *node = g_ptr_array_index(root->children, j);
+            if (node->data.key == items[i].key) { prior = node; break; }
+        }
+        if (prior && prior->data.role == items[i].role &&
+                !g_strcmp0(atk_object_get_name(ATK_OBJECT(prior)), label) &&
+                !g_strcmp0(atk_object_get_description(ATK_OBJECT(prior)), detail)) continue;
+        if (!changed) changed = g_new0(guint8, count);
+        changed[i] = 1;
+    }
+    return changed;
+}
+#endif
+uint32_t sui_accessibility_publish(uint64_t id, const SemanticEntry *items, size_t count, const char *strings, size_t n) {
     Window *w = lookup(id);
     if (!w || count > INT_MAX || (count && (!strings || !items))) return 0;
     size_t off = 0;
@@ -693,7 +1012,24 @@ uint32_t sui_accessibility_publish(uint64_t id, const Semantic *items, size_t co
     SuiAccessible *root = (SuiAccessible *)gtk_widget_get_accessible(w->area);
     static const AtkRole roles[] = { ATK_ROLE_UNKNOWN, ATK_ROLE_PUSH_BUTTON, ATK_ROLE_LABEL,
         ATK_ROLE_ENTRY, ATK_ROLE_CHECK_BOX, ATK_ROLE_LIST, ATK_ROLE_LIST_ITEM, ATK_ROLE_LINK,
-        ATK_ROLE_SLIDER, ATK_ROLE_WINDOW };
+        ATK_ROLE_SLIDER, ATK_ROLE_WINDOW, ATK_ROLE_GROUPING, ATK_ROLE_RADIO_BUTTON, ATK_ROLE_MENU,
+        ATK_ROLE_MENU_ITEM, ATK_ROLE_CHECK_MENU_ITEM, ATK_ROLE_COMBO_BOX, ATK_ROLE_MENU_BAR, ATK_ROLE_RADIO_MENU_ITEM,
+        ATK_ROLE_TABLE, ATK_ROLE_TABLE_ROW, ATK_ROLE_TABLE_COLUMN_HEADER, ATK_ROLE_TREE, ATK_ROLE_TREE_ITEM,
+        ATK_ROLE_TABLE, ATK_ROLE_TABLE_CELL, ATK_ROLE_SPIN_BUTTON, ATK_ROLE_GROUPING, ATK_ROLE_TABLE_CELL,
+        ATK_ROLE_DIALOG, ATK_ROLE_ALERT,
+#if ATK_CHECK_VERSION(2,56,0)
+        ATK_ROLE_SWITCH,
+#else
+        ATK_ROLE_TOGGLE_BUTTON,
+#endif
+        ATK_ROLE_PAGE_TAB, ATK_ROLE_PAGE_TAB_LIST, ATK_ROLE_PANEL,
+        ATK_ROLE_STATUSBAR, ATK_ROLE_ALERT, ATK_ROLE_LANDMARK, ATK_ROLE_TOOL_BAR, ATK_ROLE_PROGRESS_BAR,
+        ATK_ROLE_COMMENT, ATK_ROLE_DESCRIPTION_LIST, ATK_ROLE_DESCRIPTION_TERM, ATK_ROLE_DESCRIPTION_VALUE
+    };
+    _Static_assert(G_N_ELEMENTS(roles) == SUI_DEFINITION + 1, "Missing ATK role");
+#if ATK_CHECK_VERSION(2,46,0)
+    guint8 *changed = live_changes(root, items, count, strings);
+#endif
     while (root->children->len > count) remove_child(root, root->children->len - 1);
     const char *p = strings;
     for (size_t i = 0; i < count; i++) {
@@ -712,7 +1048,7 @@ uint32_t sui_accessibility_publish(uint64_t id, const Semantic *items, size_t co
             g_ptr_array_insert(root->children, (int)i, node);
         }
         AtkObject *a = ATK_OBJECT(node);
-        uint32_t changed = node->data.state ^ items[i].state;
+        SemanticEntry previous = node->data;
         node->data = items[i];
         atk_object_set_role(a, roles[items[i].role < G_N_ELEMENTS(roles) ? items[i].role : 0]);
         atk_object_set_name(a, p);
@@ -720,11 +1056,28 @@ uint32_t sui_accessibility_publish(uint64_t id, const Semantic *items, size_t co
         atk_object_set_description(a, p);
         p += strlen(p) + 1;
         if (fresh) g_signal_emit_by_name(root, "children-changed::add", (unsigned)i, a);
-        if (changed & 1) atk_object_notify_state_change(a, ATK_STATE_FOCUSED, !!(items[i].state & 1));
-        if (changed & 2) atk_object_notify_state_change(a, ATK_STATE_ENABLED, !(items[i].state & 2));
-        if (changed & 4) atk_object_notify_state_change(a, ATK_STATE_CHECKED, !!(items[i].state & 4));
-        if (changed & 8) atk_object_notify_state_change(a, ATK_STATE_SELECTED, !!(items[i].state & 8));
-        if (changed & 16) atk_object_notify_state_change(a, ATK_STATE_EXPANDED, !!(items[i].state & 16));
+        if (previous.state != items[i].state || previous.role != items[i].role) {
+            guint8 before[ATK_STATE_LAST_DEFINED] = {0}, after[ATK_STATE_LAST_DEFINED] = {0};
+            node_states(&previous, before);
+            node_states(&items[i], after);
+            for (int j = 0; j < ATK_STATE_LAST_DEFINED; ++j)
+                if (before[j] != after[j]) atk_object_notify_state_change(a, j, after[j]);
+        }
     }
+#if ATK_CHECK_VERSION(2,46,0)
+    for (size_t i = 0; changed && i < count; ++i) {
+        if (!changed[i]) continue;
+        AtkObject *node = ATK_OBJECT(g_ptr_array_index(root->children, i));
+        const char *label = atk_object_get_name(node), *detail = atk_object_get_description(node);
+        gchar *message = g_strconcat(label, detail && *detail ? ". " : "", detail, NULL);
+#if ATK_CHECK_VERSION(2,50,0)
+        g_signal_emit_by_name(root, "notification", message, items[i].role == SUI_ALERT ? ATK_LIVE_ASSERTIVE : ATK_LIVE_POLITE);
+#else
+        g_signal_emit_by_name(root, "announcement", message);
+#endif
+        g_free(message);
+    }
+    g_free(changed);
+#endif
     return 1;
 }

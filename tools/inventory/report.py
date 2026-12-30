@@ -6,6 +6,10 @@ import json
 import lzma
 from pathlib import Path
 import re
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from archived import inventory_tables
 
 ROOT = Path(__file__).resolve().parents[2]
 BASE = ROOT / "inventory"
@@ -25,7 +29,7 @@ def link(text):
     return f"[{path}](../{path}) {cell(desc)}".rstrip()
 
 
-def run(args):
+def run(args, tables):
     totals = Counter()
     detail, evidence = [], []
     matches = 0
@@ -38,7 +42,7 @@ def run(args):
                 if row[0] in expected:
                     raise ValueError("Duplicate evidence " + row[0])
                 expected[row[0]] = row[1:]
-        for table in sorted((BASE / project).glob("*.tsv.xz")):
+        for table in sorted(tables[project].glob("*.tsv.xz")):
             group = Counter()
             with lzma.open(table, "rt", encoding="utf8", newline="") as source:
                 rows = csv.reader(source, delimiter="\t")
@@ -64,8 +68,9 @@ def run(args):
                         print("\t".join(row[:8]))
                         matches += 1
             counts.update(group)
-            path = table.relative_to(BASE).as_posix()
-            detail.append(f"| [{path[:-3]}]({path}) | {group.total():,} | " + " | ".join(f"{group[s]:,}" for s in STATUS) + " |")
+            path = f"{project}/{table.name}"
+            url = f"https://github.com/KVoltNeon/SaltyUI/blob/v0.4.0/inventory/{path}"
+            detail.append(f"| [{path[:-3]}]({url}) | {group.total():,} | " + " | ".join(f"{group[s]:,}" for s in STATUS) + " |")
         if expected:
             raise ValueError(f"Unmapped evidence {expected.keys()}")
         totals.update(counts)
@@ -77,7 +82,7 @@ These tables are a review queue. A package, its declarations and tests overlap. 
 
 See [Rune](rune/README.md) and [GPUI with Zed companions](gpui/README.md) for provenance, limitations, notices and regeneration. Each TSV entry names its source revision and line, status, replacement, test and gap. Missing includes items awaiting manual review. Partial has an identified subset. Implemented requires the full mapped contract. Verified requires a reproducible equivalence check on the relevant platforms.
 
-The generated tables use lossless XZ compression. Python 3.11 or newer reads them directly without installing parser packages. For example, run \x60python tools/inventory/report.py --find uniform_list --limit 10\x60. Check the derived report with \x60python tools/inventory/report.py --check\x60. Change the evidence TSV first, regenerate its project, then run the report without arguments. Proposed improvements belong on [the board](../BOARD.md).
+The report reads generated tables from the local v0.4.0 Git history. In a shallow clone run `git fetch origin tag v0.4.0` first. Locally regenerated tables take precedence per project. Python 3.11 or newer reads the XZ files without parser packages. For example, run \x60python tools/inventory/report.py --find uniform_list --limit 10\x60. Check the derived report with \x60python tools/inventory/report.py --check\x60. Change the evidence TSV first, regenerate its project, then run the report without arguments. Proposed improvements belong on [the board](../BOARD.md).
 
 ## Source index
 
@@ -106,4 +111,6 @@ if __name__ == "__main__":
     parser.add_argument("--find")
     parser.add_argument("--limit", type=int, default=25)
     parser.add_argument("--check", action="store_true")
-    run(parser.parse_args())
+    args = parser.parse_args()
+    with inventory_tables("rune") as rune, inventory_tables("gpui") as gpui:
+        run(args, {"rune": rune, "gpui": gpui})

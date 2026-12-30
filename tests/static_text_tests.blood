@@ -1,0 +1,410 @@
+namespace salty
+
+// Selection gestures and joins follow Rune's selectable labels at 4db55851.
+@derive(Copy)
+priv struct ReadingPage {
+    priv actions: u64 = 0
+    priv other: u64 = 0
+}
+
+impl Application for ReadingPage {
+    fn view(app: ReadingPage, mut f: Frame) {}
+    fn event(mut app: ReadingPage, e: Event, f: Frame, mut out: Commands) -> Update {
+        if e.kind == .Activate { app.actions += 1 }
+        else if e.kind == .KeyDown { app.other += 1 }
+        .Quiet
+    }
+}
+
+priv fn reading_frame(move body: El) -> Frame {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,340.0,260.0))
+    f.focused = true
+    f.set_reduced_motion(true)
+    f.begin(.{ width:340.0, height:260.0 })
+    assert f.show(move body)
+    f.commit()
+    assert f.issue().is_none() && f.scene.is_balanced()
+    move f
+}
+
+priv fn reading_key(mut f: Frame, key: u64, modifiers: u32 = 2) -> Commands {
+    let app = ReadingPage {}
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{key,modifiers} },mut out)
+    assert app.actions == 0
+    move out
+}
+
+priv fn reading_copy(mut f: Frame) -> str {
+    let out = reading_key(mut f,67)
+    if out.items.len() == 1 && out.items[0] is .Copy(value) { return value.clone() }
+    ""
+}
+
+priv fn reading_hit(mut f: Frame, at: u64, x: f32, y: f32, drag: bool = false, shift: bool = false,
+    ms: u64 = 1000) {
+    let app = ReadingPage {}
+    let out = Commands.new()
+    let data = Packet { key:1,kind:if drag {5} else {3},x,y,modifiers:if shift {1} else {0} }
+    let _ = dispatch(mut app,mut f,.{ kind:if drag {.Move} else {.Down},data,time_ns:ms*1000000 },mut out)
+    assert out.items.len() == 1
+    assert out.items[0] is .Hit {value,start,..} && at >= start && at-start <= value.len()
+    data.key = at
+    assert dispatch(mut app,mut f,.{kind:.Hit,data},mut out) == .Redraw
+}
+
+priv fn reading_up(mut f: Frame, x: f32, y: f32) {
+    let app = ReadingPage {}
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,.{kind:.Up,data:.{key:1,x,y}},mut out)
+    assert app.actions == 0 && out.items.is_empty() && f.pressed == 0
+}
+
+priv struct SelectionTools {
+    priv editor: Field
+    priv actions: u64 = 0
+    priv quote: str = ""
+}
+
+impl Application for SelectionTools {
+    fn view(app: SelectionTools, mut f: Frame) {}
+    fn event(mut app: SelectionTools, e: Event, f: Frame, mut out: Commands) -> Update {
+        if app.editor.handle(e,f,mut out) { return .Redraw }
+        if f.action<u64>(e).is_some() {
+            app.actions += 1
+            app.quote = f.selected_text() ?? ""
+        }
+        .Quiet
+    }
+}
+
+priv fn selection_tools(disabled: bool = false) -> El {
+    col().child(text("one café three").key(17).h(40.0).selectable())
+        .child(row().keep_selection().h(32.0)
+            .child(button("quote","Quote",1u64).size(96.0,32.0).disabled(disabled))
+            .child(visual_button("copy","Copy",2u64,text("Copy")).size(96.0,32.0))
+            .child(button("open","Details",3u64).size(96.0,32.0).expanded(false)))
+        .child(button("other","Other",4u64).size(96.0,32.0))
+}
+
+test "toolbar pointer actions keep selected text through cancellation and keyboard navigation still moves focus" {
+    let f = reading_frame(selection_tools())
+    let app = SelectionTools { editor:Field.new(40) }
+    let out = Commands.new()
+    reading_hit(mut f,4,40.0,18.0)
+    reading_hit(mut f,9,76.0,18.0,true)
+    reading_up(mut f,76.0,18.0)
+    assert f.selected_text() == .Some("café")
+    let quote = f.path(["quote"])
+    assert f.tab_order().len() == 4 && f.hit(32.0,52.0) == quote
+    let down = Packet { key:1,x:32.0,y:52.0 }
+    let away = Packet { key:1,x:316.0,y:190.0 }
+    let _ = dispatch(mut app,mut f,.{kind:.Down,data:down},mut out)
+    assert f.pressed == quote && f.focus == 17
+    let _ = dispatch(mut app,mut f,.{kind:.Move,data:away},mut out)
+    let _ = dispatch(mut app,mut f,.{kind:.Up,data:away},mut out)
+    assert app.actions == 0 && f.selected_text() == .Some("café")
+    for x in [32.0f32,132.0] {
+        let point = Packet { key:1,x,y:52.0 }
+        let _ = dispatch(mut app,mut f,.{kind:.Down,data:point},mut out)
+        let _ = dispatch(mut app,mut f,.{kind:.Up,data:point},mut out)
+        assert f.focus == 17 && app.quote == "café" && reading_copy(mut f) == "café"
+    }
+    assert app.actions == 2
+    let _ = reading_key(mut f,9,0)
+    assert f.focus == quote && f.selected_text().is_none()
+    let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{ key:13 }},mut out)
+    assert app.actions == 3 && app.quote.is_empty()
+}
+
+test "a disabled toolbar action loses capture and ordinary buttons still take focus" {
+    let f = reading_frame(selection_tools())
+    let app = SelectionTools { editor:Field.new(40) }
+    let out = Commands.new()
+    reading_hit(mut f,0,1.0,18.0)
+    reading_up(mut f,1.0,18.0)
+    let _ = reading_key(mut f,65)
+    let key = f.path(["quote"])
+    let point = Packet { key:1,x:32.0,y:52.0 }
+    let _ = dispatch(mut app,mut f,.{kind:.Down,data:point},mut out)
+    assert f.pressed == key
+    f.begin(.{ width:340.0,height:260.0 })
+    assert f.show_actions<u64>(selection_tools(true))
+    f.commit()
+    assert f.pressed == 0 && !f.access.actionable(key) && f.focus == 17
+    let _ = dispatch(mut app,mut f,.{kind:.Up,data:point},mut out)
+    let _ = dispatch(mut app,mut f,.{kind:.Activate,data:.{ key }},mut out)
+    assert app.actions == 0 && f.selected_text() == .Some("one café three")
+    assert f.scene.commands.any({ cmd => cmd is .Mark { transient,.. } && transient })
+    for name in ["open","other"] {
+        let id = f.path([name.clone()])
+        let .Some(bounds) = f.target_bounds(id) else { assert false; return }
+        let hit = Packet { key:1,x:bounds.center().x,y:bounds.center().y }
+        let _ = dispatch(mut app,mut f,.{kind:.Down,data:hit},mut out)
+        assert f.focus == id && f.selected_text().is_none()
+        let _ = dispatch(mut app,mut f,.{kind:.Up,data:hit},mut out)
+    }
+    assert app.actions == 2
+}
+
+test "selection tools preserve live composition without exposing private editor text" {
+    let app = SelectionTools { editor:Field.new(40,"private") }
+    app.editor.document.select(0,false)
+    app.editor.document.select(7,true)
+    let f = reading_frame(row().keep_selection()
+        .child(field("draft",app.editor,"Draft").size(160.0,32.0))
+        .child(button("quote","Quote",1u64).size(96.0,32.0)))
+    let out = Commands.new()
+    assert f.request_focus(40) && app.editor.document.selected() == "private"
+    assert f.selected_text().is_none()
+    let _ = dispatch(mut app,mut f,.{kind:.Composition,data:.{},text:"仮"},mut out)
+    assert app.editor.composing() && f.selected_text().is_none()
+    let .Some(box) = f.target_bounds(f.path(["quote"])) else { assert false; return }
+    let point = Packet { key:1,x:box.center().x,y:box.center().y }
+    let _ = dispatch(mut app,mut f,.{kind:.Down,data:point},mut out)
+    let _ = dispatch(mut app,mut f,.{kind:.Up,data:point},mut out)
+    assert app.actions == 1 && app.quote.is_empty() && f.focus == 40 && app.editor.composing()
+    let _ = dispatch(mut app,mut f,.{kind:.Text,data:.{},text:"確定"},mut out)
+    assert app.editor.document.text() == "確定" && f.selected_text().is_none()
+}
+
+test "selectable text keeps one static node, skips Tab and never turns keys into edits or activation" {
+    let f = reading_frame(text("one café three").key(17).selectable())
+    assert f.access.len() == 1 && f.access.find(17,.Text).is_some()
+    assert f.tab_order().is_empty() && !f.access.actionable(17)
+    reading_hit(mut f,4,42.0,130.0)
+    reading_hit(mut f,9,78.0,130.0,true)
+    reading_up(mut f,78.0,130.0)
+    assert reading_copy(mut f) == "café"
+    for key in [8u64,13,32,46] { let _ = reading_key(mut f,key,0) }
+    for key in [86u64,88,89,90] { assert reading_key(mut f,key).items.is_empty() }
+    assert reading_copy(mut f) == "café"
+    let _ = reading_key(mut f,37,1)
+    assert reading_copy(mut f) == "caf"
+    let _ = reading_key(mut f,65)
+    assert reading_copy(mut f) == "one café three"
+    for key in [27u64,39,9] {
+        let _ = reading_key(mut f,key,0)
+        assert reading_copy(mut f) == "one café three"
+    }
+}
+
+test "word and paragraph gestures preserve the anchor across reversed and shifted selection" {
+    let f = reading_frame(paragraph("line","one café three\nNext").selectable())
+    for i in 0..2 {
+        reading_hit(mut f,6,55.0,6.0,false,false,1000+i*120)
+        reading_up(mut f,55.0,6.0)
+    }
+    assert reading_copy(mut f) == "café"
+    reading_hit(mut f,6,55.0,6.0,false,false,1300)
+    reading_up(mut f,55.0,6.0)
+    assert reading_copy(mut f) == "one café three"
+    reading_hit(mut f,9,76.0,6.0)
+    reading_up(mut f,76.0,6.0)
+    reading_hit(mut f,4,40.0,6.0,false,true)
+    reading_up(mut f,40.0,6.0)
+    assert reading_copy(mut f) == "café"
+}
+
+test "a selectable container joins visible labels in tree order and preserves source line endings" {
+    let tail = "Line one\r\nLine two\rLine three"
+    let f = reading_frame(col().selectable()
+        .child(row().h(28.0)
+            .child(text("A").w(40.0))
+            .child(label("other","B").w(40.0)))
+        .child(text("omitted").h(24.0).selectable(false))
+        .child(label("blocked","disabled").h(24.0).disabled())
+        .child(text("Decorative").h(24.0).on_press(10,"Button"))
+        .child(paragraph("body",tail).h(130.0)))
+    assert f.labels.len() == 3 && f.tab_order().len() == 1
+    reading_hit(mut f,0,1.0,14.0)
+    reading_hit(mut f,3,81.0,14.0,true)
+    reading_up(mut f,81.0,14.0)
+    assert reading_copy(mut f) == "A\tB"
+    let _ = reading_key(mut f,65)
+    assert reading_copy(mut f) == "A\tB\n$tail"
+    let _ = reading_key(mut f,9,0)
+    assert f.focus == 10 && reading_copy(mut f).is_empty()
+}
+
+test "static marks respect graphemes and paragraph byte offsets across hard and soft breaks" {
+    let source = "Aé\u{301}B\r\nOffice שלום world and more"
+    let f = reading_frame(col().w(85.0).child(paragraph("body",source).w(85.0).h(186.0).selectable()
+        .marks([TextMark {first:2,last:3,background:0x12345678},
+            TextMark {first:9,last:12,underline:0x345678ff,strike:0x987654ff},
+            TextMark {first:0,last:999,background:0x22222255},
+            TextMark {first:6,last:4,background:0x444444ff}])))
+    assert f.labels.len() == 1 && f.labels[0].lines.len() > 2
+    assert f.labels[0].lines[1].first == 8
+    let decorations = 0u64
+    let highlights = 0u64
+    let base = false
+    for c in f.scene.commands {
+        if c is .Mark {first,last,color,..} {
+            assert color != 0x444444ff
+            if color == 0x12345678 { base = first == 1 && last == 5 }
+            if color == 0x345678ff || color == 0x987654ff {
+                assert first == 1 && last == 4
+                decorations += 1
+            }
+            if color == 0x22222255 { highlights += 1 }
+        }
+    }
+    assert base && decorations == 2 && highlights == f.labels[0].lines.len()
+}
+
+test "selection publication survives rejected layouts and loses focus on modal replacement" {
+    let f = reading_frame(text("Retained").key(44).selectable())
+    reading_hit(mut f,0,0.0,20.0)
+    let _ = reading_key(mut f,65)
+    f.begin(.{ width:320.0,height:160.0 })
+    assert !f.show(col().child(text("wrong").key(1).selectable()).child(text("duplicate").key(1)))
+    f.commit()
+    assert f.issue().is_some() && reading_copy(mut f) == "Retained"
+    f.begin(.{ width:320.0,height:160.0 })
+    assert f.show(text("Retained").key(44).selectable())
+    f.begin_modal()
+    assert f.show(text("Overlay").key(45))
+    f.commit()
+    assert f.reading.is_none() && f.labels.is_empty() && reading_copy(mut f).is_empty()
+}
+
+test "ellipsized static text copies its complete source without hidden clipped targets" {
+    let source = "Hidden trailing words"
+    let f = reading_frame(col().child(label("tail",source).w(65.0).h(22.0).selectable())
+        .child(text("hidden").h(30.0).selectable().disabled()))
+    assert f.labels.len() == 1 && f.labels[0].lines[0].last < source.len()
+    reading_hit(mut f,0,2.0,10.0)
+    let _ = reading_key(mut f,65)
+    assert reading_copy(mut f) == source
+    let app = ReadingPage {}
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:.{key:1,x:240.0,y:150.0} },mut out)
+    assert reading_copy(mut f).is_empty()
+}
+
+test "a selectable label inside a press target keeps one button while drags suppress clicks" {
+    let f = reading_frame(row().on_press(44,"Article").child(text("Read more").w(170.0).selectable()))
+    assert f.access.len() == 1 && f.access.find(44,.Button).is_some()
+    assert f.hit(20.0,130.0) == 44 && f.tab_order().len() == 1
+    reading_hit(mut f,0,5.0,130.0)
+    let app = ReadingPage {}
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,.{kind:.Up,data:.{key:1,x:5.0,y:130.0}},mut out)
+    assert app.actions == 1
+    reading_hit(mut f,0,1.0,130.0,false,false,1700)
+    reading_hit(mut f,4,30.0,130.0,true)
+    reading_up(mut f,30.0,130.0)
+    assert reading_copy(mut f) == "Read"
+    let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:13}},mut out)
+    assert app.actions == 2
+}
+
+test "selection geometry and source are cleared on a change late in the same group" {
+    let f = reading_frame(col().selectable()
+        .child(text("Keep").key(46).h(32.0))
+        .child(text("First").key(47).h(32.0)))
+    reading_hit(mut f,0,3.0,10.0)
+    let _ = reading_key(mut f,65)
+    assert reading_copy(mut f) == "Keep\nFirst"
+    for value in ["First","Other"] {
+        f.begin(.{width:340.0,height:260.0})
+        assert f.show(col().selectable()
+            .child(text("Keep").key(46).h(32.0))
+            .child(text(value).key(47).h(32.0)))
+        f.commit()
+        let selected = f.scene.commands.any({ c => c is .Mark { transient, .. } && transient })
+        assert selected == (value == "First")
+    }
+    assert reading_copy(mut f).is_empty()
+}
+
+test "wrap navigation works across visual rows and raw CRLF stays indivisible" {
+    let raw = "one\r\ntwo\rthree"
+    let f = reading_frame(paragraph("body",raw).selectable())
+    reading_hit(mut f,0,1.0,2.0)
+    reading_up(mut f,1.0,2.0)
+    let _ = reading_key(mut f,40,1)
+    assert reading_copy(mut f) == "one\r\n"
+    let _ = reading_key(mut f,37,1)
+    assert reading_copy(mut f) == "one"
+    let _ = reading_key(mut f,39,1)
+    let _ = reading_key(mut f,35,1)
+    assert reading_copy(mut f) == "one\r\ntwo"
+    let _ = reading_key(mut f,40,1)
+    assert reading_copy(mut f) == "one\r\ntwo\rthr"
+    let text = "first word next word last word"
+    let w = reading_frame(col().child(paragraph("p",text).w(84.0).h(190.0).selectable()))
+    let edge = w.labels[0].lines[0].last
+    assert edge > 0 && edge < text.len()
+    reading_hit(mut w,0,0.0,3.0)
+    let _ = reading_key(mut w,35,1)
+    assert reading_copy(mut w) == text[..edge]
+    let _ = reading_key(mut w,40,1)
+    assert reading_copy(mut w).len() > edge
+}
+
+test "a single click on a selected group waits until release and stale hits cannot cross editors" {
+    let f = reading_frame(text("abcdef").key(42).selectable())
+    reading_hit(mut f,0,10.0,130.0)
+    reading_up(mut f,10.0,130.0)
+    let _ = reading_key(mut f,65)
+    reading_hit(mut f,4,34.0,130.0,false,false,2000)
+    assert reading_copy(mut f) == "abcdef"
+    reading_up(mut f,34.0,130.0)
+    assert reading_copy(mut f).is_empty()
+    let app = ReadingPage {}
+    let out = Commands.new()
+    let _ = dispatch(mut app,mut f,.{kind:.Hit,data:.{key:1,kind:5}},mut out)
+    assert reading_copy(mut f).is_empty()
+    let _ = dispatch(mut app,mut f,.{kind:.Blur,data:.{}},mut out)
+    let _ = reading_key(mut f,65)
+    assert f.reading.is_none() && reading_copy(mut f).is_empty()
+}
+
+test "multiple marks share line bytes and never paint a synthetic ellipsis" {
+    let f = reading_frame(col().child(label("tail","A very long label").w(50.0).h(34.0)
+        .marks([TextMark {first:0,last:999,background:0xffcc0077},
+            TextMark {first:0,last:999,underline:0x00ffbbbb,strike:0xff00bbcc}])))
+    let count = 0u64
+    let start: Option<u64> = .None
+    for c in f.scene.commands {
+        if c is .Mark {start:a,end:b,first,last,..} {
+            count += 1
+            assert start.is_none() || start == .Some(a)
+            start = .Some(a)
+            assert first == 0 && last+3 == b-a
+        }
+    }
+    assert count == 3
+}
+
+test "empty wrapped lines preserve source breaks without creating caret marks" {
+    let source = "one\n\nlast"
+    let f = reading_frame(paragraph("plain",source).selectable()
+        .marks([TextMark {first:0,last:9,background:0xeeeeee88}]))
+    assert f.labels.len() == 1 && f.labels[0].lines.len() == 3
+    let runs = 0u64
+    for c in f.scene.commands {
+        if c is .Mark { first,last,.. } {
+            assert first < last
+            runs += 1
+        }
+    }
+    assert runs == 2 && f.scene.bytes.len() == 7
+}
+
+test "copy across labels preserves omitted children, opted in descendants and group boundaries" {
+    let f = reading_frame(col()
+        .child(col().h(96.0).selectable()
+            .child(label("first","alpha").h(32.0).selectable())
+            .child(col().h(32.0).selectable(false).child(text("other").selectable()))
+            .child(text("gamma").h(32.0)))
+        .child(text("delta").h(32.0).selectable()))
+    reading_hit(mut f,0,1.0,10.0)
+    let _ = reading_key(mut f,65)
+    assert reading_copy(mut f) == "alpha\ngamma"
+    reading_hit(mut f,0,1.0,110.0)
+    let _ = reading_key(mut f,65)
+    assert reading_copy(mut f) == "delta"
+}

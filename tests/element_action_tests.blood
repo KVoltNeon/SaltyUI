@@ -270,3 +270,170 @@ test "embedded descriptions share button semantics while nested controls keep ty
     assert f.action<ShelfAction>(Event { kind: .Activate,data: .{ key: card } }) is .Some(.Read(1))
     assert f.action<ShelfAction>(Event { kind: .Activate,data: .{ key: child } }) is .Some(.Pin(1))
 }
+
+test "composite controls keep one Tab stop and independent pressed and selected states" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,60.0))
+    f.enable_inspection(true)
+    f.begin(.{ width: 180.0,height: 60.0 })
+    let root = row().named("days")
+    root.role = .Some(.Grid)
+    root.name = "May"
+    root.group_state.multiselectable = true
+    for i in 1u64..4 {
+        let day = text("$i").named("d$i").grow().press("May $i",ShelfAction.Read(i)).selected(i == 2).disabled(i == 3)
+        day.role = .Some(.GridCell)
+        day.skip_tab = i != 1
+        root = root.child(move day)
+    }
+    assert f.show_actions<ShelfAction>(move root)
+    f.commit()
+    let grid = f.path(["days"])
+    let a = f.path(["days","d1"])
+    let b = f.path(["days","d2"])
+    let c = f.path(["days","d3"])
+    assert f.access.len() == 4 && f.access.find(grid,.Grid,.{ multiselectable: true }).is_some() && !f.access.actionable(grid)
+    assert f.tab_order().len() == 1 && f.tab_order().contains(a)
+    assert f.access.find(b,.GridCell,.{ selected: true }).is_some()
+    assert f.access.find(c,.GridCell,.{ disabled: true }).is_some()
+    assert f.hit(90.0,30.0) == b && f.hit(150.0,30.0) == 0
+    assert f.action<ShelfAction>(.{ kind: .Activate,data: .{ key: b } }) is .Some(.Read(2))
+    assert f.action<ShelfAction>(.{ kind: .Activate,data: .{ key: c } }).is_none()
+}
+
+test "a clipped track maps the full range but receives only visible hits and no press action" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,120.0,40.0))
+    f.enable_inspection(true)
+    f.begin(.{ width: 120.0,height: 40.0 })
+    let track = el().size(200.0,20.0).absolute(-30.0,5.0).named("hue").press("Hue",ShelfAction.Read(1))
+    track.role = .Some(.Slider)
+    track.value = "215 degrees"
+    assert f.show_actions<ShelfAction>(el().clip().child(move track))
+    f.commit()
+    let key = f.path(["hue"])
+    assert f.access.find(key,.Slider) is .Some(n) && n.x == -30.0 && n.width == 200.0
+    assert f.target_bounds(key) is .Some(hit) && hit.x == 0.0 && hit.w == 120.0
+    assert f.hit(-1.0,12.0) == 0 && f.hit(119.0,12.0) == key && f.hit(121.0,12.0) == 0
+    assert f.snapshot().nodes.any({ node => node.key == key && node.role == "slider" && node.action == "range" })
+    assert f.action<ShelfAction>(.{ kind: .Activate,data: .{ key } }).is_none()
+}
+
+test "a passive data cell has a name and no second action over its row" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,120.0,40.0))
+    f.enable_inspection(true)
+    f.begin(.{ width: 120.0,height: 40.0 })
+    let cell = text("Blue").named("group")
+    cell.role = .Some(.TableCell)
+    cell.name = "Group"
+    cell.value = "Blue"
+    let record = el().named("r1").press("Batch 1",ShelfAction.Read(1)).child(move cell)
+    record.role = .Some(.TableRow)
+    assert f.show_actions<ShelfAction>(move record)
+    f.commit()
+    let key = f.path(["r1","group"])
+    assert f.access.len() == 2 && f.access.find(key,.TableCell).is_some()
+    assert !f.access.actionable(key) && !f.tab_order().contains(key)
+    assert f.hit(20.0,20.0) == f.path(["r1"])
+    assert f.snapshot().nodes.any({ n => n.key == key && n.role == "cell" && n.action.is_empty() })
+    assert f.action<ShelfAction>(.{ kind: .Activate,data: .{ key } }).is_none()
+}
+
+test "a numeric segment keeps the field route and never leaks its draft to inspection" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,120.0,40.0))
+    f.enable_inspection(true)
+    let draft = Field.new(90,"241")
+    draft.spin = true
+    for locked in [false,true] {
+        f.begin(.{ width: 120.0,height: 40.0 })
+        draft.read_only = locked
+        assert f.show(field("red",draft,"Red"))
+        f.commit()
+        assert !f.access.actionable(90)
+        if locked { assert f.access.find(90,.Editor,.{ read_only: true }).is_some() }
+        else {
+            assert f.access.find(90,.SpinButton).is_some()
+            assert f.snapshot().nodes.any({ n => n.key == 90 && n.role == "spinbutton" && n.label.is_empty() })
+        }
+    }
+}
+
+test "a disabled composite still publishes the disabled controls inside it" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,120.0,40.0))
+    f.begin(.{ width: 120.0,height: 40.0 })
+    let root = el().named("palette").child(el().named("edit").press("Change",ShelfAction.Read(2)).disabled())
+    root.name = "Palette"
+    root.role = .Some(.Group)
+    root.group_state.disabled = true
+    assert f.show_actions<ShelfAction>(move root)
+    f.commit()
+    assert f.access.find(f.path(["palette"]),.Group,.{ disabled: true }).is_some()
+    assert f.access.find(f.path(["palette","edit"]),.Button,.{ disabled: true }).is_some()
+    assert f.tab_order().is_empty() && f.hit(30.0,20.0) == 0
+}
+
+test "weekday headings have no activation and repeated field captions stay decorative" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,60.0))
+    f.begin(.{ width: 180.0,height: 60.0 })
+    let heading = text("Mon").named("weekday").grow()
+    heading.name = "Monday"
+    heading.role = .Some(.ColumnHeader)
+    let shorthand = text("R").grow()
+    shorthand.decorative_label = true
+    assert f.show(row().child(move heading).child(move shorthand).child(text("Other").grow()))
+    f.commit()
+    let key = f.path(["weekday"])
+    assert f.access.len() == 2 && f.access.find(key,.ColumnHeader,.{ read_only: true }).is_some()
+    assert !f.access.actionable(key) && !f.access.is_button(key) && f.tab_order().is_empty()
+}
+
+test "read-only spin controls remain focusable without offering a range change" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,36.0))
+    f.enable_inspection(true)
+    for locked in [false,true] {
+        f.begin(.{ width:100.0,height:36.0 })
+        let part = el().named("hour").press("Hour",ShelfAction.Read(4))
+        part.role = .Some(.SpinButton)
+        part.value = "13"
+        part.group_state.read_only = locked
+        assert f.show_actions<ShelfAction>(move part)
+        f.commit()
+        let key = f.path(["hour"])
+        assert f.tab_order().contains(key) && f.access.find(key,.SpinButton,.{ read_only:locked }).is_some()
+        assert !f.access.actionable(key)
+        let expected = if locked { "" } else { "range" }
+        assert f.snapshot().nodes.any({ n => n.key == key && n.role == "spinbutton" && n.enabled && n.action == expected })
+    }
+}
+
+test "a spinbutton paints the current edit without retaining old digits for caption motion" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,36.0))
+    let now = 0u64
+    for digits in ["29","56","57"] {
+        f.begin_at(.{ width:100.0,height:36.0 },now)
+        let part = text(digits.clone()).named("minute").center().press("Minute",ShelfAction.Read(4))
+        part.role = .Some(.SpinButton)
+        part.value = digits.clone()
+        assert f.show_actions<ShelfAction>(move part)
+        f.commit()
+        let count = 0u64
+        for cmd in f.scene.commands {
+            if cmd is .Text { first,last,.. } {
+                assert std.text.from_utf8_lossy(f.scene.bytes[first..last]) == digits
+                count += 1
+            }
+        }
+        assert count == 1
+        now += 16666667
+    }
+}
+
+test "direction controls can wrap meaningful names but cannot supply one" {
+    for blank in ["\u{2066}\u{2069}","\u{200d} \u{200e}\u{200f}","\u{61c}\u{202c}","\u{85}","\u{fe0f}"] {
+        invalid_shelf(row().named("slot").press(blank.clone(),ShelfAction.Pin(1)),"label")
+        invalid_shelf(row().named(blank.clone()),"name")
+    }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,60.0))
+    let name = "\u{2067}حفظ\u{2069}"
+    assert f.show_actions<ShelfAction>(row().named("save").press(name,ShelfAction.Pin(1)))
+    f.commit()
+    assert f.access.contains(f.path(["save"])) && has_name("👩‍💻")
+}

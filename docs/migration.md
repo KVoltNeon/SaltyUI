@@ -4,6 +4,27 @@ Start with one model and one deterministic event trace. Port the model and inter
 
 See the [app authoring guide](authoring.md) and [starter and upgrades](updates.md).
 
+## Working with 0.5.0
+
+This checkout uses BLOOD 0.0.26. In an existing app workspace run `blood run salty.blood -- local /path/to/SaltyUI`, then `blood test`. The release lock stays unchanged. Use `blood run salty.blood -- offline` to return to your cached release. The new constructors require the 0.5.0 sources.
+
+The named light and dark palettes now use neutral desktop colors and [smaller controls](view.md). Check layouts that assume 36 DIP controls. Use `.comfortable()` to keep that height, and use `theme.button_weight` when injecting label measurements. A literal theme retains the previous sizes. A plain picker displays the selected value. Use `.prompt(...)` for a persistent label.
+
+Keep existing `View` code and migrate one component at a time. Pass `salty.control(move existing_view)` into any `El` tree. Preserve names and action payloads when replacing it. Apps that use runtime `ViewEdit` can keep the editable subtree in that form.
+
+| Existing call | El equivalent |
+| --- | --- |
+| `View.button("save","Save").on(Intent.Save)` | `salty.button("save","Save",Intent.Save)` |
+| `View.switch_control("mute","Mute",on).on(Intent.Mute)` | `salty.toggle("mute","Mute",on,Intent.Mute)` |
+| `View.stack("settings",move items)` | `salty.col().named("settings").gap(t.gap).children(move items)` with `Vec<salty.El>` |
+| `View.toolbar` and `View.actions` | `salty.toolbar()` and `salty.toolbar(.End)` with an explicit gap |
+| `View.grid` | `salty.grid(minimum).gap(t.gap)` |
+| `View.form_field` | `salty.field("input",model,"Host").prompt("host","Server")` |
+| `View.reveal` | `.named("drawer").shown(open,.{ timed: true, restore_id: "trigger" })` |
+| `f.mount_actions<Intent>(root,t)` | `f.show_actions<Intent>(move root,t)` |
+
+Check layout at narrow and wide widths. Use `.w()` and `.h()` for fixed dimensions and `.grow()` for flexible tracks. A row centers its children vertically. The [authoring guide](authoring.md) covers action routing, sizing and keyboard focus.
+
 ## Upgrading from v0.3.0 to v0.4.0
 
 First [upgrade the workspace to BLOOD 0.0.26](toolchain.md#upgrading-a-workspace) and test the existing app. Then run `blood run salty.blood -- update v0.4.0`, review `salty.lock`, run `blood test` and rebuild. The steps below cover the application changes.
@@ -28,7 +49,7 @@ First [upgrade the workspace to BLOOD 0.0.26](toolchain.md#upgrading-a-workspace
    - Invalid trees (`View.issue()`, duplicate sibling names or `.identified` IDs, blank control labels, invalid `Icon` paths, nested actions inside `visual_button`, wrong `View.actions` primary count, colliding editor keys) now fail before painting and restore the previously committed keyed frame instead of publishing partial siblings. Check `f.issue()` in tests.
 6. **Inspection, offscreen preview and optional runtime edits** ([authoring.md](authoring.md#inspection-and-deterministic-replay), [edits.md](edits.md))
    - Replace brittle scene-command assertions with `f.enable_inspection(true)`, `f.snapshot()` (`UiSnapshot`, `ControlInfo`, `locate`, `subtree`, `changed`, `json`), and `interact(...)` (`Interaction`, `Outcome`).
-   - Preview scenes and verify motion on Windows with [offscreen.py](../tools/premium/offscreen.py) (`--app`, `--times-ms`, `--click`, `--watch`; see [validation.md](validation.md#replay-a-packaged-application-on-windows)).
+   - Preview scenes and verify motion on Linux and Windows with [offscreen.py](../tools/premium/offscreen.py) (`--app`, `--sizes`, `--times-ms`, `--tap`, `--watch`, see [validation.md](validation.md#replay-a-packaged-application-on-windows-or-linux)).
    - For bounded data-only layout edits against an app-approved subtree, see [EditSurface](edits.md).
 
 ## From Rune
@@ -38,9 +59,9 @@ The upstream [switch](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc031
 | Rune concept | BLOOD entry | Migration detail |
 | --- | --- | --- |
 | AppSpec, State, view, Cx | Application, run, WindowSpec, Frame | Keep state owned by the caller. Emit descriptions in view and updates in event. |
-| El, row, col, text and keys | View.row, View.column, View.stack, View.grid, View.text, View.identified, Frame.mount | Supply distinct sibling names; add `.identified` (local 0.4.0) for controls that move across parents. Native clipping and hit clipping must agree. |
-| on_press and live values | View.on, Frame.action, Frame.change, Activate, Store, Watch | Bind owned `std.Json` actions locally with `.on` (local 0.4.0) or match the target ID on `.Activate`. Schedule redraw explicitly and port observed dependencies by hand. |
-| Role, label, checked | View.visual_button, View.icon_action, Frame.checkbox, Frame.switch_control, AccessibilityTree.add | Register a single semantic node per control (local 0.4.0 adds composable `visual_button` and `Icon` controls). Cross-platform roles and actions need independent testing. |
+| El, row, col, text and keys | row, col, grid, text, El.identified, Frame.show_actions | Supply distinct sibling names; add `.identified` (local 0.4.0) for controls that move across parents. Native clipping and hit clipping must agree. |
+| on_press and live values | El.press, Frame.action, Frame.change, Activate, Store, Watch | Bind owned `std.Json` actions locally with `.on` (local 0.4.0) or match the target ID on `.Activate`. Schedule redraw explicitly and port observed dependencies by hand. |
+| Role, label, checked | visual_button, icon_button, checkbox, toggle, AccessibilityTree.add | Register a single semantic node per control (local 0.4.0 adds composable `visual_button` and `Icon` controls). Cross-platform roles and actions need independent testing. |
 | Spring or tween | Frame.transition, Frame.animate*, View.reveal, Frame.reveal (fallback: Motion.to, Motion.tick) | Start with managed per-window `Frame` transitions and `View.reveal` ([motion.md](motion.md)), which handle interruption, reduced motion and zero wakes at rest without app timers. Use standalone `Motion` only for custom playback loops. Geometry matching and detached subtree retention remain open. |
 | ImageCache, pixels_fit, linear_gradient and canvas | Frame.image, gradient and vector | Pass stable local paths. The current cache decodes at presentation. There is no asynchronous loader, arbitrary SVG document support or shader equivalence. See the [matched fixture](../tools/premium/rune/README.md). |
 | Runtime scene tests | Frame.snapshot, interact, Tape.run, draw_at, offscreen.py | Use `Frame.enable_inspection(true)` with `Frame.snapshot()` and `interact(...)` (local 0.4.0) alongside `Tape.run` and [offscreen.py](../tools/premium/offscreen.py) stills/strips before introducing a live platform window. |

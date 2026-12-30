@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import shutil
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
+import zipfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -25,8 +27,16 @@ def output(cwd, *args):
     return subprocess.check_output(list(map(str, args)), cwd=cwd, encoding="utf-8").strip()
 
 
-def run_rune(ref, tmp):
-    if output(ref, "git", "rev-parse", "HEAD") != PINS["rune"]["rev"] or output(ref, "git", "status", "--porcelain"):
+def run_rune(ref, tmp, study=False):
+    if study:
+        # Other fixtures may be staged in the sibling checkout. Compile the
+        # committed study sources in isolation and leave both baselines intact.
+        data = subprocess.check_output(["git", "archive", "--format=zip", PINS["rune_study"]["rev"],
+                                        "rust-toolchain.toml", "crates/rune-alloc/src", "crates/rune-motion/src"], cwd=ref)
+        ref = tmp / "study"
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            archive.extractall(ref)
+    elif output(ref, "git", "rev-parse", "HEAD") != PINS["rune"]["rev"] or output(ref, "git", "status", "--porcelain"):
         raise SystemExit("Use a clean, pinned Rune checkout outside the SaltyUI repository")
     compiler = output(ref, "rustc", "--version")
     if not compiler.startswith("rustc 1.99.1 "):
@@ -120,23 +130,36 @@ def render_tests(rows):
             .replace("@SAMPLES@", "\n".join(samples)))
 
 
+def study_changes(saved, rows):
+    if saved["rune_revision"] != PINS["rune"]["rev"] or len(rows) != len(saved["samples"]):
+        raise SystemExit("Unexpected inventory baseline")
+    changed = 0
+    for old, new in zip(saved["samples"], rows):
+        if (old["case"], old["time_ns"]) != (new["case"], new["time_ns"]):
+            raise SystemExit("Inventory and study fixture cases differ")
+        changed += any(old.get(key) != new.get(key) for key in ("rune_position", "rune_velocity", "rune_slope", "rune_active"))
+    return changed
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__)
-    args.add_argument("--rune", type=Path, default=REFS / "rune")
+    args.add_argument("--rune", type=Path)
     args.add_argument("--blood", default=os.environ.get("BLOOD", "blood"))
-    args.add_argument("--write", action="store_true", help="Refresh checked-in evidence")
+    mode = args.add_mutually_exclusive_group()
+    mode.add_argument("--write", action="store_true", help="Refresh checked-in evidence")
+    mode.add_argument("--study", action="store_true", help="Check the separate study pin without writing golden files")
     config = args.parse_args()
-    ref = config.rune.resolve()
+    ref = (config.rune or REFS / ("rune-study" if config.study else "rune")).resolve()
     if ref.is_relative_to(ROOT):
         raise SystemExit("Keep reference builds outside the repository")
     with TemporaryDirectory(dir=ref.parent, prefix="rune-motion-") as directory:
         tmp = Path(directory)
-        rustc, reference = run_rune(ref, tmp)
+        rustc, reference = run_rune(ref, tmp, config.study)
         blood, actual = run_blood(config.blood, tmp)
     rows = compare(parse(reference), parse(actual))
     report = dict(
         platform=platform.platform(), arch=platform.machine(), rustc=rustc, blood=blood,
-        rune_revision=PINS["rune"]["rev"],
+        rune_revision=PINS["rune_study" if config.study else "rune"]["rev"],
         motion_sha256_lf=hashlib.sha256((ROOT / "src/motion.blood").read_text(encoding="utf-8").encode()).hexdigest(),
         scope="Linear progress and pre-settlement slopes, eight named cubic curves, sampled unit springs, one interrupted scalar track",
         tolerance="Linear exact. Cubic progress error < 0.00001 and slope error < 0.0001. Spring and track absolute position error < 0.0001 and velocity error < 0.001. Track activity exact.",
@@ -148,7 +171,14 @@ def main():
             print(row)
     if any(row["verdict"] == "fail" for row in rows):
         raise SystemExit("Motion comparison failed")
-    if config.write:
+    if config.study:
+        saved = json.loads(REPORT.read_text(encoding="utf-8"))
+        changed = study_changes(saved, rows)
+        print(report["rune_revision"], report["platform"], rustc, blood)
+        print(f"Reference samples differing from the recorded {saved['rune_revision']} run: {changed}/{len(rows)}")
+        print("Maximum absolute errors:", max(row["abs_position_error"] for row in rows),
+              max(row.get("abs_velocity_error", 0) for row in rows))
+    elif config.write:
         REPORT.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8", newline="\n")
         TESTS.write_text(render_tests(rows), encoding="utf-8", newline="\n")
     else:

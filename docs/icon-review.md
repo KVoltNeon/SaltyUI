@@ -1,6 +1,6 @@
 # Vesper transport at 96 DPI
 
-![Previous, Play and Next at rest on the left. The same row with Pause and a focus ring after a click on the right.](screens/transport.png)
+![Previous, Play and Next at rest on the left. The same row with Pause and a focus ring after a click on the right.](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/transport.png)
 
 Play (left) and Pause (right) stay visually centered when the action changes. The filled triangle's tip reaches farther right than the bars, balancing the vertical edge on its left. Pause looks slightly heavier because both bars keep their width from top to bottom. The gap between them stays open for five full pixel columns. The focus ring adds emphasis after the click.
 

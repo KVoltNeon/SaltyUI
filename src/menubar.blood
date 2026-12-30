@@ -1,0 +1,236 @@
+namespace salty
+
+priv struct MenuSlot<T> {
+    priv name: str
+    priv label: str
+    priv menu: Menu<T>
+    priv disabled: bool
+}
+
+/// A row of command menus. The app owns the open branch and the typed actions.
+pub struct MenuBar<T> {
+    priv slots: Vec<MenuSlot<T>> = []
+    priv over: u64 = 0
+}
+
+/// Start an empty command bar. Add a menu for each named trigger.
+pub fn MenuBar.new<T>() -> MenuBar<T> { MenuBar {} }
+
+priv fn in_bar(mut p: Picker) {
+    p.bar = true
+    for branch in mut p.branches { in_bar(mut branch) }
+}
+
+/// Use a unique name for each trigger. All command keys share the window's namespace.
+pub fn MenuBar.add<T>(mut bar: MenuBar<T>, name: str, label: str, move menu: Menu<T>, disabled: bool = false) -> bool {
+    if !has_name(name) || !has_name(label) || name.contains("\u{0}") || label.contains("\u{0}") { return false }
+    // Reject a collision before update() can route a key to the wrong menu.
+    let keys = Map.new<str,u64>()
+    if !editor_slot(mut keys,menu.rows.trigger) || !choice_slots(mut keys,menu.rows,1) { return false }
+    for slot in bar.slots {
+        if slot.name == name || !editor_slot(mut keys,slot.menu.rows.trigger) ||
+            !choice_slots(mut keys,slot.menu.rows,1) { return false }
+    }
+    close_menu(mut menu.rows)
+    in_bar(mut menu.rows)
+    menu.aim = .{}
+    bar.slots.push(MenuSlot { name:name.clone(),label:label.clone(),menu:move menu,disabled })
+    true
+}
+
+/// Refresh a command or disable a whole trigger without rebuilding the bar.
+pub fn MenuBar.update<T>(mut bar: MenuBar<T>, key: u64, options: MenuItem) -> bool {
+    for slot in mut bar.slots {
+        if slot.menu.rows.trigger == key {
+            if options.checked.is_some() || options.radio || !options.shortcut.is_empty() { return false }
+            slot.disabled = options.disabled
+            if slot.disabled {
+                close_menu(mut slot.menu.rows)
+                slot.menu.aim = .{}
+            }
+            return true
+        }
+        if slot.menu.update(key,options) { return true }
+    }
+    false
+}
+
+/// A measured, wrapping row. Route MenuBar.handle before other keyboard shortcuts.
+pub fn menu_bar<T>(name: str, model: MenuBar<T>, label: str) -> El {
+    let group = toolbar().named(name).gap(2.0)
+    group.role = .Some(.MenuBar)
+    group.name = label.clone()
+    for item in model.slots {
+        group = group.child(menu(item.name,item.menu,item.label,.{ intent:.Quiet,disabled:item.disabled }))
+    }
+    move group
+}
+
+priv fn live_slot<T>(slot: MenuSlot<T>, f: Frame) -> bool {
+    !slot.disabled && f.access.entry(slot.menu.rows.trigger) is .Some(entry) &&
+        entry.role == semantic_role(.MenuItem) && entry.state & (2 | OFFSCREEN) == 0
+}
+
+priv fn switch_slot<T>(mut bar: MenuBar<T>, next: u64, last: bool = false) {
+    let i = 0u64
+    for slot in mut bar.slots {
+        slot.menu.aim = .{}
+        if slot.menu.rows.open { close_menu(mut slot.menu.rows) }
+        if i == next {
+            slot.menu.rows.selected = 0
+            slot.menu.rows.show()
+            if last {
+                let count = slot.menu.rows.choices.len()
+                for j in 0..count {
+                    if !slot.menu.rows.choices[count-1-j].disabled {
+                        slot.menu.rows.cursor = count-1-j
+                        break
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn bar_branch(p: Picker, right: bool) -> bool {
+    for child in p.branches {
+        if child.open && !child.preview { return !right || bar_branch(child,true) }
+        if right && child.trigger == p.active() { return true }
+    }
+    false
+}
+
+/// Handle press, hover and arrows on the bar. The open Menu owns its command rows.
+pub fn MenuBar.handle<T: std.Clone>(mut bar: MenuBar<T>, e: Event, f: Frame, mut out: Commands) -> MenuReply<T> {
+    let key = e.data.key
+    let open = bar.slots.find_index { slot => slot.menu.rows.open }
+    if e.kind == .Leave || e.kind == .Blur || e.kind == .Cancel { bar.over = 0 }
+    if e.kind is .Move | .Activate || ((e.kind is .Down | .Up) && key == 1) {
+        let prior = bar.over
+        let target = if e.kind == .Activate { key } else { f.hit(e.data.x,e.data.y) }
+        let hit = bar.slots.find_index { slot => slot.menu.rows.trigger == target && live_slot(slot,f) }
+        if e.kind != .Activate { bar.over = if hit.is_some() { target } else { 0 } }
+        if hit is .Some(i) {
+            if e.kind == .Move {
+                if open.is_none() { return .Ignored }
+                if open == hit || prior == bar.over { return .Consumed }
+            } else if e.kind == .Up {
+                // Only a press that began on this bar can need suppression.
+                if !bar.slots.any({ slot => slot.menu.rows.trigger == f.releasing }) { return .Ignored }
+                return .Changed
+            }
+            switch_slot(mut bar,if open == hit { bar.slots.len() } else { i })
+            return .Changed
+        }
+    }
+    if e.kind == .KeyDown && !e.alt() && !e.control() && !e.shift() {
+        let current = if open.is_some() { open } else { bar.slots.find_index { s => s.menu.rows.trigger == f.focus } }
+        if current is .Some(i) && live_slot(bar.slots[i],f) && f.focused {
+            if open.is_none() {
+                if key == 27 && e.key_repeat() { return .Consumed }
+                if key == 27 { out.send(.Focus(0)); return .Changed }
+                if key == 13 || key == 32 || key == 38 || key == 40 {
+                    if e.key_repeat() { return .Consumed }
+                    switch_slot(mut bar,i,key == 38)
+                    return .Changed
+                }
+            }
+            let horizontal = key == 37 || key == 39
+            let edge = open.is_none() && (key == 35 || key == 36)
+            if edge || (horizontal && (open.is_none() || !bar_branch(bar.slots[i].menu.rows,key == 39))) {
+                let count = bar.slots.len()
+                for j in 0..count {
+                    let next = if edge { if key == 36 { j } else { count-1-j } }
+                        else if key == 39 { (i+j+1)%count } else { (i+count-1-j)%count }
+                    if !live_slot(bar.slots[next],f) { continue }
+                    if i == next { return .Consumed }
+                    if open.is_some() { switch_slot(mut bar,next) }
+                    else { out.send(.Focus(bar.slots[next].menu.rows.trigger)) }
+                    return .Changed
+                }
+            }
+        }
+    }
+    if open is .Some(i) {
+        // Tab has already changed the restore key. Use the published
+        // trigger to tell a live bar from an unrelated modal instead.
+        if f.popup.is_some() && !live_slot(bar.slots[i],f) { return .Ignored }
+        return bar.slots[i].menu.handle(e,f,mut out)
+    }
+    .Ignored
+}
+
+// Preserve only the active bar's visible triggers across popup isolation.
+priv struct BarPart {
+    priv key: u64
+    priv box: Rect
+    priv label: str
+    priv disabled: bool = false
+}
+
+priv fn bar_targets(mut f: Frame, e: El, area: Rect) {
+    let tab = 0u64
+    let active = 0u64
+    for item in e.children {
+        if item.widget is .Some(view) && view.picker_data is .Some(p) && f.access.actionable(p.trigger) {
+            if tab == 0 || p.trigger == f.focus { tab = p.trigger }
+            if p.open { active = p.trigger }
+        }
+    }
+    if active != 0 { tab = active }
+    let start = control_start(f)
+    let opacity = f.animate_since(e.id,500,if active != 0 { 1.0 } else { 0.0 },
+        if active != 0 { Tempo.Settle.curve() } else { Tempo.Snap.curve() },start)
+    let parts: Vec<BarPart> = []
+    if active != 0 { parts.push(.{ key:e.id,box:area,label:e.name.clone() }) }
+    for item in e.children {
+        if item.widget is .Some(view) && view.picker_data is .Some(p) && f.access.entry(p.trigger) is .Some(n) {
+            if p.trigger != tab { f.skip_tab(p.trigger) }
+            if active != 0 {
+                parts.push(.{ key:p.trigger,box:Rect.new(n.x,n.y,n.width,n.height),
+                    label:view.caption.clone(),disabled:n.state & 2 != 0 })
+            }
+        }
+    }
+    if active == 0 { return }
+    for layer in mut f.popup_requests {
+        if layer.picker.trigger == active {
+            layer.bar = move parts
+            layer.progress *= opacity
+            break
+        }
+    }
+}
+
+priv fn restore_bar(mut f: Frame, parts: [BarPart], open: u64) {
+    if f.recording {
+        for info in mut f.details {
+            if parts.any({ item => info.key == item.key }) { info.modal_blocked = false }
+        }
+    }
+    for i in 0..parts.len() {
+        let item = parts[i]
+        if i == 0 {
+            let _ = f.access.add(item.key,.MenuBar,item.label,"",item.box)
+        } else {
+            let _ = register_control(mut f,item.key,item.box,.MenuItem,item.label,"",
+                .{ disabled:item.disabled,expanded:item.key == open,collapsed:item.key != open })
+            f.skip_tab(item.key)
+        }
+    }
+}
+
+priv fn bar_button(mut f: Frame, p: Picker, bounds: Rect, label: str, style: WidgetStyle) -> bool {
+    let key = p.trigger
+    if !register_widget(mut f,key,bounds,label,style,.MenuItem,"",false,.Some(p.open)) { return false }
+    let t = style.theme
+    let first = f.scene.len()
+    let active = f.animate_since(key,300,if p.open { 1.0 } else { 0.0 },Tempo.Settle.curve(),control_start(f))
+    if active > 0.0 { f.scene.fill(bounds,control_color(0,control_pressed(t),active),t.radius) }
+    let _ = button_wash(mut f,key,bounds,style,false,true)
+    f.changing_label(key,bounds,label,t.size,t.text,t.button_weight)
+    if style.disabled { f.scene.fade_from(first,0.5) }
+    else { end_button(mut f,key,bounds,style) }
+    true
+}

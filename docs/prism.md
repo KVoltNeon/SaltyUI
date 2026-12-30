@@ -2,7 +2,7 @@
 
 [Prism](../examples/prism.blood) draws a changing three-dimensional curve using ordinary 2D display-list commands. The glow comes from two strokes on the same contour. No model files, prerendered frames or shaders are required.
 
-![Prism with Knot selected](screens/prism.png)
+![Prism with Knot selected](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/prism.png)
 
 ## Try it
 

@@ -1,5 +1,6 @@
 """Index pinned GPUI and the Zed UI companions. No Rust toolchain needed."""
 import argparse
+from contextlib import nullcontext
 import csv
 import io
 import lzma
@@ -9,6 +10,10 @@ import tomllib
 from collections import Counter, defaultdict
 from pathlib import Path
 from urllib.parse import quote
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from archived import inventory_tables
 
 from tree_sitter import Language, Parser
 import tree_sitter_rust
@@ -275,14 +280,20 @@ def main():
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     groups = generate(args.references)
+    tables = inventory_tables("gpui") if args.check else nullcontext(OUT)
+    with tables as directory:
+        write_tables(groups, directory, args.check)
+
+
+def write_tables(groups, directory, check):
     for name, rows in sorted(groups.items()):
         stream = io.StringIO()
         writer = csv.writer(stream, delimiter="\t", lineterminator="\n")
         writer.writerow(FIELDS)
         writer.writerows(rows)
         result = stream.getvalue().encode()
-        path = OUT / (name + ".tsv.xz")
-        if args.check:
+        path = directory / (name + ".tsv.xz")
+        if check:
             if lzma.decompress(path.read_bytes()).replace(b"\r\n", b"\n") != result:
                 raise SystemExit(f"Stale {path}")
         else:

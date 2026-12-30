@@ -48,7 +48,7 @@ pub struct Frame {
     priv animation: FrameAnimation
     priv metrics: LabelMetrics
     priv icon_scratch: Vec<u8> = []
-    priv popup_request: Option<PickerOverlay> = .None
+    priv popup_requests: Vec<PickerOverlay> = []
     priv details: Vec<ControlInfo> = []
     priv recording: bool = false
     priv paint_only: bool = false
@@ -72,7 +72,10 @@ pub struct Frame {
     priv failure: Option<ViewIssue> = .None
     priv routes: Vec<Route> = []
     priv revision: u64 = 0
-    priv sliders: Vec<Slider>
+    priv sliders: Vec<SliderTarget>
+    priv strips: Vec<TabLane> = []
+    priv slider_grab: SliderGrab = .{}
+    priv slider_direct: u64 = 0
     priv segments: Vec<Vec<u64>> = []
     priv ready: bool = false
     // Some(0) keeps ownership of a held button key between text echoes.
@@ -88,15 +91,18 @@ pub struct Frame {
     pub inspect: bool = false
     pub focus: u64 = 0
     priv pending_focus: Option<u64> = .None
+    // Only during an arrow-key callback, including a choice awaiting scroll.
+    priv stepping: u64 = 0
     pub hover: u64 = 0
     pub pressed: u64 = 0
+    priv releasing: u64 = 0
     priv pressed_list: u64 = 0
     priv pointer: Option<Point> = .None
     priv keyboard: bool = false
     // A pointer can focus a large surface without requesting a keyboard halo.
     priv pointer_focus: u64 = 0
     priv hint: HintState = .{}
-    priv hint_request: Option<HintRequest> = .None
+    priv hints: Vec<HintRequest> = []
     priv ids: Ids
     priv order: Vec<u64>
     priv boxes: Vec<HitBox>
@@ -105,11 +111,24 @@ pub struct Frame {
     priv last_blocker: u64 = 0
     priv tab_exclusions: Vec<u64>
     priv fields: Vec<FieldHit>
+    priv labels: Vec<StaticLabel> = []
+    priv selecting: LabelScope = .{}
+    priv reading: Option<StaticSelection> = .None
     priv composing_field: u64 = 0
+    priv clipboard_request: Option<(u64,u64)> = .None
+    // Headless users can assign focus without a native Focus event.
+    priv blurred: bool = false
     priv popup: Option<PopupScope> = .None
+    priv drawers: Vec<DrawerZone> = []
+    priv drawer_grab: DrawerGrab = .{}
+    priv drawer_velocity: Option<(u64,f32)> = .None
+    priv dismiss_drag: u64 = 0
+    priv menu_layers: Vec<MenuLayer> = []
     priv last_popup: Option<PopupScope> = .None
     priv last_popup_focus: u64 = 0
     priv swallowed: Vec<u64> = []
+    // Parent scope and press point for an outside secondary menu gesture.
+    priv repost: Option<(u64,Point)> = .None
     priv moving_hits: bool = false
     priv presence_active: bool = false
 }
@@ -166,6 +185,9 @@ pub fn Frame.target(mut f: Frame, key: u64, rect: Rect) -> bool {
 priv struct HitBox {
     priv rect: Rect
     priv moving: bool = false
+    priv opens_search: bool = false
+    priv keep_selection: bool = false
+    priv accordion: u64 = 0
 }
 
 priv fn push_target(mut f: Frame, key: u64, rect: Rect) {
@@ -193,6 +215,10 @@ pub fn Frame.control_target(mut f: Frame, key: u64, bounds: Rect, label: str,
 
 priv fn register_control(mut f: Frame, key: u64, bounds: Rect, role: AccessibleRole,
     label: str, value: str = "", flags: AccessibleState = .{}, hit: Option<Rect> = .None) -> bool {
+    if f.focus == 0 && !flags.disabled && f.popup is .Some(layer) && layer.auto_focus && !f.tab_exclusions.contains(key) {
+        f.focus = key
+        if f.pointer_focus != 0 { f.pointer_focus = key }
+    }
     let state = flags
     state.focused = !flags.disabled && (f.has_focus(key) ||
         flags.focused && f.focus == key && f.focus_scope == 0)
@@ -206,6 +232,8 @@ priv struct PointerBarrier {
     priv clip_end: u64
     priv moving: bool
     priv pane: u64 = 0
+    // Allow a surface to track a held press without exposing a fake Tab stop.
+    priv raw_owner: u64 = 0
     priv face: Option<ElMask> = .None
     priv bounds: Rect
     priv first: u64
@@ -213,13 +241,13 @@ priv struct PointerBarrier {
 
 // Keep later overlays interactive without creating a synthetic focus target.
 priv fn block_pointer(mut f: Frame, bounds: Rect, face: Option<ElMask> = .None,
-    clips: [ElMask] = [], moving: bool = false) {
+    clips: [ElMask] = [], moving: bool = false, raw_owner: u64 = 0) {
     let area = f.bounds.intersect(bounds)
     if !area.is_empty() && !f.paint_only {
         let pane = if f.scrolling && face.is_some() { f.pending_scrolls[f.pending_scrolls.len()-1].key } else { 0 }
         let clip_start = f.barrier_clips.len()
         for clip in clips { f.barrier_clips.push(clip) }
-        f.barriers.push(PointerBarrier { face,pane,clip_start,clip_end: f.barrier_clips.len(),
+        f.barriers.push(PointerBarrier { face,pane,raw_owner,clip_start,clip_end: f.barrier_clips.len(),
             moving,bounds: area,first: f.order.len() })
         if face.is_none() { f.last_blocker = f.barriers.len() }
     }
@@ -244,13 +272,29 @@ priv fn Frame.pointer_hit(f: Frame, x: f32, y: f32) -> Option<u64> {
             if !b.moving && !f.boxes[top-1].moving &&
                 !f.boxes[..b.first].any({ hit => hit.moving && hit.rect.intersects(mask.box) }) { continue }
         }
-        return if b.pane == 0 { .None } else { .Some(b.pane) }
+        return if b.pane == 0 && b.raw_owner == 0 { .None } else { .Some(b.pane) }
     }
     .Some(if top == 0 { 0 } else { f.order[top-1] })
 }
 
 pub fn Frame.hit(f: Frame, x: f32, y: f32) -> u64 {
     f.pointer_hit(x,y) ?? 0
+}
+
+priv fn raw_surface(f: Frame, x: f32, y: f32) -> u64 {
+    let i = f.barriers.len()
+    while i > 0 {
+        i -= 1
+        let b = f.barriers[i]
+        if b.raw_owner != 0 && b.bounds.contains(x,y) { return b.raw_owner }
+    }
+    0
+}
+
+// Public pressed is already clear during Up. A drag may finish outside its
+// target, but only the target still holding capture may accept the release.
+priv fn captured_press(f: Frame, key: u64) -> bool {
+    key != 0 && (f.pressed == key || f.releasing == key)
 }
 
 pub fn Frame.begin(mut f: Frame, data: Packet) {
@@ -274,6 +318,9 @@ pub fn Frame.begin_at(mut f: Frame, data: Packet, time_ns: u64) {
     f.scale = data.scale
     begin_label_metrics(mut f.metrics, f.scale)
     if f.pending_focus is .Some(key) {
+        // An explicit request for a newly mounted editor supersedes the
+        // focus saved by reset_popup, even if its overlay survives.
+        if f.last_popup.is_some() { f.last_popup_focus = key }
         f.focus = key
         f.pending_focus = .None
     }
@@ -303,14 +350,18 @@ priv fn focus_input(mut f: Frame, key: u64) -> bool {
             if !p.active || !scroll_owns(p,key) { continue }
             target = key
             if !f.staging && p.input.grip.is_none() {
-                changed = changed || p.input.request != 0 || p.input.goal != p.info.offset ||
+                changed = changed || p.input.request != 0 || p.input.goal != p.origin ||
                     (!live && p.input.intent == .Manual)
-                if changed { p.input = ScrollInput { goal: p.info.offset,intent: .Focus } }
+                if changed { p.input = ScrollInput { goal: p.origin,intent: .Focus } }
             }
             break
         }
     }
     f.pending_focus = if live { .None } else { .Some(key) }
+    if target != f.focus {
+        f.composing_field = 0
+        if !f.staging { f.clipboard_request = .None }
+    }
     f.focus = target
     changed
 }
@@ -331,6 +382,7 @@ pub fn Frame.commit(mut f: Frame) {
         reject_paint(mut f)
         return
     }
+    finish_cursor(mut f.metrics,true)
     f.staging = false
     f.before_paint = .None
     f.saved_keys = .None
@@ -347,10 +399,22 @@ pub fn Frame.commit(mut f: Frame) {
     f.feedback_key = 0
     f.ids.commit()
     commit_popup(mut f)
+    if f.repost is .Some(held) && f.popup_trigger() != held.0 { f.repost = .None }
+    commit_drawer(mut f)
     if !f.order.contains(f.focus) { f.focus = 0 }
+    if f.clipboard_request is .Some(request) && request.0 != f.focus { f.clipboard_request = .None }
     if !f.order.contains(f.hover) { f.hover = 0 }
     if f.pressed != 0 && (!f.order.contains(f.pressed) || list_owner(f.access,f.pressed) != f.pressed_list) {
         f.pressed = 0
+    }
+    commit_selection(mut f)
+    f.slider_direct = 0
+    if f.slider_grab.key != 0 {
+        // A direct control can replace the slider using its manually chosen key.
+        if f.pressed == f.slider_grab.key && !f.sliders.any({ t =>
+            t.key == f.pressed && t.split.is_some() == f.slider_grab.split.is_some()
+        }) { f.pressed = 0 }
+        if f.pressed != f.slider_grab.key { f.slider_grab = .{} }
     }
     if f.inspect { f.draw_inspector() }
 }
@@ -375,22 +439,57 @@ pub trait Application {
 /// Apply one input and its new frame commands in order. The outbox keeps
 /// the complete command log for inspection and recorded host replies.
 pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Commands) -> Update {
+    if pending_repost(f,e) {
+        draw_at(app,mut f,.{ width:f.bounds.w,height:f.bounds.h,scale:f.scale },e.time_ns)
+    }
     let first = out.items.len()
     let update = route_input(mut app,mut f,e,mut out)
+    if e.kind is .Blur | .Cancel { release_dialog_grip(mut f) }
     if update != .Close {
         for i in first..out.items.len() {
-            update = frame_command(mut f,out.items[i],update)
+            update = frame_command(mut f,out.items[i],update,e.kind)
         }
     }
     update
 }
 
 priv fn route_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Commands) -> Update {
+    if e.kind is .Down | .Cancel | .Blur { f.repost = .None }
+    // Desktop replies carry the shortcut packet. Only its original owner
+    // may consume it, once. A direct paste from an app has no shortcut.
+    if e.kind is .Paste | .Copied {
+        let request = f.clipboard_request.take()
+        if e.control() && (e.data.key == 86 || e.data.key == 88) &&
+            (request != .Some((f.focus,e.data.key)) || (e.kind == .Paste) != (e.data.key == 86)) { return .Quiet }
+    } else if e.kind is .KeyDown | .Down | .Blur | .Cancel | .Composition | .Text | .Error {
+        let held_cut = e.key_repeat() && e.control() && !e.alt() && e.data.key == 88 &&
+            f.clipboard_request == .Some((f.focus,88))
+        if !held_cut { f.clipboard_request = .None }
+    }
+    if f.blurred {
+        // A late keystroke cannot submit or leave a retained editor. Media
+        // commands, releases and asynchronous app replies still reach the app.
+        let key = e.data.key
+        let media = (key >= 176 && key <= 179) || key == 0x1002e || key == 0x1002f
+        if e.kind is .Text | .Composition || e.kind == .KeyDown && !media { return .Quiet }
+    }
     let hint_changed = track_pointer(mut f,e)
+    if f.popup is .Some(panel) && panel.grip.is_some() &&
+        (e.kind != .Down || f.pointer_hit(e.data.x,e.data.y) == .Some(0)) &&
+        dialog_input(mut app,mut f,e,mut out) is .Some(update) { return update }
+    if (!f.drawers.is_empty() || f.drawer_grab.key != 0) && drawer_input(mut app,mut f,e,mut out) is .Some(update) {
+        return update
+    }
+    if f.pressed != f.slider_grab.key && f.slider_grab.key != 0 { f.slider_grab = .{} }
     // The closing paint can expose a new target between a press and its release.
     if e.kind == .Cancel || e.kind == .Blur {
         f.feedback_key = 0
         f.swallowed.clear()
+        if f.popup is .Some(layer) && layer.outside.is_some() {
+            let released = layer
+            released.outside = .None
+            f.popup = .Some(released)
+        }
     }
     // Repeated Space downs can all precede their text, even across a
     // focus transfer, clipboard reply or KeyUp. Consume exactly those echoes.
@@ -409,27 +508,61 @@ priv fn route_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
     if (e.kind is .Up | .Down) && f.swallowed.find_index({ key => key == e.data.key }) is .Some(i) {
         let _ = f.swallowed.try_remove(i)
         if e.kind == .Up {
+            if e.data.key == 2 && f.repost is .Some(held) {
+                // Hit-test on the newly exposed controls. A different menu,
+                // dialog, disabled control or an unmatched release consumes it.
+                let target = f.hit(held.1.x,held.1.y)
+                let matched = f.focused && f.pressed == 0 && f.popup_trigger() == held.0 &&
+                    target != 0 && target == f.hit(e.data.x,e.data.y) && f.ids.keys.contains("?secondary/$target")
+                let update = if matched { app.event(e,f,mut out) } else { Update.Quiet }
+                f.repost = .None
+                return update
+            }
             if e.data.key == 1 { f.pressed = 0 }
+            if f.popup is .Some(layer) && layer.outside == .Some(e.data.key) {
+                let update = if !popup_contains(f,layer,e.data.x,e.data.y) { app.event(e,f,mut out) } else { Update.Quiet }
+                let released = layer
+                released.outside = .None
+                f.popup = .Some(released)
+                return update
+            }
             return if scroll_thumb(mut f,e) { .Redraw } else { .Quiet }
         }
     }
+    let modal = if f.popup is .Some(layer) && layer.auto_focus { layer.trigger } else { 0 }
     let down_hit = if e.kind == .Down {
         // None blocks the press. Some(0) is empty space and can dismiss a popup.
         let hit = f.pointer_hit(e.data.x,e.data.y)
-        if hit.is_none() || (f.popup is .Some(layer) && !layer.bounds.contains(e.data.x,e.data.y)) {
+        if f.popup is .Some(layer) && layer.modeless && !layer.pass_through && !popup_contains(f,layer,e.data.x,e.data.y) {
+            let held = layer
+            held.outside = .Some(e.data.key)
+            f.popup = .Some(held)
             f.swallowed.push(e.data.key)
             f.pressed = 0
             f.hover = 0
+            f.pointer_focus = 0
+            let _ = focus_input(mut f,0)
+            return .Redraw
+        }
+        if hit.is_none() || (f.popup is .Some(layer) && !layer.pass_through && !popup_contains(f,layer,e.data.x,e.data.y)) {
+            if hit.is_some() && e.data.key == 2 && (e.data.modifiers & 8) != 0 && f.pressed == 0 &&
+                f.popup is .Some(top) && !top.alert && !top.modal &&
+                f.menu_layers.any({ menu => menu.trigger == top.trigger }) {
+                f.repost = .Some((top.parent,Point { x:e.data.x,y:e.data.y }))
+            }
+            f.swallowed.push(e.data.key)
+            f.pressed = 0
+            f.hover = 0
+            if hit.is_some() && modal != 0 && e.data.key == 1 { f.pointer_focus = modal }
             return if hit.is_none() { .Redraw } else { app.event(e,f,mut out) }
         }
         hit ?? 0
     } else { 0 }
     // A captured press never reaches the editor, so its preedit is still live.
     if scroll_thumb(mut f,e) { return .Redraw }
-    // Several keystrokes can arrive before the composing field is repainted.
-    if e.kind == .Composition {
-        f.composing_field = if !e.text.is_empty() && (field_hit(f,f.focus).is_some() || pending_editor(f,f.focus)) { f.focus } else { 0 }
-    } else if (e.kind is .Text | .Paste | .Blur | .Cancel | .Down) || e.kind == .KeyDown && e.data.key == 27 {
+    let keep_selection = down_hit != 0 && e.data.key == 1 && selection_press(f,down_hit)
+    if (e.kind is .Text | .Blur | .Cancel) ||
+        e.kind == .Paste && (field_hit(f,f.focus).is_some() || pending_editor(f,f.focus)) {
         f.composing_field = 0
     }
     let composing = f.composing_field != 0 && f.focus == f.composing_field
@@ -446,60 +579,107 @@ priv fn route_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
     }
     let old_focus = f.focus
     let old_pointer_focus = f.pointer_focus
-    if e.kind == .KeyDown || e.kind == .Focus && e.data.key != 0 { f.pointer_focus = 0 }
+    // Escape cancels a pointer drag without switching its focus cue to keyboard.
+    let cancel_drag = e.kind == .KeyDown && e.data.key == 27 && f.pressed == f.pointer_focus &&
+        f.pressed != 0 && f.access.entry(f.pressed) is .Some(n) &&
+        (n.role == semantic_role(.Slider) || n.role == semantic_role(.Tab))
+    // Dismissal preserves the cue from the last focus move. Tab and explicit
+    // focus events still request a visible keyboard ring.
+    let dismiss = e.kind == .KeyDown && e.data.key == 27 && !e.control() && !e.alt() && !composing &&
+        (modal != 0 || f.popup is .Some(layer) && layer.modeless && layer.trigger == f.pointer_focus && f.focus == layer.trigger)
+    if e.kind == .KeyDown && !cancel_drag && !dismiss || e.kind == .Focus && e.data.key != 0 { f.pointer_focus = 0 }
     let old_hover = f.hover
     let old_press = f.pressed
     let activate: u64 = 0
     match e.kind {
         .Focus => {
             f.focused = true
+            f.blurred = false
             if e.data.key != 0 && f.order.contains(e.data.key) {
                 let _ = focus_input(mut f,e.data.key)
             }
         }
-        .Blur => { f.focused = false; f.pressed = 0; f.hover = 0 }
-        .Cancel => f.pressed = 0
+        .Blur => { f.focused = false; f.blurred = true; f.pressed = 0; f.hover = 0 }
+        .Cancel => {
+            if f.slider_grab.split.is_some() { f.hover = 0 }
+            f.pressed = 0
+        }
         .Leave => f.hover = 0
         .Down => {
             f.hover = down_hit
-            let _ = focus_input(mut f,f.hover)
-            f.pointer_focus = f.focus
+            // A cancelled secondary press leaves keyboard focus where it was.
+            if !keep_selection && (e.data.key != 2 || !f.ids.keys.contains("?secondary/$down_hit")) {
+                let _ = focus_input(mut f,f.hover)
+                f.pointer_focus = if f.focus == 0 { modal } else { f.focus }
+            }
             if e.data.key == 1 {
                 f.pressed = f.hover
                 f.pressed_list = list_owner(f.access,f.hover)
             }
         }
-        .Move => f.hover = f.hit(e.data.x,e.data.y)
+        .Move => f.hover = hover_at(f,e.data.x,e.data.y)
         .Up => {
             f.hover = f.hit(e.data.x, e.data.y)
             if e.data.key == 1 {
+                f.releasing = f.pressed
                 if f.pressed == f.hover { activate = f.pressed }
                 f.pressed = 0
             }
         }
         .KeyDown => {
             if !composing && !e.control() && !e.alt() {
-                if e.data.key == 9 {
-                    if f.popup is .Some(layer) && !layer.modal {
+                // A context menu keeps its roving cursor on Tab.
+                if e.data.key == 9 && !(f.popup is .Some(top) && top.context_target != 0) {
+                    if f.popup is .Some(layer) && !layer.modal && !layer.modeless {
                         let closing = layer
                         closing.restore = if e.shift() { layer.before } else { layer.after }
                         f.popup = .Some(closing)
                         f.pending_focus = .None
                     } else {
-                        let next = scroll_tab(f,f.scrolls,f.pending_focus ?? segment_anchor(f),e.shift())
-                        let _ = focus_input(mut f,next)
+                        let next = scroll_tab(f,f.scrolls,segment_anchor(f),e.shift())
+                        if next != 0 || f.reading.is_none() { let _ = focus_input(mut f,next) }
                     }
                 }
-                if !e.shift() && f.pending_focus.is_none() {
+                if !e.shift() {
                     if e.data.key == 13 || e.data.key == 32 {
-                        if !e.key_repeat() { activate = f.focus }
+                        if !e.key_repeat() && f.pending_focus.is_none() { activate = f.focus }
                     } else if segment_step(f, e.data.key) is .Some(next) { activate = next }
                 }
             }
         }
         _ => {}
     }
+    if f.slider_grab.key != 0 || e.kind == .Down && e.data.key == 1 {
+        slider_input(mut f,e)
+    }
+    if !f.labels.is_empty() || f.reading.is_some() {
+        if !keep_selection && label_input(mut f,e,mut out) { return .Redraw }
+        if activate != 0 && label_claims(f,e,activate) { activate = 0 }
+    }
+    // A live editor records its owner with the preedit. A newly opened
+    // search can still have focus on the trigger until its first paint.
+    let opening = false
+    if e.kind == .Composition {
+        let locked = f.access.entry(f.focus) is .Some(node) && (node.state & 256) != 0
+        opening = f.popup.is_none() &&
+            f.order.find_index({ key => key == f.focus }) is .Some(i) && f.boxes[i].opens_search
+        f.composing_field = if !locked && !e.text.is_empty() && editor_focus(f,f.focus) &&
+            (opening || field_hit(f,f.focus).is_some() || pending_editor(f,f.focus)) { f.focus } else { 0 }
+    }
+    let first = out.items.len()
     let update = app.event(e, f, mut out)
+    if e.kind == .KeyDown && e.control() && (e.data.key == 86 || e.data.key == 88) {
+        for i in first..out.items.len() {
+            if clipboard_shortcut(e,out.items[i]) { f.clipboard_request = .Some((f.focus,e.data.key)); break }
+        }
+    }
+    f.releasing = 0
+    // Escape belongs to the composing editor. A pointer hit needs the
+    // displayed text to map the reply back into the committed document.
+    if e.kind == .Down && !keep_selection || e.kind == .KeyDown && e.data.key == 27 || opening && !(update is .Redraw | .All) {
+        f.composing_field = 0
+    }
+    if f.pressed == 0 { f.slider_grab = .{} }
     if e.kind == .Close && update != .Veto { return .Close }
     let synthesize = activate != 0 && update == .Quiet && f.scroll_info(activate).is_none()
     let action = if synthesize { activate } else if e.kind == .Activate { e.data.key } else { 0 }
@@ -510,11 +690,25 @@ priv fn route_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
     }
     if synthesize {
         // A handled navigation key belongs to the app. Move only for activation.
-        if e.kind == .KeyDown { let _ = focus_input(mut f,activate) }
+        if e.kind == .KeyDown {
+            let _ = focus_input(mut f,activate)
+            if f.pending_focus == .Some(activate) { f.stepping = activate }
+        }
         let data = Packet { key: activate,..e.data }
         update = app.event(Event { kind: .Activate, data, time_ns: e.time_ns }, f, mut out)
+        f.stepping = 0
     }
     if update != .Quiet { return update }
+    // A wheel over the divider's own list must not revoke its capture.
+    if e.kind == .Wheel && f.slider_grab.split.is_some() && f.scrolls.any({ p =>
+        p.active && p.info.viewport.contains(e.data.x,e.data.y) && scroll_owns(p,f.pressed)
+    }) { return .Quiet }
+    // Header navigation moves focus without activating the next disclosure.
+    if e.kind == .KeyDown && !composing && !e.control() && !e.alt() && !e.shift() &&
+        f.pressed == 0 && accordion_step(f,e.data.key) is .Some(next) {
+        let _ = focus_input(mut f,next)
+        return .Redraw
+    }
     if scroll_event(mut f,e) || (e.kind == .KeyDown && e.data.key == 9 && f.pending_focus.is_some()) { return .Redraw }
     if f.feedback_key != 0 && (e.kind == .Activate || activate != 0) { return .Redraw }
     if hint_changed || old_focus != f.focus || old_hover != f.hover || old_press != f.pressed ||

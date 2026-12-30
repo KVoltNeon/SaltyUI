@@ -3,14 +3,14 @@
   SaltyUI
 </h1>
 
-**SaltyUI 0.4.0** · [Release notes](docs/notes-0.4.0.md) · [Earlier screenshots](docs/appearance-0.3.md) · [Managed motion](docs/motion.md) · [Controls](docs/view.md) · [Searchable picker](docs/pickers.md)
+**SaltyUI 0.5.0 development** · [0.4.0 release notes](docs/notes-0.4.0.md) · [Managed motion](docs/motion.md) · [Controls](src/controls.blood) · [Searchable picker](docs/pickers.md)
 
 [App authoring](docs/authoring.md) · [Migration](docs/migration.md) · [Buttons and icons](docs/controls.md) · [Flow and typography](docs/flow.md) · [Bounded edits](docs/edits.md)
 
-For the current desktop work see [motion and artwork findings](docs/engineering/motion-review.md), [drawing and image APIs](docs/premium-api.md) and the [offline app recipes](tests/consumer/recipes.blood.in).
+Build a screen as one `El` tree. The [starter](tests/consumer/starter.blood.in) combines custom artwork, buttons, a switch and a picker. See [Preferences](examples/preferences.blood) for forms and [Library](examples/library.blood) for custom buttons and drawers. [Migrating from 0.4.0](docs/migration.md#working-with-050)
 
 <p align="center">
-  <a href="examples/gallery.blood"><img src="docs/screens/030/release/gallery-1280-light.png" width="900" alt="Gallery with appearance controls, a preset editor, adjustable spring preview and component search"></a>
+  <a href="examples/gallery.blood"><img src="https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/030/release/gallery-1280-light.png" width="900" alt="Gallery with appearance controls, a preset editor, adjustable spring preview and component search"></a>
 </p>
 
 Build this branch with BLOOD 0.0.26. Run Gallery to reverse a spring, try the compact dark theme, or filter 10,000 samples. Atlas now expands thumbnails into reversible previews and searches by title or location.
@@ -27,19 +27,19 @@ Build this branch with BLOOD 0.0.26. Run Gallery to reverse a spring, try the co
 </p>
 
 <p align="center">
-  <a href="docs/prism.md"><img src="docs/screens/prism.png" width="900" alt="Prism renders a luminous knot of blue, pink and gold rings. The side panel adjusts its shape, palette and playback."></a>
+  <a href="docs/prism.md"><img src="https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/prism.png" width="900" alt="Prism renders a luminous knot of blue, pink and gold rings. The side panel adjusts its shape, palette and playback."></a>
 </p>
 
-**[Prism](docs/prism.md)** is a motion studio built with SaltyUI. Drag the shape to rotate it, change the light and geometry, or scrub through a loop. [Build from source](examples/prism.blood) with `blood build salty.prism.main --release -o build/prism.exe`. [Windows input measurements](docs/wheel-latency.md)
+**[Prism](docs/prism.md)** is a motion studio built with SaltyUI. Drag the shape to rotate it, change the light and geometry, or scrub through a loop. [Build from source](examples/prism.blood) with `blood build salty.prism.main --release -o build/prism.exe`. [Windows input measurements](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/docs/wheel-latency.md)
 
 <p align="center">
   <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/screens/motion.png">
+    <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/motion.png">
     <img src="https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/motion.gif" width="840" alt="A row of colored strokes moves in a wave, curls into an orbit, then opens like a fan.">
   </picture>
 </p>
 
-**[Motion](examples/motion.blood)** uses 31 springs with a 21 ms delay between strokes. Pause the animation, drag the playhead or step through the three poses with reduced motion. [How it works](docs/motion.md) · [Still frame](docs/screens/motion.png)
+**[Motion](examples/motion.blood)** uses 31 springs with a 21 ms delay between strokes. Pause the animation, drag the playhead or step through the three poses with reduced motion. [How it works](docs/motion.md) · [Still frame](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/motion.png)
 
 ## A closer look at the UI
 
@@ -47,12 +47,12 @@ Build this branch with BLOOD 0.0.26. Run Gallery to reverse a spring, try the co
 
 <p align="center">
   <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/screens/atlas.png">
+    <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/atlas.png">
     <img src="https://raw.githubusercontent.com/KVoltNeon/SaltyUI/44a17bd4a5e10aa1254263fa40157a950a14751d/docs/screens/atlas.gif" width="900" alt="Atlas scrolls through a photo collection, saves a favorite, opens three previews and switches to dark mode.">
   </picture>
 </p>
 
-[Light](docs/screens/atlas.png) · [Dark](docs/screens/atlas-dark.png) · [Preview](docs/screens/atlas-detail.png) · [Compare with Rune and GPUI](docs/atlas.md)
+[Light](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/atlas.png) · [Dark](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/atlas-dark.png) · [Preview](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/atlas-detail.png) · [Compare with Rune and GPUI](docs/atlas.md)
 
 Both recordings show real Windows clients. Motion plays one nine-second cycle at 30 captured frames per second. Atlas uses selected frames and slows short transitions for readability. [Reproduce the captures](tools/showcase/README.md)
 
@@ -64,7 +64,7 @@ The [complete ZIP](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.4.0
 
 | [Workspace](examples/workspace.blood) | [Data](examples/data.blood) | [Editor](examples/editor.blood) |
 | --- | --- | --- |
-| [![Two-pane project dashboard](docs/screens/workspace.png)](docs/screens/workspace.png) | [![Table scrolled to row one million](docs/screens/data.png)](docs/screens/data.png) | [![Editor with multilingual text](docs/screens/editor.png)](docs/screens/editor.png) |
+| [![Two-pane project dashboard](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/workspace.png)](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/workspace.png) | [![Table scrolled to row one million](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/data.png)](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/data.png) | [![Editor with multilingual text](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/editor.png)](https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/editor.png) |
 | Open an inspector and change shared state across windows. | Press End to jump to the millionth virtualized row. | Edit Unicode text, undo changes or drop a UTF-8 file. |
 
 [Gallery](examples/gallery.blood) demonstrates interruptible springs and theming. [Lights](examples/hello.blood) shows a small custom switch. [All screenshots](docs/screens/README.md)

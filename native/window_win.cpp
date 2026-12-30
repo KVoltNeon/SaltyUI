@@ -261,7 +261,10 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
         if (state) state->buttons |= bit;
         SetFocus(h);
         if (GetCapture() != h) SetCapture(h);
-        enqueue(h, POINTER_DOWN, bit, GET_X_LPARAM(l), GET_Y_LPARAM(l));
+        // Windows menus may pass an outside secondary gesture to the
+        // newly exposed control. BLOOD owns dismissal and hit testing.
+        enqueue(h, POINTER_DOWN, bit, GET_X_LPARAM(l), GET_Y_LPARAM(l),
+                0, nullptr, 0, bit == 2 ? 8u : 0u);
         return 0;
     }
     case WM_LBUTTONUP: case WM_RBUTTONUP: {
@@ -345,7 +348,9 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
             enqueue(h, COMPOSING);
             break;
         }
-        HIMC ic = (l & (GCS_RESULTSTR | GCS_COMPSTR)) ? ImmGetContext(h) : nullptr;
+        // A cursor move can arrive without a change to the composition text.
+        const bool preedit = (l & GCS_COMPSTR) || ((l & GCS_CURSORPOS) && !(l & GCS_RESULTSTR));
+        HIMC ic = ((l & GCS_RESULTSTR) || preedit) ? ImmGetContext(h) : nullptr;
         bool committed = false;
         if (ic) {
             if (l & GCS_RESULTSTR) {
@@ -365,7 +370,7 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
                     }
                 }
             }
-            if (l & GCS_COMPSTR) {
+            if (preedit) {
                 LONG bytes = ImmGetCompositionStringW(ic, GCS_COMPSTR, nullptr, 0);
                 if (bytes >= 0) {
                     auto buf = (WCHAR *)calloc(1, (size_t)bytes + 2);
@@ -373,7 +378,15 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
                         LONG got = ImmGetCompositionStringW(ic, GCS_COMPSTR, buf, bytes);
                         if (got >= 0 && got <= bytes && !(got & 1)) {
                             if (state) state->composing = got > 0;
-                            enqueue(h, COMPOSING, 0, 0, 0, 0, buf, got / 2);
+                            // Unicode IMM32 positions are in WCHARs. Reject a split surrogate.
+                            LONG at = ImmGetCompositionStringW(ic, GCS_CURSORPOS, nullptr, 0);
+                            uint64_t key = 0;
+                            if (got > 0 && at >= 0 && at <= got / 2) {
+                                int prefix = at ? WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, buf, at,
+                                                                      nullptr, 0, nullptr, nullptr) : 0;
+                                if (!at || prefix) key = (uint64_t)prefix + 1;
+                            }
+                            enqueue(h, COMPOSING, key, 0, 0, 0, buf, got / 2);
                         }
                         free(buf);
                     }

@@ -1,0 +1,279 @@
+namespace salty
+
+// Geometry and release rules follow Rune 4db55851, rune-headless sheet and
+// rune-kit-core overlays/sheet. MIT copyright 2026 Anomaly, see NOTICE.md.
+
+/// Presentation when the viewport reaches the desktop breakpoint.
+@derive(Copy, Eq)
+pub enum SheetDesktop { Dialog, Popover, Sheet }
+
+@derive(Copy)
+priv struct SheetDrag {
+    priv key: u64
+    priv y: f32
+    priv height: f32
+    priv bottom: f32
+    priv time: u64
+    priv moved: u64 = 0
+    priv active: bool = false
+    priv dy: f32 = 0.0
+    priv velocity: f32 = 0.0
+    priv sampled: bool = false
+}
+
+/// App-owned bottom sheet. Set physical safe edges and the keyboard height
+/// in DIPs when the host supplies them. The bottom insets overlap.
+@derive(Copy)
+pub struct Sheet {
+    pub open: bool = false
+    pub large: bool = false
+    pub desktop: SheetDesktop = .Dialog
+    pub desktop_breakpoint: f32 = 640.0
+    pub safe_top: f32 = 0.0
+    pub safe_right: f32 = 0.0
+    pub safe_bottom: f32 = 0.0
+    pub safe_left: f32 = 0.0
+    pub keyboard_inset: f32 = 0.0
+    priv drag: Option<SheetDrag> = .None
+    priv swallow: bool = false
+    priv release_speed: f32 = 0.0
+}
+
+/// Start closed at half height. Large requests 92 percent of the viewport.
+pub fn Sheet.new(open: bool = false, large: bool = false) -> Sheet {
+    Sheet { open,large }
+}
+
+priv fn sheet_heights(s: Sheet, bounds: Rect) -> (f32,f32) {
+    let room = positive_size(bounds.h-positive_size(s.safe_top)-12.0-positive_size(s.keyboard_inset))
+    (std.num.min(bounds.h*0.50,room),std.num.min(bounds.h*0.92,room))
+}
+
+priv fn sheet_sample(mut drag: SheetDrag, e: Event) {
+    let dy = e.data.y-drag.y
+    if !dy.is_finite() || e.time_ns < drag.time { return }
+    let dt = e.time_ns-drag.time
+    let delta = dy-drag.dy
+    if dt >= 100000 && delta.abs() > 0.00000012 {
+        let instant = delta/(dt.to_f32()/1000000000.0)
+        drag.velocity = if drag.sampled { 0.65*instant+0.35*drag.velocity } else { instant }
+        drag.sampled = true
+        drag.moved = e.time_ns
+    } else if dt >= 120000000 {
+        drag.sampled = false
+        drag.velocity = 0.0
+    }
+    if delta != 0.0 || dt >= 100000 { drag.time = e.time_ns }
+    drag.dy = dy
+    if dy.abs() > 4.0 { drag.active = true }
+}
+
+priv fn sheet_release(mut s: Sheet, drag: SheetDrag, f: Frame, now: u64, alert: bool) {
+    let (low,high) = sheet_heights(s,f.bounds)
+    let height = drag.height-drag.dy
+    let speed = if drag.sampled && now.saturating_sub(drag.moved) <= 120000000 { drag.velocity } else { 0.0f32 }
+    if !alert && drag.dy > 0.0 && speed > -350.0 &&
+        (height <= low*0.65 || speed >= 600.0 && (!s.large || height < low)) {
+        s.open = false
+    } else {
+        s.large = speed <= -350.0 || speed < 350.0 && height >= (low+high)*0.5
+        s.release_speed = speed
+    }
+}
+
+/// Handle before matching actions. Return Redraw on true. The resize
+/// button toggles the height by keyboard, pointer or accessible activation.
+pub fn Sheet.handle(mut s: Sheet, e: Event, f: Frame, trigger: [str]) -> bool {
+    let key = f.path(trigger)
+    if e.kind == .Down && e.data.key == 1 { s.swallow = false }
+    if e.kind == .Up && e.data.key == 1 && s.swallow { s.swallow = false; return true }
+    if key == 0 || key != f.popup_trigger() {
+        if s.drag is .Some(drag) && drag.active { s.swallow = true }
+        s.drag = .None
+        return false
+    }
+    if !s.open { s.drag = .None; return e.kind == .Activate }
+    let .Some(layer) = f.popup else { return false }
+    let grip = f.find_key(key,"grabber") ?? 0
+    let escape = popup_key(f,e,27)
+    if e.kind is .Cancel | .Blur | .Focus | .Activate || escape || grip == 0 {
+        let moving = s.drag is .Some(drag) && drag.active
+        s.drag = .None
+        if moving && escape { s.swallow = true; return true }
+    }
+    if f.dismiss_popup(key,e) {
+        s.open = false
+        s.drag = .None
+        return true
+    }
+    if grip == 0 || !f.access.actionable(grip) { return false }
+    if e.kind == .Activate && e.data.key == grip { s.large = !s.large; return true }
+    let (low,high) = sheet_heights(s,f.bounds)
+    let height = if s.large { high } else { low }
+    let bottom = f.bounds.bottom()-positive_size(s.keyboard_inset)
+    if e.kind == .Down && e.data.key == 1 {
+        let hit = f.hit(e.data.x,e.data.y)
+        let header = hit == 0 && raw_surface(f,e.data.x,e.data.y) == key &&
+            layer.bounds.contains(e.data.x,e.data.y) && e.data.y < layer.bounds.y+54.0
+        if hit == grip || header {
+            s.release_speed = 0.0
+            s.drag = .Some(SheetDrag { key,y:e.data.y,height,bottom,time:e.time_ns })
+        }
+        return false
+    }
+    if e.kind != .Move && !(e.kind == .Up && e.data.key == 1) { return false }
+    let .Some(held) = s.drag else { return false }
+    // Keyboard and viewport changes invalidate the old release distance.
+    if held.key != key || held.height != height || held.bottom != bottom {
+        s.drag = .None
+        s.swallow = e.kind != .Up
+        return true
+    }
+    let drag = held
+    sheet_sample(mut drag,e)
+    if e.kind == .Move { s.drag = .Some(drag); return drag.active }
+    s.drag = .None
+    if !drag.active { return false }
+    sheet_release(mut s,drag,f,e.time_ns,layer.alert)
+    true
+}
+
+priv fn sheet_position(mut f: Frame, key: u64, s: Sheet, position: f32, alert: bool) -> (Rect,f32) {
+    let (low,high) = sheet_heights(s,f.bounds)
+    let target = if s.large { high } else { low }
+    let keyboard = positive_size(s.keyboard_inset)
+    let scrim = 1.0f32
+    let offset = 0.0f32
+    let start = control_start(f)
+    let changed = f.animated_target(key,556) is .Some(old) && old != target
+    // A keyboard may appear in one frame. A previous, taller detent must
+    // never displace the resize affordance beyond the top safe edge.
+    let height = if target <= 0.0 || el_resized(f) { f.scroll_offset(key,556,target,start,true) }
+        else { std.num.min(high,f.animate_since(key,556,target,Tempo.Settle.curve(),start)) }
+    if s.open && s.drag is .Some(drag) && drag.key == key && drag.active &&
+        drag.height == target && drag.bottom == f.bounds.bottom()-keyboard {
+        let dy = drag.dy
+        let up = std.num.max(0.0,high-drag.height)
+        let down = std.num.max(0.0,drag.height-low)
+        if dy < -up {
+            let extra = -dy-up
+            dy = -up-56.0*extra/(extra+56.0)
+        } else if alert && dy > down {
+            let extra = dy-down
+            dy = down+56.0*extra/(extra+56.0)
+        } else { dy = std.num.min(dy,drag.height+keyboard) }
+        if !alert && low > 0.0 { scrim = std.num.clamp((drag.height-dy)/low,0.0,1.0) }
+        offset = f.scroll_offset(key,560,dy,start,true)
+        scrim = f.scroll_offset(key,557,scrim,start,true)
+    } else if !s.open || changed {
+        // A dismissed surface fades in place. A change of resting height
+        // transfers motion to layout and releases the live drag offset.
+        if !s.open {
+            offset = f.animated_value(key,560) ?? 0.0
+            scrim = f.animated_value(key,557) ?? 1.0
+        }
+        offset = f.scroll_offset(key,560,offset,start,true)
+        scrim = f.scroll_offset(key,557,scrim,start,true)
+    } else {
+        offset = animate_scalar(mut f,key,560,0.0,Tempo.Settle.curve(),start,s.release_speed)
+        scrim = f.animate_since(key,557,scrim,Tempo.Settle.curve(),start)
+    }
+    let y = f.bounds.bottom()-keyboard-height*position+offset
+    // Match the resting local size in Rune's offset_snap_rect. A gliding
+    // origin keeps moving independently of the final subpixel height.
+    let pixels = target*f.scale
+    if f.scale > 0.0 && pixels < 131072.0 && height > 0.0 {
+        let fixed = (pixels*64.0).round()/64.0
+        if (height*f.scale-fixed).abs() < 1.0/32.0 {
+            let limit = positive_size(f.bounds.h-positive_size(s.safe_top)-12.0-keyboard)
+            height = std.num.min(limit,fixed/f.scale)
+        }
+    }
+    (Rect.new(f.bounds.x,y,f.bounds.w,height),scrim)
+}
+
+priv fn has_sheet_scroll(root: El) -> bool {
+    root.viewport.is_some() || root.children.any({ child => has_sheet_scroll(child) })
+}
+
+priv fn sheet_panel(s: Sheet, move content: El, theme: WidgetTheme) -> El {
+    let ink = control_color(0,theme.text,if luminance(theme.subtle) < 0.18 { 0.055 } else { 0.20 })
+    let grip = col().named("grabber").h(24.0).align(.Center,.Center).expanded(s.large).motion(.Still)
+        .hover(0).press_scale(1.0)
+        .child(el().size(36.0,4.0).radius(2.0).fill(ink))
+    // The sheet consumes this internal button before typed app actions.
+    grip.has_press = true
+    grip.name = "Resize sheet"
+    col().clip().child(move grip).child(move content)
+}
+
+priv fn sheet_insets(move content: El, left: f32, right: f32) -> El {
+    let strip = row().child(el().w(left)).child(content.grow()).child(el().w(right))
+    strip.stretch = true
+    move strip
+}
+
+priv fn sheet_header<T: std.Json>(title: str, close: T, theme: WidgetTheme, style: DialogStyle, popover: bool) -> El {
+    let heading = if popover {
+        label("title",title,.{ size:theme.size+1.0,weight:500,text:.{ line_height:21.0 } })
+    } else { paragraph("title",title,.{ size:theme.size,weight:500,text:.{ line_height:18.0 } }) }
+    let header = row().named("header").gap(8.0).align(.Start,if popover { .Center } else { .Start })
+        .motion(.Still).child(heading.grow().motion(.Still))
+    if style.close_button ?? popover {
+        header.push(overlay_close<T>(close,24.0,theme.radius))
+    }
+    move header
+}
+
+priv fn sheet_content<T: std.Json>(s: Sheet, title: str, move body: El, close: T,
+    theme: WidgetTheme, style: DialogStyle) -> El {
+    let header = sheet_header<T>(title,close,theme,style,false)
+    let left = style.padding+positive_size(s.safe_left)
+    let right = style.padding+positive_size(s.safe_right)
+    let bottom = style.padding+positive_size(positive_size(s.safe_bottom)-positive_size(s.keyboard_inset))
+    let content = col().named("body").grow().motion(.Still)
+    content.role = .Some(.Group)
+    content.name = title.clone()
+    content.push(el().h(4.0))
+    if has_sheet_scroll(body) {
+        content = content.clip().child(sheet_insets(col().child(move body),left,right).grow())
+    } else {
+        // The full-width viewport already reserves a trailing scrollbar.
+        let end = positive_size(right-SCROLL_GUTTER)
+        content = content.scroll().child(sheet_insets(col().child(move body),left,end))
+    }
+    content.push(el().h(bottom))
+    col().grow().child(el().h(4.0)).child(sheet_insets(move header,left,right))
+        .child(el().h(8.0)).child(move content)
+}
+
+priv fn sheet_face(mut f: Frame, box: Rect, theme: WidgetTheme) {
+    // Extend the backing below the visible content during a pull upward.
+    let radius = std.num.max(16.0,positive_size(theme.card_radius))
+    let extended = Rect.new(box.x,box.y,box.w,std.num.max(box.h,f.bounds.bottom()-box.y)+radius)
+    f.shadow(extended,theme.shadow,radius,16.0,8.0)
+    f.scene.fill(extended,theme.subtle,radius)
+    let edge = control_color(0,theme.text,if luminance(theme.subtle) < 0.18 { 0.055 } else { 0.11 })
+    f.scene.stroke(inset(extended,0.5),edge,radius-0.5,1.0)
+    hairline(mut f,extended,edge,radius)
+}
+
+/// Present a responsive sheet. On a wide viewport a dialog fits its content,
+/// or choose a popover or the same bottom sheet with Sheet.desktop.
+pub fn Frame.sheet_actions<T: std.Json>(mut f: Frame, trigger: [str], sheet: Sheet, title: str,
+    move body: El, close: T, theme: WidgetTheme = .{}, style: DialogStyle = .{}) -> bool {
+    let presentation = if f.bounds.w >= sheet.desktop_breakpoint { sheet.desktop } else { SheetDesktop.Sheet }
+    if presentation == .Popover && !style.alert {
+        let gap: f32 = if style.close_button ?? true { 12.0 } else { 4.0 }
+        let content = col().gap(gap).child(sheet_header<T>(title,close,theme,style,true))
+            .child(col().named("body").child(move body))
+        return f.popover_actions<T>(trigger,sheet.open,title,move content,theme,.{ width:style.width })
+    }
+    let modal = style
+    modal.placement = .Center
+    let compact: Option<Sheet> = if presentation == .Sheet { .Some(sheet) } else { .None }
+    if compact.is_none() {
+        body = col().named("body").padding(style.padding,0.0).child(move body).child(el().h(style.padding))
+    }
+    present_modal<T>(mut f,trigger,sheet.open,title,move body,close,theme,modal,compact,compact.is_none())
+}

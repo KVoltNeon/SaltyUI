@@ -14,7 +14,10 @@ pub extern service Graphics {
     fn unclip(hwnd: u64) = "sui_render_unclip"
     fn premium(hwnd: u64, kind: u32, x: f32, y: f32, w: f32, h: f32, bytes: [u8], a: u32, b: u32, radius: f32, width: f32) = "sui_render_premium"
     fn metrics(value: [u8], size: f32, weight: u32, mut out: TextMetrics) -> u32 = "sui_render_metrics"
+    fn tracked_metrics(value: [u8], size: f32, weight: u32, tracking: f32, mut out: TextMetrics) -> u32 = "sui_render_tracked_metrics"
     fn caret(w: f32, h: f32, value: [u8], byte: u64, size: f32, weight: u32, mut out: CaretMetrics) -> u32 = "sui_render_caret"
+    /// Borrow sorted byte offsets and write primary caret x positions in DIPs for one shaped line.
+    fn cursor_stops(value: [u8], size: f32, weight: u32, offsets: [u64], mut positions: [f32]) -> u32 = "sui_render_cursor_stops"
     fn hit(value: [u8], size: f32, weight: u32, x: f32) -> u64 = "sui_render_hit"
 }
 
@@ -33,12 +36,13 @@ pub struct TextMetrics {
 }
 
 /// Measures a single line, including trailing spaces. Empty text still has line height.
-pub fn measure_text(value: str, size: f32, weight: u32) -> Option<TextMetrics> needs { Graphics } {
+/// Nonzero tracking replaces the installed font's default spacing for display text.
+pub fn measure_text(value: str, size: f32, weight: u32, tracking: f32 = 0.0) -> Option<TextMetrics> needs { Graphics } {
+    if size <= 0.0 || !size.is_finite() || !tracking.is_finite() || value.contains("\n") || value.contains("\r") { return .None }
     let metrics = TextMetrics { width: 0.0, height: 0.0, baseline: 0.0 }
-    if size > 0.0 && size.is_finite() && !value.contains("\n") && !value.contains("\r") &&
-        Graphics.metrics(value, size, weight, mut metrics) != 0 {
-        .Some(metrics)
-    } else { .None }
+    let ok = if tracking == 0.0 { Graphics.metrics(value,size,weight,mut metrics) }
+        else { Graphics.tracked_metrics(value,size,weight,tracking,mut metrics) }
+    if ok != 0 { .Some(metrics) } else { .None }
 }
 
 /// Returns a UTF-8 byte offset on the nearest shaped cluster edge of a single line.
@@ -48,6 +52,7 @@ pub fn text_hit(value: str, size: f32, weight: u32, x: f32) -> Option<u64> needs
     }
     let index = Graphics.hit(value, size, weight, x)
     if index > value.len() { return .None }
+    if mixed_hit(value,size,weight,x,index) is .Some(stop) { return .Some(stop) }
     if index == 0 || index == value.len() { return .Some(index) }
     if value.byte(index - 1) < 128 && value.byte(index) < 128 { return .Some(index) }
     // Snap mid-cluster native hits (e.g. unligated Windows flags or ZWJ sequences)
@@ -72,7 +77,7 @@ priv enum PaintCommand {
     Box { rect: Rect, color: u32, radius: f32, stroke: f32 }
     Line { x: f32, y: f32, x2: f32, y2: f32, color: u32, stroke: f32 }
     Text { rect: Rect, first: u64, last: u64, size: f32, color: u32, weight: u32 }
-    Mark { rect: Rect, start: u64, end: u64, first: u64, last: u64, size: f32, color: u32, weight: u32 }
+    Mark { rect: Rect, start: u64, end: u64, first: u64, last: u64, size: f32, color: u32, weight: u32, transient: bool }
     Premium { rect: Rect, kind: u32, first: u64, last: u64, a: u32, b: u32, radius: f32, width: f32 }
     Clip { rect: Rect }
     Unclip
@@ -85,6 +90,7 @@ pub struct Scene {
     priv depth: u64
     priv balanced: bool
     priv ime_target: u64 = 0
+    priv editor_scale: f32 = 0.0
     priv prefix: u64 = 0
     priv prefix_bytes: u64 = 0
     priv prefix_clip: Option<Rect> = .None
@@ -100,6 +106,7 @@ pub fn Scene.clear(mut s: Scene) {
     s.depth = 0
     s.balanced = true
     s.ime_target = 0
+    s.editor_scale = 0.0
     s.prefix = 0
     s.prefix_bytes = 0
     s.prefix_clip = .None
@@ -166,6 +173,8 @@ priv fn Scene.wrap_group(mut s: Scene, start: u64, tag: u32, rect: Rect, radius:
     }
     if depth != 0 { return }
     if start < s.prefix { s.prefix = 0 }
+    // The group opener precedes the wrapped commands. The IME index is one-based.
+    if s.ime_target > start { s.ime_target += 1 }
     s.commands.push(.Premium { rect,kind: tag,first: 0,last: 0,a: 0,b: 0,radius,width })
     let i = s.len()-1
     while i > start {
@@ -208,10 +217,14 @@ pub fn Scene.line(mut s: Scene, x: f32, y: f32, x2: f32, y2: f32, color: u32, wi
 
 /// Draws text at the left edge, vertically centered and clipped to the rectangle.
 pub fn Scene.text(mut s: Scene, rect: Rect, value: str, size: f32, color: u32, weight: u32) {
+    let first = s.bytes.len()
+    scene_text(mut s,rect,value,size,color,weight,first)
+}
+
+priv fn scene_text(mut s: Scene, rect: Rect, value: str, size: f32, color: u32, weight: u32, first: u64) {
     if finite_rect(rect) && rect.w > 0.0 && rect.h > 0.0 && value.len() > 0 &&
         size.is_finite() && size > 0.0 && (color & 255) != 0 {
-        let first = s.bytes.len()
-        s.bytes.push_bytes(value)
+        if first == s.bytes.len() { s.bytes.push_bytes(value) }
         s.commands.push(.Text { rect, first, last: s.bytes.len(), size, color, weight })
     }
 }
@@ -220,24 +233,27 @@ priv fn mark_boundary(value: [u8], index: u64) -> bool {
     index == value.len() || (index < value.len() && (value[index] & 192) != 128)
 }
 
-priv fn Scene.mark(mut s: Scene, rect: Rect, value: str, first: u64, last: u64, size: f32, color: u32, weight: u32) {
+priv fn scene_mark(mut s: Scene, rect: Rect, value: str, first: u64, last: u64, size: f32, color: u32,
+    weight: u32, hidden: bool = false, reuse: Option<u64> = .None, transient: bool = false) {
     if finite_rect(rect) && rect.w > 0.0 && rect.h > 0.0 && size.is_finite() && size > 0.0 &&
         (color & 255) != 0 && mark_boundary(value, first) && mark_boundary(value, last) {
-        let start = s.bytes.len()
-        s.bytes.push_bytes(value)
-        s.commands.push(.Mark { rect, start, end: s.bytes.len(), first, last, size, color, weight })
+        // Decorations on the same shaped line share the stored UTF-8.
+        let start = reuse ?? s.bytes.len()
+        if start == s.bytes.len() { s.bytes.push_bytes(value) }
+        s.commands.push(.Mark { rect, start, end: s.bytes.len(), first, last, size,
+            color: if hidden { 0 } else { color }, weight, transient })
     }
 }
 
 /// Paint after the text at a UTF-8 boundary. The backend positions the insertion bar.
 pub fn Scene.caret(mut s: Scene, rect: Rect, value: str, byte: u64, size: f32, color: u32, weight: u32) {
-    s.mark(rect, value, byte, byte, size, color, weight)
+    scene_mark(mut s,rect,value,byte,byte,size,color,weight)
 }
 
 /// Paint before the text. Either drag direction is accepted, with an exclusive end.
 pub fn Scene.selection(mut s: Scene, rect: Rect, value: str, first: u64, last: u64, size: f32, color: u32, weight: u32) {
     if first != last {
-        s.mark(rect, value, std.num.min(first, last), std.num.max(first, last), size, color, weight)
+        scene_mark(mut s,rect,value,std.num.min(first,last),std.num.max(first,last),size,color,weight)
     }
 }
 
@@ -300,8 +316,14 @@ priv fn replay(s: Scene, hwnd: u64, bg: u32, mut prior: Backdrop, reuse: bool) -
                 .Text { rect, first, last, size, color, weight } => {
                     Graphics.label(hwnd, rect.x, rect.y, rect.w, rect.h, s.bytes[first..last], size, color, weight)
                 },
-                .Mark { rect, start, end, first, last, size, color, weight } => {
-                    Graphics.mark(hwnd, rect.x, rect.y, rect.w, rect.h, s.bytes[start..end], first, last, size, color, weight)
+                .Mark { rect, start, end, first, last, size, color, weight, .. } => {
+                    if color != 0 {
+                        if i+1 == s.ime_target && editor_bar(rect,s.bytes[start..end],first,size,weight,s.editor_scale) is .Some(bar) {
+                            if !bar.is_empty() { Graphics.box(hwnd,bar.x,bar.y,bar.w,bar.h,color,0.0,0.0) }
+                        } else {
+                            Graphics.mark(hwnd, rect.x, rect.y, rect.w, rect.h, s.bytes[start..end], first, last, size, color, weight)
+                        }
+                    }
                 },
                 .Premium { rect, kind, first, last, a, b, radius, width } => {
                     Graphics.premium(hwnd, kind, rect.x, rect.y, rect.w, rect.h, s.bytes[first..last], a, b, radius, width)

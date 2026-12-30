@@ -1,0 +1,116 @@
+# El authoring in 0.5.0
+
+The 0.4.0 starter mixed layers with a second tree for standard controls. The same screen now returns one `El`. The new [control constructors](../../src/controls.blood) reuse the existing widgets, action routes, keyboard handling and accessibility. Custom surfaces can still draw directly into a `Frame`. See [migration](../migration.md#working-with-050) for the compatibility boundary.
+
+## What changed
+
+Compared with tag v0.4.0, the five desktop demos that constructed `salty.View` now use `El`. Direct `salty.View.` calls under `examples/` went from 146 to zero. The twelve Studio apps share geometry, playback and drawing helpers in [one module](../../examples/studio/shared.blood). The unused Counter disk helper was removed. No public 0.4.0 widget was removed based on local usage alone.
+
+| BLOOD source including in-file tests | v0.4.0 | First 0.5.0 comparison |
+| --- | ---: | ---: |
+| Framework | 11,079 | 12,084 |
+| Examples including Studio | 9,859 | 9,615 |
+| Studio subset | 3,328 | 3,083 |
+
+These are physical lines across `*.blood` files in each directory. The combined framework and examples grew by 761 lines. Framework growth includes typed El controls, menu navigation, virtual rows, responsive measurement and validation. Commands reuse the picker input and popup routing. Plain and searchable choices share checkmark drawing. The starter uses the existing Inter asset and OFL. No Rust runtime dependency was added. A private function name scan found no unreferenced functions in `src/`. This check cannot establish runtime reachability.
+
+## What the migration caught
+
+- Preferences exposed a timing difference when replacing a timed reveal with a spring. `timed: true` shares the theme's enter and exit curves. Existing spring disclosures keep their defaults.
+- Console exposed stale targets during resize. Responsive containers now snap their layout on resize. Fixed panels use `.motion(.Still)`.
+- The offline catalog used to find only View controls in recipes. It now indexes El calls and checks constructor arguments and style literals through the same validation code.
+- Independent review found two missing contracts. Visual buttons now reject nested controls, even in hidden content. Modifiers such as press scale and radius now style the measured control. The review also prompted an Escape and focus regression test in [Library](../../examples/library.blood). No user correction was required during this pass. Review time was not measured separately.
+
+The fresh [mixer recipe](../../tests/consumer/recipes.blood.in) exercises the public API outside the framework package. The initial migration check matched all 489 original test declarations by file and name and found seven additions. This comparison catches substitutions with equal counts. It does not prove equivalent assertions. Keep the old starter and this independent client in future upgrade checks.
+
+## Follow-up from downstream use
+
+A seven-package player exposed manual sidebar, artwork and title calculations. The [print shelf](../../tests/consumer/recipes.blood.in) now tests the same constraints through one El tree at two widths. A fractional sidebar yields to fixed siblings, and a grid reserves the tallest cell in each row. The earlier packing code could accept a click on the following action while the pointer was still on row two.
+
+The starter includes the existing preview driver and a short agent guide. A scratch build keeps the bitmap binding out of the runtime. Linux uses the production Cairo and Pango paths. The [native probe](../../tests/services/font_linux.c) compares tracked measurement and painting with private Inter. In one 42 DIP sample the previous spacing estimate was 311.96 DIPs against a painted 324.61. Measuring with the same spacing override removed the difference. Replay estimates without a graphics provider remain approximate.
+
+Vesper previously animated two gutters independently of the drawer. At 1080 × 720, reversing the queue left 107 DIPs for the player at 110 ms. Using the available row width left 453 DIPs. The sampled run went from nine frames with blocked controls to zero. The open and closed endpoint images matched the original. Reproduce with the following command, then repeat with `--reduced`.
+
+~~~sh
+python -B tools/premium/offscreen.py --app examples/library.blood --factory 'Library {}' --scene reverse --sizes 360x800 768x720 1080x720 --times-ms 0 16 32 48 64 77 78 79 94 110 126 142 158 250 600 1400 --tap 16 queue --tap 78 queue
+~~~
+
+These are targeted regression checks. A blind comparison with Rune and live frame pacing remain separate work.
+
+## Rune control comparison
+
+Linux, 1×, local 0.5.0 against [Rune Kit at the study pin](https://github.com/anomalyco/rune/tree/4db55851f18452a370df9d319540199819501983). See `../SaltyUI-references/duel/Review.html` from the checkout root for paired frames, `README.md` beside it for commands and `fixtures.sha256` (digest prefix `5dbe8d6c`) for inputs. Each library used its own dark theme, typography and renderer. This compares existing controls and construction costs. No blind authoring score or frame-rate ranking follows.
+
+| Baseline check | SaltyUI before this pass | Rune |
+| --- | --- | --- |
+| Five choices, 198 DIP trigger, 16 DIP inset | [Picker](../../src/picker.blood) repeats the label, truncates Original order and reports no shortening. At 260 × 180, two full rows and part of a third show. | Select displays the complete value and keeps the label accessible. Four full rows show. |
+| Tap, Down twice, Enter, reopen | Artist retained at 260 × 180, 360 × 320 and 780 × 420. | Same at all three sizes. |
+| Focus closed trigger with Tab | Enter opens. Down leaves it closed. Space, L, Enter retains Original order with search disabled. | Down opens. Enter after Escape left it closed. Space, L, Enter selects Longest. |
+| First 360 × 320 frame of 1,000 fixed 40 DIP rows | The eager El.scroll loop built 1,000. [visible_rows_at](../../src/layout.blood) with one extra row and a spacer built nine. The caller must maintain that range. | [virtual_rows](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-el/src/el/virtual_rows/builders.rs#L98) built nine automatically. All three runs reported a 40,000 DIP extent. |
+| Three passes over 17 JPEG paths | [Linux cache](../../native/premium_linux.inc) decoded 17, 17, 17. With 16 paths the counts were 16, 0, 0. | With handles retained, file opens were 17, 0, 0 and warm pixel buffers were reused. Dropping handles produced 17 opens each pass. |
+
+### Rerun after the control changes
+
+Use `../SaltyUI-references/duel/parity/index.html` for both comparison modes. The original review is preserved. On Linux run `python -B ../SaltyUI-references/duel/parity/compare.py` to score the retained inputs and `bash ../SaltyUI-references/duel/parity/verify` to check report views. The data files `results.js` and `fonts.js` have SHA-256 prefixes `4667c15c` and `4117f956`. The report records foreground mean absolute RGB channel error on a 0 to 255 scale. Each comparison uses the same union of foreground pixels for its before and after images. Results from different modes have different pixel sets.
+
+| Linux fixture | Result after changes |
+| --- | --- |
+| [Picker](../../tests/picker_tests.blood) | All 15 recorded states match on open state, focus and selection while open. Both versions already passed those state checks. Four full 28 DIP rows now fit at 260 × 180. Trigger error fell from 36.99 to 4.60 and menu error from 27.85 to 3.27. Down and prefix input now work. Enter still opens the closed SaltyUI trigger after Escape. |
+| Buttons, checkbox, switch, field, slider | Error across both themes fell from 59.42 to 21.92. The original fixture gives SaltyUI a 280 DIP unlabelled track and Rune a 180 DIP labelled track. A separately authored 180 DIP pair scored 14.44 with Noto Sans and 4.10 with Inter for the slider region. |
+| Font choice | On 13 labels at the reference sizes and weights the mean width difference was 1.166 DIP with Noto Sans and 0.007 DIP with Inter. Disabling hinting improved the picker but worsened switches and the slider. Keep platform hinting. See `parity/font-pair/README.md`. |
+| [Segments](../../src/segmented.blood), [tabs](../../src/tabs.blood), badges | All 18 segmented option bounds matched. Short labels sometimes fit more fully. SaltyUI tabs retain uninterrupted compact captions where Rune reserves an avatar slot. Badge bounds differed by at most 0.017 DIP with Inter. |
+| [Action menus](../../tests/menu_tests.blood) | File → Export opens beside the parent at 260 and 480 DIP widths. The reference is static. Local tests exercise restoration, disabling a command, nested Escape, repeated Enter and cancellation between input and repaint. Native roles still use buttons and checkboxes. |
+| [Fixed-height lists](../element-scroll.md) | `f.virtual_rows` and Rune each built nine rows with the same 40,000 DIP extent. The SaltyUI builder uses the window height before layout and can overbuild for shorter panes. Focus survives reordering inside the mounted range. |
+| [Linux images](../../tests/services/image_linux.c) | The 17-image probe now decodes 17, 0, 0. The per-window cache is limited to 96 MiB of decoded data and 1,024 entries. Replacement, deletion and eviction are tested. A cold load remains synchronous. |
+
+The portable starter uses the named palettes and a private Inter font on supported hosts. Literal themes retain previous dimensions. Glyph rasterization, border contrast, tooltip wrapping and some motion differed in this first comparison. The original evidence remains intact.
+
+## Measured control follow-up
+
+The [matrix](rune-parity.md) uses `rune_study` at `4db55851`. Its separate working folder is `../SaltyUI-references/parity-050/`. The initial uncommitted source, checksums and logs are in `baseline/`. The first integrated menu and radio run used `series/s01/source.sha256` (SHA-256 prefix `0f1dd058`). Other rows have their own captures. Use the fixture scripts and README files there. All counts below refer to sampled paths on Linux x86-64, BLOOD 0.0.26, Cairo and Pango versus Rune’s headless renderer at 1x. A matching sample does not certify a component.
+
+Each side uses the same content, logical bounds, theme and input times. Matched text runs load Rune’s Inter Regular file with a private Fontconfig setup. Variable runs explicitly load the shipped InterVariable file. They show the cost of changing the font bytes. The metric is absolute RGB channel error on the union of non-background pixels across the compared images. Lower is closer. Masks differ between fixtures. Keep the compared inputs and masks fixed within a series.
+
+| Case and evidence folder | Observations | Still visible or unmeasured |
+| --- | --- | --- |
+| [Grouped radio options](../../tests/segmented_tests.blood), `radio/` | At 220, 360 and 720 DIP widths in both themes, 630 group and option samples agreed on role, name, enabled, checked and focus. Maximum bounds error was 0.0102 DIP. Indicator foreground error fell from 11.14 on the first working group to 2.07. | Across all foreground pixels error was 3.15 with matched Inter and 22.02 with packaged Inter. The first working group is distinct from the original checkout, which lacked this control. |
+| [Commands](../../tests/menu_tests.blood), `menu/` | At 260, 400 and 720 DIP widths, visible command sets and focus agreed in 276 of 276 samples. 1,608 shared rows agreed on names, roles and compared flags. Foreground error fell from 6.02 to 1.37 with matched Inter. Packaged Inter scored 2.74. | In 76 compact samples the bottom row exposed 11 DIP of a 28 DIP slot. SaltyUI reports the clipped bounds to the host, while Rune reports the slot. Keep out-of-popup clicks blocked when changing these bounds. |
+| Direct input, `selection/menu-review-action/` | An independent replay found a press on a submenu item without prior motion retained the previous cursor. After correcting the press route, 192 of 192 samples matched on focus and open branch across direct presses, ancestor clicks and hover at 400 × 260. | A single viewport and a fixed 50 ms sample interval do not verify every aim threshold. |
+| [Multiline fields](../../tests/text_area_tests.blood), `multiline/` | 72 editing steps matched on text, selection and focus. Across 90 frames the 180 field boxes and multiline states matched within 0.00351 DIP. The common mask covered 838,409 pixels. Error fell from 20.20 on the first multiline implementation to 13.22 with matched Inter and 13.25 with packaged Inter. | Insertion bar, glyphs, edge contrast and shadows differ. Native composition and candidate windows require host tests. |
+| [Segmented controls](../../tests/segmented_tests.blood), `audit/segmented/` | Across 444 frames, 1,332 option samples agreed on role, label, enabled, checked and focus. Maximum box error was below 0.034 DIP. Comparing both revisions with the same renderer brought keyboard error from 14.90 to 1.09 and pointer error from 5.02 to 1.34. | The sample includes reversal and pointer capture. Other fonts, independent custom tabs and high DPI need separate runs. |
+
+The original 12,084 framework BLOOD lines became 13,356 in `s01`. Native source grew by 106 lines and the independent consumer by 32. The changes add wrapping editor state and input, multiple selection, radio layout, submenu timing, new host roles and the controlled preview path. Groups share the segmented action and arrow machinery. Menus and choices share the popup, scroll thumb and presence code. The old segmented marker and duplicate hover paths were removed. The temporary preview host stays outside the runtime. No new Rust runtime dependency was added.
+
+For the neutral fixtures the complete radio sources were 18 lines / 1,202 bytes in Rune and 31 / 1,455 in SaltyUI. The menu sources were 20 / 1,438 and 35 / 1,523. Formatting, enum dispatch and entry points differ. These measurements expose boilerplate but cannot measure authoring speed. The starter’s `annotation` test exercises all three editors in one typed tree. A single branch path can share a key between trigger and popup, so the preview now records the published semantics separately from the layout tree. This change caught an otherwise invisible root-bounds mismatch. It excludes editor contents.
+
+### Interaction and host follow-up
+
+The later snapshots have separate source manifests. `series/v02` is the [validated package](../validation.md#local-050-checks). The `s03` and `bar5` manifests start with `91286313` and `72190630`. The fixtures, scripts and SHA-256 files are under the same sibling evidence directory. Earlier scores above retain their original foreground masks.
+
+- At `s03` the [menu](../../tests/menu_tests.blood) preserves 28 DIP logical rows and clips input and native bounds to the viewport. The native bridge is flat, so it cannot use a clipping ancestor. The preview now reports both bounds. All 1,608 shared command rows matched on logical geometry and compared states. On the common eight-run mask the initial 6.01 RGB error became 0.866 with matched Inter and 0.912 with packaged Inter. The independent direct input replay again matched all 192 samples.
+- The [bar](../../tests/menubar_tests.blood) replay in `bar/` has 64 samples per keyboard, moving pointer and stationary pointer script, at 276 × 184, 440 × 270 and 780 × 360 in each theme. All 1,152 focus, expansion and result samples matched. All 9,102 shared entries agreed on compared flags, roles and names. Maximum control bound error was 0.034 DIP. Foreground RGB error across four attempts fell from 3.946 to 1.516. Independent review caught missing hover under capture. Departing panels now fade over live commands without intercepting their presses. Rune still publishes the background After action in 606 open samples. SaltyUI keeps background commands out of its modal action scope. Custom triggers, native menu integration and RTL navigation remain open.
+- On the seven-run radio mask, packaged family foreground error changed from 21.95 to 3.95, matched static Inter scored 3.14. The private map keeps the requested variable face when the host also offers static Inter. `type/stage2/README.md` records the mixed-script, fallback, FreeType setting and competing family probes. The six-way, 635-pair control comparison measured 4.754 to 3.215 on variable Inter. The matched static caption sample moved from 2.40% to 2.59% normalized error. The glyph differences remain visible.
+- We rejected disabling hinting below Inter’s default optical size. In the 22 held-out fr-CA date frames at 416 × 438, that change reduced mean RGB error from 3.17 to 1.11 when both apps loaded the same variable font. With each app’s shipped face the same 268 × 400 region worsened from 1.50 to 3.43. The 635 control pairs also worsened from 3.21 to 4.78. `type/stage3/README.md` records both replays. The [Linux probe](../../tests/services/font_linux.c) retains the extra 13 DIP baseline and tracking checks.
+- The [calendar values](../../tests/date_time_tests.blood) use the proleptic Gregorian calendar. In `integration/civil-oracle/`, Python datetime and calendar produced expected aggregate checks for 3,652,059 ordinal dates and weekdays, plus six positive and negative month shifts at all 119,988 month ends. Both BLOOD probes passed. These checks cover civil arithmetic only.
+
+Between the starting checkout and `v02`, framework BLOOD grew from 12,084 to 14,230 physical lines, native code from 4,707 to 4,902 and the independent consumer from 675 to 707. The examples held at 9,615. The additional code includes picker and editor state, component motion, submenu and bar navigation, new semantic roles, date arithmetic and the private font path. The menu bar uses the existing Menu and the same picker overlay queue. The single pending popup slot was removed. A bar fixture was 29 lines / 2,516 bytes in Rune and 54 / 2,345 in SaltyUI, including each entry point. Constructor discovery now follows shared private factories so maintaining the public catalog does not require duplicate constructors.
+
+### Context menus
+
+The neutral button and menu in `parity-050/context/` use the same Inter Regular file, shortcut text, disabled item and nested commands in both implementations. The three input traces contain 64 samples at 50 ms intervals, in two themes at 236 × 174, 400 × 300 and 720 × 384 DIPs. Results are Linux headless at 1×.
+
+- The first trace set had 120 focus mismatches on secondary press and 102 missing offscreen commands. At `series/context4` all 1,152 samples agree on focus and resulting command. All 4,338 shared entries agree on geometry, with no missing or additional entries. The explicit accessible label "Actions" remains on the 564 menu roots that Rune leaves unnamed. [Native clips](../services.md) prevent a fully hidden command from accepting activation.
+- The retained hover and focus cue dropped the mean absolute RGB difference on the common foreground mask from 4.34 to 1.51 between `access` and `cues`. On a 42 DIP submenu, SaltyUI can show just the ellipsis where Rune fits the initial M and a clipped ellipsis. The [context tests](../../tests/menu_tests.blood) check release cancellation and restoring focus inside dialogs.
+- In a separate 384-frame replay a second gesture interrupts the exit. At `series/context5`, animating the anchor with the existing Reflow curve reduced maximum geometry error from 68 to 0.053 DIP and foreground error from 2.52 to 1.40. Focus and command outcomes agreed throughout. The comparator resolves both buttons by stable layout ID when the command gives them the same label. The reference images and inputs are unchanged.
+
+- The joint `series/context6` replay kept all 1,536 focus and command results. The standard set had 4,338 common bounds with zero error and foreground error 1.53. The interrupted set had 1,254 common bounds, up to 0.0521 DIP error and foreground error 1.40. The supplied menu name remains different in 564 and 162 frames respectively. The later native BLOOD tests reproduce three independent hazards on the earlier code, including a fully clipped tab opening with Shift+F10, a stale press after a disabled paint and Enter reaching the invoking button before the first menu paint. Synthetic Windows repost packets exercise 12 combinations of same-frame and cross-frame dismissal. Live Windows and macOS input still need verification.
+
+### Framework size and authoring cost
+
+Using the physical-line counts above, `v04` contains 17,506 framework lines, 4,918 native lines and 827 consumer template lines. The package-only snapshot `sdk7` contains 20,157, 5,128 and 1,029 respectively. Examples still total 9,615. The additions cover calendar and date fields, data grids and trees, typed selection, segmented and grouped tabs, menu gestures, overlays and host text metrics. The growth is material. The [table](../../src/table.blood) and [tree](../../src/tree.blood) share the variable-height index and one scroll path. Context commands and the menu bar share picker rows. The hover card reuses popover layout and keeps its timers out of the public style literal. Static labels and editor selection reuse shaped text metrics. Check these shared paths before adding more variants.
+
+Concurrent reference builds exhausted host memory during a later check. The replacement workflow keeps authoring and review parallel and runs one bounded build or capture at a time. The central queue checks available memory, caps a transient Linux scope at 3,500 MiB and three CPUs, and uses a single Cargo compiler job. The external scratch folder holds the resource logs. Reuse the same compiled reference within a team and retain input scripts, frames and manifests when purging object caches.
+
+## Verification
+
+See [Linux results and reproduction commands](../validation.md#local-050-checks). Windows and macOS validation and visual comparisons remain open. This is a local development build.

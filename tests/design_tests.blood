@@ -4,7 +4,7 @@ priv fn check_button_style(t: WidgetTheme, intent: ButtonIntent, background: u32
     let bounds = Rect.new(0.0, 0.0, 300.0, 80.0)
     let f = Frame.new(0, 0, bounds)
     let r = Rect.new(8.0, 8.0, 120.0, t.height)
-    f.set_label_width("Action", t.size, 600, 50.0)
+    f.set_label_width("Action", t.size, t.button_weight, 50.0)
     let style = WidgetStyle { theme: t, intent }
     assert f.button(9, r, "Action", style)
     assert f.mount_at(View.button("peer", "Action", .{ intent }), Rect.new(160.0, 8.0, 120.0, t.height), t)
@@ -14,7 +14,7 @@ priv fn check_button_style(t: WidgetTheme, intent: ButtonIntent, background: u32
     for command in f.scene.commands {
         if command is .Box { color, stroke, .. } && stroke == 0.0 && color == background { fills += 1 }
         if command is .Text { rect, color, size, weight, .. } {
-            assert color == foreground && size == t.size && weight == 600
+            assert color == foreground && size == t.size && weight == t.button_weight
             assert (rect.x == 43.0 || rect.x == 195.0) && rect.h == t.height
             captions += 1
         }
@@ -30,6 +30,186 @@ test "both APIs resolve button intent independently of palette and density" {
         check_button_style(t, .Secondary, t.surface, t.text)
         check_button_style(t, .Quiet, 0, t.accent)
         check_button_style(t, .Destructive, t.danger, t.on_danger)
+        check_button_style(t, .Warning, t.surface, t.warning)
+        check_button_style(t, .Outline, 0, t.text)
+    }
+}
+
+test "outline and loading buttons keep inset rings and reject a captured press while pending" {
+    for dark in [false,true] {
+        let t = if dark { WidgetTheme.dark() } else { WidgetTheme.light() }
+        let edge: u32 = if dark { 0xffffff0e } else { 0x00000021 }
+        let track: u32 = if dark { 0xffffff0d } else { 0x14161b21 }
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,28.0))
+        f.focused = true
+        let key = 0u64
+        for intent in [ButtonIntent.Outline,.Loading,.Primary] {
+            f.begin(.{ width:100.0,height:28.0 })
+            assert f.show_actions<u64>(button("send","Send",7u64,.{ intent }).disabled(false),t)
+            f.commit()
+            let id = f.path(["send"])
+            assert id != 0 && (key == 0 || key == id)
+            key = id
+            let click = Event { kind:.Activate,data:.{ key } }
+            let pending = intent == .Loading
+            assert f.access.find(key,.Button,.{ disabled:pending }).is_some()
+            if pending {
+                assert f.hit(20.0,15.0) == 0 && f.tab_order().is_empty()
+                assert f.action<u64>(click).is_none() && f.pressed == 0 && f.focus == 0
+                assert !f.animating() && f.animation_deadline().is_none()
+                assert f.scene.commands.any({ cmd => cmd is .Text { color,.. } && color == t.text })
+                assert f.scene.commands.any({ cmd => cmd is .Box { color,stroke,.. } && color == track && stroke == 0.0 })
+            } else {
+                assert f.hit(20.0,15.0) == key && f.tab_order().contains(key)
+                assert f.action<u64>(click) == .Some(7u64) && f.pressed == 0
+            }
+            if intent != .Primary {
+                let width: f32 = if pending { 0.5 } else { 1.0 }
+                assert f.scene.commands.any({ cmd => cmd is .Box { rect,stroke,color,.. } &&
+                    color == edge && stroke == width && rect.x == width*0.5 && rect.w == 100.0-width })
+            }
+            if intent == .Outline {
+                assert f.request_focus(key)
+                f.hover = key
+                f.pressed = key
+            }
+        }
+    }
+}
+
+test "loading artwork stays opaque and has no action in custom, icon or composed buttons" {
+    let t = WidgetTheme.dark()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,380.0,40.0))
+    assert f.show_actions<u64>(row()
+        .child(visual_button("row","Saving",1u64,text("Saving"),.Loading).disabled(false).size(100.0,28.0))
+        .child(icon_button("icon","Saving",Icon.plus(),2u64,.{ intent:.Loading }))
+        .child(control(View.visual_button("card","Saving",View.text("label","Saving"),.{ intent:.Loading }).on(3u64))
+            .size(100.0,28.0)),t)
+    let .Some(custom) = f.begin_button(9,Rect.new(300.0,0.0,80.0,28.0),"Saving",.{ intent:.Loading })
+        else { assert false; return }
+    assert custom.hover == 0.0 && custom.pressure == 0.0
+    custom.finish(mut f)
+    f.commit()
+    assert f.tab_order().is_empty() && f.scene.is_balanced()
+    for key in [f.path(["row"]),f.path(["icon"]),f.path(["card"]),9u64] {
+        assert f.access.find(key,.Button,.{ disabled:true }).is_some()
+        assert !f.access.actionable(key) && f.action<u64>(.{ kind:.Activate,data:.{ key } }).is_none()
+    }
+    assert !f.scene.commands.any({ cmd => cmd is .Premium { kind,width,.. } && kind == 9 && width < 1.0 })
+    assert f.scene.commands.any({ cmd => cmd is .Premium { kind,b,.. } && kind == 4 && b == t.text })
+}
+
+test "a single pending action may temporarily stand in for the primary button" {
+    let pending = Style { intent:.Loading }
+    assert View.actions("actions",[View.button("save","Saving",pending),
+        View.button("cancel","Cancel",.{ intent:.Outline })]).valid()
+    assert View.actions("actions",[View.button("a","Save",pending),
+        View.button("b","Retry",pending)]).issue() is .Some(i) && i.property == "intent"
+    assert View.checkbox("box","Public",false,pending).issue() is .Some(i) && i.property == "intent"
+    let modes = View.segmented("mode",[View.button("left","Left",.{ selected:true }),View.button("right","Right",pending)])
+    assert modes.issue() is .Some(issue) && issue.property == "intent" && issue.path == "mode/right"
+    let t = WidgetTheme.light()
+    t.warning = 0x844600ff
+    check_button_style(t,.Warning,t.surface,t.warning)
+}
+
+test "still and pending action captions replace immediately even during a roll" {
+    for pending in [false,true] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,280.0,32.0))
+        for (ms,label) in [(0u64,"Apply"),(50,"Done"),(100,"Saving"),(150,"Saved")] {
+            f.begin_at(.{ width:280.0,height:32.0 },ms*1000000)
+            let intent: ButtonIntent = if pending && ms == 100 { .Loading } else { .Primary }
+            let plain = button("plain",label,1u64,.{ intent }).size(140.0,28.0)
+            let icon = icon_label("icon",label,Icon.plus(),2u64,.{ intent }).size(140.0,28.0)
+            if !pending && ms >= 100 {
+                plain = plain.motion(.Still)
+                icon = icon.motion(.Still)
+            }
+            assert f.show_actions<u64>(row().child(move plain).child(move icon),WidgetTheme.dark())
+            f.commit()
+            if ms < 100 { continue }
+            let labels = 0u64
+            for cmd in f.scene.commands {
+                if cmd is .Text { first,last,.. } {
+                    assert std.text.from_utf8_lossy(f.scene.bytes[first..last]) == label
+                    labels += 1
+                }
+            }
+            assert labels == 2 && f.scene.is_balanced()
+            assert f.access.actionable(f.path(["plain"])) == (intent != .Loading)
+            assert f.access.actionable(f.path(["icon"])) == (intent != .Loading)
+        }
+    }
+}
+
+test "neutral hover, interrupted pressure and reduced motion retain a fixed action target" {
+    let box = Rect.new(0.0,0.0,80.0,28.0)
+    for t in [WidgetTheme.light(),WidgetTheme.dark()] {
+        let f = Frame.new(0,0,box)
+        let key = 0u64
+        // Rune 4db55851, 60 Hz. Leave the captured button at 200 ms, then return.
+        for (ms,hover,press) in [(0u64,0.0f32,0.0f32),(100,1.0,0.0),(150,1.0,0.28),
+            (200,0.74,0.86),(250,1.0,0.70),(300,0.74,0.90),(350,0.0,0.0)] {
+            f.set_reduced_motion(ms == 350)
+            f.begin_at(.{ width:80.0,height:28.0 },(1000+ms)*1000000)
+            f.hover = if ms == 100 || ms == 150 || ms == 250 { key } else { 0 }
+            f.pressed = if ms >= 150 && ms <= 300 { key } else { 0 }
+            assert f.show_actions<u64>(button("pin","Pin",7u64,.{ intent:.Secondary }),t)
+            f.commit()
+            key = f.path(["pin"])
+            assert key != 0 && f.hit(0.0,0.0) == key && f.hit(79.9,27.9) == key
+            assert f.access.actionable(key) && f.scene.is_balanced()
+            assert !f.scene.commands.any({ cmd => cmd is .Premium { kind,rect,.. } && kind == 9 && rect.w != 1.0 })
+            let over: f32 = 0.0
+            let held: f32 = 0.0
+            for layer in f.animation.layers.live {
+                if layer.key == key && layer.id == 319 { over = layer.value.value() }
+                if layer.key == key && layer.id == 320 { held = layer.value.value() }
+            }
+            assert (over-hover).abs() < 0.006 && (held-press).abs() < 0.006
+            if ms == 350 { assert !f.animating() && f.animation_deadline().is_none() }
+        }
+    }
+}
+
+test "disabled neutral actions fade the face and icon together without enabling the target" {
+    for t in [WidgetTheme.light(),WidgetTheme.dark()] {
+        for intent in [ButtonIntent.Primary,.Secondary,.Quiet,.Warning,.Outline] {
+            let f = Frame.new(0,0,Rect.new(0.0,0.0,28.0,28.0))
+            assert f.show_actions<u64>(icon_button("add","Add",Icon.plus(),7u64,.{ intent,disabled:true }),t)
+            f.commit()
+            let key = f.path(["add"])
+            assert f.access.contains(key) && !f.access.actionable(key) && f.hit(14.0,14.0) == 0
+            assert f.tab_order().is_empty() && !f.animating() && f.animation_deadline().is_none()
+            let alpha: f32 = if intent == .Primary { 0.4 } else { 0.5 }
+            let ink = if intent == .Primary { t.on_accent } else if intent == .Warning { t.warning } else { t.text }
+            assert f.scene.commands.any({ cmd => cmd is .Premium { kind,width,.. } && kind == 9 && width == alpha })
+            assert f.scene.commands.any({ cmd => cmd is .Premium { kind,b,width,.. } && kind == 4 && b == ink && width == 1.0 })
+        }
+    }
+}
+
+test "explicit button scales and authored press and disabled colors survive neutral defaults" {
+    let t = WidgetTheme.light()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,28.0))
+    let key = 0u64
+    for ms in [0u64,10,250,300,350] {
+        f.begin_at(.{ width:100.0,height:28.0 },ms*1000000)
+        f.hover = key
+        f.pressed = key
+        if ms >= 300 { t.pressed = 0x6b259aff; t.disabled = 0x6444aaff }
+        assert f.show_actions<u64>(button("save","Save",7u64,.{ disabled:ms == 350 }).press_scale(0.965),t)
+        f.commit()
+        key = f.path(["save"])
+        if ms == 250 {
+            assert f.scene.commands.any({ cmd => cmd is .Premium { kind,rect,.. } && kind == 9 && (rect.w-0.965).abs() < 0.001 })
+        }
+        if ms == 300 { assert f.scene.commands.any({ cmd => cmd is .Box { color,.. } && color == t.pressed }) }
+        if ms == 350 {
+            assert f.scene.commands.any({ cmd => cmd is .Text { color,.. } && color == t.disabled })
+            assert f.scene.commands.any({ cmd => cmd is .Box { color,.. } && color == t.subtle })
+            assert !f.animating()
+        }
     }
 }
 
@@ -76,7 +256,7 @@ test "hover fades, press is immediate and a release outside cancels the tint" {
     assert !f.animating() && f.animation_deadline().is_none()
 }
 
-test "tabs share one stop, skip disabled items and slide from the current underline" {
+test "tabs share one stop, skip disabled items and slide from the current pill" {
     let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 320.0, 200.0))
     let tabs = [Tab { key: 10, label: "A" }, Tab { key: 11, label: "Locked", disabled: true },
         Tab { key: 12, label: "Last" }]
@@ -90,6 +270,7 @@ test "tabs share one stop, skip disabled items and slide from the current underl
     for i in 0..times.len() {
         f.begin_at(.{ width: 320.0, height: 200.0 }, times[i])
         f.set_label_width("A", 14.0, 600, 10.0)
+        f.set_label_width("Locked", 14.0, 600, 32.0)
         f.set_label_width("Last", 14.0, 600, 32.0)
         assert f.tabs(1, strip, tabs, selected)
         assert f.tab_panel(100 + selected, Rect.new(0.0, 48.0, 320.0, 120.0), "Active section")
@@ -103,7 +284,7 @@ test "tabs share one stop, skip disabled items and slide from the current underl
         }
         let .Some(line) = f.animated_rect(1, 312) else { assert false; return }
         if i == 0 {
-            assert line.w == 14.0
+            assert line.w == 88.0 && line.h == strip.h
             start = line.x
             assert tab_change(f, Event { kind: .Activate, data: .{ key: 11 } }, tabs, selected).is_none()
             assert tab_change(f, Event { kind: .KeyDown, data: .{ key: 35 } }, tabs, selected) == .Some(12)
@@ -113,7 +294,7 @@ test "tabs share one stop, skip disabled items and slide from the current underl
         if i == 1 { assert line.x == start && f.animating() }
         if i == 2 {
             midway = line.x
-            assert midway > start && line.w > 14.0 && line.w < 36.0
+            assert midway > start && line.w > 110.0 && line.w < 134.0
             assert tab_change(f, Event { kind: .KeyDown, data: .{ key: 36 } }, tabs, selected) == .Some(10)
             selected = tab_change(f, Event { kind: .KeyDown, data: .{ key: 37 } }, tabs, selected) ?? 0
             assert selected == 10

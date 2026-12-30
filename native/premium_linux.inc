@@ -1,4 +1,64 @@
 #include "path_stream.h"
+#include <sys/stat.h>
+
+// Per-window decoded pixels. The table owns each path and entry, including
+// its recency link, so replacement, eviction and closing share one teardown.
+enum { picture_budget = 96 * 1024 * 1024, picture_limit = 1024 };
+typedef struct {
+    Window *owner;
+    GList link;
+    GdkPixbuf *image;
+    gsize bytes;
+    struct stat file;
+} Picture;
+
+static void drop_picture(gpointer data) {
+    Picture *entry = data;
+    g_queue_unlink(&entry->owner->recent_pictures, &entry->link);
+    entry->owner->picture_bytes -= entry->bytes;
+    g_object_unref(entry->image);
+    g_free(entry);
+}
+
+static GdkPixbuf *load_picture(Window *win, const char *path) {
+    if (!win->pictures)
+        win->pictures = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, drop_picture);
+    struct stat file;
+    if (stat(path, &file) || !S_ISREG(file.st_mode)) {
+        g_hash_table_remove(win->pictures, path);
+        return NULL;
+    }
+    Picture *entry = g_hash_table_lookup(win->pictures, path);
+    if (entry) {
+        const struct stat *old = &entry->file;
+        if (file.st_dev == old->st_dev && file.st_ino == old->st_ino && file.st_size == old->st_size &&
+            file.st_mtim.tv_sec == old->st_mtim.tv_sec && file.st_mtim.tv_nsec == old->st_mtim.tv_nsec &&
+            file.st_ctim.tv_sec == old->st_ctim.tv_sec && file.st_ctim.tv_nsec == old->st_ctim.tv_nsec) {
+            g_queue_unlink(&win->recent_pictures, &entry->link);
+            g_queue_push_head_link(&win->recent_pictures, &entry->link);
+            return entry->image;
+        }
+        g_hash_table_remove(win->pictures, path);
+    }
+    int w, h;
+    if (!gdk_pixbuf_get_file_info(path, &w, &h) || w <= 0 || h <= 0 || (int64_t)w*h > 16777216)
+        return NULL;
+    GdkPixbuf *image = gdk_pixbuf_new_from_file(path, NULL);
+    if (!image) return NULL;
+    gsize bytes = (gsize)gdk_pixbuf_get_rowstride(image) * gdk_pixbuf_get_height(image);
+    if (bytes > picture_budget) {
+        g_object_unref(image);
+        return NULL;
+    }
+    while (win->picture_bytes + bytes > picture_budget || win->recent_pictures.length >= picture_limit)
+        g_hash_table_remove(win->pictures, g_queue_peek_tail(&win->recent_pictures));
+    entry = g_new(Picture, 1);
+    *entry = (Picture){.owner=win, .link.data=g_strdup(path), .image=image, .bytes=bytes, .file=file};
+    win->picture_bytes += bytes;
+    g_queue_push_head_link(&win->recent_pictures, &entry->link);
+    g_hash_table_insert(win->pictures, entry->link.data, entry);
+    return image;
+}
 
 static void add_color(cairo_pattern_t *pattern, double t, uint32_t c) {
     cairo_pattern_add_color_stop_rgba(pattern, t, (c >> 24)/255., ((c >> 16)&255)/255.,
@@ -10,20 +70,13 @@ void sui_render_premium(uint64_t id, uint32_t kind, float x, float y, float w, f
     cairo_t *cr = context(id);
     if (!cr || w <= 0 || h <= 0) return;
     if (kind == 11) {
-        PangoLayout *line = layout(cr,s,n,radius,b);
+        PangoLayout *line = layout(cr,s,n,radius,b,&width);
         if (!line) return;
-        PangoAttrList *attrs = pango_attr_list_new();
-        int spacing = (int)CLAMP((double)width*PANGO_SCALE, G_MININT, G_MAXINT);
-        pango_attr_list_insert(attrs,pango_attr_letter_spacing_new(spacing));
-        pango_layout_set_attributes(line,attrs);
-        pango_attr_list_unref(attrs);
         int height;
         pango_layout_get_size(line,NULL,&height);
         sui_render_clip(id,x,y,w,h);
         color(cr,a);
-        cairo_move_to(cr,x,y+(h-height/(double)PANGO_SCALE)*0.5);
-        pango_cairo_show_layout(cr,line);
-        cairo_new_path(cr);
+        show_label(cr,line,x,y,h,height);
         sui_render_unclip(id);
         g_object_unref(line);
         return;
@@ -129,20 +182,8 @@ void sui_render_premium(uint64_t id, uint32_t kind, float x, float y, float w, f
             }
             cairo_surface_destroy(surface);
         } else if ((kind == 1 || kind == 15) && n && n < 32768 && !memchr(s, 0, n)) {
-            Window *win = lookup(id);
-            if (!win->pictures)
-                win->pictures = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
             gchar *path = g_strndup(s, n);
-            GdkPixbuf *image = g_hash_table_lookup(win->pictures, path);
-            if (!image) {
-                int iw, ih;
-                if (gdk_pixbuf_get_file_info(path, &iw, &ih) && iw > 0 && ih > 0 && (int64_t)iw*ih <= 16777216)
-                    image = gdk_pixbuf_new_from_file(path, NULL);
-                if (image) {
-                    if (g_hash_table_size(win->pictures) >= 16) g_hash_table_remove_all(win->pictures);
-                    g_hash_table_insert(win->pictures, g_strdup(path), image);
-                }
-            }
+            GdkPixbuf *image = load_picture(lookup(id), path);
             g_free(path);
             if (image) {
                 double iw = gdk_pixbuf_get_width(image), ih = gdk_pixbuf_get_height(image);

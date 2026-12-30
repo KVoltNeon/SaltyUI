@@ -1,0 +1,8 @@
+# Working on this SaltyUI app
+
+- Read the current screen and trace its primary interaction first. Preserve behavior, shortcuts and accessible names. Use the project's imagery, typography and vocabulary. Decide what should draw the eye first and what can recede. Avoid turning every group into an equally prominent card.
+- Check the installed version in `salty.lock`. Look up signatures in `components.json` and examples in `desk/recipes.blood`. Keep app state in the model and compose small functions returning `salty.El`. Leave the managed `salty/` directory alone.
+- Start with the named light or dark theme. Use `menu` for commands, `picker` for a selected value and `segmented` for a few visible choices. Avoid drawing your own checkmarks, focus outlines or extra selection lines. For long fixed-height lists use `f.virtual_rows`.
+- Let content set the layout. Try a wrapping toolbar, a grid with a minimum column width, `.aspect_ratio(1.0)` for square artwork and `.font(36.0,700).fit_font(22.0)` for a single-line title. At the minimum, check the longest real title. Reflow before shrinking body text.
+- Use stable names for motion and focus. Try the primary action, reverse it mid-transition and check keyboard and reduced motion. Keep selection, hover and focus distinct.
+- Inspect actual frames early. Follow [Preview](README.md#preview) at compact, middle and wide sizes, or run the app. Use representative test data. Check alignment, cropped art, disappearing actions, shortened labels and excessive empty space. Fix visible issues, rerun `blood test` and report which states you actually saw.

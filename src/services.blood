@@ -63,6 +63,39 @@ pub enum AccessibleRole {
     Link
     Slider
     Window
+    RadioGroup
+    RadioButton
+    Menu
+    MenuItem
+    CheckMenuItem
+    ComboBox
+    MenuBar
+    RadioMenuItem
+    Table
+    TableRow
+    ColumnHeader
+    Tree
+    TreeItem
+    Grid
+    GridCell
+    SpinButton
+    Group
+    TableCell
+    Dialog
+    AlertDialog
+    Switch
+    Tab
+    TabList
+    TabPanel
+    Status
+    Alert
+    Region
+    Toolbar
+    ProgressBar
+    Note
+    DescriptionList
+    Term
+    Definition
 }
 
 priv fn semantic_role(role: AccessibleRole) -> u32 {
@@ -76,6 +109,39 @@ priv fn semantic_role(role: AccessibleRole) -> u32 {
         .Link => 7
         .Slider => 8
         .Window => 9
+        .RadioGroup => 10
+        .RadioButton => 11
+        .Menu => 12
+        .MenuItem => 13
+        .CheckMenuItem => 14
+        .ComboBox => 15
+        .MenuBar => 16
+        .RadioMenuItem => 17
+        .Table => 18
+        .TableRow => 19
+        .ColumnHeader => 20
+        .Tree => 21
+        .TreeItem => 22
+        .Grid => 23
+        .GridCell => 24
+        .SpinButton => 25
+        .Group => 26
+        .TableCell => 27
+        .Dialog => 28
+        .AlertDialog => 29
+        .Switch => 30
+        .Tab => 31
+        .TabList => 32
+        .TabPanel => 33
+        .Status => 34
+        .Alert => 35
+        .Region => 36
+        .Toolbar => 37
+        .ProgressBar => 38
+        .Note => 39
+        .DescriptionList => 40
+        .Term => 41
+        .Definition => 42
     }
 }
 
@@ -96,6 +162,7 @@ pub struct SemanticEntry {
 /// A single frame of accessibility information in paint order for one window.
 pub struct AccessibilityTree {
     priv entries: Vec<SemanticEntry>
+    priv clips: Vec<(u64,Rect)> = []
     priv lists: Vec<ListSpan> = []
     priv strings: std.bytes.Bytes
     priv keys: Set<u64>
@@ -109,6 +176,7 @@ pub fn AccessibilityTree.new() -> AccessibilityTree {
 /// Retain per-window capacity while dropping every identity, string and focus bit.
 pub fn AccessibilityTree.clear(mut tree: AccessibilityTree) {
     tree.entries.clear()
+    tree.clips.clear()
     tree.lists.clear()
     tree.strings.clear()
     tree.keys.clear()
@@ -123,16 +191,26 @@ pub fn AccessibilityTree.contains(tree: AccessibilityTree, key: u64) -> bool {
     tree.keys.contains(key)
 }
 
+priv const OFFSCREEN: u32 = 1024
+
 /// A platform default action may target an enabled semantic child without a pointer target.
 pub fn AccessibilityTree.actionable(tree: AccessibilityTree, key: u64) -> bool {
-    tree.entry(key) is .Some(n) && (n.state & 2) == 0 &&
-        (n.role == semantic_role(.Button) || n.role == semantic_role(.CheckBox) ||
-         n.role == semantic_role(.Link) || n.role == semantic_role(.ListItem))
+    tree.entry(key) is .Some(n) && (n.state & (2 | 256 | OFFSCREEN)) == 0 &&
+        (button_role(n.role) || n.role == semantic_role(.Link) || n.role == semantic_role(.ListItem))
+}
+
+priv fn button_role(role: u32) -> bool {
+    role == semantic_role(.Button) || role == semantic_role(.CheckBox) || role == semantic_role(.Switch) ||
+        role == semantic_role(.RadioButton) || role == semantic_role(.Tab) ||
+        role == semantic_role(.MenuItem) || role == semantic_role(.CheckMenuItem) ||
+        role == semantic_role(.ComboBox) || role == semantic_role(.RadioMenuItem) ||
+        role == semantic_role(.TableRow) || role == semantic_role(.ColumnHeader) ||
+        role == semantic_role(.TreeItem) || role == semantic_role(.GridCell)
 }
 
 /// Only controls with a standard Space activation suppress its text echo.
 pub fn AccessibilityTree.is_button(tree: AccessibilityTree, key: u64) -> bool {
-    tree.entry(key) is .Some(n) && (n.role == semantic_role(.Button) || n.role == semantic_role(.CheckBox))
+    tree.entry(key) is .Some(n) && (n.state & 256) == 0 && button_role(n.role)
 }
 
 @derive(Copy)
@@ -140,9 +218,13 @@ pub struct AccessibleState {
     pub focused: bool = false
     pub disabled: bool = false
     pub checked: bool = false
+    pub mixed: bool = false
     pub selected: bool = false
     pub expanded: bool = false
     pub collapsed: bool = false
+    pub multiline: bool = false
+    pub read_only: bool = false
+    pub multiselectable: bool = false
 }
 
 /// Snapshot an entry by stable key, without exposing internal storage.
@@ -158,6 +240,10 @@ priv fn AccessibleState.bits(flags: AccessibleState) -> u32 {
     if flags.selected { state |= 8 }
     if flags.expanded { state |= 16 }
     if flags.collapsed { state |= 32 }
+    if flags.mixed { state |= 64 }
+    if flags.multiline { state |= 128 }
+    if flags.read_only { state |= 256 }
+    if flags.multiselectable { state |= 512 }
     state
 }
 
@@ -181,6 +267,10 @@ priv fn disclosure(mut tree: AccessibilityTree, key: u64, open: bool) {
 /// Reject invalid identity and focus without partially mutating the tree.
 pub fn AccessibilityTree.add(mut tree: AccessibilityTree, key: u64, role: AccessibleRole,
     label: str, value: str, rect: Rect, flags: AccessibleState = .{}) -> bool {
+    if flags.mixed && (!(role is .CheckBox) || flags.checked) { return false }
+    if flags.multiline && !(role is .Editor) { return false }
+    if flags.read_only && !(role is .Editor | .ColumnHeader | .SpinButton) { return false }
+    if flags.multiselectable && !(role is .List | .Table | .Tree | .Grid) { return false }
     if key == 0 || (flags.focused && (tree.focused || flags.disabled)) ||
         (flags.expanded && flags.collapsed) { return false }
     if !std.f32.is_finite(rect.x) || !std.f32.is_finite(rect.y) ||
@@ -199,7 +289,29 @@ pub fn AccessibilityTree.add(mut tree: AccessibilityTree, key: u64, role: Access
     true
 }
 
+priv fn clip_entry(mut tree: AccessibilityTree, bounds: Rect) {
+    let index = tree.len()-1
+    if bounds.is_empty() { tree.entries[index].state |= OFFSCREEN }
+    tree.clips.push((index,bounds))
+}
+
+// Native snapshots are flat. Without a clipping parent a partly visible
+// command would receive accessibility hits beyond its scroll viewport.
+priv fn clipped_entries(tree: AccessibilityTree) -> Vec<SemanticEntry> {
+    let nodes = tree.entries.clone()
+    for clip in tree.clips {
+        let i = clip.0
+        let box = clip.1
+        nodes[i].x = box.x
+        nodes[i].y = box.y
+        nodes[i].width = box.w
+        nodes[i].height = box.h
+    }
+    move nodes
+}
+
 /// Replace the whole native snapshot. An empty tree clears all descendants.
 pub fn AccessibilityTree.publish(tree: AccessibilityTree, hwnd: u64) -> bool needs { Services } {
+    if !tree.clips.is_empty() { return Services.publish(hwnd, clipped_entries(tree), tree.strings) != 0 }
     Services.publish(hwnd, tree.entries, tree.strings) != 0
 }

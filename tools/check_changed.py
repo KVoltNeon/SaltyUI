@@ -75,13 +75,16 @@ RELEASE_PACKAGED_LICENSES = {
 }
 ATLAS_REPORT_INPUTS = {
     "tools/premium/report.py", "docs/atlas.md",
-    "benchmarks/atlas-windows.json", "benchmarks/atlas-scroll.json", "benchmarks/atlas-profile.json",
 }
 PURE_DOC_FILES = {
     "AGENTS.md", "BOARD.md", "README.md", "CONTRIBUTING.md", ".gitignore", ".gitattributes",
 }
 
 # Subsystem-local BLOOD modules -> (tests, demos, gui checks).
+_RANGE_TESTS = ("tests/slider_tests.blood", "tests/range_slider_tests.blood", "tests/element_controls_tests.blood")
+_ROW_TESTS = ("tests/table_tests.blood", "tests/tree_tests.blood", "tests/row_paint_tests.blood",
+              "tests/command_queue_tests.blood")
+_FIELD_TESTS = ("tests/number_field_tests.blood", "tests/color_picker_tests.blood", "tests/date_field_tests.blood")
 FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
     **{f"src/{module}.blood": (("tests/authoring_tests.blood", "tests/binding_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood",
                                "tests/render/animation_tests.blood"), ("console", "library"), ("windows-smoke",))
@@ -96,8 +99,8 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
     "src/transaction.blood": (("tests/authoring_tests.blood", "tests/binding_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood",
                                "tests/render/animation_tests.blood", "tests/segmented_tests.blood", "tests/form_field_tests.blood"),
                               ("console", "library"), ("windows-smoke",)),
-    "src/segmented.blood": (("tests/segmented_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood", "examples/preferences.blood"),
-                            ("preferences",), ()),
+    **{f"src/{module}.blood": (("tests/segmented_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood",
+                               "examples/preferences.blood"), ("preferences",), ()) for module in ("segmented", "radio")},
     "src/form_field.blood": (("tests/form_field_tests.blood", "tests/flow_tests.blood", "tests/picker_tests.blood",
                               "tests/view_tests.blood", "examples/preferences.blood"),
                              ("preferences",), ()),
@@ -108,10 +111,14 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
     **{f"src/{module}.blood": (("tests/element_tests.blood", "tests/element_authoring_tests.blood",
                                "tests/element_motion_tests.blood", "tests/element_presence_tests.blood",
                                "tests/element_action_tests.blood", "tests/element_scroll_tests.blood",
-                               "tests/flow_tests.blood", "tests/render/animation_tests.blood"),
-                               (), ()) for module in ("element", "element_layout", "element_paint", "element_scroll", "replacement")},
-    "src/typography.blood": (("tests/flow_tests.blood", "tests/design_tests.blood", "examples/console.blood"),
-                             ("console", "library"), ("picker-probe",)),
+                               "tests/element_controls_tests.blood",
+                               "tests/flow_tests.blood", "tests/render/animation_tests.blood",
+                               *(_ROW_TESTS if module == "element_scroll" else ())),
+                               (), ()) for module in ("controls", "element", "element_layout", "element_paint", "element_scroll", "replacement")},
+    **{f"src/{module}.blood": (("tests/flow_tests.blood", "tests/design_tests.blood",
+                               "tests/static_text_tests.blood", "examples/console.blood"),
+                              ("console", "library"), ("picker-probe",))
+       for module in ("typography", "text_selection")},
     **{f"src/{module}.blood": (("tests/services/button_content_tests.blood", "tests/design_tests.blood",
                                "examples/atlas.blood", "examples/library.blood"),
                               ("atlas", "console", "library"), ("atlas-interaction",))
@@ -122,10 +129,41 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
                              "examples/atlas.blood", "examples/gallery.blood"),
                             ("gallery", "atlas", "workspace"), ("atlas-interaction", "windows-smoke")),
     **{f"src/{module}.blood": (("tests/picker_tests.blood", "tests/dispatch_tests.blood", "tests/form_field_tests.blood",
+                               "tests/menu_tests.blood", "tests/menubar_tests.blood", "tests/multiselect_tests.blood", "tests/text_area_tests.blood",
+                               "tests/element_popup_tests.blood", *(_FIELD_TESTS if module == "field" else ()),
                                "examples/atlas.blood", "examples/gallery.blood"),
                               ("gallery", "atlas"), ("atlas-interaction", "picker-probe", "ime-probe"))
-       for module in ("popup", "picker", "field")},
-    **{f"src/{module}.blood": (("tests/design_tests.blood", "tests/view_tests.blood", "tests/feedback_tests.blood", "tests/tab_motion_tests.blood", "examples/gallery.blood"),
+       for module in ("popup", "overlay", "drawer", "picker", "field", "menu", "menubar", "multiselect", "text_area")},
+    **{f"src/{module}.blood": (("tests/date_time_tests.blood", "tests/calendar_tests.blood",
+                               "tests/date_field_tests.blood", "tests/binding_tests.blood"), (), ())
+       for module in ("date_time", "date_labels", "calendar", "date_field")},
+    **{f"src/{module}.blood": ((*_ROW_TESTS, "tests/element_scroll_tests.blood",
+                               "tests/layout/row_heights_tests.blood"), (), ())
+       for module in ("table", "tree")},
+    **{f"src/{module}.blood": ((*_FIELD_TESTS, "tests/binding_tests.blood", "tests/form_field_tests.blood"), (), ())
+       for module in ("number_field", "color_picker")},
+    "src/range_slider.blood": ((*_RANGE_TESTS, "tests/control_polish_tests.blood", "tests/binding_tests.blood"), (), ()),
+    "src/details.blood": (("tests/details_tests.blood", "tests/static_text_tests.blood",
+                           "tests/element_action_tests.blood"), (), ("picker-probe",)),
+    "src/disclosure.blood": (("tests/disclosure_tests.blood", "tests/binding_tests.blood",
+                              "tests/element_presence_tests.blood", "tests/element_motion_tests.blood"), (), ()),
+    "src/loading.blood": (("tests/loading_tests.blood", "tests/feedback_tests.blood",
+                           "tests/element_motion_tests.blood"), (), ()),
+    **{f"src/{module}.blood": (("tests/sortable_tests.blood", "tests/swipe_row_tests.blood",
+                               "tests/dispatch_tests.blood", "tests/element_scroll_tests.blood"), (), ())
+       for module in ("sortable", "swipe_row")},
+    "src/split_pane.blood": (("tests/split_pane_tests.blood", "tests/slider_tests.blood",
+                              "tests/page_navigation_tests.blood", "tests/element_scroll_tests.blood"), (), ()),
+    "src/navigation.blood": (("tests/page_navigation_tests.blood", "tests/element_motion_tests.blood",
+                              "tests/split_pane_tests.blood", "tests/dispatch_tests.blood"), (), ()),
+    "src/toasts.blood": (("tests/toast_tests.blood", "tests/dispatch_tests.blood", "tests/element_popup_tests.blood"),
+                         (), ("picker-probe",)),
+    **{f"src/{module}.blood": (("tests/element_popup_tests.blood", "tests/dispatch_tests.blood"), (), ("picker-probe",))
+       for module in ("hover_card", "sheet", "dialog")},
+    "src/window_toolbar.blood": (("tests/window_toolbar_tests.blood", "tests/element_controls_tests.blood",
+                                  "tests/services/services_tests.blood"), (), ("picker-probe",)),
+    **{f"src/{module}.blood": (("tests/design_tests.blood", "tests/view_tests.blood", "tests/feedback_tests.blood",
+                               "tests/tab_motion_tests.blood", "tests/tab_strip_tests.blood", "examples/gallery.blood"),
                               ("workspace", "gallery", "editor"), ("windows-smoke",))
        for module in ("label_metrics", "tabs", "feedback", "surfaces")},
     "src/row_heights.blood": (("tests/layout/row_heights_tests.blood",), (), ()),
@@ -143,10 +181,12 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
     "src/document.blood": (("tests/document_tests.blood", "tests/navigation_tests.blood", "tests/clipboard_tests.blood"), ("editor",), ("windows-smoke",)),
     "src/state.blood": (("tests/state_tests.blood", "tests/view_tests.blood"), ("workspace",), ("windows-smoke",)),
     "src/view.blood": (("tests/view_tests.blood", "tests/dispatch_tests.blood", "tests/authoring_tests.blood", "tests/binding_tests.blood",
+                        "tests/control_polish_tests.blood", *_RANGE_TESTS,
                         "tests/flow_tests.blood", "tests/services/button_content_tests.blood", "tests/segmented_tests.blood",
                         "tests/form_field_tests.blood", "tests/reflow_tests.blood", "examples/preferences.blood"),
                        ("gallery", "workspace", "console", "library", "preferences"), ("windows-smoke",)),
     "src/widgets.blood": (("tests/services/button_content_tests.blood", "tests/authoring_tests.blood", "tests/binding_tests.blood",
+                           *_RANGE_TESTS,
                            "tests/services/widgets_tests.blood", "tests/control_polish_tests.blood", "tests/feedback_tests.blood",
                            "tests/view_tests.blood", "tests/dispatch_tests.blood", "tests/segmented_tests.blood",
                            "tests/form_field_tests.blood"),
@@ -333,6 +373,15 @@ REVEAL_TIMES_MS = (0, 16, 56, 96, 136, 176, 216, 316)
 REVEAL_REPORT = "build/offscreen/reveal-280x80.json"
 
 
+def linux_preview() -> bool:
+    return sys.platform == "linux" and sys.byteorder == "little" and shutil.which("ffmpeg") is not None
+
+
+def linux_services_check(triggers: list[str]) -> Check:
+    return Check("linux-services", ["bash", "tests/services/picker.sh", "--headless"],
+                 "exercise font metrics, image caching and IME transport without a display", triggers)
+
+
 def offscreen_scene_check(blood: str, py: str, triggers: list[str]) -> Check:
     return Check(
         "offscreen-scene",
@@ -340,8 +389,8 @@ def offscreen_scene_check(blood: str, py: str, triggers: list[str]) -> Check:
          "--app", "tools/premium/reveal.blood.in", "--scene", "reveal",
          "--width", "280", "--height", "80", "--times-ms",
          *map(str, REVEAL_TIMES_MS),
-         "--click", "16", "35", "32", "--watch", "42"],
-        "paint and inspect the downstream control on a Windows memory bitmap",
+         "--tap", "16", "Next", "--watch", "42"],
+        "paint and inspect the downstream control on a memory bitmap",
         triggers,
     )
 
@@ -363,12 +412,17 @@ def build_all_plan(blood: str, py: str, include_gui: bool, is_windows: bool, cha
                             "BLOOD native ABI and Unicode round trip", triggers))
         checks.append(Check("consumer-verify", _ps_cmd("tests/consumer/verify.ps1", "-Blood", blood),
                             "independent package and documented API sample", triggers))
+    else:
+        skipped.append(SkippedCheck("consumer-verify", "Windows PowerShell consumer probe", triggers))
+    if not is_windows and sys.platform == "linux":
+        checks.append(linux_services_check(triggers))
+    if is_windows or linux_preview():
         checks.append(offscreen_scene_check(blood, py, triggers))
         checks.append(Check("studio-review", [py, "-B", "tools/showcase/studio.py", "--blood", blood, "--review"],
                             "build and replay desktop design studies", triggers))
     else:
-        skipped.append(SkippedCheck("consumer-verify", "Windows PowerShell consumer probe", triggers))
-        skipped.append(SkippedCheck("offscreen-scene", "Direct2D WIC scenes require Windows and FFmpeg", triggers))
+        for name in ("offscreen-scene", "studio-review"):
+            skipped.append(SkippedCheck(name, "Bitmap previews require Windows or little-endian Linux with FFmpeg", triggers))
     if is_windows and not include_gui:
         checks.append(Check("build-demos", _ps_cmd("build.ps1", "-Blood", blood), "build all demos and native probes", triggers))
         reason = "--no-gui passed; desktop GUI checks remain mandatory on an unobstructed 96 DPI desktop before integration"
@@ -441,6 +495,13 @@ def build_plan(
             _add(special, "release-verify", [path])
 
     for path in normalized:
+        if path in ("native/window.h", "native/desktop_linux.c", "tests/services/picker.sh",
+                    "tests/services/font_linux.c", "tests/services/image_linux.c", "tests/services/ime_linux.c"):
+            _add(special, "linux-services", [path])
+            if path.startswith("tests/"):
+                if path.endswith("picker.sh"):
+                    notes.append("Run tests/services/picker.sh on a display for the native accessibility probe.")
+                continue
         if path in SHARED_CORE_BLOOD:
             mark_broad(path, "shared core BLOOD module changed", ALL_BUILD_PS1_DEMOS, consumer=True)
             _add(gui, "windows-smoke", [path])
@@ -493,6 +554,12 @@ def build_plan(
                     _add(gui, g, [path])
             if path == ".github/workflows/desktop.yml":
                 _add(special, "tools-unittest", [path])
+        elif path == "examples/studio/shared.blood":
+            blood_triggers.add(path)
+            for source in sorted((root / "examples/studio").glob("*.blood")):
+                if source.name != "shared.blood":
+                    _add(focused_tests, source.relative_to(root).as_posix(), [path])
+            _add(special, "studio-review", [path])
         elif path.startswith("examples/studio/") and path.endswith(".blood"):
             blood_triggers.add(path)
             _add(focused_tests, path, [path])
@@ -557,6 +624,9 @@ def build_plan(
             _add(special, "release-verify-pinned", [path])
         elif path in RELEASE_PACKAGED_LICENSES:
             _add(special, "release-verify", [path])
+        elif path == "tools/archived.py":
+            _add(special, "inventory-check", [path])
+            _add(special, "atlas-report-check", [path])
         elif path == "upstream.lock.json" or path.startswith(("inventory/", "tools/inventory/")):
             _add(special, "inventory-check", [path])
         elif path.startswith("assets/sona/"):
@@ -572,10 +642,10 @@ def build_plan(
         elif path in ("tools/premium/offscreen.py", "tools/premium/scene.blood.in",
                       "tools/premium/reveal.blood.in", "tools/premium/bitmap.cpp.in"):
             _add(special, "tools-unittest", [path])
-            if win:
+            if win or linux_preview():
                 _add(special, "offscreen-scene", [path])
             else:
-                notes.append("Direct2D WIC scenes require Windows and FFmpeg.")
+                notes.append("Bitmap previews require Windows or little-endian Linux with FFmpeg.")
         elif path == "tools/premium/lifetime.py":
             _add(demos, "atlas", [path])
             _add(gui, "atlas-lifetime", [path])
@@ -611,6 +681,12 @@ def build_plan(
     checks: list[Check] = []
     skipped: list[SkippedCheck] = []
 
+    if "linux-services" in special:
+        triggers = sorted(special["linux-services"])
+        if not win and sys.platform == "linux":
+            checks.append(linux_services_check(triggers))
+        else:
+            skipped.append(SkippedCheck("linux-services", "Requires GTK 3 on Linux", triggers))
     if "tools-unittest" in special:
         checks.append(Check("tools-unittest", [py, "-B", "-m", "unittest", "discover", "-s", "tests/tools", "-p", "test_*.py", "-v"], "focused-check CLI, catalog, starter/recipe templates, or tool tests changed", sorted(special["tools-unittest"])))
     if "inventory-check" in special:
@@ -623,12 +699,12 @@ def build_plan(
         checks.append(offscreen_scene_check(compiler, py, sorted(special["offscreen-scene"])))
     if "studio-review" in special:
         triggers = sorted(special["studio-review"])
-        apps = [] if any(t.startswith("tools/") for t in triggers) else [Path(t).stem for t in triggers]
-        if win:
+        apps = [] if any(t.startswith("tools/") or t == "examples/studio/shared.blood" for t in triggers) else [Path(t).stem for t in triggers]
+        if win or linux_preview():
             checks.append(Check("studio-review", [py, "-B", "tools/showcase/studio.py", "--blood", compiler,
                                                   "--review", *apps], "build and replay desktop design studies", triggers))
         else:
-            skipped.append(SkippedCheck("studio-review", "Direct2D WIC scenes require Windows and FFmpeg", triggers))
+            skipped.append(SkippedCheck("studio-review", "Bitmap previews require Windows or little-endian Linux with FFmpeg", triggers))
     if "inspection-cost" in special:
         checks.append(Check("inspection-cost", [py, "-B", "tools/bench/inspection.py", "--blood", compiler],
                             "measure the staged inspection fixture", sorted(special["inspection-cost"])))

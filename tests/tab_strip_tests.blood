@@ -1,0 +1,480 @@
+namespace salty
+
+@derive(Copy,std.Json)
+priv enum PageCommand { Strip, Other }
+
+priv struct PageFixture {
+    priv strip: TabStrip
+    priv disabled: bool = false
+    priv close: u64 = 0
+    priv moved: u64 = 0
+    priv selects: u64 = 0
+    priv replace: bool = false
+}
+
+priv fn pages(closable: bool = true) -> PageFixture {
+    let tabs: Vec<Tab> = []
+    for name in ["Overview","Files","Activity","Drafts","Notes","Inbox"] {
+        tabs.push(.{ key:tabs.len()+1,label:name.clone(),closable })
+    }
+    PageFixture { strip:TabStrip.new("Documents",move tabs) }
+}
+
+impl Application for PageFixture {
+    fn view(p: PageFixture, mut f: Frame) {
+        let theme = WidgetTheme.dark()
+        let action = if p.replace { PageCommand.Other } else { PageCommand.Strip }
+        let strip = f.tab_strip(p.strip,f.bounds.w,action,theme)
+        let panel = p.strip.panel(text("Selected page"))
+        let _ = f.show_actions<PageCommand>(col().child(strip.disabled(p.disabled)).child(panel.h(32.0)),theme)
+    }
+
+    fn event(mut p: PageFixture, e: Event, f: Frame, mut out: Commands) -> Update {
+        match p.strip.handle(e,f,mut out) {
+            .Ignored => return .Quiet
+            .Selected(_) => p.selects += 1
+            .Reordered(_) => p.moved += 1
+            .Close(id) => p.close = id
+            .Changed => {}
+        }
+        .Redraw
+    }
+}
+
+priv fn page_frame() -> Frame {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,748.0,260.0))
+    f.focused = true
+    f.enable_inspection(true)
+    move f
+}
+
+priv fn page_paint(p: PageFixture, mut f: Frame, at: u64 = 1, width: f32 = 748.0) {
+    draw_at(p,mut f,.{ width,height:260.0 },at)
+    assert f.issue().is_none() && f.scene.is_balanced()
+}
+
+priv fn page_key(f: Frame, id: u64, close: bool = false) -> u64 {
+    f.path(["Documents","items","$id",if close { "close" } else { "tab" }])
+}
+
+priv fn page_event(mut p: PageFixture, mut f: Frame, kind: Kind, key: u64 = 0, x: f32 = 0.0,
+    modifiers: u32 = 0, y: f32 = 14.0, delta: f32 = 0.0) {
+    let out = Commands.new()
+    let _ = dispatch(mut p,mut f,.{ kind,data:.{ key,modifiers,x,y,delta },time_ns:f.time_ns+1 },mut out)
+}
+
+test "the El strip exposes named tabs, separate close actions, one stop and one active panel" {
+    let p = pages()
+    let f = page_frame()
+    p.strip.items[1].disabled = true
+    page_paint(p,mut f)
+    let first = page_key(f,1)
+    let disabled = page_key(f,2)
+    assert f.access.find(f.identified("Documents"),.TabList) is .Some(g) && g.width == 748.0 && g.height == 28.0
+    assert f.access.find(first,.Tab,.{ selected:true }) is .Some(t) && t.width > 119.66 && t.width < 119.67
+    assert f.access.find(disabled,.Tab,.{ disabled:true }).is_some() && !f.access.actionable(disabled)
+    assert f.access.find(page_key(f,1,true),.Button) is .Some(close) && close.width == 20.0
+    assert f.tab_order().len() == 1 && f.tab_order()[0] == first
+    assert f.snapshot().nodes.any({ n => n.role == "tabpanel" && n.label == "Overview" })
+    page_event(mut p,mut f,.KeyDown,9)
+    page_event(mut p,mut f,.KeyDown,39)
+    assert p.strip.selected == 3 && p.selects == 1 && f.focus == page_key(f,3)
+    page_event(mut p,mut f,.KeyDown,39)
+    page_event(mut p,mut f,.KeyDown,37)
+    assert p.strip.selected == 3 && p.selects == 3
+    page_paint(p,mut f,100000000)
+    assert f.access.find(page_key(f,3),.Tab,.{ focused:true,selected:true }).is_some()
+    assert f.snapshot().nodes.any({ n => n.role == "tabpanel" && n.label == "Activity" })
+    page_event(mut p,mut f,.Activate,disabled)
+    assert p.strip.selected == 3
+    page_event(mut p,mut f,.Activate,first)
+    assert p.strip.selected == 1
+}
+
+test "clipped tabs reveal on navigation and expose only visible hits" {
+    let p = pages(false)
+    let f = page_frame()
+    page_paint(p,mut f,1,124.0)
+    let last = page_key(f,6)
+    assert last != 0 && !f.access.actionable(last)
+    page_event(mut p,mut f,.KeyDown,9)
+    page_event(mut p,mut f,.KeyDown,35)
+    assert p.strip.selected == 6
+    page_paint(p,mut f,100000000,124.0)
+    assert f.focus == last
+    assert f.access.find(last,.Tab,.{ selected:true,focused:true }) is .Some(n) && n.x == 96.0 && n.width == 28.0
+    assert f.hit(108.0,14.0) == last && f.hit(134.0,14.0) == 0
+    page_event(mut p,mut f,.KeyDown,39)
+    page_paint(p,mut f,200000000,124.0)
+    assert p.strip.selected == 1 && f.focus == page_key(f,1)
+    assert !f.access.actionable(last)
+    page_event(mut p,mut f,.KeyDown,37)
+    page_event(mut p,mut f,.KeyDown,37)
+    assert p.strip.selected == 5
+    page_paint(p,mut f,300000000,124.0)
+    assert f.focus == page_key(f,5)
+}
+
+test "keyboard reorder keeps a stable target, stays in its partition and snaps with reduced motion" {
+    let p = pages()
+    let f = page_frame()
+    p.strip.items[0].pinned = true
+    p.strip.items[3].disabled = true
+    page_paint(p,mut f)
+    assert !f.access.actionable(page_key(f,1,true))
+    let files = page_key(f,2)
+    page_event(mut p,mut f,.KeyDown,9)
+    page_event(mut p,mut f,.KeyDown,39)
+    page_event(mut p,mut f,.KeyDown,37,0.0,4)
+    assert p.moved == 0
+    page_event(mut p,mut f,.KeyDown,39,0.0,5)
+    assert p.moved == 1 && p.strip.items[2].key == 2
+    page_event(mut p,mut f,.KeyDown,39,0.0,4)
+    assert p.moved == 1
+    page_paint(p,mut f,100000000)
+    assert f.focus == files && page_key(f,2) == files
+    assert f.access.entry(files) is .Some(n) && n.x > 42.0 && n.x < 110.0
+    f.set_reduced_motion(true)
+    page_paint(p,mut f,150000000)
+    assert f.access.entry(files) is .Some(pos) && pos.x > 180.0
+    page_event(mut p,mut f,.KeyDown,37,0.0,4)
+    page_paint(p,mut f,200000000)
+    assert f.access.entry(files) is .Some(back) && back.x == 42.0
+}
+
+test "closing is a request and uses enabled neighbours only after the app accepts" {
+    let p = pages()
+    let f = page_frame()
+    p.strip.items[1].disabled = true
+    page_paint(p,mut f)
+    page_event(mut p,mut f,.Down,1,105.0)
+    page_event(mut p,mut f,.Up,1,105.0)
+    assert p.close == 1 && p.strip.items.len() == 6 && p.strip.selected == 1
+    assert p.strip.close(p.close) && !p.strip.close(p.close) && !p.strip.close(2)
+    assert p.strip.selected == 3
+    page_paint(p,mut f,500000000)
+    let key = page_key(f,4,true)
+    page_event(mut p,mut f,.Activate,key)
+    assert p.close == 4 && p.strip.close(4) && p.strip.selected == 3
+    page_event(mut p,mut f,.Activate,key)
+    assert p.strip.items.len() == 4
+    assert p.strip.close(3) && p.strip.close(5) && p.strip.close(6) && p.strip.selected == 0
+    page_paint(p,mut f,1000000000)
+    assert f.tab_order().is_empty()
+}
+
+test "close holds the remaining tabs under the pointer and expands after leaving" {
+    let p = pages()
+    let f = page_frame()
+    page_paint(p,mut f)
+    page_event(mut p,mut f,.Move,0,105.0)
+    page_event(mut p,mut f,.Down,1,105.0)
+    page_event(mut p,mut f,.Up,1,105.0)
+    assert p.close == 1 && p.strip.close(1)
+    page_paint(p,mut f,50000000)
+    let files = page_key(f,2)
+    assert f.access.entry(files) is .Some(held) && held.width > 119.66 && held.width < 119.67
+    page_event(mut p,mut f,.Move,0,105.0,0,60.0)
+    page_paint(p,mut f,100000000)
+    assert f.access.entry(files) is .Some(start) && start.width > 120.0 && start.width < 121.0
+    page_paint(p,mut f,1000000000)
+    assert f.access.entry(files) is .Some(full) && full.width > 144.79 && full.width < 144.81
+}
+
+test "compact tabs expose close even where the first pointer press selects" {
+    let p = pages()
+    let f = page_frame()
+    page_paint(p,mut f,1,124.0)
+    let files = page_key(f,2)
+    let remove = page_key(f,2,true)
+    assert f.hit(48.0,14.0) == files && f.access.actionable(remove)
+    page_event(mut p,mut f,.Down,1,48.0)
+    page_event(mut p,mut f,.Up,1,48.0)
+    assert p.strip.selected == 2 && p.close == 0
+    page_paint(p,mut f,50000000,124.0)
+    assert f.hit(48.0,14.0) == remove
+    page_event(mut p,mut f,.Activate,page_key(f,1,true))
+    assert p.close == 1 && p.strip.selected == 2
+}
+
+test "arrows leave a pointer target even in a viewport narrower than two chevrons" {
+    let p = pages(false)
+    let f = page_frame()
+    f.set_reduced_motion(true)
+    page_paint(p,mut f,1,20.0)
+    assert f.hit(10.0,14.0) == page_key(f,1)
+    page_event(mut p,mut f,.KeyDown,9)
+    page_event(mut p,mut f,.KeyDown,35)
+    page_paint(p,mut f,50000000,20.0)
+    assert f.focus == page_key(f,6) && f.hit(10.0,14.0) == page_key(f,6)
+    page_paint(p,mut f,100000000,0.0)
+    assert f.tab_order().is_empty()
+}
+
+test "drag crosses one neighbouring midpoint and Escape leaves the pointer focus cue intact" {
+    let p = pages(false)
+    let f = page_frame()
+    page_paint(p,mut f)
+    let files = page_key(f,2)
+    page_event(mut p,mut f,.Down,1,134.0)
+    assert p.strip.selected == 2 && f.pointer_focus == files
+    page_event(mut p,mut f,.Move,0,190.0)
+    page_paint(p,mut f,50000000)
+    assert f.access.entry(files) is .Some(at) && at.x > 181.0 && at.x < 182.0
+    assert p.moved == 0 && p.strip.items[1].key == 2
+    page_event(mut p,mut f,.Move,0,238.0)
+    page_event(mut p,mut f,.Up,1,238.0)
+    assert p.moved == 1 && p.strip.items[2].key == 2 && p.strip.items[1].key == 3
+    page_paint(p,mut f,80000000)
+    page_paint(p,mut f,1200000000)
+    page_event(mut p,mut f,.Down,1,260.0)
+    page_event(mut p,mut f,.Move,0,70.0)
+    page_paint(p,mut f,1300000000)
+    page_event(mut p,mut f,.KeyDown,27)
+    assert f.focus == files && f.pointer_focus == files
+    page_event(mut p,mut f,.Up,1,70.0)
+    page_paint(p,mut f,1400000000)
+    assert p.moved == 1 && p.strip.items[2].key == 2 && f.focus == files
+}
+
+test "a dragged close button becomes a reorder and never closes on release" {
+    let p = pages()
+    let f = page_frame()
+    page_paint(p,mut f)
+    page_event(mut p,mut f,.Down,1,231.0)
+    page_event(mut p,mut f,.Move,0,60.0)
+    page_event(mut p,mut f,.Up,1,60.0)
+    assert p.moved == 1 && p.strip.selected == 2 && p.strip.items[0].key == 2 && p.close == 0
+    page_paint(p,mut f,100000000)
+    page_paint(p,mut f,1000000000)
+    page_event(mut p,mut f,.Down,1,105.0)
+    page_event(mut p,mut f,.KeyDown,27)
+    page_event(mut p,mut f,.Up,1,105.0)
+    assert p.close == 0
+    page_event(mut p,mut f,.Down,1,92.0)
+    page_event(mut p,mut f,.Move,0,105.0)
+    page_event(mut p,mut f,.Up,1,105.0)
+    assert p.close == 0 && p.moved == 1
+    page_event(mut p,mut f,.Down,3,32.0)
+    assert p.close == 2
+}
+
+test "a replaced, resized, disabled, reordered or cancelled strip cannot accept a stale drop" {
+    for change in 0..8u64 {
+        let p = pages()
+        let f = page_frame()
+        page_paint(p,mut f)
+        page_event(mut p,mut f,.Down,1,140.0)
+        page_event(mut p,mut f,.Move,0,325.0)
+        if change == 0 { p.replace = true }
+        if change == 1 { p.disabled = true }
+        if change == 2 { p.strip.items[1].disabled = true }
+        if change == 3 { p.strip.items.swap(0,1) }
+        if change == 4 { page_event(mut p,mut f,.Cancel) }
+        if change == 5 { page_event(mut p,mut f,.Blur) }
+        if change == 6 { page_event(mut p,mut f,.Move,0,std.f32.NAN) }
+        page_paint(p,mut f,50000000,if change == 7 { 460.0 } else { 748.0 })
+        page_event(mut p,mut f,.Up,1,325.0)
+        assert p.moved == 0 && p.close == 0
+    }
+}
+
+test "manual scroll retains one clipped logical stop and Tab reveals the selected item" {
+    let p = pages()
+    let f = page_frame()
+    p.strip.layout = .Scroll
+    page_paint(p,mut f,1,124.0)
+    let first = page_key(f,1)
+    page_event(mut p,mut f,.Wheel,0,58.0,0,14.0,-1.0)
+    page_event(mut p,mut f,.Wheel,0,58.0,0,14.0,-1.0)
+    page_paint(p,mut f,50000000,124.0)
+    assert f.tab_order().len() == 1 && f.tab_order()[0] == first
+    assert f.target_bounds(first) is .Some(b) && b.is_empty()
+    assert f.access.entry(first) is .Some(n) && n.x+n.width < 0.0
+    assert clipped_entries(f.access).any({ t => t.key == first && t.width == 0.0 && (t.state & 1024) != 0 })
+    assert !f.access.actionable(first)
+    page_event(mut p,mut f,.KeyDown,9)
+    page_paint(p,mut f,100000000,124.0)
+    assert f.focus == first && f.target_bounds(first) is .Some(hit) && !hit.is_empty()
+    assert f.access.find(first,.Tab,.{ focused:true,selected:true }).is_some()
+    assert f.access.actionable(first)
+}
+
+test "a clipped tab can invoke a context menu only while a portion is visible" {
+    let p = pages()
+    p.strip.layout = .Scroll
+    let f = page_frame()
+    let out = Commands.new()
+    let key = Event { kind:.KeyDown,data:.{ key:121,modifiers:1 } }
+    for hidden in [false,true] {
+        let m = Menu.new<u64>(961)
+        assert m.add(962,"Duplicate",1u64)
+        if hidden {
+            for _ in 0..2 { page_event(mut p,mut f,.Wheel,0,58.0,0,14.0,-1.0) }
+        }
+        f.begin_at(.{ width:124.0,height:260.0 },f.time_ns+50000000)
+        p.view(mut f)
+        assert f.context_menu(["Documents","items","1","tab"],m,"Page commands")
+        f.commit()
+        let first = page_key(f,1)
+        f.focus = first
+        assert first != 0 && f.target_bounds(first) is .Some(hit) && hit.is_empty() == hidden
+        if hidden {
+            assert m.handle(key,f,mut out) is .Ignored
+            assert f.popup_trigger() == 0
+        } else {
+            assert m.handle(key,f,mut out) is .Changed
+        }
+    }
+}
+
+test "a reordering tab in transit keeps focus and can still navigate" {
+    let p = pages()
+    let f = page_frame()
+    p.strip.layout = .Scroll
+    page_paint(p,mut f,1,124.0)
+    let notes = page_key(f,5)
+    page_event(mut p,mut f,.KeyDown,9)
+    page_event(mut p,mut f,.KeyDown,35)
+    page_event(mut p,mut f,.KeyDown,37)
+    page_paint(p,mut f,100000000,124.0)
+    page_event(mut p,mut f,.KeyDown,37,0.0,4)
+    page_paint(p,mut f,150000000,124.0)
+    page_event(mut p,mut f,.KeyDown,37,0.0,5)
+    page_paint(p,mut f,200000000,124.0)
+    assert p.moved == 2 && p.strip.items[2].key == 5 && f.focus == notes
+    assert f.target_bounds(notes) is .Some(r) && r.is_empty()
+    assert !f.access.actionable(notes)
+    page_event(mut p,mut f,.KeyDown,36)
+    page_paint(p,mut f,250000000,124.0)
+    assert p.strip.selected == 1 && f.focus == page_key(f,1)
+}
+
+test "vertical strips use their own axis, preserve disabled partitions and decline horizontal arrows" {
+    let p = pages()
+    let f = page_frame()
+    p.strip.layout = .Vertical(104.0)
+    p.strip.items[1].disabled = true
+    p.strip.items[0].icon = Icon.plus()
+    page_paint(p,mut f,1,190.0)
+    let first = page_key(f,1)
+    assert f.access.entry(first) is .Some(n) && n.x == 0.0 && n.width == 190.0 && n.height == 28.0
+    page_event(mut p,mut f,.KeyDown,9)
+    page_event(mut p,mut f,.KeyDown,39)
+    assert p.strip.selected == 1
+    page_event(mut p,mut f,.KeyDown,40)
+    assert p.strip.selected == 3
+    page_event(mut p,mut f,.KeyDown,38,0.0,4)
+    assert p.moved == 0
+    page_event(mut p,mut f,.KeyDown,35)
+    page_paint(p,mut f,100000000,190.0)
+    assert p.strip.selected == 6 && f.focus == page_key(f,6)
+    assert f.access.entry(f.focus) is .Some(last) && last.y+last.height <= 104.0
+}
+
+priv fn grouped_pages() -> PageFixture {
+    let p = pages(false)
+    p.strip.groups = [.{ key:8,label:"Draft",color:0x5aa3ceff },.{ key:9,label:"Live",color:0x5db69bff }]
+    p.strip.selected = 3
+    p.strip.items[0].group = 8
+    p.strip.items[1].group = 8
+    p.strip.items[3].group = 9
+    p.strip.items[4].group = 9
+    move p
+}
+
+test "group headers collapse related tabs and keyboard navigation skips the hidden members" {
+    let p = grouped_pages()
+    let f = page_frame()
+    f.set_reduced_motion(true)
+    page_paint(p,mut f)
+    let first = page_key(f,1)
+    let draft = f.path(["Documents","items","group-8"])
+    assert f.access.find(draft,.Button,.{ expanded:true }) is .Some(g) && g.x == 0.0 && g.width == 60.0
+    assert f.access.entry(first) is .Some(b) && b.x == 66.0 && b.width > 97.66 && b.width < 97.67
+    assert f.tab_order().len() == 1 && f.tab_order()[0] == page_key(f,3)
+    page_event(mut p,mut f,.Down,1,36.0)
+    page_event(mut p,mut f,.Up,1,36.0)
+    page_paint(p,mut f,100000000)
+    assert p.strip.groups[0].collapsed && f.access.find(draft,.Button,.{ collapsed:true }).is_some()
+    assert !f.access.actionable(first) && f.access.entry(page_key(f,3)) is .Some(c) && c.x == 66.0
+    page_event(mut p,mut f,.Activate,first)
+    page_event(mut p,mut f,.KeyDown,9)
+    page_event(mut p,mut f,.KeyDown,36)
+    assert p.strip.selected == 3
+    page_event(mut p,mut f,.KeyDown,37)
+    assert p.strip.selected == 6
+    page_event(mut p,mut f,.Activate,draft)
+    page_paint(p,mut f,200000000)
+    assert !p.strip.groups[0].collapsed && f.access.actionable(page_key(f,1))
+}
+
+test "dragging a header reorders the complete group without splitting neighbouring groups" {
+    let p = grouped_pages()
+    let f = page_frame()
+    f.set_reduced_motion(true)
+    page_paint(p,mut f)
+    let first = page_key(f,1)
+    page_event(mut p,mut f,.Down,1,36.0)
+    page_event(mut p,mut f,.Move,0,140.0)
+    page_paint(p,mut f,100000000)
+    assert f.access.entry(first) is .Some(a) && a.x == 170.0
+    page_event(mut p,mut f,.Up,1,140.0)
+    page_paint(p,mut f,200000000)
+    assert p.moved == 1 && p.strip.items[0].key == 3 && p.strip.items[1].key == 1 && p.strip.items[2].key == 2
+    page_event(mut p,mut f,.Down,1,140.0)
+    page_event(mut p,mut f,.Move,0,413.0)
+    page_event(mut p,mut f,.Up,1,413.0)
+    page_paint(p,mut f,300000000)
+    assert p.moved == 2 && p.strip.items[1].key == 4 && p.strip.items[2].key == 5
+    assert p.strip.items[3].key == 1 && p.strip.items[4].key == 2 && page_key(f,1) == first
+    page_event(mut p,mut f,.Down,1,413.0)
+    page_event(mut p,mut f,.Move,0,36.0)
+    page_event(mut p,mut f,.Up,1,36.0)
+    page_paint(p,mut f,400000000)
+    assert p.moved == 3 && p.strip.items[0].key == 1 && p.strip.items[1].key == 2 && p.strip.items[2].key == 3
+    assert !p.strip.groups[0].collapsed && p.strip.selected == 3
+}
+
+test "group drags reject a stale membership and a member stays inside its own group" {
+    let p = grouped_pages()
+    let f = page_frame()
+    page_paint(p,mut f)
+    page_event(mut p,mut f,.Down,1,36.0)
+    page_event(mut p,mut f,.Move,0,240.0)
+    p.strip.items[1].group = 0
+    page_event(mut p,mut f,.Up,1,240.0)
+    assert p.moved == 0 && !p.strip.groups[0].collapsed
+    p.strip.items[1].group = 8
+    page_paint(p,mut f,100000000)
+    page_event(mut p,mut f,.Down,1,84.0)
+    page_event(mut p,mut f,.Move,0,620.0)
+    page_event(mut p,mut f,.Up,1,620.0)
+    assert p.moved == 1 && p.strip.items[1].key == 1 && p.strip.items[2].key == 3
+    page_paint(p,mut f,200000000)
+    page_event(mut p,mut f,.KeyDown,39,0.0,4)
+    assert p.moved == 1
+    p.strip.items[0].group = 9
+    let revision = f.revision()
+    draw_at(p,mut f,.{ width:748.0,height:260.0 },300000000)
+    assert f.issue() is .Some(err) && err.property == "groups" && f.revision() == revision
+}
+
+test "invalid strip declarations preserve the prior motion, routes and published geometry" {
+    let p = pages()
+    let f = page_frame()
+    page_paint(p,mut f)
+    let first = page_key(f,1)
+    let revision = f.revision()
+    p.strip.items[2].pinned = true
+    draw_at(p,mut f,.{ width:420.0,height:200.0 },100000000)
+    assert f.issue() is .Some(err) && err.property == "tabs"
+    assert f.revision() == revision && f.hit(35.0,14.0) == first
+    p.strip.items[2].pinned = false
+    p.strip.items[1].key = 1
+    draw_at(p,mut f,.{ width:420.0,height:200.0 },200000000)
+    assert f.issue().is_some() && f.revision() == revision
+    p.strip.items[1].key = 2
+    page_event(mut p,mut f,.Down,1,138.0)
+    assert p.strip.selected == 2
+}

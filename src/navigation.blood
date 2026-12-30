@@ -1,0 +1,116 @@
+namespace salty
+
+// Layout and scroll contracts informed by Rune 4db55851, shell/master_detail
+// and rune-headless/{navigation_stack,app_bar} (MIT, Anomaly 2026, see NOTICE.md).
+
+/// Use the allocated content width. At exact fit the panes remain adjacent.
+pub fn master_detail(width: f32, move master: El, move detail: El,
+    sidebar: f32 = 240.0, minimum: f32 = 340.0, gap: f32 = 16.0) -> El {
+    let left = if sidebar.is_finite() { positive_size(sidebar) } else { 240.0 }
+    let space = if gap.is_finite() { positive_size(gap) } else { 16.0 }
+    let right = if minimum.is_finite() { positive_size(minimum) } else { 340.0 }
+    let threshold = std.num.min(left.to_f64()+space.to_f64()+right.to_f64(),std.f32.MAX.to_f64()).to_f32()
+    let panes = if positive_size(width) > 0.0 && width < threshold {
+        col().child(master.w(-1.0).grow(0.0)).child(detail.w(-1.0))
+    } else {
+        row().child(master.w(left).grow(0.0)).child(detail.w(-1.0).grow())
+    }
+    panes.stretch = true
+    panes.vertical = .Start
+    // A layout change must move targets together with their pane.
+    panes.direct_layout = true
+    panes.gap(space)
+}
+
+priv struct ReturnPage { priv id: u64, priv focus: str }
+
+/// App-owned route history. Keep the same host across page changes.
+pub struct Navigation {
+    priv current: u64
+    priv history: Vec<ReturnPage> = []
+    priv version: u64 = 0
+    priv target: str = ""
+}
+
+/// Start on the root page with no return destinations.
+pub fn Navigation.new(root: u64) -> Navigation { Navigation { current: root } }
+/// ID of the page to build on this paint.
+pub fn Navigation.top(nav: Navigation) -> u64 { nav.current }
+/// Count the current page and every page reachable by going back.
+pub fn Navigation.depth(nav: Navigation) -> u64 { nav.history.len()+1 }
+
+/// Save the invoking control and request focus on the destination after mounting.
+pub fn Navigation.push(mut nav: Navigation, id: u64, origin: str, target: str) {
+    nav.history.push(.{ id: nav.current,focus: origin.clone() })
+    nav.current = id
+    nav.version += 1
+    nav.target = target.clone()
+}
+
+/// Let an enclosing handler process Back when already at the root.
+pub fn Navigation.pop(mut nav: Navigation) -> bool {
+    let prior: Option<ReturnPage> = try nav.history.pop()
+    if prior is .Some(previous) {
+        nav.current = previous.id
+        nav.version += 1
+        nav.target = previous.focus.clone()
+        return true
+    }
+    false
+}
+
+/// Call before showing the tree. Resolve the logical focus ID only on route
+/// changes, so a later repaint respects Tab and pointer focus.
+pub fn Navigation.page(nav: Navigation, mut f: Frame, host: u64, move body: El) -> El {
+    let token = "?nav/$host"
+    let last = if f.saved_keys is .Some(keys) { keys.lookup(token) } else { f.ids.keys.lookup(token) }
+    if nav.version != 0 && last != .Some(nav.version) && !nav.target.is_empty() {
+        f.ids.live.insert("?focus/${nav.target}",host)
+    }
+    f.ids.live.insert(move token,nav.version)
+    let screen = page(host,nav.version,move body)
+    // Immediate entry keeps destination focus, even when motion is disabled.
+    // A button shared by two pages cannot inherit an earlier pointer-down.
+    screen.cancel_held = last.is_some() && last != .Some(nav.version)
+    move screen
+}
+
+/// Header with a permanently visible row and a scroll-driven collapsible region.
+pub struct AppBar {
+    priv extent: f32
+    priv pinned: f32
+    priv last: Option<f32> = .None
+    priv pending: f32 = 0.0
+    priv hidden: f32 = 0.0
+}
+
+/// Reserve pinned DIPs below a collapsible region of the given height.
+pub fn AppBar.new(height: f32 = 56.0, pinned: f32 = 0.0) -> AppBar {
+    let extent = if height.is_finite() { positive_size(height) } else { 56.0 }
+    AppBar { extent,pinned: positive_size(pinned) }
+}
+
+/// Visible header height in DIPs, including its pinned portion.
+pub fn AppBar.height(bar: AppBar) -> f32 { bar.pinned+(bar.extent-bar.hidden) }
+
+/// Feed clamped viewport offsets. A restore updates only the baseline.
+/// Keep the header shown during focus within it or an accessibility override.
+pub fn AppBar.scroll(mut bar: AppBar, offset: f32, restore: bool = false, keep_shown: bool = false) {
+    if keep_shown { bar.hidden = 0.0; bar.pending = 0.0 }
+    if !offset.is_finite() { return }
+    let y = positive_size(offset)
+    let delta = y-(bar.last ?? y)
+    bar.last = .Some(y)
+    if keep_shown || restore { bar.pending = 0.0; return }
+    if delta == 0.0 { return }
+    if (delta > 0.0) != (bar.pending > 0.0) { bar.pending = 0.0 }
+    let travel = bar.pending+delta
+    bar.pending = std.num.clamp(travel,-4.0,8.0)
+    bar.hidden = std.num.clamp(bar.hidden+(travel-bar.pending),0.0,std.num.min(y,bar.extent))
+}
+
+/// Snap after scrolling ends, keeping the header visible near the start.
+pub fn AppBar.settle(mut bar: AppBar) {
+    bar.pending = 0.0
+    bar.hidden = if (bar.last ?? 0.0) >= bar.extent && bar.hidden >= bar.extent*0.5 { bar.extent } else { 0.0 }
+}

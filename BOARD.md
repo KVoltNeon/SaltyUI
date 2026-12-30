@@ -4,6 +4,20 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 [Source evidence](inventory/README.md) · [API](docs/api.md) · [Native captures](docs/screens/README.md) · [Platform checks](docs/validation.md) · [Measurements](docs/benchmarks.md) · [Pinned inputs](upstream.lock.json)
 
+## 0.5.0 development
+
+**Windows handoff** · [18 Gemini reviews and proposed tests](docs/engineering/gemini-0.5.0/README.md) · [Windows toolchain](docs/toolchain.md) · [Validation](docs/validation.md#running-checks-after-an-edit)
+
+The Linux handoff passed 240 focused BLOOD tests across controls, input and rendering. The Gemini drafts still need independent reproduction. Follow the Windows checks on an unobstructed 96 DPI desktop with BLOOD 0.0.26. This checkpoint leaves full parity and host validation open.
+
+[Rune control comparison](docs/engineering/authoring-0.5.0.md#rune-control-comparison) · The original neutral-controls comparison remains at `../SaltyUI-references/duel/parity/index.html`. The [capability audit](docs/engineering/rune-parity.md) tracks the separate Rune study pin `4db55851`. Unknown coverage is missing.
+
+The Linux control study lives in `../SaltyUI-references/parity-050/`. The original source and all 544 BLOOD, 23 focused and 10 integration checks are preserved in `baseline/`. The [v04 snapshot](docs/validation.md#local-050-checks) passed 750 BLOOD tests, 24 focused checks and 11 Linux integration checks. A later packaged client passed 27 recipes. See the [measured follow-up](docs/engineering/authoring-0.5.0.md#measured-control-follow-up) for segmented controls, nested menus and focus. The latest context-menu comparison matched focus and commands over 1,536 frames. Rendering, table and tree motion, editor direction changes, selection-specific actions and host accessibility remain open. These control fixtures leave the design approvals below unchanged.
+
+[El authoring](docs/authoring.md) · [Migration](docs/migration.md#working-with-050) · [Engineering review](docs/engineering/authoring-0.5.0.md) · [Local checks](docs/validation.md#local-050-checks)
+
+The starter and five former View demos use El. Existing View and Frame APIs remain supported. Use [multi-size previews](docs/authoring.md#preview) before and during the primary action. The [queue reversal](docs/engineering/authoring-0.5.0.md#follow-up-from-downstream-use) caught a failure that endpoint comparisons missed. Linux validation and local rollback checks passed. Before publication, run Windows and macOS checks and compare the migrated demos at compact and wide sizes. The published download remains v0.4.0.
+
 ## v0.4.0 release
 
 The user's 2026-12-29 release request supersedes the earlier holds below. [Release notes](docs/notes-0.4.0.md) · [App and updates](docs/updates.md) · [Windows distribution checks](tools/release/README.md). Use the release branch for validation. Keep the design studies, their approval scopes and the legacy v0.1.0 restore test separate.
@@ -83,7 +97,7 @@ Proposed follow-ups after music include a photo gallery, messaging, settings, a 
 
 [Authoring guide](docs/authoring.md) · [Implementation checklist and tests](docs/ai-ui.md#implementation-checklist) · [Seven historical probes](docs/ai-ui-probes.md) · [Local validation](docs/validation.md#local-040-checks) · [Quick performance checks](docs/quick-perf.md)
 
-The previous release was [v0.3.0](#v030-published). Start with the [transport recipe](tests/consumer/recipes.blood.in). It binds Save to item 42, changes the playback glyph and closes a queue under a controlled clock. Follow the same heart into an [Atlas card](examples/atlas.blood#L264) or move Save between layouts in [Vesper](examples/library.blood).
+The previous release was [v0.3.0](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.3.0). Start with the [transport recipe](tests/consumer/recipes.blood.in). It binds Save to item 42, changes the playback glyph and closes a queue under a controlled clock. Follow the same heart into an [Atlas card](examples/atlas.blood#L264) or move Save between layouts in [Vesper](examples/library.blood).
 
 - [x] **P0** Direct and keyed buttons share visual content, interaction and one accessible target. Typed bindings and stable IDs keep repeated Save actions local. [Controls](docs/controls.md) · [Binding tests](tests/binding_tests.blood)
 - [x] **P0** Filled and outlined icons use validated geometry, theme colors and independent hit bounds. Atlas keeps a 38 DIP heart target during selection. [Icon implementation](src/icons.blood) · [Geometry tests](tests/services/button_content_tests.blood)
@@ -96,75 +110,16 @@ The previous release was [v0.3.0](#v030-published). Start with the [transport re
 - [x] **Visual review** Compared Vesper's filled Play and Pause beside outlined neighbors at 96 DPI in the dark theme. The review covers silhouette, weight, centering, spacing and pinned Rune source metrics. The original app artwork remains unavailable. [Matched captures and measurements](docs/icon-review.md)
 - [ ] **First-pass evaluation** Freeze the published v0.3.0 package and local candidate separately. Run the same briefs in fresh workspaces. Archive initial drafts, unaided submissions, repairs and blind visual preferences separately. [Evaluation protocol](docs/ai-ui.md#first-pass-evaluation)
 
-## v0.3.0 published
+## Earlier releases
 
-[SaltyUI v0.3.0](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.3.0) · [Public download verification and CI](docs/validation.md#published-v030)
-
-[Release record](docs/release-candidate-0.3.0.md) · [Release notes](docs/notes-0.3.0.md) · [Wheel investigation](docs/wheel-latency.md) · [Screens and recordings](docs/appearance-0.3.md)
-
-Use `build/rc-0.3.0-final` for the unsigned release files. All 13 window-free integration steps passed locally, including 241 BLOOD tests, 37 Python tests, the independent consumer, all eight demos and both distribution paths. The separate private desktop checks include 40 Atlas interactions, host reduction, resize, multiple windows and graphics recovery. The first wheel paint now moves even at the event timestamp. The timing report keeps hosted observations, local instrumented results and the historical 27.2% regression separate.
-
-[Public controls](docs/view.md) · [Motion](docs/motion.md) · [Fields and popups](docs/pickers.md) · [First candidate](docs/candidate-0.3.md) · [Intermediate build](docs/refinement-0.3.md)
-
-The original proposal below remains the acceptance baseline on `plan/0.3.0`. Start with the [packaged photo counter](tests/consumer/starter.blood.in) to exercise the public API. The separate `validation/0.3.0` branch is for CI.
-
-[Desktop CI](https://github.com/KVoltNeon/SaltyUI/actions/runs/52374898952) passed on Windows, Ubuntu and macOS 26. The [Apple Silicon job](https://github.com/KVoltNeon/SaltyUI/actions/runs/52374898952/job/162000316256) passed all 241 BLOOD tests, built all eight demos and verified AppKit picker actions. All three hosts produced matching library and starter digests. Only the workflow changed from the v0.3.0 tag.
-
-The downloaded starter passed offline and public upgrade and rollback restored all 39 managed files. Live CJK composition, screen-reader sessions, original-laptop foreground measurements, physical high-refresh and mixed-DPI displays remain unverified. No new upstream subsystem is marked verified.
-
-## v0.3.0 proposal · Responsive controls and motion
-
-[Release plan and acceptance tests](docs/release-0.3.0.md) · [Interaction motion](docs/release-0.3.0.md#interaction-motion) · [BloodUI study](docs/release-0.3.0.md#bloodui-study) · [Pinned comparison cases](docs/release-0.3.0.md#comparison-cases)
-
-Make everyday controls feel responsive from the first press. A starter app should get the same interruptible transitions as Gallery and Atlas without scheduling its own timers. Start with two reproducible faults in the published Atlas sort menu. Down scrolls the photo collection and dismisses the menu. Clicking a heart outside the menu dismisses it **and** saves the photo.
-
-- [ ] Capture both failures in the existing Atlas interaction suite. Route keyboard, pointer and accessible actions through the active popup and restore focus on dismissal.
-- [ ] Build shared, per-window animation scheduling. Prove it with a switch that reverses mid-slide, respects reduced motion and stops waking the window at rest.
-- [ ] Share themed buttons, focus rings, slider states, tabs and measured toolbar layout between direct controls and keyed views. Exercise the Editor toolbar at 360 DIPs and animate tab selection across Workspace and Gallery.
-- [ ] Build a single-line field and searchable picker. Use the same public components in Atlas and Gallery, then build an independent consumer against the packaged library.
-- [ ] Animate picker entry and exit, the save action, grid reordering and the round trip from thumbnail to preview. Record native motion and frame intervals, including rapid reversals and reduced motion on the same scene.
-- [ ] Compare the named Rune and GPUI behaviors, refresh stale evidence, and run the visual, accessibility, latency, desktop and package checks in the plan.
-
-These are proposed release gates. The source inventory counts overlapping declarations, tests and packages. **Full parity with either pinned framework remains open.** Keep GPUI core separate from Zed's application controls.
-
-## v0.2.0
-
-[Release](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.2.0) · [Starter and upgrades](docs/updates.md) · [Release procedure](tools/release/README.md)
-
-[Prism](docs/prism.md) combines animated vector paths, multi-stop light, color tracks and a responsive control panel. Reusable APIs include [transforms and gradient paths](docs/premium-api.md), [timelines](docs/motion.md) and [grids, wrapping and popovers](docs/layout.md). See [Windows measurements](docs/atlas-0.2.md) for the matched photo browser comparison and its limits.
-
-The three-pass work starts at `1caddd1`. Routing and focused checks landed at `b8f5e9f`, rendering and input at `c164fc6`, and the original 21 Pass 3 edits at `56adb66`. The 0.2 implementation at `acb9d80` includes follow-up fixes for renderer teardown and handoff, watched-directory replacement, deadline starvation, shaped IME caret placement, accessibility actions, shortcut handling and misleading validation results. The [consumer lock](tools/release/salty.lock) remains on v0.1.0.
-
-The [release build](https://github.com/KVoltNeon/SaltyUI/actions/runs/52255677709) at `0212979` passed all 148 framework tests on Windows, Ubuntu and macOS with BLOOD 0.0.25. All three produced identical library and starter archives. On Windows x64 at 96 DPI, all eight public demos passed their interaction checks. The v0.1.0 starter upgraded to v0.2.0 and rolled back successfully. See the [verification record](docs/validation.md#published-v020) for reproduction.
-
-Open checks include live CJK composition, mixed-monitor DPI transitions, actual driver loss and visual comparisons of gradients on macOS and Linux. Future work includes compositing layers, path clipping and richer text layout. Mobile paint support is still limited.
-
-## v0.1.0
-
-[Release](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.1.0) · [Using another checkout or release](docs/updates.md) · [Release procedure](tools/release/README.md) · [Animation recordings](tools/showcase/README.md)
-
-The [consumer release lock](tools/release/salty.lock) pins the published v0.1.0 TAR independently of current development. On Windows x64 with BLOOD 0.0.25, `python -B tools/release/verify.py --pinned` restored the exact published files after staging a local checkout, passed the Counter test and built the release executable. [Release steps](docs/updates.md#pin-a-release)
-
-The app-facing updater is BLOOD. It keeps an explicit digest in the consuming project, switches between local and published library snapshots and can rebuild offline from a cached package. Windows checks cover a separate Counter app, a simulated upgrade and rollback, edited source protection, malformed packages and corrupted downloads. The independent application is the verification target. No consumer project was changed.
-
-The Windows x64 test host passed 90 framework tests including five Motion cases and 27 Atlas interactions. The release ZIP contains seven unsigned demos. At 96 DPI the extracted programs loaded artwork, responded to input and exited with only System32 on the child PATH. Review [release tests](tools/release/README.md) when changing the archive format. Keep published digests stable. Future work includes simultaneous updater runs, interrupted filesystem operations, signed releases, clean-machine installers and interactive validation on other hosts.
-
-## Reproducible baseline
-
-At [78db819](https://github.com/KVoltNeon/SaltyUI/commit/78db819) all [desktop CI jobs](https://github.com/KVoltNeon/SaltyUI/actions/runs/52220463973) passed, including 78 tests per host, the native and timer probes, two 2x Linux paths and the iOS Lights simulator check. The Windows [follow-up measurements](benchmarks/windows-lights-78db819.json) cover a small switch. The [source index](inventory/README.md) counts overlapping evidence rows, including unreviewed declarations. Read the scope column before relying on a verification.
-
-## Atlas milestone
-
-At [1994a4b](https://github.com/KVoltNeon/SaltyUI/commit/1994a4b) the [desktop matrix](https://github.com/KVoltNeon/SaltyUI/actions/runs/52225021901) passed all 85 tests per host and built Atlas on each. The [image browser](docs/atlas.md) is an independent native example. Windows checks cover 27 interactions, 12 renderer lifetime trials and the [drawing probes](docs/premium-api.md). [Matched Windows runs](tools/premium/README.md) used the pinned references, 25 completed process launches, 600 discrete inputs and 720 additional wheel changes.
-
-The [Windows cache probe](docs/premium-api.md) now cycles 128 MiB through a 96 MiB budget and checks eviction, overwrite and directory replacement. Next measure stalls during hardware handoff, test monitor transfers and compare accessibility and IME behavior on each platform. These results do not establish general superiority. No consumer project has been migrated.
+[Release history, validation and original Atlas milestone](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/BOARD.md#v030-published)
 
 ## Milestones
 
 | State | Scope | Reproduce or inspect | Next acceptance condition |
 | --- | --- | --- | --- |
 | Verified | BLOOD 0.0.25 on this Windows x64 host | [Compiler and ABI probe](docs/toolchain.md), [external consumer](tests/consumer/README.md) | Keep native imports and dependencies under review when upgrading. |
-| Partial | [Raster images, transformed gradient paths and soft shadows](docs/premium-api.md) | [Atlas](examples/atlas.blood), [Windows probes](tests/premium/verify.py), [layout cache profile](benchmarks/atlas-profile.json) | Compare decoding, eviction, device loss and visual baselines across desktop hosts. |
+| Partial | [Raster images, transformed gradient paths and soft shadows](docs/premium-api.md) | [Atlas](examples/atlas.blood), [Windows probes](tests/premium/verify.py), [layout cache profile](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/benchmarks/atlas-profile.json) | Compare decoding, eviction, device loss and visual baselines across desktop hosts. |
 | Verified | Windows interaction for the five original demos | [Smoke suite](tools/windows_smoke.py), [MSAA client](tests/services/accessibility.ps1) | Repeat on actual 125%, 150%, 200% and mixed-scale displays with a screen reader. |
 | Verified | Headless event paths and fixed-row boundary tests within the current API | [Replay](tests/replay_tests.blood), [table](examples/data.blood), [layout](tests/layout/layout_tests.blood) | Replay matching end-to-end scenarios with both upstream applications and compare outputs. |
 | Verified | Windows x64 reference samples for geometry and motion | [GPUI](tools/comparison/gpui/README.md), [Rune](tools/comparison/rune/README.md) | Extend the 100 rectangle pairs, three ported tests and 114 motion observations to additional types and targets. |
@@ -183,7 +138,7 @@ The owner column names a code area. No background worker is implied. Check the p
 | 1 | Runtime | Window placement and transfer, typed ownership across stores, weak references, subscriptions, cancellation on drop, foreground scheduling, prepaint, retained damage and incremental updates | Port lifecycle and reentrant dispatch tests. Instrument cancellation, invalidation and teardown. |
 | 1 | Text and input | Full IME marked ranges, precise caret anchoring, native edit semantics, rich text, paragraph shaping, bidi selections, font management, variable fonts, key sequence integration with text input, nested contexts, gesture recognizers and drag-out | Compare mixed-script ranges, composition cancellation and native shortcuts against real platform implementations. |
 | 1 | Rendering | GPU backend families, resource staging, shader validation, texture and glyph atlases, asynchronous images, cross-host cache behavior, full SVG documents, gradient pixel matching, blur, retained layers, subtree transforms, video surfaces, compute and readback | Exercise device loss and fallback. Compare pixels and timings at fixed scale, theme and font inputs. |
-| 1 | Layout and controls | Intrinsic measurement, keyed wrapping and grid integration, cascade, path clipping, managed overlays, deferred row measurement, focus across list edits, trees, tables, tooltips and the remaining control catalogs | Port [Rune widgets](inventory/rune/widgets.tsv.xz), [GPUI elements](inventory/gpui/gpui-elements.tsv.xz) and [Zed UI](inventory/gpui/zed-ui.tsv.xz) in separately testable groups. |
+| 1 | Layout and controls | Intrinsic measurement, keyed wrapping and grid integration, cascade, path clipping, managed overlays, deferred row measurement, focus across list edits, trees, tables, tooltips and the remaining control catalogs | Port [Rune widgets](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/inventory/rune/widgets.tsv.xz), [GPUI elements](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/inventory/gpui/gpui-elements.tsv.xz) and [Zed UI](https://github.com/KVoltNeon/SaltyUI/blob/e63c26fa74bf858551b63367bb15ed945164a903/inventory/gpui/zed-ui.tsv.xz) in separately testable groups. |
 | 1 | Services | Full accessibility trees and actions, native UIA, platform menus, rich clipboard formats, file panels, notifications, native views, displays, portals and internationalization | Test with assistive technology and real file and clipboard transactions in isolated user profiles. |
 | 2 | Platforms | Native renderer parity per host, FreeBSD support, Android device behavior, iOS device lifecycle and general web input | Run native CI with a combined platform and capability report. Keep known exclusions in the matrix. |
 | 2 | Companions | Media, spellcheck, highlighting, Mermaid diagrams, effects, preview tooling, registration, scheduler, language bindings, macros, developer overlays and visual-test utilities | Associate each package with a contract and an executable fixture. Verify any asset redistribution separately. |

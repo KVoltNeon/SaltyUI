@@ -1,0 +1,451 @@
+namespace salty
+
+// Branch navigation informed by Rune 4db55851, rune-headless and rune-kit-core
+// (MIT, copyright 2026 Anomaly, see NOTICE.md).
+
+priv struct TreeNode {
+    priv id: u64
+    priv label: str
+    priv parent: Option<u64>
+    priv depth: u64
+    priv disabled: bool
+    priv children: Vec<u64> = []
+    priv open: bool = false
+    priv row: u64 = 0
+}
+
+/// App-owned outline with stable positive IDs. Children retain insertion
+/// order. Rendering creates El rows for the current viewport only.
+pub struct Tree {
+    pub selection: RowSelection
+    priv name: str
+    priv nodes: Vec<TreeNode> = []
+    priv keys: Map<u64,u64>
+    priv roots: Vec<u64> = []
+    priv visible: Vec<u64> = []
+    priv prefix: str = ""
+    priv typed_at: u64 = 0
+    priv user_toggle: Option<u64> = .None
+}
+
+/// Create a named outline with single selection or optional multiple selection.
+pub fn Tree.new(name: str, multiple: bool = false) -> Tree {
+    Tree { name:name.clone(),selection:row_selection(multiple),keys:Map.new() }
+}
+
+priv fn tree_slot(t: Tree, id: u64) -> Option<u64> { try t.keys.get(id) }
+
+priv fn visible_node(t: Tree, slot: u64) -> bool {
+    let row = t.nodes[slot].row
+    row < t.visible.len() && t.visible[row] == slot
+}
+
+priv fn tree_order(mut t: Tree) {
+    // Avoid recursion even when the hierarchy is much deeper than the window.
+    let pending: Vec<u64> = []
+    for n in 0..t.roots.len() { pending.push(t.roots[t.roots.len()-1-n]) }
+    t.visible.clear()
+    while !pending.is_empty() {
+        let i = pending.pop() ?? 0
+        t.nodes[i].row = t.visible.len()
+        t.visible.push(i)
+        if !t.nodes[i].open { continue }
+        let children = t.nodes[i].children
+        for n in 0..children.len() { pending.push(children[children.len()-1-n]) }
+    }
+    if (tree_slot(t,t.selection.cursor)) is .Some(i) { t.selection.index = t.nodes[i].row }
+    if (tree_slot(t,t.selection.anchor)) is .Some(i) { t.selection.anchor_index = t.nodes[i].row }
+}
+
+/// Add parents before children. Zero as a parent means the root level.
+pub fn Tree.add(mut t: Tree, id: u64, label: str, parent: u64 = 0, disabled: bool = false) -> bool {
+    if id == 0 || t.keys.contains(id) || !has_name(label) || label.contains("\u{0}") { return false }
+    let slot = t.nodes.len()
+    let index: Option<u64> = tree_slot(t,parent)
+    if parent != 0 && index.is_none() { return false }
+    let depth = if index is .Some(i) { t.nodes[i].depth+1 } else { 0 }
+    t.user_toggle = .None
+    let _ = t.keys.insert(id,slot)
+    t.nodes.push(TreeNode { id,label:label.clone(),parent:index,depth,disabled,row:t.visible.len() })
+    if index is .Some(i) {
+        t.nodes[i].children.push(slot)
+        if t.nodes[i].open && visible_node(t,i) { tree_order(mut t) }
+    } else {
+        t.roots.push(slot)
+        t.visible.push(slot)
+    }
+    true
+}
+
+/// Change availability and remove a newly disabled node from the selection.
+pub fn Tree.set_disabled(mut t: Tree, id: u64, disabled: bool) -> bool {
+    let .Some(i) = tree_slot(t,id) else { return false }
+    if t.nodes[i].disabled == disabled { return false }
+    t.nodes[i].disabled = disabled
+    if disabled { let _ = t.selection.selected.remove(id) }
+    true
+}
+
+/// Return whether a node is open. Unknown IDs return false.
+pub fn Tree.expanded(t: Tree, id: u64) -> bool {
+    let .Some(i) = tree_slot(t,id) else { return false }
+    t.nodes[i].open
+}
+
+priv fn descendant(t: Tree, id: u64, parent: u64) -> bool {
+    let .Some(i) = tree_slot(t,id) else { return false }
+    let next = t.nodes[i].parent
+    while next is .Some(p) {
+        if p == parent { return true }
+        next = t.nodes[p].parent
+    }
+    false
+}
+
+/// Collapsing follows a hidden cursor back to the branch and preserves
+/// multi-selection, including hidden children.
+pub fn Tree.set_expanded(mut t: Tree, id: u64, open: bool) -> bool {
+    tree_expand(mut t,id,open,false)
+}
+
+priv fn tree_expand(mut t: Tree, id: u64, open: bool, user: bool) -> bool {
+    let .Some(i) = tree_slot(t,id) else { return false }
+    if t.nodes[i].children.is_empty() || t.nodes[i].open == open { return false }
+    t.nodes[i].open = open
+    t.user_toggle = if user { .Some(i) } else { .None }
+    if !open {
+        if descendant(t,t.selection.cursor,i) {
+            if !t.selection.multiple && t.selection.selected.remove(t.selection.cursor) && !t.nodes[i].disabled {
+                let _ = t.selection.selected.insert(id)
+            }
+            t.selection.cursor = id
+            t.selection.version = t.selection.version.saturating_add(1)
+        }
+        if descendant(t,t.selection.anchor,i) { t.selection.anchor = id }
+    }
+    tree_order(mut t)
+    true
+}
+
+priv fn tree_id(nodes: [TreeNode], visible: [u64], row: u64) -> u64 {
+    let node = nodes[visible[row]]
+    if node.disabled { 0 } else { node.id }
+}
+
+priv fn tree_select(mut t: Tree, row: u64, extend: bool, toggle: bool, reveal: bool) -> RowReply {
+    let nodes = t.nodes
+    let order = t.visible
+    select_row(mut t.selection,row,order.len(),extend,toggle,reveal) { n => tree_id(nodes,order,n) }
+}
+
+/// Open the path, select the enabled item and bring it into view.
+pub fn Tree.reveal(mut t: Tree, id: u64) -> bool {
+    let .Some(i) = tree_slot(t,id) else { return false }
+    if t.nodes[i].disabled { return false }
+    t.user_toggle = .None
+    let next = t.nodes[i].parent
+    while next is .Some(p) {
+        t.nodes[p].open = true
+        next = t.nodes[p].parent
+    }
+    tree_order(mut t)
+    let row = t.nodes[i].row
+    tree_select(mut t,row,false,false,true) == .Changed
+}
+
+priv const TREE_HEIGHT: f32 = 24.0
+
+// Retain only the IDs in the virtual window. A closing row has no action,
+// even while its ink is fading. Reopening drops the exit on the same paint.
+@derive(Copy)
+priv struct TreeSlot {
+    priv id: u64
+    priv closed: Option<u64> = .None
+    priv height: f32 = TREE_HEIGHT
+    priv alpha: f32 = 1.0
+    priv arriving: bool = false
+}
+
+// Rune's reduced presence layers add independently on rapid reversals.
+// Keep just unfinished changes on mounted rows, separate from layout and hits.
+@derive(Copy)
+priv struct TreeFade {
+    priv id: u64
+    priv at: u64
+    priv sign: f32
+}
+
+priv fn tree_fade(mut pane: ScrollPane, fade: TreeFade, now: u64) -> f32 {
+    let age = now.saturating_sub(fade.at)
+    if age >= 180000000 { return 0.0 }
+    pane.fades.push(fade)
+    fade.sign*(1.0-Easing.EaseInOut.eval(age.to_f32()/180000000.0))
+}
+
+priv fn tree_opacity(mut f: Frame, index: u64, slot: TreeSlot) -> f32 {
+    if !f.reduced_motion { return slot.alpha }
+    let owner = f.pending_scrolls[index].key
+    let step = if f.handle == 0 { f.animation.interval } else { 8333333u64 }
+    let now = f.time_ns.saturating_add(step)
+    let alpha = slot.alpha
+    for old in f.scrolls {
+        if old.key != owner { continue }
+        if !slot.arriving && old.fades.is_empty() { break }
+        let prior: Option<u64> = .None
+        if slot.closed.is_none() {
+            for b in old.branches {
+                if b.id == slot.id { prior = b.closed; break }
+            }
+            if prior.is_some() && !slot.arriving { break }
+        }
+        for fade in old.fades {
+            if fade.id == slot.id { alpha += tree_fade(mut f.pending_scrolls[index],fade,now) }
+        }
+        if slot.arriving && prior != .Some(f.time_ns) {
+            // A disappearing row already owns its exit. On reopening,
+            // carry the remainder alongside the new positive transition.
+            if prior is .Some(at) {
+                alpha += tree_fade(mut f.pending_scrolls[index],.{ id:slot.id,at,sign:1.0 },now)
+            }
+            alpha += tree_fade(mut f.pending_scrolls[index],.{ id:slot.id,at:f.time_ns,sign:-1.0 },now)
+        }
+        break
+    }
+    if !f.pending_scrolls[index].fades.is_empty() { f.animation.playing = true }
+    std.num.clamp(alpha,0.0,1.0)
+}
+
+// Rune 4db55851 rune-core growth.rs advances each closing slot separately.
+// For a fixed 24 DIP row only the near-target speed cap binds. Sample
+// from rest so a missed paint cannot restart it.
+priv fn tree_gap(seconds: f64) -> f32 {
+    let x = TREE_HEIGHT.to_f64()
+    let v = 0.0f64
+    let left = std.num.min(1.0,seconds)
+    while left > 0.000001 && x > 0.0 {
+        let dt = std.num.min(1.0/240.0,left)
+        let step = spring_sample(x,v,std.f64.TAU/0.32,1.0,dt)
+        let d = std.num.min(x,std.num.min(x-step.x,(14.0*x+3.0)*dt))
+        x -= d
+        v = -d/dt
+        left -= dt
+        if x <= 1.0/128.0 && v.abs() <= 0.5 { return 0.0 }
+    }
+    x.to_f32()
+}
+
+priv fn tree_departure(f: Frame, slot: TreeSlot) -> TreeSlot {
+    let start = slot.closed ?? f.time_ns
+    let age = f.time_ns.saturating_sub(start)
+    let step = if f.handle == 0 { f.animation.interval } else { 8333333u64 }
+    let fade = age.saturating_add(step).to_f64()/1000000000.0
+    let next = TreeSlot { id:slot.id,closed:.Some(start) }
+    if f.reduced_motion {
+        next.alpha = 1.0-Easing.EaseInOut.eval((fade/0.18).to_f32())
+        if age >= 150000000 { next.height = 0.0 }
+    } else {
+        next.alpha = spring_sample(1.0,0.0,std.f64.TAU/0.24,1.0,fade).x.to_f32()
+        if age >= 150000000 { next.height = tree_gap(fade-0.15) }
+    }
+    next
+}
+
+priv fn tree_row<T: std.Json>(node: TreeNode, selection: RowSelection, message: T, theme: WidgetTheme, scale: f32) -> El {
+    let item = data_row(node.id,node.label,selection,.TreeItem,message,theme)
+        .radius(4.0).disabled(node.disabled).align(.Start,.Center)
+    item.row_layout = .Branch(.{ id:node.id })
+    item.value = "Level ${node.depth+1}"
+    item.push(el().w(6.0+14.0*node.depth.to_f32()))
+    for depth in 0..node.depth {
+        let x = 13.5+14.0*depth.to_f32()
+        if scale > 0.0 { x = (x*scale).round()/scale }
+        item.push(el().absolute(x,0.0).size(1.0,TREE_HEIGHT).fill(control_separator(theme)))
+    }
+    if !node.children.is_empty() {
+        item.expanded_state = .Some(node.open)
+        let arrow = icon(Icon.chevron_down(),16.0).named("chevron").color(theme.muted)
+            .icon_rotation(if node.open { 0.0 } else { -std.f32.TAU*0.25 }).motion(.Snap)
+        arrow.glyph.style.stroke = 1.0
+        arrow.glyph.style.size = 10.0
+        item.push(move arrow)
+    } else { item.push(el().w(16.0)) }
+    item.push(el().w(4.0))
+    item.push(text(node.label).grow().h(20.0).align(.Start,.Center))
+    item.push(el().w(6.0))
+    move item
+}
+
+/// A virtual tree with one keyboard stop and app-owned selection and expansion.
+pub fn Frame.tree<T: std.Json>(mut f: Frame, tree: Tree, message: T, theme: WidgetTheme = .{}) -> El {
+    let scale = f.scale
+    let cursor = row_cursor(tree.selection,TREE_HEIGHT)
+    let rows = virtual_column(mut f,tree.name,tree.visible.len(),TREE_HEIGHT,.Some(cursor)) { i =>
+        tree_row(tree.nodes[tree.visible[i]],tree.selection,message,theme,scale)
+    }
+    let owner = f.identified(tree.name)
+    for old in f.scrolls {
+        if old.key != owner { continue }
+        let .Fixed(range) = rows.row_layout else { break }
+        let height = tree.visible.len().to_f64()*TREE_HEIGHT.to_f64()
+        // Programmatic changes still settle immediately under reduced motion.
+        if f.reduced_motion && old.rows.total() < height && tree.user_toggle is .Some(i) && tree.nodes[i].open {
+            for item in mut rows.children {
+                if item.row_layout is .Branch(slot) && descendant(tree,slot.id,i) {
+                    item.row_layout = .Branch(TreeSlot { arriving:true,..slot })
+                }
+            }
+        }
+        let begin = old.rows.total() > height && (!f.reduced_motion || tree.user_toggle.is_some())
+        if !begin && !old.branches.any({ b => b.closed.is_some() }) { break }
+        let first = (range.above/TREE_HEIGHT.to_f64()).to_u64()
+        let index = if first > 0 { 1u64 } else { 0u64 }
+        let after = first
+        let added = 0u64
+        for prior in old.branches {
+            let .Some(i) = tree_slot(tree,prior.id) else { continue }
+            if visible_node(tree,i) {
+                after = tree.nodes[i].row+1
+                continue
+            }
+            if !begin && prior.closed.is_none() { continue }
+            let branch = tree_departure(f,prior)
+            if branch.height <= 0.0 { continue }
+            let at = index+after.saturating_sub(first)+added
+            if at > rows.children.len() || (range.below > 0.0 && at == rows.children.len()) { break }
+            let item = tree_row(tree.nodes[i],tree.selection,message,theme,scale).h(TREE_HEIGHT)
+            item.local_name = "closing-${prior.id}"
+            item.open = false
+            item.row_layout = .Branch(branch)
+            rows.push(move item)
+            let j = rows.children.len()-1
+            while j > at { rows.children.swap(j,j-1); j -= 1 }
+            added += 1
+        }
+        break
+    }
+    row_pane(move rows,tree.name,.Tree,tree.selection)
+}
+
+// Approximate context-sensitive Greek sigma with the standard library's
+// combining and format widths. Conjoining Hangul jamo still break a word.
+priv fn sigma_context(c: std.text.Char) -> Option<bool> {
+    let jamo = c >= 0x1160 && c <= 0x11ff || c >= 0xd7b0 && c <= 0xd7ff
+    if c == 39 || c == 46 || c == 58 || c == 0xad || c == 0xb7 || c == 0x387 ||
+        c == 0x2018 || c == 0x2019 || c >= 0x2b0 && c <= 0x2ff ||
+        c > 159 && c <= 0xe01ef && !jamo && !std.text.is_whitespace(c) && std.text.char_width(c) == 0 { return .None }
+    let latin_greek = c <= 0x17f || c >= 0x386 && c <= 0x3ff || c >= 0x1e00 && c <= 0x1fff
+    .Some(std.text.upper_char(c) != std.text.lower_char(c) || latin_greek && std.text.is_alphabetic(c))
+}
+
+priv fn tree_lower(text: str) -> str {
+    if !text.contains("Σ") && !text.contains("İ") { return std.text.lower(text) }
+    let before = false
+    let result = ""
+    let chars = std.text.chars(text)
+    while chars.next() is .Some(c) {
+        if c == 0x0130 { result.push("i\u{307}") }
+        else if c == 0x03a3 && before {
+            let following = std.text.chars(text)
+            following.at = chars.at
+            let after = false
+            while following.next() is .Some(next) {
+                if sigma_context(next) is .Some(cased) { after = cased; break }
+            }
+            result.push(if after { "σ" } else { "ς" })
+        } else { std.text.push_char(mut result,std.text.lower_char(c)) }
+        before = sigma_context(c) ?? before
+    }
+    move result
+}
+
+priv fn tree_search(mut t: Tree, e: Event) -> RowReply {
+    if std.text.trim(e.text).is_empty() || e.alt() || e.control() { return .Ignored }
+    if e.time_ns < t.typed_at || e.time_ns-t.typed_at > 1000000000 { t.prefix = "" }
+    t.prefix.push(tree_lower(e.text))
+    t.typed_at = e.time_ns
+    let chars = std.text.chars(t.prefix)
+    let .Some(first) = chars.next() else { return .Ignored }
+    let cycle = true
+    while chars.next() is .Some(c) {
+        if first != c { cycle = false; break }
+    }
+    let start = if t.selection.cursor == 0 { 0 } else if cycle { t.selection.index+1 } else { t.selection.index }
+    for n in 0..t.visible.len() {
+        let row = (n+start)%t.visible.len()
+        let node = t.nodes[t.visible[row]]
+        if node.disabled { continue }
+        let label = tree_lower(node.label)
+        let letters = std.text.chars(label)
+        let matches = if cycle { letters.next() is .Some(ch) && ch == first } else { label.starts_with(t.prefix) }
+        if matches {
+            return tree_select(mut t,row,false,false,true)
+        }
+    }
+    // An unmatched prefix remains active across manual navigation.
+    .Changed
+}
+
+/// Route input for this outline before application shortcuts and report activation by stable ID.
+pub fn Tree.handle(mut t: Tree, e: Event, f: Frame, mut out: Commands) -> RowReply {
+    let owner = f.identified(t.name)
+    if owner == 0 || !f.order.contains(owner) { return .Ignored }
+    if e.kind is .Blur | .Cancel | .Down || !f.has_focus(owner) { t.prefix = "" }
+    let nodes = t.nodes
+    let visible = t.visible
+    let reply = row_input(mut t.selection,e,f,mut out,owner,visible.len()) { i => tree_id(nodes,visible,i) }
+    if reply != .Ignored {
+        if e.kind == .Activate && (!t.selection.multiple || !e.shift() && !e.control()) {
+            let id = t.selection.cursor
+            let open = !t.expanded(id)
+            if !tree_expand(mut t,id,open,true) && double_click(mut t.selection.last,e.data.key,e.time_ns) { return .Open(id) }
+        }
+        return reply
+    }
+    if !f.has_focus(owner) || t.visible.is_empty() { return .Ignored }
+    if e.kind == .Text { return tree_search(mut t,e) }
+    if e.kind != .KeyDown || e.alt() { return .Ignored }
+    let key = e.data.key
+    if key == 27 { t.prefix = ""; return .Ignored }
+    if !e.shift() && !e.control() && (key == 37 || key == 39 || key == 13 || key == 32) {
+        let id = t.selection.cursor
+        let .Some(i) = tree_slot(t,id) else {
+            if key == 13 || key == 32 { return .Ignored }
+            for n in 0..t.visible.len() {
+                if !t.nodes[t.visible[n]].disabled { return tree_select(mut t,n,false,false,true) }
+            }
+            return .Changed
+        }
+        let node = t.nodes[i]
+        if node.disabled || !visible_node(t,i) { return .Ignored }
+        let branch = !node.children.is_empty()
+        if key == 13 || key == 32 {
+            if e.key_repeat() { return .Changed }
+            if !branch { return .Open(id) }
+            let open = !node.open
+            let _ = tree_expand(mut t,id,open,true)
+        } else if branch && node.open == (key == 37) {
+            let _ = tree_expand(mut t,id,key == 39,true)
+        } else if key == 37 {
+            let next = node.parent
+            while next is .Some(parent) {
+                if !t.nodes[parent].disabled {
+                    let row = t.nodes[parent].row
+                    return tree_select(mut t,row,false,false,true)
+                }
+                next = t.nodes[parent].parent
+            }
+        } else if key == 39 && branch {
+            for row in node.row+1..t.visible.len() {
+                let child = t.nodes[t.visible[row]]
+                if child.depth <= node.depth { break }
+                if !child.disabled { return tree_select(mut t,row,false,false,true) }
+            }
+        }
+        return .Changed
+    }
+    let order = t.visible
+    // Disabling a selected node clears selection but preserves the place
+    // from which the next Up, Down or page command should move.
+    let at: Option<u64> = if tree_slot(t,t.selection.cursor) is .Some(i) && visible_node(t,i) { .Some(nodes[i].row) } else { .None }
+    row_key(mut t.selection,e,f,owner,order.len(),at) { i => tree_id(nodes,order,i) }
+}

@@ -1,0 +1,299 @@
+namespace salty
+
+/// Paint-only decoration on a half-open UTF-8 byte range of one static label.
+/// Boundaries expand to whole graphemes. Transparent RGBA colors omit a layer.
+@derive(Copy)
+pub struct TextMark {
+    pub first: u64
+    pub last: u64
+    pub background: u32 = 0
+    pub underline: u32 = 0
+    pub strike: u32 = 0
+}
+
+@derive(Copy)
+priv struct LabelScope {
+    priv group: u64 = 0
+    priv control: u64 = 0
+    priv next: u64 = 0
+}
+
+@derive(Copy)
+priv struct LabelLine {
+    priv first: u64
+    priv last: u64
+    priv bounds: Rect
+}
+
+priv struct StaticLabel {
+    priv key: u64
+    priv group: u64
+    priv control: bool
+    priv first: u64
+    priv text: str
+    priv bounds: Rect
+    priv size: f32
+    priv weight: u32
+    priv color: u32
+    priv lines: Vec<LabelLine> = []
+}
+
+priv struct StaticSelection {
+    priv group: u64
+    priv owner: u64
+    priv document: Document
+    priv time_ns: u64
+    priv x: f32
+    priv y: f32
+    priv clicks: u64 = 1
+    priv pending: Option<AreaRow> = .None
+    priv extend: bool = false
+    priv deferred: Option<u64> = .None
+    priv upstream: Option<u64> = .None
+    priv start: u64 = 0
+    priv end: u64 = 0
+}
+
+/// Read the selected run of static text, including separators between labels.
+/// Editor drafts and preedit text stay in their application-owned field.
+pub fn Frame.selected_text(f: Frame) -> Option<str> {
+    if f.reading is .Some(r) && editor_focus(f,r.owner) && r.document.first() < r.document.last() {
+        return .Some(r.document.selected().to_owned())
+    }
+    .None
+}
+
+// A toolbar can include fields and menus. Only ordinary buttons preserve
+// focus. An explicit text-selection gesture on a button still takes priority.
+priv fn selection_press(f: Frame, key: u64) -> bool {
+    let .Some(i) = f.order.find_index({ id => id == key }) else { return false }
+    if !f.boxes[i].keep_selection || f.boxes[i].opens_search || f.labels.any({ l => l.key == key }) ||
+        f.segments.any({ group => group.contains(key) }) { return false }
+    let .Some(node) = f.access.entry(key) else { return false }
+    // Expanded and collapsed identify disclosure triggers.
+    node.role == semantic_role(.Button) && (node.state & 48) == 0
+}
+
+// Publish only static text that is visible and exposed. Pointer selection
+// owns copy shortcuts without adding a button or a stop to Tab navigation.
+priv fn label_slot(mut f: Frame, key: u64, bounds: Rect, text: str, font: TextStyle, focus: u32) -> u64 {
+    let visible = bounds.intersect(f.bounds)
+    let control = f.selecting.control != 0
+    if visible.is_empty() || !control && f.order.contains(key) { return 0 }
+    let first = f.selecting.next
+    f.labels.push(StaticLabel { key: if control { f.selecting.control } else { key }, control,
+        group: f.selecting.group, first, text: text.clone(), bounds: visible,
+        size: font.size, weight: font.weight, color: (focus & 0xffffff00) | 77 })
+    f.labels.len()
+}
+
+priv fn publish_label(mut f: Frame, slot: u64) {
+    let i = slot-1
+    if f.labels[i].lines.is_empty() { f.labels.truncate(i); return }
+    f.selecting.next += f.labels[i].text.len()+1
+    if !f.labels[i].control {
+        let key = f.labels[i].key
+        let bounds = f.labels[i].bounds
+        push_target(mut f,key,bounds)
+        f.skip_tab(key)
+    }
+}
+
+priv fn mark_line(mut f: Frame, line: Rect, text: str, font: TextStyle, baseline: f32, first: u64,
+    marks: [TextMark], slot: u64, ellipsis: bool) {
+    // Keep each range in the full shaped line. Prefix widths cannot locate
+    // split ligatures or the disjoint visual ranges of bidirectional text.
+    let reuse: Option<u64> = .Some(f.scene.bytes.len())
+    let last = first + text.len() - (if ellipsis { 3 } else { 0 })
+    for mark in marks {
+        if first >= last || mark.first >= mark.last || mark.first >= last || mark.last <= first { continue }
+        let a = safe_edge(text,mark.first.saturating_sub(first),false)
+        let b = safe_edge(text,std.num.min(mark.last,last)-first,true)
+        scene_mark(mut f.scene,line,text,a,b,font.size,mark.background,font.weight,false,reuse)
+        if (mark.underline & 255) != 0 {
+            f.scene.clip(Rect.new(line.x,line.y+baseline+1.0,line.w,1.0))
+            scene_mark(mut f.scene,line,text,a,b,font.size,mark.underline,font.weight,false,reuse)
+            f.scene.unclip()
+        }
+        if (mark.strike & 255) != 0 {
+            f.scene.clip(Rect.new(line.x,line.y+baseline-font.size*0.3,line.w,1.0))
+            scene_mark(mut f.scene,line,text,a,b,font.size,mark.strike,font.weight,false,reuse)
+            f.scene.unclip()
+        }
+    }
+    if slot == 0 { return }
+    let index = slot-1
+    let hit = line.intersect(f.labels[index].bounds)
+    if hit.is_empty() { return }
+    f.labels[index].lines.push(LabelLine { first, last, bounds: line })
+    if f.reading is .Some(reading) && reading.group == f.labels[index].group && reading.owner == f.focus {
+        let start = f.labels[index].first+first
+        let a = std.num.min(last-first,reading.document.first().saturating_sub(start))
+        let b = std.num.min(last-first,reading.document.last().saturating_sub(start))
+        if a < b { scene_mark(mut f.scene,line,text,a,b,font.size,f.labels[index].color,font.weight,false,reuse,true) }
+    }
+}
+
+priv fn label_source(f: Frame, group: u64) -> str {
+    let source = ""
+    let previous = Rect.new(0.0,0.0,0.0,0.0)
+    for label in f.labels {
+        if label.group != group { continue }
+        if !source.is_empty() {
+            let beside = previous.y < label.bounds.bottom() && label.bounds.y < previous.bottom()
+            source.push(if beside { "\t" } else { "\n" })
+        }
+        source.push(label.text)
+        previous = label.bounds
+    }
+    move source
+}
+
+// A modal retains the background picture. Source changes can also occur
+// later in the same group. Suppress only the old selection in either case.
+priv fn clear_selection(mut scene: Scene) {
+    for i in 0..scene.len() {
+        if scene.commands[i] is .Mark {transient,rect,start,end,first,last,size,weight,..} && transient {
+            scene.commands[i] = .Mark {rect,start,end,first,last,size,weight,color:0,transient:false}
+        }
+    }
+}
+
+priv fn commit_selection(mut f: Frame) {
+    if f.reading is .Some(r) && (f.focus != r.owner ||
+        !f.labels.any({ l => l.group == r.group && l.key == r.owner }) ||
+        label_source(f,r.group) != r.document.text()) {
+        f.reading = .None
+        clear_selection(mut f.scene)
+    }
+}
+
+// During a drag use the nearest visible line in the original group. A line
+// break inserted by wrapping never becomes a byte in the clipboard string.
+priv fn label_hit(f: Frame, group: u64, key: u64, x: f32, y: f32, mut out: Commands) -> Option<AreaRow> {
+    if !x.is_finite() || !y.is_finite() { return .None }
+    let best = std.f32.MAX
+    let dx = std.f32.MAX
+    let index: u64 = 0
+    let row: u64 = 0
+    for i in 0..f.labels.len() {
+        let label = f.labels[i]
+        if label.group != group || key != 0 && (label.key != key || !label.bounds.contains(x,y)) { continue }
+        for j in 0..label.lines.len() {
+            let area = label.lines[j].bounds.intersect(label.bounds)
+            let h = (y-std.num.clamp(y,area.y,area.bottom())).abs()
+            let w = (x-std.num.clamp(x,area.x,area.right())).abs()
+            if h < best || h == best && (w < dx || w == dx && y >= area.y) { best = h; dx = w; index = i; row = j }
+        }
+    }
+    if best == std.f32.MAX { return .None }
+    let label = f.labels[index]
+    let line = label.lines[row]
+    out.send(.Hit { value: label.text[line.first..line.last].clone(), x: x-line.bounds.x,
+        size: label.size, weight: label.weight, start: label.first+line.first })
+    .Some(AreaRow { first:label.first+line.first,last:label.first+line.last })
+}
+
+priv fn label_click(mut r: StaticSelection, at: u64) {
+    if !r.extend && r.clicks == 1 && r.document.first() < r.document.last() {
+        r.deferred = .Some(at)
+        return
+    }
+    r.document.select(at,r.extend)
+    if r.clicks == 1 { return }
+    let line = r.document.current_line()
+    let first = r.document.start(line)
+    let last = first+r.document.line(line).len()
+    if r.clicks == 2 && first < last {
+        let text = r.document.text()
+        let cursor = if r.document.caret() >= last { previous_edge(text,last) } else { r.document.caret() }
+        first = previous_word(text,next_edge(text,cursor),true)
+        last = next_word(text,cursor,false)
+    }
+    if !r.extend { r.start = first; r.end = last }
+    r.document.select(if first < r.start { r.end } else { r.start },false)
+    r.document.select(if first < r.start { first } else { last },true)
+}
+
+// El actions are only suppressed by an actual text gesture. A static label
+// has no semantic activation even though the pointer can give it focus.
+priv fn label_claims(f: Frame, e: Event, key: u64) -> bool {
+    if f.labels.any({ label => label.key == key && !label.control }) { return true }
+    e.kind == .Up && f.reading is .Some(r) && key == r.owner &&
+        (r.clicks > 1 || r.extend && r.document.first() != r.document.last())
+}
+
+priv fn label_navigation(f: Frame, mut r: StaticSelection, key: u64) -> bool {
+    let rows: Vec<AreaRow> = []
+    for label in f.labels {
+        if label.group != r.group { continue }
+        for line in label.lines {
+            rows.push(AreaRow { first: label.first+line.first,last:label.first+line.last })
+        }
+    }
+    if rows.is_empty() || r.document.caret() < rows[0].first { return false }
+    let i = area_index(rows,r.document.caret(),r.upstream)
+    if r.document.caret() < rows[i].first || r.document.caret() > rows[i].last { return false }
+    r.upstream = navigate_rows(mut r.document,rows,i,key,1,true)
+    true
+}
+
+priv fn label_input(mut f: Frame, e: Event, mut out: Commands) -> bool {
+    if e.kind == .Down && e.data.key == 1 {
+        let old = f.reading.take()
+        let .Some(i) = f.labels.find_index({ l => l.key == f.pressed && l.bounds.contains(e.data.x,e.data.y) }) else { return false }
+        let group = f.labels[i].group
+        let owner = f.pressed
+        let x = e.data.x
+        let y = e.data.y
+        let pending = label_hit(f,group,owner,x,y,mut out)
+        if old is .Some(r) && r.group == group {
+            let repeat = !e.shift() && owner == r.owner && r.time_ns > 0 && e.time_ns >= r.time_ns &&
+                e.time_ns-r.time_ns < 500000000 && (x-r.x).abs() <= 4.0 && (y-r.y).abs() <= 4.0
+            r.clicks = if repeat { r.clicks%3+1 } else { 1 }
+            r.owner = owner
+            r.extend = e.shift()
+            r.deferred = .None
+            r.pending = pending
+            r.time_ns = e.time_ns
+            r.x = x
+            r.y = y
+            f.reading = .Some(move r)
+        } else {
+            f.reading = .Some(StaticSelection { group,owner,document:source_document(label_source(f,group)),
+                x,y,time_ns:e.time_ns,pending })
+        }
+        return false
+    }
+    let .Some(r) = f.reading.take() else { return false }
+    if f.focus != r.owner || e.kind is .Blur | .Cancel { return false }
+    let handled = false
+    let moving = e.kind == .Move && f.pressed == r.owner
+    if (moving || e.kind == .Up && e.data.key == 1) && r.deferred.take() is .Some(at) {
+        r.document.select(at,false)
+    }
+    if moving {
+        r.extend = true
+        r.pending = label_hit(f,r.group,0,e.data.x,e.data.y,mut out)
+        handled = true
+    } else if e.kind == .Hit && r.pending is .Some(row) && f.pressed == r.owner {
+        r.pending = .None
+        if e.data.key >= row.first && e.data.key <= row.last {
+            r.upstream = .Some(row.last)
+            label_click(mut r,e.data.key)
+        }
+        handled = true
+    } else if e.kind == .KeyDown && editor_focus(f,r.owner) && !e.alt() {
+        let key = e.data.key
+        if e.shift() && !e.control() && (key == 35 || key == 36 || key == 38 || key == 40) {
+            handled = label_navigation(f,mut r,key)
+        }
+        if !handled && (e.control() && (key == 65 || key == 67 && r.document.first() < r.document.last()) ||
+            e.shift() && key >= 35 && key <= 40) {
+            handled = r.document.edit(e,mut out)
+            if key != 67 { r.upstream = .None }
+        }
+    }
+    f.reading = .Some(move r)
+    handled
+}

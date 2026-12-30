@@ -2,7 +2,7 @@
 
 Use `TextStyle` with `.{ family: .Serif, size: 22.0, line_height: 32.0 }` for a reading sample and `.Mono` for code. The default `.System` uses the installed face where supported. The line height is a minimum in DIPs. Extra space is shared above and below the line. For a custom editor, pass the same `FontFamily.Serif.weight(400)` value to measurement, drawing, hit testing and caret placement.
 
-Use `View.stack` for a form. Put a `View.toolbar` inside it when a row should wrap. Controls follow declaration order as their positions change. The [packaged starter](../tests/consumer/starter.blood.in) includes an event handler and a test for this pattern.
+Use [El containers](authoring.md#compose-a-screen) for new screens. For existing View forms, put a `View.toolbar` inside `View.stack` when a row should wrap. Controls follow declaration order as their positions change. The [packaged starter](../tests/consumer/starter.blood.in) includes an event handler and a test for this pattern.
 
 ```blood
 let form = salty.View.section("library", "Photo counter", [
@@ -55,7 +55,7 @@ Use BLOOD 0.0.26 in this checkout. The tests cover headless metrics, clipped cap
 blood test tests/flow_tests.blood tests/picker_tests.blood examples/console.blood --engine native --release
 ```
 
-For a Windows bitmap of the utility in both palettes, run the [offscreen driver](../tools/premium/offscreen.py) with BLOOD, LLVM and ffmpeg on PATH. Each click toggles Dark mode. At 360 DIPs the switch wraps to the second line. The region picker sits below it.
+For a Windows or Linux bitmap of the utility in both palettes, run the [offscreen driver](../tools/premium/offscreen.py) with BLOOD, LLVM and ffmpeg on PATH. Each click toggles Dark mode. At 360 DIPs the switch wraps to the second line. The region picker sits below it.
 
 ```powershell
 python -B tools/premium/offscreen.py --app examples/console.blood --factory "console()" --scene desk --width 768 --height 500 --times-ms 0 10 450 --click 10 316 24
