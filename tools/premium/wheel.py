@@ -1,7 +1,6 @@
 """Compare Atlas wheel dispatch, scene assembly, presentation and desktop observation."""
 import argparse
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,6 +10,7 @@ import time
 from animation import insert, stats
 from compare import ROOT, REF, digest, machine, trial
 from premium import wheel_observer
+from compiler_env import child_env
 
 
 def build(source, stage, compiler):
@@ -59,8 +59,7 @@ def build(source, stage, compiler):
         if result.is_err() { return 7 }
     }
 """+text[end:], encoding="utf8")
-    env = dict(os.environ, BLOOD_CPU="x86-64")
-    env.pop("BLOOD_DB", None)
+    env = child_env(cpu="x86-64")
     exe = stage/"atlas.exe"
     subprocess.run([compiler, "build", "salty.atlas.main", "-o", exe.name],
                    cwd=stage, env=env, check=True)
@@ -69,7 +68,7 @@ def build(source, stage, compiler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--blood", type=Path, default=REF/"blood-0.0.26/bin/blood.exe")
+    parser.add_argument("--blood", type=Path, default=REF/"blood-0.0.27/bin/blood.exe")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--pairs", type=int, default=10)
     parser.add_argument("--idle", type=float, default=2.0)

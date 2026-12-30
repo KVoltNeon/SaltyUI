@@ -70,6 +70,7 @@ priv struct FrameAnimation {
     priv clocks: Properties<Playback> = .{}
     priv pages: Properties<PageMotion> = .{}
     priv captions: Properties<CaptionMotion> = .{}
+    priv grips: Properties<GripGlide> = .{}
     priv text: std.bytes.Bytes
     priv pending_text: std.bytes.Bytes
     priv interval: u64 = 16666667
@@ -92,6 +93,7 @@ priv fn begin_animation(mut a: FrameAnimation) {
     a.clocks.next.clear()
     a.pages.next.clear()
     a.captions.next.clear()
+    a.grips.next.clear()
     a.pending_text.clear()
     a.playing = false
     a.waiting = .None
@@ -106,6 +108,7 @@ priv fn commit_animation(mut a: FrameAnimation, now: u64) {
     a.clocks.commit()
     a.pages.commit()
     a.captions.commit()
+    a.grips.commit()
     std.mem.swap(mut a.text,mut a.pending_text)
     let next = a.waiting
     if a.playing {
@@ -155,7 +158,7 @@ pub fn Frame.animating(f: Frame) -> bool { f.animation.playing || f.animation.wa
 pub fn Frame.animation_count(f: Frame) -> u64 {
     f.animation.scalars.live.len() + f.animation.boxes.live.len() + f.animation.colors.live.len() +
         f.animation.layers.live.len() + f.animation.clocks.live.len() + f.animation.pages.live.len() +
-        f.animation.captions.live.len()
+        f.animation.captions.live.len() + f.animation.grips.live.len()
 }
 
 /// For custom event loops. Invalidate once, then wait for the next commit.
@@ -222,6 +225,39 @@ priv fn animate_scalar(mut f: Frame, key: u64, property: u64, target: f32, curve
     }
     f.animation.scalars.next.push(.{ key, id: property, value: m })
     m.value()
+}
+
+// Rune 4db55851, runtime/paint/pixel_snap.rs. A moving edge glides from
+// the correction it first drew with to the rounding of its resting edge.
+// No second clock: the column's own spring supplies the remaining distance.
+@derive(Copy)
+priv struct GripGlide {
+    priv rest: f32
+    priv span: f32
+    priv from: f32
+}
+
+priv fn grip_correction(g: GripGlide, x: f32) -> f32 {
+    let left = std.num.clamp((x-g.rest)/g.span,-1.0,1.0)
+    let to = (g.rest+0.5).floor()-g.rest
+    ((to+(g.from-to)*left)*64.0).round()/64.0
+}
+
+priv fn grip_paint_x(mut f: Frame, key: u64, line: u64, x: f32, delta: f32) -> f32 {
+    let scale = if f.scale.is_finite() && f.scale > 0.0 { f.scale } else { 1.0f32 }
+    let at = (x*scale*64.0).round()/64.0
+    let rest = ((x+delta)*scale*64.0).round()/64.0
+    if !at.is_finite() || !rest.is_finite() { return x }
+    let snap = (at+0.5).floor()
+    if f.reduced_motion || (at-rest).abs() <= 1.0/64.0 { return snap/scale }
+    let g = GripGlide { rest,span:at-rest,from:snap-at }
+    if f.animation.grips.find(key,line) is .Some(i) {
+        let old = f.animation.grips.live[i].value
+        if old.rest == rest { g = old }
+        else { g.from = grip_correction(old,at) }
+    }
+    f.animation.grips.next.push(.{ key,id:line,value:g })
+    (at+grip_correction(g,at))/scale
 }
 
 // Rune's reduced color transition (rune-motion/src/props.rs) caps row washes

@@ -4,7 +4,7 @@ The [0.3.0 release measurements](https://github.com/KVoltNeon/SaltyUI/blob/e63c2
 
 For fresh measurements the [Desktop workflow](../../.github/workflows/desktop.yml) runs the paired pixel tests serially on a disposable Windows runner when dispatched manually. It checks the desktop size and DPI and requires both builds to have the same render target status. Keep each JSON printed after `Atlas run` in the job log. Source and executable digests belong to that run. Do not combine samples from different jobs.
 
-For local testing on Windows with pywin32, [isolated_windows.py](../isolated_windows.py) verifies a private desktop and child inheritance without switching desktops. The following commands run independently with BLOOD 0.0.26 and LLVM on PATH and the v0.2.0 checkout in the sibling reference directory.
+For local testing on Windows with pywin32, [isolated_windows.py](../isolated_windows.py) verifies a private desktop and child inheritance without switching desktops. The following commands run independently with BLOOD 0.0.27 and LLVM on PATH and the v0.2.0 checkout in the sibling reference directory.
 
 ~~~powershell
 python -B tools/isolated_windows.py --timeout 300 python -B -u tools/premium/private_suite.py

@@ -86,6 +86,7 @@ test "tree owner has one stop, children expose expansion, disabled state and cli
     assert f.access.find(owner,.Tree,.{multiselectable:true}).is_some()
     assert f.access.find(branch,.TreeItem,.{collapsed:true}).is_some() && f.access.actionable(branch)
     assert f.access.find(archive,.TreeItem,.{disabled:true}).is_some() && !f.access.actionable(archive)
+    assert !f.scene.commands.any({ cmd => cmd is .Premium { kind,width,.. } && kind == 9 && width == 0.48 })
     assert f.target_bounds(archive).is_none() && f.hit(10.0,36.0) != archive
     assert f.tab_order().len() == 1 && f.tab_order()[0] == owner
     outline_event(mut a,mut f,.Activate,archive)
@@ -235,6 +236,22 @@ test "manual tree navigation keeps a live prefix, including misses, for one seco
     assert a.tree.selection.cursor == 10
 }
 
+test "tree row navigation keeps the pointer cue until Tab shows the pane outline" {
+    let a = outline()
+    let f = outline_frame()
+    f.set_reduced_motion(true)
+    let owner = outline_paint(a,mut f)
+    for kind in [Kind.Down,Kind.Up] { outline_pointer(mut a,mut f,kind,12.0) }
+    for (ms,key,mods) in [(200u64,40u64,0u32),(250,40,1),(300,27,0),(350,34,0),(400,9,0)] {
+        outline_event(mut a,mut f,.KeyDown,key,mods)
+        let _ = outline_paint(a,mut f,ms*1000000)
+        assert f.access.find(owner,.Tree,.{ focused:true,multiselectable:true }).is_some()
+        assert (f.pointer_focus == owner) == (key != 9)
+        assert f.scene.commands.any({ cmd => cmd is .Box { stroke,.. } && stroke == 3.0 }) == (key == 9)
+        assert f.scene.commands.any({ cmd => cmd is .Box { stroke,radius,.. } && stroke == 1.0 && radius == 3.5 })
+    }
+}
+
 test "native tree focus neither selects nor expands, then arrow and typeahead start at the child" {
     let a = outline()
     let f = outline_frame()
@@ -244,6 +261,9 @@ test "native tree focus neither selects nor expands, then arrow and typeahead st
     outline_event(mut a,mut f,.Focus,reports)
     assert f.has_focus(owner) && a.tree.selection.cursor == 7
     assert !a.tree.expanded(7) && a.tree.selection.selected.is_empty()
+    let out = Commands.new()
+    assert a.tree.handle(.{kind:.KeyDown,data:.{key:39,modifiers:16}},f,mut out) == .Ignored
+    assert !a.tree.expanded(7) && a.tree.selection.cursor == 7
     outline_event(mut a,mut f,.KeyDown,40)
     assert a.tree.selection.cursor == 10
     outline_event(mut a,mut f,.Focus,reports)
@@ -281,7 +301,11 @@ test "tree collapse releases hidden rows immediately and reopening during the ho
 }
 
 test "keyboard collapse fades ink without a stale target and closes each gap on its own clock" {
-    for reduced in [false,true] {
+    // Cross the two 150 ms deadlines either one 60 Hz tick after
+    // the prior paint or after sparse 50 ms and 150 ms frames.
+    for mode in [0u64,1,2] {
+        let reduced = mode == 2
+        let sparse = mode == 1
         let a = outline()
         assert a.tree.reveal(2) && a.tree.set_expanded(2,true)
         let f = outline_frame()
@@ -299,20 +323,74 @@ test "keyboard collapse fades ink without a stale target and closes each gap on 
         assert f.scene.commands.any({ cmd => cmd is .Text { first,last,.. } &&
             std.text.from_utf8_lossy(f.scene.bytes[first..last]) == "Alpha" })
         assert f.target_bounds(reports) is .Some(r) && r.y == 144.0
+        if !sparse && !reduced { let _ = outline_paint(a,mut f,233333333) }
         outline_event(mut a,mut f,.KeyDown,37,0,0.0,250000000)
         let _ = outline_paint(a,mut f,250000000)
-        let y = if reduced { 96.0f32 } else { 142.6f32 }
+        let y = if reduced { 96.0f32 } else if sparse { 135.314903f32 } else { 142.6f32 }
         assert f.target_bounds(reports) is .Some(r) && (r.y-y).abs() < 0.02
         outline_event(mut a,mut f,.KeyDown,37,0,0.0,300000000)
         let _ = outline_paint(a,mut f,300000000)
         assert !a.tree.expanded(1)
+        if !sparse && !reduced { let _ = outline_paint(a,mut f,433333333) }
         let _ = outline_paint(a,mut f,450000000)
-        let landed = if reduced { 48.0f32 } else { 99.03f32 }
+        let landed = if reduced { 48.0f32 } else if sparse { 62.844598f32 } else { 99.03f32 }
         assert f.target_bounds(reports) is .Some(r) && (r.y-landed).abs() < 0.02
         let _ = outline_paint(a,mut f,1500000000)
         assert f.hit(16.0,52.0) == reports && !f.access.actionable(alpha)
         assert !f.scene.commands.any({ cmd => cmd is .Text { first,last,.. } &&
             std.text.from_utf8_lossy(f.scene.bytes[first..last]) == "Alpha" })
+    }
+}
+
+test "reclosing a branch steps the entire frame crossing the hold deadline" {
+    // Rune 4db55851 tree-clock replay, row 5 after two 24 DIP gaps.
+    for dense in [false,true] {
+        let a = outline()
+        assert a.tree.reveal(2) && a.tree.set_expanded(2,true)
+        let f = outline_frame()
+        let owner = outline_paint(a,mut f)
+        assert f.request_focus(owner)
+        let notes = f.find_key(owner,"5") ?? 0
+        for ms in [496u64,544,576] {
+            let key = if ms == 544 { 39u64 } else { 37u64 }
+            outline_event(mut a,mut f,.KeyDown,key,0,0.0,ms*1000000)
+            let _ = outline_paint(a,mut f,ms*1000000)
+            assert a.tree.expanded(2) == (ms == 544)
+        }
+        let _ = outline_paint(a,mut f,704000000)
+        assert f.target_bounds(notes) is .Some(r) && r.y == 96.0
+        if dense {
+            let _ = outline_paint(a,mut f,720000000)
+            let _ = outline_paint(a,mut f,736000000)
+        }
+        let _ = outline_paint(a,mut f,800000000)
+        let y = if dense { 78.546875f32 } else { 73.78125f32 }
+        assert f.target_bounds(notes) is .Some(r) && (r.y-y).abs() < 0.01
+        assert f.hit(34.0,y+6.0) == 0
+        let _ = outline_paint(a,mut f,1800000000)
+        assert f.hit(34.0,54.0) == notes
+    }
+}
+
+test "a child press cannot survive keyboard collapse and remount at the same point" {
+    for reduced in [false,true] {
+        let a = outline()
+        assert a.tree.reveal(2) && a.tree.set_expanded(2,true)
+        let f = outline_frame()
+        f.set_reduced_motion(reduced)
+        let owner = outline_paint(a,mut f,496000000)
+        let child = f.find_key(owner,"3") ?? 0
+        outline_pointer(mut a,mut f,.Down,58.0)
+        assert child != 0 && f.pressed == child && f.has_focus(owner)
+        outline_event(mut a,mut f,.KeyDown,37,0,0.0,512000000)
+        let _ = outline_paint(a,mut f,512000000)
+        assert !a.tree.expanded(2) && f.pressed == 0 && !f.access.actionable(child)
+        outline_event(mut a,mut f,.KeyDown,39,0,0.0,528000000)
+        let _ = outline_paint(a,mut f,528000000)
+        let _ = outline_paint(a,mut f,544000000)
+        assert a.tree.expanded(2) && f.hit(34.0,58.0) == (f.find_key(owner,"3") ?? 0)
+        outline_pointer(mut a,mut f,.Up,58.0)
+        assert a.tree.selection.cursor == 2 && !a.tree.selection.selected.contains(3)
     }
 }
 
@@ -362,26 +440,32 @@ test "stale child focus and secondary presses leave keyboard navigation on the t
 }
 
 test "a moving tree row cannot receive a press even if the pointer remains over it until release" {
-    let a = outline()
-    assert a.tree.set_expanded(1,true)
-    let f = outline_frame()
-    let owner = outline_paint(a,mut f)
-    let reports = f.find_key(owner,"7") ?? 0
-    assert a.tree.set_expanded(1,false)
-    let _ = outline_paint(a,mut f,20000000)
-    let _ = outline_paint(a,mut f,180000000)
-    let _ = outline_paint(a,mut f,330000000)
-    let y = (f.target_bounds(reports) ?? Rect.new(0.0,0.0,0.0,0.0)).y
-    assert y > 49.0 && y < 70.0
-    outline_pointer(mut a,mut f,.Down,y+1.0)
-    f.set_reduced_motion(true)
-    let _ = outline_paint(a,mut f,350000000)
-    assert f.hit(34.0,y+1.0) == reports
-    outline_pointer(mut a,mut f,.Up,y+1.0)
-    assert a.tree.selection.cursor == 0 && !a.tree.expanded(7)
-    outline_pointer(mut a,mut f,.Down,y+1.0)
-    outline_pointer(mut a,mut f,.Up,y+1.0)
-    assert a.tree.selection.cursor == 7 && a.tree.expanded(7)
+    for sparse in [false,true] {
+        let a = outline()
+        assert a.tree.set_expanded(1,true)
+        let f = outline_frame()
+        let owner = outline_paint(a,mut f)
+        let reports = f.find_key(owner,"7") ?? 0
+        assert a.tree.set_expanded(1,false)
+        let _ = outline_paint(a,mut f,20000000)
+        // The first active frame integrates 160 ms or one 60 Hz tick.
+        if !sparse { let _ = outline_paint(a,mut f,163333333) }
+        let _ = outline_paint(a,mut f,180000000)
+        let _ = outline_paint(a,mut f,330000000)
+        let y = (f.target_bounds(reports) ?? Rect.new(0.0,0.0,0.0,0.0)).y
+        if sparse { assert (y-48.835486).abs() < 0.01 }
+        else { assert y > 49.0 && y < 70.0 }
+        assert f.hit(34.0,y+1.0) == 0
+        outline_pointer(mut a,mut f,.Down,y+1.0)
+        f.set_reduced_motion(true)
+        let _ = outline_paint(a,mut f,350000000)
+        assert f.hit(34.0,y+1.0) == reports
+        outline_pointer(mut a,mut f,.Up,y+1.0)
+        assert a.tree.selection.cursor == 0 && !a.tree.expanded(7)
+        outline_pointer(mut a,mut f,.Down,y+1.0)
+        outline_pointer(mut a,mut f,.Up,y+1.0)
+        assert a.tree.selection.cursor == 7 && a.tree.expanded(7)
+    }
 }
 
 test "a press that began on a removed item cannot land on its replacement" {
@@ -518,4 +602,24 @@ test "tree input keeps dotted I and distinguishes final sigma from a medial sigm
     assert a.tree.selection.cursor == 32
     assert tree_lower("ΔΟ\u{301}Σ") == "δο\u{301}ς"
     assert tree_lower("ΔΟΣ\u{301}Α") == "δοσ\u{301}α"
+}
+
+test "a suppressed press on a retiring tree row changes only the focused pane cue" {
+    for focus in [false,true] {
+        let a = outline()
+        assert a.tree.reveal(2) && a.tree.set_expanded(2,true)
+        let f = outline_frame()
+        let owner = outline_paint(a,mut f)
+        if focus { assert f.request_focus(owner) }
+        assert a.tree.set_expanded(2,false)
+        let _ = outline_paint(a,mut f,20000000)
+        assert f.hit(34.0,60.0) == 0 && f.pointer_focus == 0
+        outline_pointer(mut a,mut f,.Down,60.0)
+        assert f.pressed == 0 && f.pointer_focus == (if focus { owner } else { 0 })
+        let _ = outline_paint(a,mut f,50000000)
+        assert !f.scene.commands.any({ cmd => cmd is .Box { stroke,.. } && stroke == 3.0 })
+        outline_pointer(mut a,mut f,.Up,60.0)
+        assert f.has_focus(owner) == focus && a.tree.selection.cursor == 2 && a.opened == 0
+        assert !a.tree.expanded(2)
+    }
 }

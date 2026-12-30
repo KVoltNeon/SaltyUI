@@ -2,6 +2,7 @@ namespace salty
 
 priv struct FieldHit {
     priv key: u64
+    priv masked: bool = false
     priv x: f32
     priv shift: f32 = 0.0
     priv rtl: bool = false
@@ -19,6 +20,7 @@ pub struct Field {
     /// Keep selection and copy available without accepting edits.
     pub read_only: bool = false
     priv spin: bool = false
+    priv masked: bool = false
     priv preedit: str = ""
     priv preedit_cursor: u64 = std.u64.MAX
     priv routed: u64 = 0
@@ -115,10 +117,45 @@ priv fn field_input(mut field: Field, e: Event, f: Frame) -> bool {
     false
 }
 
+// Keep the direction of the committed selection. The value was just appended
+// to the semantic string table, so no second copy of the document is needed.
+priv fn publish_editor_marks(mut f: Frame, field: Field) {
+    if field.spin || !f.has_focus(field.key) || live_preedit(field,f) { return }
+    f.access.editor = .Some(EditorMark { key:field.key, anchor:field.document.value.anchor,
+        caret:field.document.caret(), first:f.access.strings.len()-1-field.document.text().len() })
+}
+
+priv fn select_editor_text(mut field: Field, e: Event, f: Frame) -> bool {
+    let key = field.key
+    if e.data.key != key || e.text.len() > 64 || f.staging || f.blurred || !f.has_focus(key) ||
+        field.spin || field.composing() || f.composing_field != 0 || field_hit(f,key).is_none() { return false }
+    let .Some(mark) = f.access.editor else { return false }
+    if mark.key != key || mark.anchor != field.document.value.anchor || mark.caret != field.document.caret() ||
+        f.access.find(key,.Editor,.{ focused:true,multiline:field.rows > 0,read_only:field.read_only }).is_none() { return false }
+    let request: Option<Vec<u64>> = try std.json.decode<Vec<u64>>(e.text)
+    let .Some(data) = request else { return false }
+    if data.len() != 3 || data[0] != f.revision { return false }
+    // The app may have replaced its model between the paint and the request.
+    let text = field.document.text()
+    if data[1] > text.len() || data[2] > text.len() || !text.is_char_boundary(data[1]) ||
+        !text.is_char_boundary(data[2]) || mark.first+text.len() >= f.access.strings.len() ||
+        f.access.strings.byte(mark.first+text.len()) != 0 { return false }
+    for i in 0..text.len() { if text.byte(i) != f.access.strings.byte(mark.first+i) { return false } }
+    field.document.select(data[1],false)
+    field.document.select(data[2],true)
+    field.detached = false
+    field.upstream = .None
+    field.goal_x = .None
+    true
+}
+
 /// Return true for consumed input, including keys reserved by a live IME.
 /// Call before application shortcuts. Document handles history and clipboard.
 pub fn Field.handle(mut field: Field, e: Event, f: Frame, mut out: Commands) -> bool {
+    if e.kind == .SelectText { return select_editor_text(mut field,e,f) }
+    if reserved_chord(e) { return false }
     let target = field_hit(f,field.key)
+    if target is .Some(i) && f.fields[i].masked != field.masked { return false }
     if field.rows == 0 && target is .Some(i) { field.offset = f.fields[i].shift }
     if field.rows > 0 && target is .Some(i) && f.fields[i].area is .Some(area) {
         if !field.detached { field.offset = area.offset }
@@ -139,8 +176,9 @@ pub fn Field.handle(mut field: Field, e: Event, f: Frame, mut out: Commands) -> 
         field.preedit = ""
         field.document.cut_pending = false
         if e.kind is .Composition | .Text | .Paste | .Copied { return true }
+        let command = edit_command(e)
         if e.kind == .KeyDown && (e.data.key == 8 || e.data.key == 13 || e.data.key == 46 ||
-            e.control() && (e.data.key == 86 || e.data.key == 88 || e.data.key == 89 || e.data.key == 90)) {
+            command == 86 || command == 88 || command == 89 || command == 90) {
             return true
         }
     }
@@ -176,9 +214,14 @@ pub fn Field.handle(mut field: Field, e: Event, f: Frame, mut out: Commands) -> 
         }
         if e.data.key == 32 { return true }
         if target is .Some(i) && f.fields[i].area is .Some(area) && navigate_area(mut field,area,f.metrics.cursors,e) { return true }
-        let side = field.upstream
-        field.upstream = .None
+        if e.data.key == 8 && !e.control() && !e.alt() {
+            field.upstream = .None
+            erase_text(mut field.document,true,false,true)
+            return true
+        }
         if !e.alt() && (e.data.key == 37 || e.data.key == 39) && target is .Some(i) {
+            let side = field.upstream
+            field.upstream = .None
             // Several inputs can arrive before the next layout. An earlier
             // row can have a different direction, even at the same byte.
             let hit = f.fields[i]
@@ -214,7 +257,13 @@ pub fn Field.handle(mut field: Field, e: Event, f: Frame, mut out: Commands) -> 
             size: hit.size, weight: 400, start: 0 })
         return true
     }
-    field.document.edit(e, mut out)
+    let handled = field.document.edit(e, mut out)
+    // A modifier press at a soft break must leave the caret on its row.
+    let command = edit_command(e)
+    if handled && command != 67 && command != 86 && command != 88 {
+        field.upstream = .None
+    }
+    handled
 }
 
 priv fn field_display(field: Field, show: bool = true) -> str {
@@ -270,9 +319,7 @@ priv fn field_surface(mut f: Frame, rect: Rect, t: WidgetTheme, fill: u32, edge:
 // edge appears immediately while the shadow fades.
 priv fn spin_face(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle, focused: bool, invalid: bool, live: bool) {
     let t = style.theme
-    let danger = if t.danger == WidgetTheme.dark().danger { 0xff847dff } else if t.danger == WidgetTheme.light().danger {
-        0xa83634ff
-    } else { t.danger }
+    let danger = control_danger(t)
     let edge = (invalid || focused) && !style.disabled
     let rest = if edge { 0.0f32 } else { 1.0 }
     let hover = !edge && f.hover == key && !style.disabled
@@ -291,7 +338,7 @@ priv fn spin_face(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle, focuse
     }
     if rest > 0.0 {
         let first = f.scene.len()
-        hairline(mut f,rect,if luminance(t.surface) < 0.18 { 0xffffff0d } else { 0x0000001a },t.radius)
+        hairline(mut f,rect,control_border(t),t.radius)
         f.shadow(rect,t.shadow,t.radius,1.5,1.0)
         f.scene.fade_from(first,rest)
     }
@@ -312,8 +359,10 @@ priv fn draw_field(mut f: Frame, field: Field, rect: Rect, label: str, style: Wi
         let accessible = if name.is_empty() { label.clone() } else { name.clone() }
         if field.invalid { accessible.push(" (invalid)") }
         let visible = f.bounds.intersect(rect)
-        if visible.is_empty() || !register_control(mut f,key,visible,field_role(field),accessible,field.document.text(),
-            .{ disabled: style.disabled, multiline: field.rows > 0, read_only: field.read_only }) { return false }
+        if visible.is_empty() || !register_control(mut f,key,visible,field_role(field),accessible,
+            if field.masked { "" } else { field.document.text() },
+            .{ disabled: style.disabled, multiline: field.rows > 0, read_only: field.read_only, masked:field.masked }) { return false }
+        if !style.disabled && !field.masked { publish_editor_marks(mut f,field) }
     }
     let t = style.theme
     let spin = field.spin && field.rows == 0
@@ -334,7 +383,8 @@ priv fn draw_field(mut f: Frame, field: Field, rect: Rect, label: str, style: Wi
         draw_area(mut f,field,inset(rect,8.0),label,style,live,focused)
         return true
     }
-    let pad = if search { 30.0 } else if rect.h >= 36.0 { 11.0 } else { 8.0 }
+    let diameter = if rect.h <= 24.0 { 14.0f32 } else { 16.0 }
+    let pad = if search { 8.0+diameter+6.0 } else if rect.h >= 36.0 { 11.0 } else { 8.0 }
     let warning = !spin && field.invalid && rect.w >= pad+54.0 && rect.h >= 20.0
     let trailing = if warning { 36.0 } else if search { 8.0 } else { 10.0 }
     let area = Rect.new(rect.x+pad, rect.y, rect.w-pad-trailing, rect.h)
@@ -348,14 +398,14 @@ priv fn draw_field(mut f: Frame, field: Field, rect: Rect, label: str, style: Wi
         f.icon(badge,"M12 5 L12 13 M12 16 L12 19",t.on_danger,2.5)
     }
     if search && rect.h >= 18.0 {
-        let glyph = Rect.new(rect.x+8.0,rect.center().y-8.0,16.0,16.0)
+        let glyph = Rect.new(rect.x+8.0,rect.center().y-diameter*0.5,diameter,diameter)
         f.vector(glyph,"M14 14L10.345 10.345M6.889 2A4.889 4.889 0 1 1 6.889 11.778A4.889 4.889 0 1 1 6.889 2Z",
             0,t.muted,1.0,16.0)
     }
     let composing = !style.disabled && live_preedit(field,f)
     let text = field_display(field,composing).clone()
     let (first,last,caret) = field_marks(field,text,composing)
-    let restore = !focused && live && !field.read_only && panel_restore_candidate(f,key,style)
+    let restore = !focused && live && !field.read_only && !field.masked && panel_restore_candidate(f,key,style)
     if (focused || restore) && !composing { request_cursor_line(mut f.metrics,key,0,text,t.size) }
     let width = if text.is_empty() { 0.0 } else { f.label_width(text,t.size,400) }
     let rtl = editor_rtl(mut f,text,width,t.size)
@@ -390,6 +440,7 @@ priv fn draw_field(mut f: Frame, field: Field, rect: Rect, label: str, style: Wi
         editor_caret(mut f.scene,line,text,caret,t.size,if search { t.text } else { t.accent },400,
             !composing && first != last,
             if text.is_empty() { .None } else { .Some(start) },f.scale)
+        if field.masked { f.scene.ime_target = 0 }
     } else if restore {
         defer_editor_caret(mut f,key,rect,clip,style,line,text,caret,t.size,
             if search { t.text } else { t.accent },!composing && first != last)
@@ -399,7 +450,7 @@ priv fn draw_field(mut f: Frame, field: Field, rect: Rect, label: str, style: Wi
         // The metrics cache can change during a rejected paint. Retain the
         // existing display buffer only when a stale direction could invert a key.
         let source = if rtl { move text } else { "" }
-        f.fields.push(FieldHit { key, x: line.x, shift, rtl, size:t.size, source:move source })
+        f.fields.push(FieldHit { key, x: line.x, shift, rtl, size:t.size, source:move source, masked:field.masked })
         if composing { f.composing_field = key }
     }
     if spin && style.disabled { f.scene.fade_from(layer,0.5) }

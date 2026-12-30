@@ -55,33 +55,45 @@ priv fn arm_drawer(mut f: Frame, e: Event) {
             if edge > 24.0 || f.popup.is_some() { continue }
         }
         let grab = DrawerGrab { key:zone.key,open:zone.open,sign:zone.sign,x:e.data.x,y:e.data.y }
+        if zone.open { sample_drag(mut grab,e.time_ns) }
         if drawer_zone(f,grab).is_some() { f.drawer_grab = move grab }
     }
 }
 
-// Least-squares speed in the most recent 100 ms. A pause over 40 ms
-// stops a fling, even if the previous move was very fast.
+// Both Rune estimators fit in the headless drawer's 20-event history.
+// Store one history per active grab, without a second buffer per window.
 priv fn sample_drag(mut drag: DrawerGrab, now: u64) {
     let n = drag.samples.len()
     if n > 0 {
         let (last,_) = drag.samples[n-1]
-        if now < last || now-last > 40000000 { drag.samples.clear() }
-    }
-    while !drag.samples.is_empty() {
-        let (first,_) = drag.samples[0]
-        if drag.samples.len() < 20 && now-first <= 100000000 { break }
-        let _ = drag.samples.try_remove(0)
+        if now < last { drag.samples.clear() }
+        else if n == 20 { let _ = drag.samples.try_remove(0) }
     }
     drag.samples.push((now,drag.distance))
 }
 
 priv fn swipe_speed(drag: DrawerGrab, now: u64) -> f32 {
-    let n = drag.samples.len().to_f64()
+    // A mounted drawer receives on_drag velocity. The opening edge pan
+    // has no raw velocity. A zero raw speed uses the same fallback.
+    if drag.open {
+        let raw = DragVelocity {}
+        for (time,distance) in drag.samples { drag_sample(mut raw,time,distance) }
+        let speed = drag_speed(raw,now)
+        if speed != 0.0 { return speed }
+    }
+    let i = drag.samples.len()
+    let last = now
+    let n = 0.0f64
     let t = 0.0f64
     let d = 0.0f64
     let tt = 0.0f64
     let td = 0.0f64
-    for (time,distance) in drag.samples {
+    while i > 0 {
+        i -= 1
+        let (time,distance) = drag.samples[i]
+        if now-time > 100000000 || last-time > 40000000 { break }
+        last = time
+        n += 1.0
         let dt = (now-time).to_f64()/1000000000.0
         t += dt
         d += distance.to_f64()
@@ -89,7 +101,9 @@ priv fn swipe_speed(drag: DrawerGrab, now: u64) -> f32 {
         td += dt*distance.to_f64()
     }
     let variance = n*tt-t*t
-    if variance > 0.000000000001*n { ((t*d-n*td)/variance).to_f32() } else { 0.0 }
+    if variance <= 0.000000000001*n { return 0.0 }
+    let speed = ((t*d-n*td)/variance).to_f32()
+    if speed.is_finite() { speed } else { 0.0 }
 }
 
 priv fn drawer_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Commands) -> Option<Update> {
@@ -113,13 +127,13 @@ priv fn drawer_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out
         let dy = (e.data.y-f.drawer_grab.y).abs()
         if !x.is_finite() || !dy.is_finite() { return .None }
         if !f.drawer_grab.active {
-            let distance = if f.drawer_grab.open { -x } else { x }
+            let distance = if f.drawer_grab.open { x.abs() } else { x }
             if distance <= 8.0 || distance <= dy {
                 if dy > 8.0 || distance < -8.0 { f.drawer_grab = .{} }
                 return .None
             }
             f.drawer_grab.active = true
-            sample_drag(mut f.drawer_grab,e.time_ns)
+            if !f.drawer_grab.open { sample_drag(mut f.drawer_grab,e.time_ns) }
             f.pressed = 0
             f.hover = 0
         }
@@ -132,6 +146,12 @@ priv fn drawer_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out
     if !drag.active { return .None }
     if f.swallowed.find_index({ key => key == 1 }) is .Some(i) { let _ = f.swallowed.try_remove(i) }
     let .Some(zone) = drawer_zone(f,drag) else { return .Some(.Redraw) }
+    // Rune's edge pan ends at accumulated Move travel. A mounted panel
+    // instead gets the final pointer position even without another Move.
+    if drag.open {
+        drag.distance = (drag.x-e.data.x)*drag.sign
+        if !drag.distance.is_finite() { return .Some(.Redraw) }
+    }
     sample_drag(mut drag,e.time_ns)
     let speed = swipe_speed(drag,e.time_ns)
     let flick = speed >= 500.0 && drag.distance >= 24.0

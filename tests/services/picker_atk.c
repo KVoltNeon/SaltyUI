@@ -87,6 +87,92 @@ static void check_data_changes(uint64_t token, AtkObject *parent) {
     g_object_unref(node);
 }
 
+static void check_text_request(uint64_t token, const char *request) {
+    Message *m = g_queue_peek_tail(&queue);
+    CHECK(m && m->packet.window == token && m->packet.kind == SELECT_TEXT && m->packet.key == 771);
+    CHECK(m->length == strlen(request) && !memcmp(m->bytes,request,m->length));
+}
+
+static void changed_text(AtkText *node, gint pos, gint len, const char *text, unsigned *events) {
+    CHECK(pos == 2 && len == 1);
+    CHECK(!strcmp(text,*events ? "雪" : "🙂"));
+    CHECK(atk_text_get_character_at_offset(node,2) == g_utf8_get_char(text));
+    ++*events;
+}
+static void moved_caret(AtkText *node, gint pos, unsigned *events) {
+    CHECK(pos == atk_text_get_caret_offset(node));
+    ++*events;
+}
+static void changed_selection(AtkText *node, unsigned *events) {
+    CHECK(!atk_text_get_n_selections(node));
+    ++*events;
+}
+
+static void check_editor_text(uint64_t token, AtkObject *parent) {
+    PickerEntry row = {771, SUI_EDITOR, 1 | 128, 0, 0, 180, 44};
+    const char value[] = "Body\0Aé🙂 e\u0301\nNext\0";
+    CHECK(sui_accessibility_publish_editor(token,&row,1,value,sizeof value-1,771,7,1,42));
+    AtkObject *node = atk_object_ref_accessible_child(parent,0);
+    CHECK(ATK_IS_TEXT(node) && !ATK_IS_EDITABLE_TEXT(node));
+    AtkText *text = ATK_TEXT(node);
+    CHECK(atk_text_get_character_count(text) == 11 && atk_text_get_character_at_offset(text,2) == 0x1f642);
+    CHECK(!atk_text_get_character_at_offset(text,11));
+    gchar *part = atk_text_get_text(text,1,3);
+    CHECK(part && !strcmp(part,"é🙂"));
+    g_free(part);
+    gint a, b;
+    part = atk_text_get_string_at_offset(text,8,ATK_TEXT_GRANULARITY_LINE,&a,&b);
+    CHECK(part && !strcmp(part,"Next") && a == 7 && b == 11);
+    g_free(part);
+    CHECK(atk_text_get_n_selections(text) == 1 && atk_text_get_caret_offset(text) == 1);
+    part = atk_text_get_selection(text,0,&a,&b);
+    CHECK(part && !strcmp(part,"é🙂") && a == 1 && b == 3);
+    g_free(part);
+    CHECK(atk_text_set_selection(text,0,1,3));
+    check_text_request(token,"[42,1,7]");
+    CHECK(atk_text_set_caret_offset(text,3));
+    check_text_request(token,"[42,7,7]");
+    CHECK(atk_text_remove_selection(text,0));
+    check_text_request(token,"[42,1,1]");
+    CHECK(atk_text_add_selection(text,3,-1));
+    check_text_request(token,"[42,7,16]");
+    unsigned queued = queue.length;
+    CHECK(!atk_text_set_caret_offset(text,12) && !atk_text_set_selection(text,1,1,3));
+    CHECK(!atk_text_set_selection(text,0,-1,3) && !atk_text_set_selection(text,0,1,-2));
+    CHECK(!sui_accessibility_publish_editor(token,&row,1,value,sizeof value-1,771,2,1,43));
+    const char malformed[] = "Body\0\x80\0";
+    CHECK(!sui_accessibility_publish(token,&row,1,malformed,sizeof malformed-1));
+    CHECK(queue.length == queued && atk_text_get_caret_offset(text) == 1);
+    unsigned edits = 0, moves = 0, selections = 0;
+    g_signal_connect(node,"text-remove",G_CALLBACK(changed_text),&edits);
+    g_signal_connect(node,"text-insert",G_CALLBACK(changed_text),&edits);
+    g_signal_connect(node,"text-caret-moved",G_CALLBACK(moved_caret),&moves);
+    g_signal_connect(node,"text-selection-changed",G_CALLBACK(changed_selection),&selections);
+    const char update[] = "Body\0Aé雪 e\u0301\nNext\0";
+    row.state |= 256;
+    for (int i=0;i<2;++i)
+        CHECK(sui_accessibility_publish_editor(token,&row,1,update,sizeof update-1,771,6,6,44+i));
+    CHECK(edits == 2 && moves == 1 && selections == 1);
+    CHECK(!has_state(node,ATK_STATE_EDITABLE) && atk_text_set_selection(text,0,3,1));
+    check_text_request(token,"[45,6,1]");
+    queued = queue.length;
+    const unsigned invalid[] = {0, 1 | 2, 1 | SUI_OFFSCREEN};
+    for (unsigned i=0;i<G_N_ELEMENTS(invalid);++i) {
+        row.state = invalid[i];
+        CHECK(sui_accessibility_publish_editor(token,&row,1,update,sizeof update-1,771,6,6,46+i));
+        CHECK(atk_text_get_caret_offset(text) == -1 && !atk_text_set_caret_offset(text,1));
+    }
+    row.role = SUI_BUTTON;
+    row.state = 0;
+    const char label[] = "Body\0\0";
+    CHECK(sui_accessibility_publish(token,&row,1,label,sizeof label-1));
+    AtkObject *button = atk_object_ref_accessible_child(parent,0);
+    CHECK(button && !ATK_IS_TEXT(button) && has_state(node,ATK_STATE_DEFUNCT));
+    CHECK(!atk_text_get_character_count(text) && !atk_text_set_caret_offset(text,0) && queue.length == queued);
+    g_object_unref(button);
+    g_object_unref(node);
+}
+
 static unsigned activations(uint64_t token) {
     unsigned count = 0;
     for (GList *it = queue.head; it; it = it->next) {
@@ -241,6 +327,24 @@ int main(void) {
     g_object_unref(day);
     check_insertions(token,parent);
     check_data_changes(token,parent);
+    check_editor_text(token,parent);
+    // A narrow link exposes its complete name. Disable it while a client
+    // retains the node and verify that neither focus nor activation survives.
+    PickerEntry link_entry = {760, SUI_LINK, 0, 0, 0, 42, 20};
+    const char link_name[] = "Read the guide\0\0";
+    CHECK(sui_accessibility_publish(token, &link_entry, 1, link_name, sizeof link_name - 1));
+    AtkObject *link_node = atk_object_ref_accessible_child(parent, 0);
+    CHECK(link_node && atk_object_get_role(link_node) == ATK_ROLE_LINK);
+    CHECK(!strcmp(atk_object_get_name(link_node), "Read the guide"));
+    CHECK(has_state(link_node, ATK_STATE_FOCUSABLE) && atk_action_get_n_actions(ATK_ACTION(link_node)) == 1);
+    CHECK(atk_action_do_action(ATK_ACTION(link_node), 0));
+    activated = ((Message *)g_queue_peek_tail(&queue))->packet;
+    CHECK(activated.kind == ACTIVATE && activated.key == link_entry.key && activated.window == token);
+    link_entry.state = 2;
+    CHECK(sui_accessibility_publish(token, &link_entry, 1, link_name, sizeof link_name - 1));
+    CHECK(!has_state(link_node, ATK_STATE_FOCUSABLE) && !atk_component_grab_focus(ATK_COMPONENT(link_node)));
+    CHECK(!atk_action_get_n_actions(ATK_ACTION(link_node)) && !atk_action_do_action(ATK_ACTION(link_node), 0));
+    g_object_unref(link_node);
     publish_dialogs(token);
     CHECK(atk_object_get_n_accessible_children(parent) == 2);
     for (int i = 0; i < 2; ++i) {
@@ -365,6 +469,6 @@ int main(void) {
     CHECK(announcements == 3);
 #endif
     sui_stop();
-    puts("PASS ATK choices, focus and stale actions, menus, editor state, mixed checkboxes, dialogs, switches, notifications and progress");
+    puts("PASS ATK choices, focus and stale actions, menus, editor text and selection, mixed checkboxes, dialogs, switches, notifications and progress");
     return 0;
 }

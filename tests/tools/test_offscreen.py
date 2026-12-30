@@ -80,6 +80,18 @@ class SceneInputTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 offscreen.scene_events(clicks, keys, [0, 50], 10, 10)
 
+    def test_key_hold_separates_repeat_and_release(self):
+        keys = [(50, "down+shift+32"), (300, "repeat+shift+32"), (600, "up+shift+32")]
+        body = offscreen.scene_events([], keys, [0, 50, 300, 600], 10, 10)
+        self.assertEqual(body.count("[salty.Kind.KeyDown]"), 2)
+        self.assertEqual(body.count("[salty.Kind.KeyUp]"), 1)
+        self.assertEqual(body.count("key: 32, modifiers: 1"), 3)
+        self.assertEqual(body.count("delta: 1.0"), 1)
+        self.assertLess(body.index("delta: 1.0"), body.index("salty.Kind.KeyUp"))
+        for invalid in ("repeat", "down+up+32", "shift+up+32"):
+            with self.assertRaises(ValueError):
+                offscreen.scene_events([], [(50, invalid)], [0, 50], 10, 10)
+
     def test_named_tap_uses_checked_click_at_sample_time_before_keys(self):
         body = offscreen.scene_events([], [(50, 27)], [0, 50], 10, 10, [(50, "play-1")])
         self.assertLess(body.index("frame.time_ns = now"), body.index("salty.interact"))
@@ -131,6 +143,7 @@ class SceneInputTests(unittest.TestCase):
                 offscreen.scene_events([], [], [0, 10], 10, 10, pointers=[("wheel", 10, 0, 0, delta)])
 
     def test_replay_rejects_invalid_modifiers_and_out_of_sample_text(self):
+        self.assertEqual(offscreen.key_parts("super+ctrl+75"), (75, 18))
         for spec in ("ctrl+ctrl+9", "cmd+8", "shift+", "0", "alt+255", "1}"):
             with self.subTest(spec=spec), self.assertRaises(ValueError):
                 offscreen.scene_events([], [(10, spec)], [0, 10], 10, 10)

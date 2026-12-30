@@ -38,6 +38,41 @@ static void expect_delta(Window *w, unsigned kind, uint64_t key, const char *tex
 static void expect(Window *w, unsigned kind, uint64_t key, const char *text) {
     expect_delta(w,kind,key,text,0);
 }
+static void check_chord(Window *w, guint symbol, guint state, uint64_t key, unsigned mask, gboolean down) {
+    GdkEvent e = {.key = {.type = down ? GDK_KEY_PRESS : GDK_KEY_RELEASE, .state = state, .keyval = symbol}};
+    input(NULL,&e,w);
+    Message *m = g_queue_peek_head(&queue);
+    assert(m && m->packet.modifiers == mask && e.key.state == state);
+    expect(w,down ? KEY_DOWN : KEY_UP,key,"");
+}
+static void check_host_input(Window *w) {
+    check_chord(w,GDK_KEY_Control_L,0,17,2,TRUE);
+    check_chord(w,GDK_KEY_Shift_R,GDK_CONTROL_MASK,16,3,TRUE);
+    check_chord(w,GDK_KEY_KP_Left,GDK_CONTROL_MASK|GDK_SHIFT_MASK,37,3,TRUE);
+    check_chord(w,GDK_KEY_Shift_R,GDK_CONTROL_MASK|GDK_SHIFT_MASK,16,2,FALSE);
+    check_chord(w,GDK_KEY_Control_L,GDK_CONTROL_MASK,17,0,FALSE);
+    check_chord(w,GDK_KEY_Super_L,0,91,16,TRUE);
+    check_chord(w,GDK_KEY_Print,GDK_MOD4_MASK,44,16,TRUE);
+    check_chord(w,GDK_KEY_Super_L,GDK_SUPER_MASK|GDK_MOD4_MASK,91,0,FALSE);
+    check_chord(w,GDK_KEY_KP_Delete,0,46,0,TRUE);
+    check_chord(w,GDK_KEY_KP_Home,0,36,0,TRUE);
+    check_chord(w,GDK_KEY_KP_Page_Down,0,34,0,TRUE);
+    GdkEvent menu = {.key = {.type = GDK_KEY_PRESS, .keyval = GDK_KEY_Menu, .hardware_keycode = 135}};
+    input(NULL,&menu,w);
+    expect(w,KEY_DOWN,93,"");
+    menu.type = GDK_KEY_RELEASE;
+    input(NULL,&menu,w);
+    expect(w,KEY_UP,93,"");
+    GdkEvent wheel = {.scroll = {.type = GDK_SCROLL, .direction = GDK_SCROLL_SMOOTH, .delta_y = 1}};
+    input(NULL,&wheel,w);
+    expect_delta(w,WHEEL,1,"",-1);
+    wheel.scroll.delta_y = -0.25;
+    input(NULL,&wheel,w);
+    expect_delta(w,WHEEL,1,"",0.25);
+    wheel.scroll.direction = GDK_SCROLL_DOWN;
+    input(NULL,&wheel,w);
+    expect_delta(w,WHEEL,0,"",-1);
+}
 static void check_key_repeat(Window *w) {
     GdkEvent esc = {.key = {.type = GDK_KEY_PRESS, .keyval = GDK_KEY_Escape, .hardware_keycode = 9}};
     GdkEvent key = {.key = {.type = GDK_KEY_PRESS, .keyval = GDK_KEY_a, .hardware_keycode = 38}};
@@ -88,9 +123,23 @@ int main(void) {
         expect(&w,COMPOSING,0,"");
         g_signal_emit_by_name(w.im,"commit","仮名");
         expect(&w,TEXT_INPUT,0,"仮名");
+        // Some input methods commit without a final empty preedit.
+        p->text = "ka";
+        g_signal_emit_by_name(w.im,"preedit-changed");
+        expect(&w,COMPOSING,1,"ka");
+        g_signal_emit_by_name(w.im,"commit","か");
+        expect(&w,TEXT_INPUT,0,"か");
+        assert(!w.composing);
+        g_signal_emit_by_name(w.im,"preedit-changed");
+        expect(&w,COMPOSING,1,"ka");
+        GdkEvent blur = {.focus_change = {.type = GDK_FOCUS_CHANGE, .in = FALSE}};
+        input(NULL,&blur,&w);
+        expect(&w,FOCUS_OUT,0,"");
+        assert(!w.composing);
+        check_host_input(&w);
         check_key_repeat(&w);
     }
     g_object_unref(p);
     g_clear_pointer(&windows,g_hash_table_unref);
-    puts("PASS GTK preedit cursor, event transport, candidate position and key repeat at 1x and 2x");
+    puts("PASS GTK preedit cursor, commit, focus loss, candidate position, repeat, Menu and wheel packets at 1x and 2x");
 }

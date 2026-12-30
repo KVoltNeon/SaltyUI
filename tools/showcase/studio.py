@@ -15,7 +15,7 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "tools/premium"))
 from offscreen import stage_renderer
 sys.path.insert(0, str(ROOT / "tools"))
-from check_changed import parse_blood_test_summary
+from check_changed import child_env, parse_blood_test_summary
 
 # Display name, wide and compact dimensions, action key, interaction.
 CASES = {
@@ -56,10 +56,7 @@ def capture(blood, app, source, tests, dest, work):
     for token, value in dict(W=w, H=h, CW=cw, CH=ch, KEY=key).items():
         driver = driver.replace("@" + token + "@", str(value))
     (work / "app.blood").write_text(source.split("pub fn main()")[0] + driver, encoding="utf8")
-    # The bitmap driver is a different workspace from the caller's package.
-    env = os.environ.copy()
-    env.pop("BLOOD_DB", None)
-    run([blood, "build", f"salty.studio.{app}.main", "-o", "sample.exe"], work, env=env)
+    run([blood, "build", f"salty.studio.{app}.main", "-o", "sample.exe"], work, env=child_env())
     result = run([work / "sample.exe"], work, stdout=subprocess.PIPE)
     trees = [json.loads(line) for line in result.stdout.splitlines()]
     raw = work / "frames.bgra"
@@ -100,7 +97,7 @@ def main():
         parser.error("Choose from " + ", ".join(CASES))
     blood = shutil.which(args.blood)
     if not blood:
-        parser.error("Use BLOOD 0.0.26 on PATH or specify --blood")
+        parser.error("Use BLOOD 0.0.27 on PATH or specify --blood")
     if os.name == "nt" and not shutil.which("llvm-objcopy"):
         parser.error("Windows builds require llvm-objcopy on PATH")
     if os.name != "nt" and not (sys.platform == "linux" and sys.byteorder == "little"):
@@ -117,7 +114,7 @@ def main():
         for app, names in tests.items():
             if not names:
                 raise ValueError(f"{app} has no behavioral test")
-        result = subprocess.run([blood, "test", *sources.values()], cwd=ROOT, timeout=180,
+        result = subprocess.run([blood, "test", *sources.values()], cwd=ROOT, timeout=180, env=child_env(),
                                 stdout=subprocess.PIPE, encoding="utf8", errors="replace")
         print(result.stdout, end="", flush=True)
         result.check_returncode()
@@ -128,7 +125,7 @@ def main():
         with tempfile.TemporaryDirectory(dir=dest, ignore_cleanup_errors=True) as folder:
             work = Path(folder)
             binary = work / "app.exe" if os.name == "nt" else dest / app
-            run([blood, "build", f"salty.studio.{app}.main", "-o", binary], ROOT)
+            run([blood, "build", f"salty.studio.{app}.main", "-o", binary], ROOT, env=child_env())
             if os.name == "nt":
                 run(["llvm-objcopy", "--subsystem=windows", binary, dest / (app + ".exe")], ROOT)
             if args.review:

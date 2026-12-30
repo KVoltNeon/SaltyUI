@@ -1,0 +1,168 @@
+namespace salty
+
+// Folding and source boundaries follow rune-kit-core search.rs at 4db55851.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+priv struct FindText {
+    priv text: str = ""
+    priv edges: Vec<u64> = []
+    priv accented: bool = false
+}
+
+// Decompose within a grapheme and put marks in canonical order.
+priv fn find_decompose(mut parts: Vec<std.text.Char>, c: std.text.Char) {
+    match std.text.decompose(c) {
+        .Some(.Single(a)) => find_decompose(mut parts,a)
+        .Some(.Pair(a,b)) => {
+            find_decompose(mut parts,a)
+            find_decompose(mut parts,b)
+        }
+        .None => {
+            let rank = std.text.combining_class(c)
+            let i = parts.len()
+            parts.push(c)
+            while rank != 0 && i > 0 && std.text.combining_class(parts[i-1]) > rank {
+                parts[i] = parts[i-1]
+                i -= 1
+            }
+            parts[i] = c
+        }
+    }
+}
+
+priv fn find_accent(c: std.text.Char) -> bool {
+    c >= 0x300 && c <= 0x36f && c != 0x345 || c >= 0x483 && c <= 0x489 ||
+    c >= 0x1ab0 && c <= 0x1aff || c >= 0x1dc0 && c <= 0x1dff ||
+    c >= 0x20d0 && c <= 0x20ff || c >= 0x2de0 && c <= 0x2dff || c >= 0xfe20 && c <= 0xfe2f
+}
+
+priv fn find_plain(c: std.text.Char) -> str {
+    match c {
+        0x142 => "l"
+        0xf8 => "o"
+        0x111 | 0xf0 => "d"
+        0x127 => "h"
+        0x167 => "t"
+        0xe6 => "ae"
+        0x153 => "oe"
+        0xfe => "th"
+        _ => ""
+    }
+}
+
+priv fn find_expand(c: std.text.Char) -> str {
+    match c {
+        0xdf | 0x1e9e => "ss"
+        0x149 => "ʼn"
+        0x587 => "եւ"
+        0x1e9a => "aʾ"
+        0xfb00 => "ff"
+        0xfb01 => "fi"
+        0xfb02 => "fl"
+        0xfb03 => "ffi"
+        0xfb04 => "ffl"
+        0xfb05 | 0xfb06 => "st"
+        0xfb13 => "մն"
+        0xfb14 => "մե"
+        0xfb15 => "մի"
+        0xfb16 => "վն"
+        0xfb17 => "մխ"
+        _ => ""
+    }
+}
+
+priv fn find_width(c: std.text.Char, initial: bool) -> std.text.Char {
+    if c == 0x3000 { return 32 }
+    if c >= 0xff01 && c <= 0xff5e { return std.text.Char(c-0xfee0) }
+    if c < 0xff61 || c > 0xff9f { return c }
+    if !initial && c == 0xff9e { return 0x3099 }
+    if !initial && c == 0xff9f { return 0x309a }
+    // The 63 half-width kana and punctuation map to three-byte scalars.
+    let kana = "。「」、・ヲァィゥェォャュョッーアイウエオカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワン゛゜"
+    std.text.decode_char_bounded(kana,(c.to_u64()-0xff61)*3,kana.len()).c
+}
+
+// An empty edge table is the identity map. Never split a source grapheme,
+// except to widen a match inside an expanded letter to the complete letter.
+priv fn find_fold(source: str, exact: bool, strip: bool, mapping: bool, turkic: bool) -> FindText {
+    if !turkic && std.text.is_ascii(source) {
+        return FindText { text:if exact { source.clone() } else { std.text.ascii_lower_str(source) } }
+    }
+    let result = FindText {}
+    let parts: Vec<std.text.Char> = []
+    let start = 0u64
+    while start < source.len() {
+        let end = next_edge(source,start)
+        let base = result.text.len()
+        parts.clear()
+        for c in source[start..end].chars() {
+            let scalar = if exact { c } else { find_width(c,parts.is_empty()) }
+            find_decompose(mut parts,scalar)
+        }
+        let alpha = false
+        for i in 0..parts.len() {
+            let c = parts[i]
+            if !exact && i == 1 && c == 0x307 && parts[0] == 73 { continue }
+            if find_accent(c) {
+                result.accented = true
+                if strip && alpha { continue }
+            }
+            alpha = alpha || std.text.is_alphabetic(c)
+            let folded: std.text.Char = if exact { c }
+                else if turkic && parts.len() == 1 && c == 73 { 0x131 }
+                else if c == 0x345 { 0x3b9 }
+                else { std.text.fold_char(c) }
+            let plain = if exact { "" } else { find_plain(folded) }
+            if !plain.is_empty() { result.accented = true }
+            let expansion = if strip && !plain.is_empty() { plain } else if exact { "" } else { find_expand(folded) }
+            if expansion.is_empty() { std.text.push_char(mut result.text,folded) }
+            else { result.text.push(expansion) }
+            if mapping {
+                let inner = if !expansion.is_empty() || !exact && c == 0x345 { std.u64.MAX-1 } else { std.u64.MAX }
+                while result.edges.len() < result.text.len() {
+                    let edge = if result.edges.len() == base { start } else { inner }
+                    result.edges.push(edge)
+                }
+            }
+        }
+        start = end
+    }
+    if mapping { result.edges.push(source.len()) }
+    move result
+}
+
+priv fn find_word(text: str, at: u64) -> bool {
+    if at >= text.len() { return false }
+    let chars = std.text.chars(text)
+    chars.at = std.text.floor_char_boundary(text,at)
+    chars.next() is .Some(c) && (c == 95 || std.text.is_alphanumeric(c) || std.text.mark_kind(c).is_some())
+}
+
+/// Non-overlapping UTF-8 ranges in document order. Unaccented queries also
+/// match accented letters. Case-sensitive matching retains accents.
+pub fn Document.find(d: Document, query: str, case_sensitive: bool = false, whole_word: bool = false,
+    language: str = "") -> Vec<(u64,u64)> {
+    let matches: Vec<(u64,u64)> = []
+    if query.is_empty() || d.text().is_empty() { return move matches }
+    let turkic = !case_sensitive && (language == "tr" || language == "az" || language.starts_with("tr-") || language.starts_with("az-"))
+    let needle = find_fold(normalize_text(query),case_sensitive,false,false,turkic)
+    let hay = find_fold(d.value.text,case_sensitive,!case_sensitive && !needle.accented,true,turkic)
+    let pos = 0u64
+    while pos < hay.text.len() && !needle.text.is_empty() {
+        let .Some(at) = std.text.find_sub_in(hay.text,pos,hay.text.len(),needle.text) else { break }
+        let first = at
+        let last = at+needle.text.len()
+        pos = at+std.text.scalar_len(hay.text.byte(at))
+        if !hay.edges.is_empty() {
+            if hay.edges[first] == std.u64.MAX || hay.edges[last] == std.u64.MAX { continue }
+            while first > 0 && hay.edges[first] >= std.u64.MAX-1 { first -= 1 }
+            while last < hay.text.len() && hay.edges[last] == std.u64.MAX-1 { last += 1 }
+            if hay.edges[last] == std.u64.MAX { continue }
+        }
+        let a = if hay.edges.is_empty() { first } else { hay.edges[first] }
+        let b = if hay.edges.is_empty() { last } else { hay.edges[last] }
+        if whole_word && (a > 0 && find_word(d.value.text,a-1) || find_word(d.value.text,b)) { continue }
+        matches.push((a,b))
+        pos = last
+    }
+    move matches
+}

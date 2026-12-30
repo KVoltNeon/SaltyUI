@@ -1,6 +1,6 @@
 namespace salty
 
-priv fn el_label(mut f: Frame, e: El, rect: Rect, theme: WidgetTheme, parent: u64, decorative: bool, masks: [ElMask]) {
+priv fn el_label(mut f: Frame, e: El, rect: Rect, theme: WidgetTheme, parent: u64, decorative: bool, masks: [ElMask], over: f32) {
     let family = e.face ?? .System
     let weight = family.weight(e.weight)
     // Anonymous captions must never consume a legal app path segment.
@@ -17,10 +17,19 @@ priv fn el_label(mut f: Frame, e: El, rect: Rect, theme: WidgetTheme, parent: u6
     if select != 0 || !e.marks.is_empty() {
         fit = layout_label(mut f,rect,e.caption,font_style(font,theme),true,e.marks,select,theme.focus)
     } else if e.id != 0 && e.horizontal == .Center && e.timing != .Still &&
-        !(e.role is .Some(.SpinButton)) && !e.caption.contains("\n") {
+        !(e.role is .Some(.SpinButton) | .Some(.Link)) && !e.caption.contains("\n") {
         f.changing_label(key,rect,e.caption,e.type_size,theme.text,weight,e.spacing_text)
         if f.recording { fit = f.fit_text(rect,e.caption,font) }
     } else { fit = f.label(rect,e.caption,font) }
+    if e.role is .Some(.Link) && shown && !f.paint_only {
+        if fit.shortened && e.hint.is_empty() { f.tooltip(key,rect,e.caption,theme,TOOLTIP_DELAY_MS) }
+        let opacity = if f.has_focus(key) && f.pointer_focus != key { 1.0 } else { over }
+        if opacity > 0.0 && fit.bounds.h >= 1.0 {
+            let gap = std.num.max(0.0,(fit.font.line_height-fit.font.size)*0.5-1.0)
+            let y = std.num.max(fit.bounds.y,fit.bounds.bottom()-1.0-gap)
+            f.scene.fill(Rect.new(fit.bounds.x,y,fit.bounds.w,1.0),mix_color(0,theme.text,opacity),0.0)
+        }
+    }
     if exposed { let _ = f.access.add(key,.Text,e.caption,"",visible,.{}) }
     let named = !e.local_name.is_empty()
     if !f.recording { return }
@@ -205,6 +214,10 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     let data = e.role is .Some(.TreeItem) || e.role is .Some(.TableRow)
     let bg = if data && !e.chosen { 0 } else { e.background }
     let ink = e.ink
+    if ink == 0 && e.role is .Some(.Link) {
+        // The neutral palettes use the focus color for the blue accent.
+        ink = if inherited.accent == inherited.text { inherited.focus } else { inherited.accent }
+    }
     let radius = e.rounding
     let alpha = e.alpha
     let zoom = e.zoom
@@ -257,9 +270,8 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
         replacement = prepare_replacement(mut f,key,revision,viewport,e.timing,e.guard_input)
         if e.guard_input && replacement is .Some(next) && next.progress.active() {
             block_pointer(mut f,box,.None,masks)
+            if !f.paint_only && !f.nav_focus.is_empty() { defer_page_focus(mut f,e) }
             f.paint_only = true
-            // Defer this navigation's focus request until it can be used.
-            let _ = f.ids.live.remove("?nav/$key")
         }
         if !e.inactive && e.alpha > 0.0 && alpha > 0.0 { begin_page_focus(mut f,key) }
     }
@@ -299,6 +311,7 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
             return
         }
         if !e.inactive && !f.paint_only {
+            f.boxes[first_target].capture_keys = e.keyboard == .Capture
             if header != 0 { f.boxes[first_target].accordion = header }
             if !e.message.is_empty() {
                 let route = Route { key,message: e.message.clone(),boolean: e.check.is_some() }
@@ -307,6 +320,9 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
                     f.sliders.push(.{ key,rect:box,min:t.low,max:t.high,step:0.02,value:t.ratio,scrub:false,split:.Some(t) })
                 }
                 f.routes.push(move route)
+                if e.hold is .Some(h) {
+                    f.holds.push(.{ key,message:h.message.clone(),delay_ms:h.delay_ms })
+                }
             }
             if data || role is .ColumnHeader {
                 if !e.chosen {
@@ -316,9 +332,17 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
                         reduced_row_progress(mut f,key,319,hot,start,if hot { 0.0 } else { theme.motion.hover })
                     } else { control_hover_progress(mut f,key,theme,control_start(f),hot) }
                 }
+            } else if e.keyboard is .PadDigit | .PadUtility {
+                let down = f.pressed == key && f.hover == key
+                let curve = if down { Curve.Tween { seconds:0.15,easing:.EaseOut } }
+                    else { Curve.Spring { seconds:0.18,bounce:0.0 } }
+                pressure = f.animate_since(key,616,if down { 1.0 } else { 0.0 },curve,control_start(f))
             } else {
                 over = f.hover_progress(key)
                 pressure = f.press_progress(key)
+                if role is .Link {
+                    theme.text = mix_color(theme.text,theme.text & 255,0.15*pressure)
+                }
             }
         }
     } else if hover_group && live && !e.inactive {
@@ -330,6 +354,9 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     // The grip paints above this barrier. Its two panes cannot steal
     // a wheel or secondary press during the drag.
     if e.split is .Shield { block_pointer(mut f,box,.None,masks) }
+    // A disabled digit or a gap is part of the pad. Do not blur the field
+    // or pass the click to controls below it.
+    if live && e.keyboard is .Pad | .FocusablePad { block_pointer(mut f,box,.None,masks) }
     // Shield hits when either the target or its opaque cover moves.
     let shifted = !same_box(box,target)
     if !interactive && !decorative && visible && first_target > 0 && !e.children.is_empty() &&
@@ -338,6 +365,9 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
         block_pointer(mut f,box,.Some(.{ box,radius }),masks,shifted)
     }
     if interactive || hover_group { f.group_hover = over }
+    // The divider line and its keyboard ring share a paint correction.
+    // Input, accessibility and inspection above keep the fractional layout.
+    if e.grip_travel is .Some(delta) { box.x = grip_paint_x(mut f,key,e.children[0].id,box.x,delta) }
     let first = f.scene.len()
     let previous = f.bounds
     let row_clip = f.scroll_clip
@@ -348,8 +378,14 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     if e.mask { f.bounds = previous.intersect(box) }
     if e.face_intent is .Some(intent) {
         style.intent = intent
-        let (fg,_) = button_face(mut f,key,box,style,true)
-        theme.text = fg
+        if e.keyboard == .PadUtility {
+            f.scene.fill(box,control_track(theme),radius)
+            let _ = button_wash(mut f,key,box,style)
+            f.scene.stroke(inset(box,0.25),control_separator(theme),std.num.max(0.0,radius-0.25),0.5)
+        } else {
+            let (fg,_) = button_face(mut f,key,box,style,true,e.keyboard == .PadDigit)
+            theme.text = fg
+        }
     } else if e.stop is .Some(end) {
         let stop = if moving { palette_tint(mut f,key,645,end,curve,0,start,snap,perceptual) } else { end }
         f.gradient(box,bg,stop,radius,e.down)
@@ -387,7 +423,7 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
             f.selecting.group = if key != 0 { key } else { f.key(parent,"\u{0}selection-${e.ordinal}") ?? 0 }
         }
     }
-    if !e.caption.is_empty() { el_label(mut f,e,area,theme,parent,decorative || interactive,masks) }
+    if !e.caption.is_empty() { el_label(mut f,e,area,theme,parent,decorative || interactive,masks,over) }
     if e.other.present() {
         let _ = f.symbol(key,area,e.on,e.glyph,e.other,style)
     } else if e.icon_angle is .Some(turn) {
@@ -425,6 +461,7 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
         el_children(mut f,e,target,if key != 0 { key } else { parent },theme,decorative || interactive,
             next_origin,.{ x: box.x-target.x,y: box.y-target.y },mut masks,snap_layout,parent_fade)
         if live && e.role is .Some(.MenuBar) { bar_targets(mut f,e,f.bounds.intersect(box)) }
+        if live && e.keyboard == .FocusablePad { pad_targets(mut f,e,first_target) }
         if rounded { let _ = try masks.pop() }
     }
     if prior_selection.group != f.selecting.group || prior_selection.control != f.selecting.control {
@@ -446,7 +483,7 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     }
     if outline != 0 { f.scene.stroke(box,outline,radius,e.stroke) }
     if active && !f.reduced_motion { apply_button_scale(mut f,first,box,style,over,pressure) }
-    if e.inactive && !(e.face_intent is .Some(.Loading)) && !(e.role is .Some(.TreeItem)) { alpha *= 0.48 }
+    if e.inactive && e.dim_disabled && !(e.face_intent is .Some(.Loading)) { alpha *= 0.48 }
     if alpha < 1.0 || zoom != 1.0 { f.scene.fade_from(first,alpha,std.num.max(0.001,zoom),box.center()) }
     if replacement.take() is .Some(next) {
         paint_replacement(mut f,first,move next,(bg & 255) == 255 && alpha >= 1.0)
@@ -464,7 +501,8 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
         }
         end_page_focus(mut f,key,first_target)
     }
-    if active { end_button(mut f,key,box,style,e.hint,e.inset_focus) }
+    // Date segments draw one group ring and a filled active segment.
+    if active && e.keyboard != .DateSegment { end_button(mut f,key,box,style,e.hint,e.inset_focus) }
 }
 
 /// Place a composed root in an exact viewport. The frame owns measurement,

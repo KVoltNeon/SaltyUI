@@ -6,7 +6,7 @@
 
 ## Try it
 
-On Windows with [BLOOD 0.0.26](toolchain.md), run these commands in the repository.
+On Windows with [BLOOD 0.0.27](toolchain.md), run these commands in the repository.
 
 ~~~powershell
 New-Item -ItemType Directory -Force build

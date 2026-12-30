@@ -66,8 +66,11 @@ priv fn area_index(rows: [AreaRow], caret: u64, upstream: Option<u64>) -> u64 {
 // at a previous layout's UTF-8 offsets. Fall back to Document in that case.
 priv fn navigate_area(mut field: Field, area: AreaHit, cursors: [CursorLine], e: Event) -> bool {
     let key = e.data.key
-    if e.control() || e.alt() || !((key >= 33 && key <= 36) || key == 38 || key == 40) ||
-        area.text != field.document.text() { return false }
+    if e.control() || e.alt() || !((key >= 33 && key <= 36) || key == 38 || key == 40) { return false }
+    if area.text != field.document.text() {
+        field.goal_x = .None
+        return false
+    }
     let index = area_index(area.rows,field.document.caret(),field.upstream)
     let step = if key <= 34 { std.num.max(1,(area.bounds.h/area.height).to_u64()) } else { 1u64 }
     let from = area.rows[index]
@@ -77,18 +80,24 @@ priv fn navigate_area(mut field: Field, area: AreaHit, cursors: [CursorLine], e:
     if field.document.column.is_none() {
         field.goal_x = .None
         for line in cursors {
-            if line.owner == field.key && line.first == from.first &&
+            if line.used && line.owner == field.key && line.first == from.first &&
                 line.offsets.find_index({ edge => edge == at }) is .Some(stop) {
                 field.goal_x = .Some(from.shift+line.positions[stop])
             }
         }
     }
+    // Rune move_line returns the original x when Up reaches document start.
+    // Keep that goal for a reversal without moving back to x on this row.
+    if key == 38 && index == 0 && field.goal_x.is_some() {
+        vertical_range(mut field.document,from.first,0,0,e.shift())
+        field.upstream = .None
+        return true
+    }
     field.upstream = navigate_rows(mut field.document,area.rows,index,key,step,e.shift())
     if field.document.column is .Some(column) && field.goal_x is .Some(x) {
         let to = area.rows[area_index(area.rows,field.document.caret(),field.upstream)]
         for line in cursors {
-            if line.owner == field.key && line.first == to.first && !line.positions.is_empty() &&
-                (from.visual || to.visual) {
+            if line.used && line.owner == field.key && line.first == to.first && !line.positions.is_empty() {
                 let stop = nearest_cursor(line,x-to.shift,field.document.caret()-to.first)
                 field.document.select(to.first+stop,e.shift())
                 field.document.column = .Some(column)
@@ -195,7 +204,6 @@ priv fn draw_area(mut f: Frame, field: Field, area: Rect, label: str, style: Wid
     let paragraph_end = 0u64
     let rtl = false
     let visual = false
-    let mixed = false
     for i in shaped.first..shaped.end {
         let row = rows[i]
         let value = text[row.first..row.last].clone()
@@ -216,7 +224,6 @@ priv fn draw_area(mut f: Frame, field: Field, area: Rect, label: str, style: Wid
                 rtl = editor_rtl(mut f,paragraph,full,t.size)
                 visual = mixed_line(paragraph)
             } else { visual = mixed_line(value) }
-            mixed = mixed || visual
         }
         rows[i].visual = visual
         if rtl != local_rtl && !value.is_empty() { rows[i].base = .Some(rtl) }
@@ -224,6 +231,11 @@ priv fn draw_area(mut f: Frame, field: Field, area: Rect, label: str, style: Wid
         let shift = if rtl { area.w-width } else { 0.0 }
         rows[i].shift = shift
         rows[i].rtl = rtl
+        // Rune move_line keeps x even across two unidirectional paragraphs.
+        // Reuse this slice and the same shaped stops as the painted caret.
+        if (focused || restore) && !composing && (rows.len() > 1 || visual) {
+            request_cursor_line(mut f.metrics,field.key,row.first,value,t.size,rows[i].base,true)
+        }
         if i < range.first || i >= range.end { continue }
         if rows[i].base is .Some(base) { value = "${direction_mark(base)}$value" }
         let prefix = value.len()-(row.last-row.first)
@@ -259,12 +271,6 @@ priv fn draw_area(mut f: Frame, field: Field, area: Rect, label: str, style: Wid
         }
     }
     f.scene.unclip()
-    if (focused || restore) && !composing && mixed {
-        for i in shaped.first..shaped.end {
-            let row = rows[i]
-            request_cursor_line(mut f.metrics,field.key,row.first,text[row.first..row.last].clone(),t.size,row.base,true)
-        }
-    }
     if live && !style.disabled {
         let hit = AreaHit { rows: move rows, text: text.clone(), bounds: area, height, offset: range.offset }
         f.fields.push(FieldHit { key: field.key, x: area.x, rtl:active_rtl, size: t.size, area: .Some(move hit) })

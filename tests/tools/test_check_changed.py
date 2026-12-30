@@ -46,8 +46,13 @@ class CheckChangedMappingTests(unittest.TestCase):
     def test_composite_controls_recheck_their_shared_routing(self) -> None:
         for modules, suites in (
             (("table", "tree", "element_scroll"), ("table", "tree", "element_scroll", "command_queue")),
-            (("date_time", "date_labels", "calendar", "date_field"), ("date_time", "calendar", "date_field", "binding")),
+            (("date_time", "date_labels", "calendar", "date_field", "wheel_picker"),
+             ("date_time", "calendar", "date_field", "binding", "picker", "wheel_picker")),
             (("number_field", "color_picker", "field"), ("number_field", "color_picker", "date_field")),
+            (("services",), ("element_controls", "number_field", "clipboard", "text_area")),
+            (("document",), ("text_area", "clipboard", "static_text", "command_queue")),
+            (("actions", "transaction", "replay"), ("element_action", "dispatch")),
+            (("motion",), ("wheel_picker", "element_popup", "swipe_row")),
             (("range_slider", "widgets", "view"), ("range_slider", "slider", "element_controls", "control_polish")),
             (("popup", "overlay", "drawer", "picker"), ("element_popup", "picker", "menu", "menubar")),
             (("disclosure",), ("disclosure", "binding", "element_presence", "element_motion")),
@@ -205,7 +210,7 @@ class CheckChangedMappingTests(unittest.TestCase):
         self.assertIn("windows-smoke", caret)
 
     def test_bridge_checks_build_current_inputs_with_the_selected_compiler(self) -> None:
-        for inputs in (["web/bridge.blood.in"], ["web/build.mjs", "mobile/commands.c"]):
+        for inputs in (["web/bridge.blood.in"], ["web/build-bridge.mjs"], ["web/build.mjs", "mobile/commands.c"]):
             selected = {c.name: c for c in self._plan(inputs).checks}
             self.assertEqual(list(selected), ["web-build", "web-test", "mobile-build", "mobile-bridge"])
             self.assertEqual(selected["web-build"].argv, ["node", "web/build.mjs"])
@@ -405,6 +410,8 @@ class CheckChangedMappingTests(unittest.TestCase):
                 self.assertIn(path, steps[0].triggers)
         full = self._plan([], run_all=True, is_windows=False)
         self.assertEqual(sum(c.name == "linux-services" for c in full.checks), 1)
+        atk = self._plan(["tests/services/picker_atk.c"], is_windows=False)
+        self.assertTrue(any("Linux display" in note for note in atk.notes))
         windows = self._plan(["tests/services/ime_linux.c"])
         self.assertFalse(any(c.name in ("ime-probe", "linux-services") for c in windows.checks))
         self.assertIn("linux-services", {step.name for step in windows.skipped})
@@ -659,9 +666,11 @@ class CheckChangedMappingTests(unittest.TestCase):
 
 
 class CheckChangedGitAndExecutionTests(unittest.TestCase):
-    def test_cache_limit_is_a_child_default_on_both_platforms(self) -> None:
+    cache_limits = ((None, "2"), ("", "2"), ("1", "1"), ("2", "2"), ("9", "2"), ("off", "2"), ("0", "2"))
+
+    def test_cache_limit_is_capped_for_children_on_both_platforms(self) -> None:
         for windows in (False, True):
-            for limit, expected in ((None, "2"), ("", "2"), ("1", "1"), ("off", "off")):
+            for limit, expected in self.cache_limits:
                 with self.subTest(windows=windows, limit=limit):
                     base = {"BLOOD_DB": "private"}
                     if limit is not None:
@@ -672,6 +681,13 @@ class CheckChangedGitAndExecutionTests(unittest.TestCase):
                     self.assertEqual(base.get("BLOOD_CACHE_MAX_GB"), limit)
                     self.assertEqual(base["BLOOD_DB"], "private")
 
+    def test_staged_benchmarks_and_previews_override_cpu_only_when_requested(self) -> None:
+        base = {"BLOOD_CPU": "native", "BLOOD_CACHE_MAX_GB": "9"}
+        self.assertEqual(cc.child_env(False, base)["BLOOD_CPU"], "native")
+        self.assertEqual(cc.child_env(False, base, cpu="x86-64"),
+                         {"BLOOD_CPU": "x86-64", "BLOOD_CACHE_MAX_GB": "2"})
+        self.assertEqual(base["BLOOD_CPU"], "native")
+
     @unittest.skipIf(os.name == "nt", "POSIX checkout and shell")
     def test_blood_launcher_forwards_arguments_status_and_cache_limit(self) -> None:
         with tempfile.TemporaryDirectory(prefix="salty cache ") as tmp:
@@ -680,7 +696,7 @@ class CheckChangedGitAndExecutionTests(unittest.TestCase):
             compiler.chmod(0o755)
             env = dict(os.environ, SALTY_BLOOD=str(compiler))
             env.pop("BLOOD_CACHE_MAX_GB", None)
-            for override, expected in ((None, "2"), ("1", "1")):
+            for override, expected in self.cache_limits:
                 if override is not None:
                     env["BLOOD_CACHE_MAX_GB"] = override
                 result = subprocess.run([REPO_ROOT / "blood.sh", "build", "path with spaces", "*"],

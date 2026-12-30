@@ -9,9 +9,11 @@ $parent = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName.TrimEnd('\
 $name = 'salty-ime-' + [guid]::NewGuid()
 $stage = (New-Item -ItemType Directory -Path (Join-Path $parent $name)).FullName
 $previousDb = $env:BLOOD_DB
+$previousCacheLimit = $env:BLOOD_CACHE_MAX_GB
 Push-Location -LiteralPath $stage
 try {
     $env:BLOOD_DB = $null
+    if ($previousCacheLimit -ne '1') { $env:BLOOD_CACHE_MAX_GB = '2' }
     foreach ($folder in 'native', 'src') {
         Copy-Item -LiteralPath (Join-Path $root $folder) -Destination $stage -Recurse
     }
@@ -27,6 +29,7 @@ try {
     Write-Host 'WM_CHAR, WM_IME_CHAR, cancellation, end, capture, focus and passive MSAA role checks passed.'
 } finally {
     $env:BLOOD_DB = $previousDb
+    $env:BLOOD_CACHE_MAX_GB = $previousCacheLimit
     Pop-Location
     if ((Split-Path -Parent $stage) -eq $parent -and (Split-Path -Leaf $stage) -eq $name) {
         Remove-Item -LiteralPath $stage -Recurse -Force

@@ -427,3 +427,114 @@ test "fractional disclosure preserves a full line only when its column fits" {
             n.shortened == !fits && (n.bounds.h == 20.0) == fits && n.bounds.h <= 20.0 })
     }
 }
+
+priv struct LinkProbe {
+    priv visits: u64 = 0
+    priv typed: u64 = 0
+    priv disabled: bool = false
+}
+
+impl Application for LinkProbe {
+    fn view(app: LinkProbe, mut f: Frame) {
+        let theme = WidgetTheme.light()
+        theme.accent = 0x2255bbff
+        let item = link("guide","Read the guide",PanelEvent.Open).h(28.0).disabled(app.disabled)
+        if app.visits > 0 { item = item.color(0x663399ff) }
+        assert f.show_actions<PanelEvent>(row().align(.Start,.Start).child(move item),theme)
+    }
+    fn event(mut app: LinkProbe, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if e.kind == .Text { app.typed += 1 }
+        if f.action<PanelEvent>(e) is .Some(.Open) {
+            app.visits += 1
+            return .Redraw
+        }
+        .Quiet
+    }
+}
+
+test "a regular link uses the UI line box even with compact host metrics" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,60.0))
+    f.set_label_metrics("Learn more",13.0,400,.{width:70.0,height:16.0,baseline:13.0})
+    assert f.show_actions<PanelEvent>(col().align(.Start,.Start).child(link("guide","Learn more",PanelEvent.Open)),WidgetTheme.light())
+    f.commit()
+    assert f.target_bounds(f.path(["guide"])) == .Some(Rect.new(0.0,0.0,70.0,20.0))
+}
+
+test "links share one focusable target for pointer, keyboard and accessible navigation" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,100.0))
+    f.focused = true
+    f.set_reduced_motion(true)
+    let app = LinkProbe {}
+    let out = Commands.new()
+    let p = Packet { width:320.0,height:100.0 }
+    draw(app,mut f,p)
+    let key = f.path(["guide"])
+    assert f.tab_order() == [key] && f.access.len() == 1 && f.access.actionable(key)
+    assert f.access.find(key,.Link).is_some() && f.hit(6.0,10.0) == key
+    assert f.scene.commands.any({ c => c is .Text { color,.. } && color == 0x2255bbff })
+    assert !f.scene.commands.any({ c => c is .Box { rect,.. } && rect.h == 1.0 })
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{key:9} },mut out)
+    draw(app,mut f,p)
+    assert f.focus == key && f.access.find(key,.Link,.{focused:true}).is_some()
+    assert f.scene.commands.any({ c => c is .Box { rect,color,.. } && rect.h == 1.0 && color == 0x2255bbff })
+    for code in [13u64,32] {
+        let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:code}},mut out)
+    }
+    let _ = dispatch(mut app,mut f,.{kind:.Text,data:.{},text:" "},mut out)
+    assert app.visits == 2 && app.typed == 0
+    let press = Packet { key:1,x:6.0,y:10.0 }
+    let _ = dispatch(mut app,mut f,.{kind:.Down,data:press},mut out)
+    let _ = dispatch(mut app,mut f,.{kind:.Up,data:press},mut out)
+    assert app.visits == 3
+    let activate = Event { kind:.Activate,data:.{key} }
+    assert f.change<PanelEvent>(activate) is .Some(action) && action.change is .Press
+    let _ = dispatch(mut app,mut f,activate,mut out)
+    draw(app,mut f,p)
+    assert app.visits == 4 && f.scene.commands.any({ c => c is .Text { color,.. } && color == 0x663399ff })
+    app.disabled = true
+    draw(app,mut f,p)
+    assert f.access.find(key,.Link,.{disabled:true}).is_some() && !f.access.actionable(key)
+    assert f.hit(6.0,10.0) == 0 && f.tab_order().is_empty() && f.action<PanelEvent>(activate).is_none()
+    let _ = dispatch(mut app,mut f,activate,mut out)
+    assert app.visits == 4
+}
+
+test "link truncation preserves the full name and only requests a hint for shortened labels" {
+    for width in [68.0f32,320.0] {
+        let app = LinkProbe {}
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,110.0))
+        let out = Commands.new()
+        f.focused = true
+        f.enable_inspection(true)
+        f.set_reduced_motion(true)
+        let p = Packet { width,height:110.0 }
+        draw_at(app,mut f,p,0)
+        let key = f.path(["guide"])
+        let short = width < 100.0
+        assert form_name(f) == "Read the guide"
+        assert f.snapshot().nodes.any({ n => n.key == key && n.role == "link" && n.label == "Read the guide" && n.shortened == short })
+        let _ = dispatch(mut app,mut f,.{kind:.Move,data:.{x:6.0,y:10.0}},mut out)
+        draw_at(app,mut f,p,100000000)
+        assert f.scene.commands.any({ c => c is .Box { rect,.. } && rect.h == 1.0 && rect.right() <= width })
+        draw_at(app,mut f,p,900000000)
+        assert f.hint.visible == short
+    }
+}
+
+test "custom disabled artwork can keep its color without restoring any input" {
+    for dim in [true,false] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,48.0))
+        let item = row().named("book").press("Open",PanelEvent.Open).long_press(PanelEvent.Pin)
+            .fill(0x334466ff).child(text("Unavailable"))
+        let face = if dim { item.disabled() } else { item.disabled(true,false) }
+        assert f.show_actions<PanelEvent>(move face)
+        f.commit()
+        let key = f.path(["book"])
+        assert f.access.find(key,.Button,.{ disabled:true }).is_some()
+        assert f.hit(30.0,20.0) == 0 && f.tab_order().is_empty() && f.holds.is_empty()
+        assert f.action<PanelEvent>(.{ kind:.Activate,data:.{ key } }).is_none()
+        assert f.scene.commands.any({ cmd => cmd is .Premium { kind,width,.. } && kind == 9 && width == 0.48 }) == dim
+        let built_in = button("action","Open",PanelEvent.Open).disabled(true,dim)
+        assert built_in.widget is .Some(view) && view.style.disabled && !built_in.inactive
+    }
+}

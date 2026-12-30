@@ -162,6 +162,7 @@ priv struct TreeSlot {
     priv id: u64
     priv closed: Option<u64> = .None
     priv height: f32 = TREE_HEIGHT
+    priv velocity: f32 = 0.0
     priv alpha: f32 = 1.0
     priv arriving: bool = false
 }
@@ -215,12 +216,12 @@ priv fn tree_opacity(mut f: Frame, index: u64, slot: TreeSlot) -> f32 {
     std.num.clamp(alpha,0.0,1.0)
 }
 
-// Rune 4db55851 rune-core growth.rs advances each closing slot separately.
-// For a fixed 24 DIP row only the near-target speed cap binds. Sample
-// from rest so a missed paint cannot restart it.
-priv fn tree_gap(seconds: f64) -> f32 {
-    let x = TREE_HEIGHT.to_f64()
-    let v = 0.0f64
+// Rune 4db55851 motion/tracks/growth.rs retargets at the first paint
+// after the hold and integrates that whole frame, including the part
+// before the deadline. Each gap keeps its own velocity across paints.
+priv fn tree_gap(mut slot: TreeSlot, seconds: f64) {
+    let x = slot.height.to_f64()
+    let v = slot.velocity.to_f64()
     let left = std.num.min(1.0,seconds)
     while left > 0.000001 && x > 0.0 {
         let dt = std.num.min(1.0/240.0,left)
@@ -229,9 +230,10 @@ priv fn tree_gap(seconds: f64) -> f32 {
         x -= d
         v = -d/dt
         left -= dt
-        if x <= 1.0/128.0 && v.abs() <= 0.5 { return 0.0 }
+        if x <= 1.0/128.0 && v.abs() <= 0.5 { x = 0.0; break }
     }
-    x.to_f32()
+    slot.height = x.to_f32()
+    slot.velocity = v.to_f32()
 }
 
 priv fn tree_departure(f: Frame, slot: TreeSlot) -> TreeSlot {
@@ -239,20 +241,22 @@ priv fn tree_departure(f: Frame, slot: TreeSlot) -> TreeSlot {
     let age = f.time_ns.saturating_sub(start)
     let step = if f.handle == 0 { f.animation.interval } else { 8333333u64 }
     let fade = age.saturating_add(step).to_f64()/1000000000.0
-    let next = TreeSlot { id:slot.id,closed:.Some(start) }
+    let next = TreeSlot { id:slot.id,closed:.Some(start),height:slot.height,velocity:slot.velocity }
     if f.reduced_motion {
         next.alpha = 1.0-Easing.EaseInOut.eval((fade/0.18).to_f32())
         if age >= 150000000 { next.height = 0.0 }
     } else {
         next.alpha = spring_sample(1.0,0.0,std.f64.TAU/0.24,1.0,fade).x.to_f32()
-        if age >= 150000000 { next.height = tree_gap(fade-0.15) }
+        if age >= 150000000 {
+            tree_gap(mut next,f.time_ns.saturating_sub(f.animation.painted_ns).to_f64()/1000000000.0)
+        }
     }
     next
 }
 
 priv fn tree_row<T: std.Json>(node: TreeNode, selection: RowSelection, message: T, theme: WidgetTheme, scale: f32) -> El {
     let item = data_row(node.id,node.label,selection,.TreeItem,message,theme)
-        .radius(4.0).disabled(node.disabled).align(.Start,.Center)
+        .radius(4.0).disabled(node.disabled,false).align(.Start,.Center)
     item.row_layout = .Branch(.{ id:node.id })
     item.value = "Level ${node.depth+1}"
     item.push(el().w(6.0+14.0*node.depth.to_f32()))
@@ -283,18 +287,8 @@ pub fn Frame.tree<T: std.Json>(mut f: Frame, tree: Tree, message: T, theme: Widg
         tree_row(tree.nodes[tree.visible[i]],tree.selection,message,theme,scale)
     }
     let owner = f.identified(tree.name)
-    let cancel_press = false
     for old in f.scrolls {
         if old.key != owner { continue }
-        if !f.paint_only && f.pressed != 0 {
-            for stop in old.stops {
-                if stop.key != f.pressed { continue }
-                let row = (old.rows.top(stop.row)/TREE_HEIGHT.to_f64()).round().to_u64()
-                let id = if row < tree.visible.len() { tree_id(tree.nodes,tree.visible,row) } else { 0 }
-                cancel_press = id == 0 || f.find_key(owner,"$id") != .Some(f.pressed)
-                break
-            }
-        }
         let .Fixed(range) = rows.row_layout else { break }
         let height = tree.visible.len().to_f64()*TREE_HEIGHT.to_f64()
         // Programmatic changes still settle immediately under reduced motion.
@@ -333,7 +327,6 @@ pub fn Frame.tree<T: std.Json>(mut f: Frame, tree: Tree, message: T, theme: Widg
         }
         break
     }
-    if cancel_press { f.pressed = 0 }
     row_pane(move rows,tree.name,.Tree,tree.selection)
 }
 
@@ -398,6 +391,7 @@ priv fn tree_search(mut t: Tree, e: Event) -> RowReply {
 
 /// Route input for this outline before application shortcuts and report activation by stable ID.
 pub fn Tree.handle(mut t: Tree, e: Event, f: Frame, mut out: Commands) -> RowReply {
+    if reserved_chord(e) { return .Ignored }
     let owner = f.identified(t.name)
     if owner == 0 || !f.order.contains(owner) { return .Ignored }
     if e.kind is .Blur | .Cancel | .Down || !f.has_focus(owner) { t.prefix = "" }

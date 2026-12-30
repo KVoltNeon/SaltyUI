@@ -1228,3 +1228,240 @@ test "transfer feedback shares one action tree and sleeps when complete" {
         assert !f.animating() && f.focus == f.path(["files","details"])
     }
 }
+
+@derive(Copy, Eq, std.Json)
+priv enum FindAction { Previous, Next, Close }
+
+priv fn find_icon(move glyph: salty.Icon, size: f32) -> salty.Icon {
+    glyph.style.size = size
+    glyph.style.stroke = 1.0
+    glyph.style.color = .Muted
+    move glyph
+}
+
+priv struct FindRecipe {
+    priv body: salty.Document
+    priv query: salty.Field
+    priv hits: Vec<(u64,u64)> = []
+    priv current: u64 = 0
+    priv open: bool = true
+}
+
+impl salty.Application for FindRecipe {
+    fn view(app: FindRecipe, mut f: salty.Frame) {
+        let page = salty.col().gap(8.0)
+        let theme = salty.WidgetTheme.light()
+        theme.height = 24.0
+        let marks: Vec<salty.TextMark> = []
+        if app.open {
+            let count = app.hits.len()
+            let bar = salty.row().gap(4.0).h(32.0).padding(8.0,4.0).fill(theme.subtle)
+                .child(salty.field("query",app.query,"Find",.{},true).grow())
+            if !app.query.document.text().is_empty() {
+                let count_text = if count == 0 { "No matches" } else { "${app.current+1} of $count" }
+                let ink = if count == 0 { 0xa83634ff } else { theme.muted }
+                // Reserve space for both counters so stepping does not resize the field.
+                let digits = std.text.repeat("8","$count".len())
+                let sample = if count == 0 { "No matches" } else { "$digits of $digits" }
+                let width = f.label_width(sample,theme.caption,400)+8.0
+                bar.push(salty.status("matches",count_text,.{ size:theme.caption,color:ink,text:.{ align:.Center } }).w(width))
+            }
+            bar.push(salty.el().size(5.0,16.0).center().child(salty.el().size(1.0,16.0).fill(0x0000001a)))
+            let quiet = salty.Style { intent:.Quiet }
+            bar.push(salty.icon_button("prev","Previous match",find_icon(salty.Icon.chevron_up(),10.0),FindAction.Previous,quiet).disabled(count == 0).keep_selection())
+            bar.push(salty.icon_button("next","Next match",find_icon(salty.Icon.chevron_down(),10.0),FindAction.Next,quiet).disabled(count == 0).keep_selection())
+            bar.push(salty.icon_button("close","Close",find_icon(salty.Icon.close(),14.0),FindAction.Close,quiet))
+            page.push(move bar)
+            for i in 0..count {
+                let hit = app.hits[i]
+                marks.push(.{ first:hit.0,last:hit.1,background:if i == app.current { 0xffb11394 } else { 0xfec84b6b } })
+            }
+        }
+        page.push(salty.paragraph("body",app.body.text().to_owned()).marks(move marks))
+        assert f.show_actions<FindAction>(move page,theme)
+    }
+    fn event(mut app: FindRecipe, e: salty.Event, f: salty.Frame, mut out: salty.Commands) -> salty.Update {
+        if !app.open { return .Quiet }
+        let action = f.action<FindAction>(e)
+        if !app.query.composing() && e.kind == .KeyDown && e.data.modifiers & 22 == 0 {
+            if e.data.key == 13 && f.has_focus(70) { action = .Some(if e.shift() { .Previous } else { .Next }) }
+            if e.data.key == 27 && !e.shift() && !e.key_repeat() &&
+                (f.has_focus(70) || f.has_focus(f.path(["prev"])) || f.has_focus(f.path(["next"])) || f.has_focus(f.path(["close"]))) {
+                action = .Some(.Close)
+            }
+        }
+        if action == .Some(.Close) { app.open = false; out.send(.Focus(0)); return .Redraw }
+        if action.is_some() {
+            let n = app.hits.len()
+            if n == 0 { return .Quiet }
+            let step = if action == .Some(.Previous) { n-1 } else { 1 }
+            app.current = (app.current+step)%n
+        } else {
+            let prior: str = app.query.document.text().to_owned()
+            if !app.query.handle(e,f,mut out) { return .Quiet }
+            if prior == app.query.document.text() { return .Redraw }
+            app.hits = app.body.find(app.query.document.text().to_owned())
+            app.current = 0
+            if app.hits.is_empty() { app.body.select(0,false); return .Redraw }
+        }
+        let hit = app.hits[app.current]
+        app.body.select(hit.0,false)
+        app.body.select(hit.1,true)
+        .Redraw
+    }
+}
+
+test "find bar wraps over highlighted document matches without stepping through preedit" {
+    let app = FindRecipe { body:salty.Document.new("Café and cafe"),query:salty.Field.new(70) }
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,360.0,140.0))
+    let out = salty.Commands.new()
+    f.focused = true
+    let size = salty.Packet { width:360.0,height:140.0 }
+    salty.draw(app,mut f,size)
+    assert f.access.find(70,.Editor).is_some()
+    assert !f.access.contains(f.path(["matches"]))
+    assert f.access.find(f.path(["prev"]),.Button,.{ disabled:true }).is_some()
+    assert f.access.find(f.path(["next"]),.Button,.{ disabled:true }).is_some()
+    assert f.request_focus(70)
+    let _ = salty.dispatch(mut app,mut f,.{ kind:.Text,data:.{},text:"cafe" },mut out)
+    salty.draw(app,mut f,size)
+    assert app.body.selected() == "Café" && app.hits.len() == 2
+    assert f.access.find(70,.Editor,.{ focused:true }).is_some()
+    assert f.access.find(f.path(["matches"]),.Status).is_some()
+    let _ = salty.dispatch(mut app,mut f,.{ kind:.Activate,data:.{ key:f.path(["next"]) } },mut out)
+    assert app.body.selected() == "cafe"
+    let _ = salty.dispatch(mut app,mut f,.{ kind:.Activate,data:.{ key:f.path(["prev"]) } },mut out)
+    assert app.body.selected() == "Café" && f.has_focus(70)
+    let enter = salty.Event { kind:.KeyDown,data:.{ key:13 } }
+    let _ = salty.dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:13,modifiers:1 } },mut out)
+    assert app.body.selected() == "cafe"
+    let _ = salty.dispatch(mut app,mut f,.{ kind:.Composition,data:.{},text:"仮" },mut out)
+    let _ = salty.dispatch(mut app,mut f,enter,mut out)
+    assert app.current == 1 && app.query.composing()
+    let escape = salty.Event { kind:.KeyDown,data:.{ key:27 } }
+    let _ = salty.dispatch(mut app,mut f,escape,mut out)
+    assert app.open && !app.query.composing()
+    let _ = salty.dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 } },mut out)
+    assert app.open
+    let _ = salty.dispatch(mut app,mut f,enter,mut out)
+    assert app.current == 0 && app.body.selected() == "Café"
+    let _ = salty.dispatch(mut app,mut f,.{ kind:.Text,data:.{},text:"z" },mut out)
+    salty.draw(app,mut f,.{ width:780.0,height:140.0 })
+    assert app.hits.is_empty() && app.body.selected().is_empty()
+    assert f.access.find(f.path(["matches"]),.Status).is_some()
+    assert f.access.find(f.path(["next"]),.Button,.{ disabled:true }).is_some()
+    assert f.request_focus(f.path(["close"]))
+    let _ = salty.dispatch(mut app,mut f,escape,mut out)
+    assert !app.open
+}
+
+@derive(Copy,std.Json)
+priv enum ShortcutAction { Record, Help }
+
+priv struct ShortcutRecipe {
+    priv recorder: salty.ShortcutRecorder
+    priv help: bool = false
+}
+
+impl salty.Application for ShortcutRecipe {
+    fn view(app: ShortcutRecipe, mut f: salty.Frame) {
+        let theme = salty.WidgetTheme.dark()
+        assert f.show_actions<ShortcutAction>(salty.col().pad(12.0).gap(12.0)
+            .child(salty.shortcut_recorder("binding",app.recorder,"Open shortcut",ShortcutAction.Record,theme))
+            .child(salty.keycaps("example",["Ctrl","Shift","p"],theme))
+            .child(salty.link("help","Learn more",ShortcutAction.Help)),theme)
+    }
+    fn event(mut app: ShortcutRecipe, e: salty.Event, f: salty.Frame, mut _out: salty.Commands) -> salty.Update {
+        match app.recorder.handle(e,f) {
+            .Propose(next) => {
+                let taken = next == .Some(salty.Keystroke.new(80,3))
+                let _ = app.recorder.finish(if taken { "Already in use" } else { "" })
+            }
+            .Ignored => {
+                let .Some(action) = f.action<ShortcutAction>(e) else { return .Quiet }
+                if action is .Record { app.recorder.begin(e.data.key) }
+                else { app.help = true }
+            }
+            _ => {}
+        }
+        .Redraw
+    }
+}
+
+test "a packaged shortcut recorder keeps the old binding until accepted" {
+    let app = ShortcutRecipe { recorder:salty.ShortcutRecorder.new() }
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,292.0,190.0))
+    let out = salty.Commands.new()
+    f.focused = true
+    let size = salty.Packet { width:292.0,height:190.0 }
+    salty.draw(app,mut f,size)
+    assert f.tab_order() == [f.path(["binding"]),f.path(["help"])]
+    let _ = salty.dispatch(mut app,mut f,.{kind:.Activate,data:.{key:f.path(["binding"])}},mut out)
+    let _ = salty.dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:80,modifiers:3}},mut out)
+    assert app.recorder.recording() && app.recorder.error() == "Already in use"
+    assert app.recorder.value().is_none()
+    salty.draw(app,mut f,size)
+    assert f.access.find(f.path(["binding-error"]),.Alert).is_some()
+    let _ = salty.dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:76,modifiers:2}},mut out)
+    assert app.recorder.value() == .Some(salty.Keystroke.new(76,2))
+    let _ = salty.dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:9}},mut out)
+    let _ = salty.dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:13}},mut out)
+    assert app.help && f.has_focus(f.path(["help"]))
+}
+
+test "a packaged numeric keypad sends typed edits to the existing editor" {
+    let amount = salty.NumberField.new(91)
+    let pad = salty.number_pad<salty.PadKey>("pad",.{ decimal:true }) { key => key }
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,240.0,352.0))
+    f.begin(.{ width:240.0,height:352.0 })
+    assert f.show_actions<salty.PadKey>(salty.col().gap(8.0)
+        .child(salty.number_field("amount",amount,"Total")).child(move pad))
+    f.commit()
+    assert f.tab_order() == [91u64]
+    for name in ["1","decimal","5"] {
+        let e = salty.Event { kind:.Activate,data:.{ key:f.path(["pad",name.clone()]) } }
+        let .Some(key) = f.action<salty.PadKey>(e) else { assert false; return }
+        assert amount.apply(key)
+    }
+    assert amount.text() == "1.5"
+}
+
+test "a packaged wheel shares Picker choices and skips unavailable durations" {
+    let p = salty.Picker.new(91,0,10)
+    assert p.add(10,"10 min") && p.add(15,"15 min",true) && p.add(20,"20 min")
+    let wheel = salty.Wheel.new()
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,200.0,240.0))
+    f.focused = true
+    f.begin(.{width:200.0,height:240.0})
+    let duration = f.wheel_picker("duration",p,wheel,"Duration",1u64)
+    assert f.show_actions<u64>(salty.col().child(move duration))
+    f.commit()
+    let key = f.path(["duration"])
+    assert f.access.find(key,.SpinButton).is_some() && f.request_focus(key)
+    let out = salty.Commands.new()
+    assert wheel.handle(mut p,.{kind:.KeyDown,data:.{key:40}},f,mut out) == .Chosen(20)
+    assert p.selected == 20
+}
+
+@derive(Copy,std.Json)
+priv enum DatePadMessage { Field, Key(salty.PadKey) }
+
+test "a packaged date pad forwards digits only to the focused segment" {
+    let d = salty.DateTimeField.new("due",.Date,.{date:salty.CivilDate.new(2024,2,29)})
+    let f = salty.Frame.new(0,0,salty.Rect.new(0.0,0.0,260.0,360.0))
+    f.focused = true
+    f.begin(.{width:260.0,height:360.0})
+    let field = f.date_time_field(d,"Due",DatePadMessage.Field)
+    let pad = salty.number_pad<DatePadMessage>("pad",d.pad(f)) { key => DatePadMessage.Key(key) }
+    assert f.show_actions<DatePadMessage>(salty.col().gap(8.0).child(move field).child(move pad))
+    f.commit()
+    let out = salty.Commands.new()
+    assert d.apply(.Digit(1),f,mut out) == .Ignored
+    assert f.request_focus(f.path(["due","month"]))
+    for digit in ["1","2"] {
+        let e = salty.Event {kind:.Activate,data:.{key:f.path(["pad",digit.clone()])}}
+        let .Some(.Key(key)) = f.action<DatePadMessage>(e) else { assert false; return }
+        assert d.apply(key,f,mut out) == .Changed
+    }
+    assert d.value().date == salty.CivilDate.new(2024,12,29)
+}

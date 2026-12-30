@@ -853,7 +853,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--blood",
-        help="explicit path to the BLOOD 0.0.26 executable",
+        help="explicit path to the BLOOD 0.0.27 executable",
     )
     parser.add_argument(
         "--root",

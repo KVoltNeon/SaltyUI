@@ -47,7 +47,7 @@ blood build desk.main --release -o counter.exe
 
 ## Switch between releases and local development
 
-If you started with v0.3.0 on BLOOD 0.0.25, first [update the app's workspace pin](toolchain.md#upgrading-a-workspace). Keep the committed `salty.lock` intact for local testing. Returning to the original workspace also requires restoring its compiler pin and selecting BLOOD 0.0.25.
+To try the 0.5.0 checkout from a published starter, first [update the app's workspace pin](toolchain.md#upgrading-a-workspace) to BLOOD 0.0.27. Keep the committed `salty.lock` intact for local testing. To reproduce the original build, restore the workspace pin and select BLOOD 0.0.26 for v0.4.0 or BLOOD 0.0.25 for v0.3.0.
 
 | Goal | Run at the app workspace root |
 | --- | --- |

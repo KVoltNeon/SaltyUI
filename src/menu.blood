@@ -28,6 +28,7 @@ priv struct MenuPoint {
     priv point: Point
     priv pointer: bool
     priv revision: u64
+    priv selection: Option<(u64,u64)> = .None
 }
 
 /// A checked command reports its current value. The app applies the change.
@@ -38,6 +39,8 @@ pub struct MenuItem {
     /// Render a mutually exclusive choice. Supply checked and update the group in the app.
     pub radio: bool = false
     pub disabled: bool = false
+    /// Optional ASCII letter or digit to invoke this row from an open menu.
+    pub access_key: str = ""
 }
 
 /// A command menu. Reuse picker focus, dismissal and navigation without
@@ -48,6 +51,7 @@ pub struct Menu<T> {
     priv aim: MenuAim = .{}
     priv secondary: u64 = 0
     priv anchor: Option<MenuPoint> = .None
+    priv mnemonic: u64 = 0
 }
 
 pub enum MenuReply<T> { Ignored, Consumed, Changed, Run { action: T } }
@@ -70,10 +74,10 @@ pub fn Menu.add<T>(mut m: Menu<T>, id: u64, label: str, move action: T, options:
 
 /// The child's trigger key becomes the parent row. All item keys must be
 /// unique across the tree, including commands in closed branches.
-pub fn Menu.submenu<T>(mut m: Menu<T>, label: str, move child: Menu<T>) -> bool {
-    if !has_name(label) || child.rows.len() == 0 || !m.rows.add(child.rows.trigger,label) { return false }
+pub fn Menu.submenu<T>(mut m: Menu<T>, label: str, move child: Menu<T>, access_key: str = "") -> bool {
+    if !has_name(label) || !valid_access_key(access_key) || child.rows.len() == 0 || !m.rows.add(child.rows.trigger,label) { return false }
     close_menu(mut child.rows)
-    m.rows.commands.push(.{})
+    m.rows.commands.push(.{ access_key:access_key.clone() })
     m.rows.branches.push(move child.rows)
     m.actions.append_move(move child.actions)
     true
@@ -81,7 +85,12 @@ pub fn Menu.submenu<T>(mut m: Menu<T>, label: str, move child: Menu<T>) -> bool 
 
 priv fn update_command(mut p: Picker, id: u64, options: MenuItem) -> bool {
     if p.positions.lookup(id) is .Some(i) {
-        if p.branches.any({ child => child.trigger == id }) { return false }
+        for child in mut p.branches {
+            if child.trigger != id { continue }
+            if options.checked.is_some() || !options.shortcut.is_empty() { return false }
+            if options.disabled { close_menu(mut child) }
+            break
+        }
         p.commands[i] = options.clone()
         p.choices[i].disabled = options.disabled
         if p.open && p.active() == 0 { p.show() }
@@ -93,13 +102,41 @@ priv fn update_command(mut p: Picker, id: u64, options: MenuItem) -> bool {
     false
 }
 
-priv fn valid_command(options: MenuItem) -> bool {
-    !options.shortcut.contains("\u{0}") && (!options.radio || options.checked.is_some())
+// Rune overlays/menu/access_key.rs uses explicit opt-in keys. Only these
+// printable keys have a shared physical event code on all desktop hosts.
+priv fn menu_key(value: str) -> u64 {
+    if value.len() != 1 { return 0 }
+    let code = value.byte(0).to_u64()
+    if code >= 97 && code <= 122 { return code-32 }
+    if code >= 65 && code <= 90 || code >= 48 && code <= 57 { return code }
+    0
 }
 
-/// Refresh a command without changing its key, order or action.
+priv fn valid_access_key(value: str) -> bool { value.is_empty() || menu_key(value) != 0 }
+
+// GTK text commits may omit modifiers. Require a matching plain key press
+// before routing a commit as a command, and retire it on IME or focus changes.
+priv fn menu_commit(mut pending: u64, e: Event, f: Frame, active: bool) -> u64 {
+    if !active || !f.focused || f.pending_focus.is_some() || f.composing_field != 0 || e.alt() || e.control() {
+        pending = 0
+        return 0
+    }
+    let prior = pending
+    if e.kind is .Down | .Blur | .Cancel | .Composition | .KeyUp | .KeyDown | .Text | .Activate | .Focus {
+        pending = if e.kind == .KeyDown && !e.key_repeat() { e.data.key } else { 0 }
+    }
+    if e.kind == .Text && menu_key(e.text) == prior { prior } else { 0 }
+}
+
+priv fn valid_command(options: MenuItem) -> bool {
+    valid_access_key(options.access_key) && !options.shortcut.contains("\u{0}") && (!options.radio || options.checked.is_some())
+}
+
+/// Refresh a command or disable a submenu without changing its key or order.
 pub fn Menu.update<T>(mut m: Menu<T>, id: u64, options: MenuItem) -> bool {
-    valid_command(options) && update_command(mut m.rows,id,options)
+    if !valid_command(options) || !update_command(mut m.rows,id,options) { return false }
+    if options.disabled && m.aim.key == id { m.aim = .{} }
+    true
 }
 
 priv fn close_menu(mut p: Picker) {
@@ -259,8 +296,10 @@ priv fn shared_commands(p: Picker, f: Frame) -> bool {
     p.bar || f.popup is .Some(layer) && layer.context_target != 0
 }
 
-priv fn command_input(mut p: Picker, e: Event, f: Frame, mut out: Commands, nested: bool) -> PickerReply {
+priv fn command_input(mut p: Picker, e: Event, f: Frame, mut out: Commands, nested: bool, mnemonic: u64) -> PickerReply {
     let arrow = e.kind == .KeyDown && !e.alt() && !e.control() && !e.shift() && !e.key_repeat()
+    // Menu dismissal requires a fresh, plain Escape at every depth.
+    if p.open && e.kind == .KeyDown && e.data.key == 27 && !arrow { return .Consumed }
     // A dismissal may arrive before the newly requested layer is painted.
     let dismiss = e.kind == .Blur || e.kind == .Cancel ||
         (e.kind == .KeyDown && e.data.key == 9 && !e.control() && !e.alt())
@@ -272,9 +311,30 @@ priv fn command_input(mut p: Picker, e: Event, f: Frame, mut out: Commands, nest
             close_menu(mut child)
         }
         if child.open && (!child.preview || (e.kind == .Activate && child.positions.contains(e.data.key))) {
-            let reply = command_input(mut child,e,f,mut out,true)
+            let reply = command_input(mut child,e,f,mut out,true,mnemonic)
             if reply is .Chosen(_) { p.close() }
             return reply
+        }
+    }
+    if mnemonic != 0 && p.open && f.popup_trigger() == p.trigger {
+        let first = p.matches.len()
+        for step in 0..p.matches.len() {
+            let at = (p.cursor+1+step)%p.matches.len()
+            let i = p.matches[at]
+            if p.choices[i].disabled || menu_key(p.commands[i].access_key) != mnemonic { continue }
+            if first < p.matches.len() {
+                p.cursor = first
+                p.reveal = true
+                p.prefix = ""
+                return .Changed
+            }
+            first = at
+        }
+        if first < p.matches.len() {
+            let id = p.choices[p.matches[first]].id
+            if !f.access.actionable(id) { return .Consumed }
+            p.cursor = first
+            return invoke_row(mut p,id,false)
         }
     }
     if p.open && arrow && (e.data.key == 27 || (nested && e.data.key == 37)) {
@@ -335,7 +395,11 @@ priv fn context_input<T>(mut m: Menu<T>, e: Event, f: Frame) -> MenuReply<T> {
     }
     m.secondary = 0
     m.aim = .{}
-    m.anchor = .Some(.{ owner:target,point,pointer,revision:f.revision })
+    let anchor = MenuPoint { owner:target,point,pointer,revision:f.revision }
+    if f.reading is .Some(r) && r.owner == target && r.document.first() < r.document.last() {
+        anchor.selection = .Some((r.document.first(),r.document.last()))
+    }
+    m.anchor = .Some(anchor)
     m.rows.show()
     .Changed
 }
@@ -343,6 +407,8 @@ priv fn context_input<T>(mut m: Menu<T>, e: Event, f: Frame) -> MenuReply<T> {
 /// Handle before page shortcuts, including while closed. A context menu
 /// receives both secondary press events and unhandled Menu or Shift+F10.
 pub fn Menu.handle<T: std.Clone>(mut m: Menu<T>, e: Event, f: Frame, mut out: Commands) -> MenuReply<T> {
+    if reserved_chord(e) { m.mnemonic = 0; return .Ignored }
+    let mnemonic = menu_commit(mut m.mnemonic,e,f,m.rows.open)
     if m.rows.open && m.anchor is .Some(at) {
         if at.revision != f.revision && !(f.popup is .Some(layer) && layer.restore == m.rows.trigger &&
             layer.context_target == at.owner) {
@@ -361,7 +427,7 @@ pub fn Menu.handle<T: std.Clone>(mut m: Menu<T>, e: Event, f: Frame, mut out: Co
     }
     let opened = !m.rows.open && e.kind == .Activate && f.pointer_focus == m.rows.trigger
     let reply = command_hover(mut m.rows,mut m.aim,e,f,mut out)
-    if reply == .Ignored { reply = command_input(mut m.rows,e,f,mut out,false) }
+    if reply == .Ignored { reply = command_input(mut m.rows,e,f,mut out,false,mnemonic) }
     if opened && m.rows.open {
         for i in 0..m.rows.commands.len() {
             if m.rows.commands[i].checked == .Some(true) && !m.rows.choices[i].disabled {
@@ -405,16 +471,29 @@ pub fn Frame.context_menu<T>(mut f: Frame, trigger: [str], model: Menu<T>, label
     // A disabled or covered control can retain its key. A secondary press
     // requires the same menu to have remained attached and reachable.
     let token = "?context/$key"
+    let selected: Option<(u64,u64)> = .None
     let same = f.staging && f.saved[0].order.contains(target) && f.ids.keys.lookup(token) == .Some(target)
+    if (model.secondary != 0 || model.rows.open) && f.reading is .Some(r) &&
+        r.owner == target && r.document.first() < r.document.last() {
+        if f.focus == target && f.ids.live.lookup("?nav-selection") != .Some(target) && selection_source(f,r) {
+            selected = .Some((r.document.first(),r.document.last()))
+        } else { same = false }
+    }
     let since = if same { f.ids.keys.get(binding) ?? f.revision+1 } else { f.revision+1 }
     f.ids.live.insert(move binding,since)
     f.ids.live.insert(move token,target)
     let .Some(at) = model.anchor else { return true }
     if at.owner != target || model.rows.open && at.revision != f.revision &&
         !(f.last_popup is .Some(old) && old.restore == key && old.context_target == target) { return true }
+    // Validate the selected source before the popup isolates input. Keep its
+    // painted highlight without publishing background labels as active targets.
+    let preserve = model.rows.open && at.selection.is_some()
+    if preserve && at.selection != selected { return true }
+    let reading: Option<StaticSelection> = if preserve { f.reading.take() } else { .None }
     let progress = picker_presence(mut f,model.rows,theme)
     let point = Rect.new(at.point.x,at.point.y,0.0,0.0)
     picker_layer(mut f,model.rows,point,model.rows.command_width,label,theme,progress,false,[],0.0,.Some(at))
+    if preserve { f.reading = move reading }
     true
 }
 

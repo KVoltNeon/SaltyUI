@@ -51,6 +51,13 @@ pub fn El.scroll(move e: El, move options: Scroll = .{}) -> El {
     move e
 }
 
+/// Hold this header against the top of a scrolling column until its parent
+/// section ends. Use a filled background to cover content scrolling beneath.
+pub fn El.sticky_top(move e: El, inset: f32 = 0.0) -> El {
+    e.sticky_inset = .Some(if inset.is_finite() { inset } else { 0.0 })
+    move e
+}
+
 /// Build a scrolling column of fixed-height rows by zero-based index. Give the
 /// list a window-unique name. Use .grow() or .h() when placing it in a column.
 /// One extra row on each side lets Tab reach a neighboring row.
@@ -186,6 +193,8 @@ priv const ROW_HOVER_HOLD_NS: u64 = 100000000
 @derive(Copy)
 priv struct ScrollInput {
     priv goal: f64 = 0.0
+    // Latest direct wheel position in this batch, before any queued ease.
+    priv immediate: Option<f64> = .None
     priv direct: bool = true
     priv changed: u64 = 0
     priv hover_due: u64 = 0
@@ -197,7 +206,7 @@ priv struct ScrollInput {
 // Animate distance remaining, never an absolute billion-DIP coordinate.
 // Both row construction and paint sample this same, uncommitted motion.
 priv fn pane_motion(f: Frame, key: u64, input: ScrollInput, origin: f64) -> Motion {
-    let from: Option<f32> = if input.intent == .Manual { .Some((origin-input.goal).to_f32()) } else { .None }
+    let from: Option<f32> = if input.intent == .Manual { .Some(((input.immediate ?? origin)-input.goal).to_f32()) } else { .None }
     scroll_motion(f,key,650,0.0,input.changed,input.direct,false,from)
 }
 
@@ -309,7 +318,8 @@ priv fn wheel_step(f: Frame, prior: WheelEase, input: ScrollInput, origin: f64, 
     let scale = wheel_scale(f)
     let start = wheel_start(f,input.changed)
     let w = if input.intent == .Manual {
-        wheel_retarget(wheel_clamp_bounds(prior,hi,start,scale),std.num.clamp(origin,0.0,hi),goal,start,scale)
+        let old = if input.immediate.is_some() { WheelEase {} } else { wheel_clamp_bounds(prior,hi,start,scale) }
+        wheel_retarget(old,std.num.clamp(input.immediate ?? origin,0.0,hi),goal,start,scale)
     } else { wheel_clamp_bounds(prior,hi,f.time_ns,scale) }
     let (raw,_,active) = wheel_eval(w,f.time_ns)
     if !active {
@@ -348,6 +358,7 @@ priv struct ScrollPane {
     priv first: u64
     priv end: u64 = 0
     priv stops: Vec<ScrollStop> = []
+    priv headers: Vec<HeaderOrder> = []
     priv branches: Vec<TreeSlot> = []
     priv fades: Vec<TreeFade> = []
 }
@@ -423,7 +434,7 @@ priv fn scroll_view_box(mut f: Frame, v: View, box: Rect, parent: u64, key: u64,
     .None
 }
 
-priv fn scroll_focus_box(mut f: Frame, e: El, box: Rect, key: u64, theme: WidgetTheme) -> Option<Rect> {
+priv fn scroll_focus_box(mut f: Frame, e: El, box: Rect, key: u64, theme: WidgetTheme, top: f32) -> Option<Rect> {
     if !e.open || e.inactive || e.alpha <= 0.0 { return .None }
     if e.id == key { return .Some(box) }
     let area = el_content(e,box)
@@ -434,16 +445,43 @@ priv fn scroll_focus_box(mut f: Frame, e: El, box: Rect, key: u64, theme: Widget
     if e.children.is_empty() { return .None }
     let (tracks,cursor) = el_flow(e,area)
     let prior = 0.0f32
+    let band = 0.0f32
     for i in 0..e.children.len() {
         let child = e.children[i]
         if child.progress == 0.0 { continue }
         let rect = el_child_box(e,i,area,tracks,mut prior,mut cursor)
-        if scroll_focus_box(mut f,child,rect,key,theme) is .Some(target) { return .Some(target) }
+        if child.sticky_inset is .Some(inset) {
+            rect.y += sticky_shift(rect,area.bottom(),top,inset)
+        }
+        if scroll_focus_box(mut f,child,rect,key,theme,top) is .Some(target) {
+            return .Some(below_header(target,band))
+        }
+        if child.sticky_inset is .Some(inset) { band = std.num.max(0.0,rect.h+inset) }
     }
     .None
 }
 
-priv fn scroll_goal(mut p: ScrollPane, old: ScrollPane, options: Scroll, staged_focus: bool, fixed: bool) -> Option<ScrollStop> {
+// Include the reserved strip when revealing a target from above, without
+// changing the target's bottom edge when scrolling down.
+priv fn below_header(target: Rect, band: f32) -> Rect {
+    Rect.new(target.x,target.y-band,target.w,target.h+band)
+}
+
+priv fn header_band(e: El, row: u64) -> f32 {
+    for i in 0..row/2 {
+        let c = e.children[i]
+        if c.sticky_inset is .Some(inset) && c.open { return std.num.max(0.0,c.natural_h+inset) }
+    }
+    0.0
+}
+
+priv fn reveal_scroll_row(e: El, p: ScrollPane, row: u64, offset: f64) -> f64 {
+    let band = header_band(e,row)
+    if band <= 0.0 || band >= p.info.viewport.h { return p.rows.reveal(row,offset,p.info.viewport.h) }
+    std.num.max(0.0,p.rows.reveal(row,offset+band.to_f64(),p.info.viewport.h-band)-band.to_f64())
+}
+
+priv fn scroll_goal(mut p: ScrollPane, old: ScrollPane, e: El, options: Scroll, staged_focus: bool, fixed: bool) -> Option<ScrollStop> {
     let offset = old.origin
     p.input = if staged_focus && old.input.grip.is_none() {
         ScrollInput { goal: offset,intent: .Focus }
@@ -452,7 +490,7 @@ priv fn scroll_goal(mut p: ScrollPane, old: ScrollPane, options: Scroll, staged_
     // against fresh measurements. A missing row leaves ordinary anchoring intact.
     let request = std.mem.replace(mut p.input.request,0)
     if request != 0 && p.active && p.keys.find_index({ id => id == request }) is .Some(i) && p.rows.height(i) > 0.0 {
-        let y = p.rows.reveal(i,offset,p.info.viewport.h)
+        let y = reveal_scroll_row(e,p,i,offset)
         p.input = ScrollInput { goal: y,intent: .Manual }
         return .None
     }
@@ -485,7 +523,72 @@ priv fn scroll_row_box(e: El, p: ScrollPane, row: u64, width: f32, position: f64
     let child = e.children[row/2]
     let w = el_width(child,false,e.stretch,width,.{})
     let x = align_origin(p.info.viewport.x,width-w,e.horizontal)
-    Rect.new(x,p.info.viewport.y+(p.rows.top(row)-position).to_f32(),w,child.natural_h)
+    let box = Rect.new(x,p.info.viewport.y+(p.rows.top(row)-position).to_f32(),w,child.natural_h)
+    if child.sticky_inset is .Some(inset) {
+        let bottom = p.info.viewport.y+(p.rows.total()-position).to_f32()
+        box.y += sticky_shift(box,bottom,p.info.viewport.y,inset)
+    }
+    box
+}
+
+// Rune 4db55851 runtime/scroll/sticky.rs. Shift within the parent's content
+// box using the sampled scroll position. Keep measurement and anchoring intact.
+priv fn sticky_shift(box: Rect, bottom: f32, top: f32, inset: f32) -> f32 {
+    std.num.max(0.0,std.num.min(top+inset-box.y,bottom-box.bottom()))
+}
+
+priv struct StickyHeader {
+    priv child: u64
+    priv row: u64
+    priv box: Rect
+    priv stop: u64
+    priv first: u64
+}
+
+priv struct HeaderOrder {
+    priv first: u64
+    priv start: u64
+    priv end: u64
+}
+
+priv fn restore_header_order<T>(mut order: Vec<T>, range: HeaderOrder) {
+    for j in range.start..range.end {
+        let at = j
+        while at > range.first+(j-range.start) {
+            order.swap(at,at-1)
+            at -= 1
+        }
+    }
+}
+
+priv fn sticky_header(f: Frame, child: u64, box: Rect, bottom: f32, offset: f32, inset: f32) -> StickyHeader {
+    let pane = f.pending_scrolls[f.pending_scrolls.len()-1]
+    let rect = box
+    rect.y += sticky_shift(box,bottom,pane.info.viewport.y-offset,inset)
+    StickyHeader { child,row:f.scroll_row,box:rect,stop:pane.stops.len(),first:f.order.len() }
+}
+
+priv fn paint_sticky(mut f: Frame, e: El, h: StickyHeader, parent: u64, theme: WidgetTheme,
+    decorative: bool, origin: Point, offset: Point, mut masks: Vec<ElMask>, parent_fade: f32) {
+    let i = f.pending_scrolls.len()-1
+    let start = f.pending_scrolls[i].stops.len()
+    let hit = f.order.len()
+    let child = e.children[h.child]
+    let box = Rect.new(h.box.x+offset.x,h.box.y+offset.y,h.box.w,h.box.h)
+    f.scroll_row = h.row
+    if child.alpha > 0.0 && child.open {
+        let pane = f.pending_scrolls[i].key
+        block_pointer(mut f,box,.None,masks,false,0,pane)
+    }
+    render_el(mut f,child,h.box,parent,theme,decorative,origin,offset,mut masks,.Down,true,parent_fade)
+    // The header owns overlapping pixels and hits. Keyboard traversal still
+    // follows declaration order, including offscreen controls in the section.
+    let end = f.pending_scrolls[i].stops.len()
+    restore_header_order(mut f.pending_scrolls[i].stops,.{ first:h.stop,start,end })
+    if h.first < hit && hit < f.order.len() {
+        let last = f.order.len()
+        f.pending_scrolls[i].headers.push(.{ first:h.first,start:hit,end:last })
+    }
 }
 
 priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: WidgetTheme,
@@ -558,6 +661,19 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
     if options.follow_end { p.input.goal = limit }
     for old in f.scrolls {
         if old.key != e.id { continue }
+        // A reused row key can survive a reorder or a branch collapsing.
+        // Cancel before a later reversal can bring it back under the pointer.
+        // Compare logical positions, since virtual spacers change child indices.
+        if composite && !f.paint_only && f.pressed != 0 {
+            for stop in old.stops {
+                if stop.key != f.pressed { continue }
+                let at = p.keys.find_index { id => id == stop.key }
+                if at.is_none() || at is .Some(row) && p.rows.top(row) != old.rows.top(stop.row) {
+                    f.pressed = 0
+                }
+                break
+            }
+        }
         // A request made inside view belongs to this paint only.
         let staged = f.pending_focus == .Some(p.focus) && scroll_owns(old,p.focus)
         if staged { f.pending_focus = .None }
@@ -565,10 +681,10 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
         position = old.origin
         prior = old.wheel
         resized = viewport.w != old.info.viewport.w || viewport.h != old.info.viewport.h
-        if scroll_goal(mut p,old,options,staged,fixed) is .Some(stop) {
+        if scroll_goal(mut p,old,e,options,staged,fixed) is .Some(stop) {
             let box = scroll_row_box(e,p,stop.row,width,position)
-            let target = scroll_focus_box(mut f,e.children[stop.row/2],box,p.focus,theme)
-            focus = .Some(target ?? Rect.new(box.x,box.y+stop.inset,box.w,stop.height))
+            let target = scroll_focus_box(mut f,e.children[stop.row/2],box,p.focus,theme,viewport.y)
+            focus = .Some(below_header(target ?? Rect.new(box.x,box.y+stop.inset,box.w,stop.height),header_band(e,stop.row)))
         }
         if f.pending_focus is .Some(key) && scroll_owns(old,p.focus) {
             f.pending_focus = .None
@@ -576,11 +692,11 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
             for i in 0..e.children.len() {
                 if !p.active || old.input.grip.is_some() { break }
                 let box = scroll_row_box(e,p,row_slot(i),width,position)
-                let .Some(target) = scroll_focus_box(mut f,e.children[i],box,key,theme) else { continue }
+                let .Some(target) = scroll_focus_box(mut f,e.children[i],box,key,theme,viewport.y) else { continue }
                 p.focus = key
                 f.focus = key
                 p.input = ScrollInput { goal:position,direct:true,intent:.Focus }
-                focus = .Some(target)
+                focus = .Some(below_header(target,header_band(e,row_slot(i))))
                 break
             }
         }
@@ -602,7 +718,7 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
             }
         }
     } else if reveal && e.children.find_index({ c => c.local_name == p.reveal }) is .Some(i) {
-        p.input.goal = p.rows.reveal(row_slot(i),p.input.goal,viewport.h)
+        p.input.goal = reveal_scroll_row(e,p,row_slot(i),p.input.goal)
         p.input.direct = true
     }
     // Clamp the sampled position separately if an in-flight list shrank.
@@ -650,6 +766,7 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
         p.input.goal = goal
     }
     p.input.intent = .Auto
+    p.input.immediate = .None
     if !p.active || limit <= 0.0 { p.input.grip = .None }
     let label = if e.name.is_empty() { e.local_name } else { e.name }
     if p.active && !register_control(mut f,e.id,owner,e.role ?? .List,label,e.value,
@@ -665,6 +782,7 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
     f.bounds = previous.intersect(clip)
     f.scene.clip(clip)
     let gap = 0.0f32
+    let header: Option<StickyHeader> = .None
     for i in 0..e.children.len() {
         let c = e.children[i]
         if c.progress == 0.0 { continue }
@@ -672,6 +790,11 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
         let w = el_width(c,false,e.stretch,width,.{})
         let exact = f.pending_scrolls[index].rows.top(f.scroll_row)
         let r = Rect.new(align_origin(area.x,width-w,e.horizontal),area.y+(exact-f.pending_scrolls[index].origin).to_f32()+gap,w,c.natural_h)
+        if c.sticky_inset is .Some(inset) {
+            let bottom = area.y+(f.pending_scrolls[index].rows.total()-f.pending_scrolls[index].origin).to_f32()
+            header = .Some(sticky_header(f,i,r,bottom,offset.y,inset))
+            continue
+        }
         let rect = Rect.new(r.x+offset.x,r.y+offset.y,r.w,r.h)
         let before = f.scene.len()
         let alpha = 1.0f32
@@ -702,6 +825,7 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
         }
         if alpha < 1.0 { f.scene.fade_from(before,alpha) }
     }
+    if header is .Some(h) { paint_sticky(mut f,e,h,parent,theme,decorative,origin,offset,mut masks,parent_fade) }
     f.scene.unclip()
     f.bounds = previous
     f.paint_only = passive
@@ -848,6 +972,70 @@ priv fn scroll_thumb(mut f: Frame, e: Event) -> bool {
     false
 }
 
+// Rune 4db55851 runtime/scroll/x/lock.rs keeps unphased wheel events
+// within 10 DIP of the initial point and 500 ms of the previous event.
+@derive(Copy)
+priv struct WheelRun {
+    priv pane: u64 = 0
+    priv at: u64 = 0
+    priv x: f32 = 0.0
+    priv y: f32 = 0.0
+    priv modifiers: u32 = 0
+    priv focus: u64 = 0
+}
+
+priv fn commit_wheel_run(mut f: Frame) {
+    let run = f.wheel_run
+    if run.pane == 0 { return }
+    // Immediately after the swap, pending_scrolls holds the old display.
+    // A rejected paint never enters this path.
+    if f.popup.is_none() && f.modal_depth == 0 && f.focus == run.focus &&
+        f.pending_scrolls.find_index({ p => p.key == run.pane }) is .Some(i) && i < f.scrolls.len() {
+        let old = f.pending_scrolls[i]
+        let next = f.scrolls[i]
+        if next.active && next.key == run.pane && old.visible == next.visible && old.reveal == next.reveal &&
+            old.input.intent != .Focus && old.input.request == 0 { return }
+    }
+    f.wheel_run = .{}
+}
+
+priv fn wheel_owner(mut f: Frame, e: Event) -> u64 {
+    let hit = pointer_hit(f,e.data.x,e.data.y,true) ?? 0
+    let run = f.wheel_run
+    if run.pane == 0 { return hit }
+    let dx = e.data.x-run.x
+    let dy = e.data.y-run.y
+    // Never route through a shield, a detached pane or a fresh focus request.
+    if hit != 0 && e.time_ns >= run.at && e.time_ns-run.at <= 500000000 &&
+        e.data.modifiers == run.modifiers && dx*dx+dy*dy < 100.0 && f.focus == run.focus &&
+        f.popup.is_none() && f.modal_depth == 0 && f.pressed == 0 &&
+        f.scrolls.find_index({ p => p.active && p.key == run.pane }) is .Some(i) {
+        let owner = f.scrolls[i]
+        let same = scroll_owns(owner,hit)
+        // Recheck the initial point before crossing a sibling edge. A new
+        // overlay at that point owns input, even if the list still exists.
+        if owner.input.intent != .Focus && owner.input.request == 0 && owner.input.grip.is_none() &&
+            (same || f.scrolls.any({ p => p.active && scroll_owns(p,hit) }) &&
+                scroll_owns(owner,pointer_hit(f,run.x,run.y,true) ?? 0)) {
+            f.wheel_run.at = e.time_ns
+            return run.pane
+        }
+    }
+    f.wheel_run = .{}
+    hit
+}
+
+// Row navigation moves an active descendant. Only a focus transfer (including
+// Tab back to the same pane) should reveal the pane's keyboard outline.
+priv fn keep_row_pointer_focus(f: Frame, e: Event) -> bool {
+    if f.pointer_focus == 0 || f.focus != f.pointer_focus || e.alt() { return false }
+    let key = e.data.key
+    let common = if e.control() { key == 65 && !e.shift() }
+        else { key == 27 || key == 13 && !e.shift() || row_step_key(key) }
+    let tree = !e.control() && !e.shift() && (key == 32 || key == 37 || key == 39)
+    f.scrolls.any({ p => p.active && p.key == f.focus && p.cursor is .Some(c) && (common || tree && c.header == 0.0) })
+}
+
 // App handlers, editor navigation and composite controls have first refusal.
 priv fn scroll_event(mut f: Frame, e: Event) -> bool {
     if f.scrolls.is_empty() || (e.kind != .Wheel && e.kind != .KeyDown) || e.control() || e.alt() ||
@@ -855,14 +1043,18 @@ priv fn scroll_event(mut f: Frame, e: Event) -> bool {
     let wheel = e.kind == .Wheel
     if !wheel && (field_hit(f,f.focus).is_some() || pending_editor(f,f.focus) || f.sliders.any({ s => s.key == f.focus }) ||
         f.segments.any({ group => group.enabled.contains(f.focus) })) { return false }
-    let key = if wheel { pointer_hit(f,e.data.x,e.data.y,true) ?? 0 } else { f.focus }
+    let wheel_delta = -e.data.delta*80.0
+    if wheel && (!wheel_delta.is_finite() || wheel_delta == 0.0) { return false }
+    let key = if wheel { wheel_owner(mut f,e) } else { f.focus }
     for p in mut f.scrolls {
         if !p.active || !scroll_owns(p,key) || p.input.grip.is_some() { continue }
         if !wheel && e.data.key == 32 && key != p.key { continue }
         let h = if p.cursor.is_some() && !p.visible.is_empty() { p.visible.h } else { p.info.viewport.h }
         let precise = wheel && (e.data.key == 1 || e.data.delta.abs() < 1.0)
-        let start = if precise && p.input.intent != .Manual { p.origin } else { p.input.goal }
-        let delta = if wheel { -e.data.delta*80.0 } else { match e.data.key {
+        // A notch changes the destination. Precise input moves from the
+        // last direct position, including earlier events before this paint.
+        let start = if precise { p.input.immediate ?? p.origin } else { p.input.goal }
+        let delta = if wheel { wheel_delta } else { match e.data.key {
             32 => if e.shift() { -h*0.9 } else { h*0.9 }
             33 => -h*0.9
             34 => h*0.9
@@ -876,8 +1068,16 @@ priv fn scroll_event(mut f: Frame, e: Event) -> bool {
         let goal = if !wheel && e.data.key == 35 { pane_limit(p) }
             else if !wheel && e.data.key == 36 { 0.0 }
             else { std.num.clamp(start+delta.to_f64(),0.0,pane_limit(p)) }
-        if goal == start && p.input.request == 0 && p.input.intent != .Focus { return false }
-        p.input = ScrollInput { goal,intent: .Manual,direct: !wheel || precise,changed: e.time_ns }
+        let interrupt = precise && !p.input.direct
+        if goal == start && !interrupt && p.input.request == 0 && p.input.intent != .Focus { return false }
+        let direct = !wheel || precise || f.reduced_motion
+        let immediate: Option<f64> = if direct { .Some(goal) } else { p.input.immediate }
+        p.input = ScrollInput { goal,immediate,intent: .Manual,direct,changed: e.time_ns }
+        if wheel && e.time_ns != 0 && f.wheel_run.pane == 0 && f.pressed == 0 &&
+            f.popup.is_none() && f.modal_depth == 0 && goal != start {
+            f.wheel_run = .{ pane:p.key,at:e.time_ns,x:e.data.x,y:e.data.y,
+                modifiers:e.data.modifiers,focus:f.focus }
+        }
         if wheel && p.cursor.is_some() {
             p.input.hover_due = std.num.max(f.time_ns,e.time_ns).saturating_add(ROW_HOVER_HOLD_NS)
         }
@@ -885,4 +1085,101 @@ priv fn scroll_event(mut f: Frame, e: Event) -> bool {
         return true
     }
     false
+}
+
+// Retiring rows and rows displaced by their closing gaps cannot take a
+// press. A primary pointer still changes the cue on their focused owner.
+priv fn mark_blocked_row_pointer(mut f: Frame, e: Event) {
+    if e.data.key != 1 || f.focus == 0 || f.popup.is_some() || f.modal_depth != 0 { return }
+    if f.scrolls.any({ p => p.active && p.key == f.focus && p.cursor.is_some() }) &&
+        pointer_hit(f,e.data.x,e.data.y,true) == .Some(f.focus) { f.pointer_focus = f.focus }
+}
+
+// Direct pull lifecycle from Rune 4db55851 rune-headless/pull_to_refresh
+// (MIT copyright 2026 Anomaly, see NOTICE.md). The desktop exposes direct
+// pointer capture, but does not distinguish wheel momentum from a gesture.
+@derive(Copy, Eq)
+pub enum PullReply { Ignored, Changed, Refresh }
+
+/// One refresh operation per list. The app owns the work and any indicator.
+@derive(Copy)
+pub struct PullToRefresh {
+    priv threshold: f32 = 64.0
+    priv disabled: bool = false
+    priv busy: bool = false
+    priv key: u64 = 0
+    priv x: f32 = 0.0
+    priv y: f32 = 0.0
+    priv amount: f32 = 0.0
+}
+
+pub fn PullToRefresh.new(threshold: f32 = 64.0) -> PullToRefresh {
+    PullToRefresh { threshold:if threshold.is_finite() && threshold > 0.0 { threshold } else { 64.0 } }
+}
+
+/// Normalized pull distance. One means armed or already refreshing.
+pub fn PullToRefresh.progress(p: PullToRefresh) -> f32 { if p.busy { 1.0 } else { p.amount } }
+pub fn PullToRefresh.refreshing(p: PullToRefresh) -> bool { p.busy }
+
+pub fn PullToRefresh.set_disabled(mut p: PullToRefresh, disabled: bool) {
+    p.disabled = disabled
+    if disabled { p.key = 0; p.amount = 0.0 }
+}
+
+/// Use the same guard from an accessible Refresh button as from a pull.
+pub fn PullToRefresh.trigger(mut p: PullToRefresh) -> bool {
+    if p.disabled || p.busy { return false }
+    p.key = 0
+    p.amount = 0.0
+    p.busy = true
+    true
+}
+
+/// Mark completion. Another pull requires a fresh primary Down.
+pub fn PullToRefresh.finish(mut p: PullToRefresh) { p.busy = false }
+
+priv fn pull_ready(f: Frame, key: u64) -> bool {
+    key != 0 && f.has_focus(key) && f.pending_focus.is_none() && captured_press(f,key) &&
+        f.scrolls.any({ pane => pane.active && pane.key == key && pane.cursor.is_none() &&
+            pane.origin == 0.0 && pane.input.goal == 0.0 && pane.input.request == 0 && pane.input.grip.is_none() })
+}
+
+/// Pass the committed scroll key on every event. Only a direct downward
+/// drag on the viewport itself can arm. Buttons and the thumb keep capture.
+pub fn PullToRefresh.handle(mut p: PullToRefresh, e: Event, f: Frame, key: u64) -> PullReply {
+    if p.busy || p.disabled { return .Ignored }
+    if e.kind == .Down {
+        p.key = 0
+        p.amount = 0.0
+        if e.data.key == 1 && f.pressed == key && pull_ready(f,key) {
+            p.key = key
+            p.x = e.data.x
+            p.y = e.data.y
+        }
+        return .Ignored
+    }
+    if p.key == 0 { return .Ignored }
+    let up = e.kind == .Up && e.data.key == 1
+    if p.key != key || !pull_ready(f,key) || e.kind is .Wheel | .Blur | .Cancel | .Close | .KeyDown | .Activate {
+        let changed = p.amount > 0.0
+        p.key = 0
+        p.amount = 0.0
+        // Leave ordinary wheel and key navigation to the existing dispatcher.
+        return if changed && (e.kind is .Move | .Cancel | .Blur || e.kind == .KeyDown && e.data.key == 27) {
+            .Changed
+        } else { .Ignored }
+    }
+    if e.kind != .Move && !up { return .Ignored }
+    let dx = (e.data.x-p.x).abs()
+    let dy = e.data.y-p.y
+    let before = p.amount
+    if !dx.is_finite() || !dy.is_finite() || (before == 0.0 && (dy < -4.0 || dx > 4.0 && dx >= dy)) {
+        p.key = 0
+        p.amount = 0.0
+    } else if up {
+        p.key = 0
+        p.amount = 0.0
+        if before == 1.0 && dy >= p.threshold && p.trigger() { return .Refresh }
+    } else { p.amount = std.num.clamp(dy/p.threshold,0.0,1.0) }
+    if p.amount != before { .Changed } else { .Ignored }
 }

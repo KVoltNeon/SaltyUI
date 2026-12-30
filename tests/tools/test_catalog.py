@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -42,7 +43,8 @@ class CatalogGenerationTests(unittest.TestCase):
     def test_workspace_and_generated_clients_use_the_locked_compiler(self) -> None:
         blood = json.loads((REPO_ROOT / "upstream.lock.json").read_text(encoding="utf-8"))["blood"]
         for path in ("workspace.blood", "tests/consumer/workspace.blood.in",
-                     "tests/toolchain/package.blood.in", "web/package.blood.in", "mobile/build.mjs"):
+                     "tests/toolchain/package.blood.in", "web/package.blood.in", "mobile/build.mjs",
+                     "tools/comparison/rune/compare.py", "tools/comparison/animation/bloodui.py"):
             with self.subTest(path=path):
                 source = (REPO_ROOT / path).read_text(encoding="utf-8")
                 self.assertEqual(re.findall(r'toolchain:\s*"([^"]+)"', source), [blood["version"]])
@@ -146,7 +148,7 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertEqual(doc["schema"], catalog.SCHEMA_VERSION)
         self.assertEqual(doc["package"], "salty")
         self.assertEqual(doc["version"], version)
-        self.assertEqual(doc["toolchain"], "0.0.26")
+        self.assertEqual(doc["toolchain"], "0.0.27")
         self.assertEqual(doc["runtime_sha256"], sha256(tar).hexdigest())
 
         control_names = [item["name"] for item in doc["controls"]]
@@ -172,6 +174,14 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertEqual(navigation["Navigation.page"]["returns"], "El")
         self.assertEqual(navigation["AppBar.scroll"]["params"][0]["name"], "offset")
         self.assertEqual(navigation["SplitPane.element"]["params"][0]["name"], "name")
+        self.assertEqual(doc["defaults"]["number_pad"]["disabled_digits"], 0)
+        editors = doc["elements"]["editors"]
+        self.assertEqual(editors["ShortcutRecorder.handle"]["returns"], "ShortcutReply")
+        self.assertEqual(editors["NumberPadHold.handle"]["returns"], "bool")
+        self.assertEqual(editors["Wheel.handle"]["returns"], "PickerReply")
+        self.assertEqual(editors["Wheel.handle_date"]["returns"], "DateTimeReply")
+        self.assertEqual(editors["Document.find"]["params"][0]["name"], "query")
+        self.assertEqual(doc["elements"]["values"]["Keystroke.keycaps"]["returns"], "Vec<str>")
         self.assertEqual(doc["defaults"]["toast_style"]["timeout_ms"], 4000)
         self.assertEqual(doc["defaults"]["text_mark"]["underline"], 0)
         action_root = doc["elements"]["roots"]["Frame.show_actions"]
@@ -184,7 +194,8 @@ class CatalogGenerationTests(unittest.TestCase):
             self.assertEqual([p["name"] for p in modifier["params"]], params)
         for name in ("col", "row", "control", "symbol", "image", "text", "page", "button", "toggle", "checkbox",
                      "field", "picker", "slider", "segmented", "radio_group", "grid", "toolbar", "paragraph",
-                     "range_slider", "number_field", "color_picker", "calendar", "Frame.date_time_field",
+                     "keycaps", "shortcut_recorder", "link", "number_pad", "Frame.wheel_picker", "status",
+                     "range_slider", "number_field", "color_picker", "calendar", "Frame.date_time_field", "Frame.date_time_wheel",
                      "Frame.table", "Frame.tree", "Frame.tab_strip", "callout", "description_list", "master_detail",
                      "accordion", "accordion_item", "progress", "progress_circle", "loader", "spinner", "skeleton"):
             self.assertEqual(doc["elements"]["constructors"][name]["returns"], "El")
@@ -228,7 +239,8 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertEqual(doc["defaults"]["theme"]["desktop"]["caption"], 11)
         self.assertEqual(doc["defaults"]["theme"]["literal"]["caption"], 12)
         self.assertNotIn("caption", doc["defaults"]["theme"]["comfortable"])
-        self.assertEqual(doc["defaults"]["menu_item"], {"shortcut": "", "disabled": False, "checked": "None", "radio": False})
+        self.assertEqual(doc["defaults"]["menu_item"], {
+            "shortcut": "", "disabled": False, "checked": "None", "radio": False, "access_key": ""})
         editors = doc["elements"]["editors"]
         self.assertEqual(editors["Field.multiline"]["returns"], "Field")
         self.assertEqual(editors["Field.multiline"]["params"][0]["name"], "key")
@@ -509,6 +521,7 @@ pub fn View.three() -> View { View { kind:.Button } }
             for name in ("InterVariable.ttf", "Inter-LICENSE.txt"):
                 self.assertEqual(bundle.read("assets/" + name), (package.ROOT/"assets/sona"/name).read_bytes())
             self.assertIn("AGENTS.md", names)
+            self.assertEqual(bundle.read("tools/compiler_env.py"), package.source_bytes(package.ROOT/"tools/compiler_env.py"))
             for name in ("offscreen.py", "scene.blood.in", "bitmap.cpp.in"):
                 self.assertEqual(bundle.read("tools/premium/" + name), package.source_bytes(package.ROOT/"tools/premium"/name))
             for i in range(7):
@@ -528,6 +541,11 @@ pub fn View.three() -> View { View { kind:.Button } }
             work = Path(tmp)
             with zipfile.ZipFile(io.BytesIO(first)) as bundle:
                 bundle.extractall(work)
+            # Preview must be able to import its compiler environment without
+            # access to a framework checkout or the developer's PYTHONPATH.
+            preview = subprocess.run([sys.executable, "-I", "-B", "tools/premium/offscreen.py", "--help"],
+                                     cwd=work, text=True, capture_output=True)
+            self.assertEqual(preview.returncode, 0, preview.stderr)
             verified = catalog.verify_starter(work, version, tar)
             self.assertEqual(verified["runtime_sha256"], sha256(tar).hexdigest())
 
@@ -563,6 +581,11 @@ class StaleRecipeAndFixtureTests(unittest.TestCase):
             return updated
 
         cases: list[tuple[str, str, str]] = [
+            (
+                "missing_keypad_callback",
+                recipes_text.replace('decimal:true }) { key => key }', 'decimal:true })', 1),
+                "salty.number_pad expects 3..3 args, got 2",
+            ),
             (
                 "missing_element_message",
                 recipes_text.replace('salty.button("open",title,NoteAction.Open(id))', 'salty.button("open",title)', 1),

@@ -74,6 +74,8 @@ The view box fits uniformly into a centered square. Stroke width and optional si
 
 ## Choosing controls
 
+Use `salty.link("guide","Read the guide",Intent.Guide)` for navigation. Click, Enter, Space and accessible activation send the same message through `Frame.action`. The app chooses the destination and can apply `.color(visited_ink)` after a visit. The link uses the theme accent, falling back to the focus color when the accent matches ordinary text. Hover or keyboard focus underlines the label. Shortened labels keep their full accessible name and show a tooltip. Use `.disabled()` to remove the link from navigation and block activation.
+
 Use `salty.radio("week","Week",app.week,RangeChoice.Week)` for a standalone radio. Each enabled radio has its own Tab stop. Space, Enter or a click sends a press even when the radio is already checked. Update the app's selection in the handler. With `.{ hide_label:true }`, keep a meaningful label for accessibility. The optional description can still wrap beside the circle.
 
 Use `salty.radio_group` for one Tab stop and arrow navigation among enabled choices. If a focused option disappears, the group tries the next surviving enabled sibling, then the previous one. Moving focus this way leaves the selection with the app. See the [choice regressions](../tests/segmented_tests.blood).
@@ -104,7 +106,7 @@ let _ = f.show_actions<Intent>(move body,theme)
 
 In the event handler use `f.change_from(e,Intent.Resize,.Range(app.ratio))`. Accept the returned `.Range(next)` and request a redraw. Persist the accepted ratio when saving the layout. A narrow window can clamp the drawing without changing that preference. When the minima cannot fit, each pane gets its proportion of the combined minimum.
 
-Tab focuses the grip. Arrows along its axis move by two percentage points, or ten with Shift. Home and End reach the limits. Escape, Cancel and Blur restore the preference from the last paint before the drag. Removing or disabling the grip ends capture without a callback. Set `disabled:true` on the split to lock the divider and leave its contents interactive. The grip exposes its label and constrained target ratio as a slider. Keyboard changes ease into place. For nested splits on the same axis, pass the constrained child allocation and use `.motion(.Still)` on the parent to keep that allocation accurate during a key step. See [nested split tests](../tests/split_pane_tests.blood).
+Tab focuses the grip. Arrows along its axis move by two percentage points, or ten with Shift. Home and End reach the limits. Escape, Cancel and Blur restore the preference from the last paint before the drag. Removing the grip, disabling it or switching the split axis ends capture without a callback. Set `disabled:true` on the split to lock the divider and leave its contents interactive. The grip exposes its label and constrained target ratio as a slider. Keyboard changes ease into place. For nested splits on the same axis, pass the constrained child allocation and use `.motion(.Still)` on the parent to keep that allocation accurate during a key step. See [nested split tests](../tests/split_pane_tests.blood).
 
 ## Reordering and revealing rows
 
@@ -114,11 +116,11 @@ Call `sort.handle(e,f,groups)` before normal activation. On `.Ignored`, continue
 
 For a moving preview, call `sort.displacement(mut f,group,index)` once per row. Apply the returned vertical offset to the original bounds with `.motion(.Still)`. Draw the lifted row last. For keyboard moves, the [test fixture](../tests/sortable_tests.blood) uses `animate_rect_since` to ease the insertion line toward the new gap. Keep the handle in view while dragging so clipping cannot end capture.
 
-Between groups or beyond their edges, a drag targets the nearest available group. A locked group under the pointer blocks the drop and pauses scrolling. An empty group with zero height still accepts a keyboard move. After changing the rows externally, resend the current pointer move with fresh bounds before computing the next scroll step.
+A drag checks both group and row rectangles, including rows that extend past the group bounds. Between groups or beyond their edges, it targets the nearest available group or row. A locked group under the pointer blocks the drop and pauses scrolling. An empty group with zero height still accepts a keyboard move. After changing the rows externally, resend the current pointer move with fresh bounds before computing the next scroll step.
 
 Space or Enter lifts and drops. Up and Down step across available groups in reading order. Home and End select the first and last available positions. Left and Right jump between groups while retaining the index where it fits. Locked groups are skipped. Escape cancels. Alt with Up or Down moves a row directly. See [group and input tests](../tests/sortable_tests.blood).
 
-For swipe actions, keep one `salty.SwipeRows.new()` per list. Give each `SwipeRow` its identified foreground key, leading and trailing tray widths and reading direction. Call `position(mut f,key)` once per paint for the foreground's absolute x offset inside a clipped row. Use `.motion(.Still)` on that layer so the drag and settling spring control it directly. Use `offset(key)` for the target displacement. Clip tray buttons to the visible strip and enable them only within `exposed(key,x)` after release. A foreground press in any row suspends the list’s tray actions. Recheck the live row, open side and exposure on activation in case a dismissal or removal is awaiting paint. Route `handle(e,f,rows)` before normal activation and redraw on any reply except `.Ignored`. A reveal never invokes a destructive action. Provide a keyboard-accessible way to reach the same commands. The [starter recipe](../tests/consumer/recipes.blood.in) lets a user pin a message with Tab and Enter while its tray is closed. See the [interrupted swipe test](../tests/swipe_row_tests.blood).
+For swipe actions, keep one `salty.SwipeRows.new()` per list. Give each `SwipeRow` its identified foreground key, leading and trailing tray widths and reading direction. Call `position(mut f,key)` once per paint for the foreground's absolute x offset inside a clipped row. Use `.motion(.Still)` on that layer so the drag and settling spring control it directly. Use `offset(key)` for the target displacement. Clip tray buttons to the visible strip and enable them only within `exposed(key,x)` after release. A foreground press in any row suspends the list’s tray actions. If a held or open row disappears, the next press can start a swipe on another row immediately. Recheck the live row, open side and exposure on activation in case a dismissal or removal is awaiting paint. Route `handle(e,f,rows)` before normal activation and redraw on any reply except `.Ignored`. A reveal never invokes a destructive action. Provide a keyboard-accessible way to reach the same commands. The [starter recipe](../tests/consumer/recipes.blood.in) lets a user pin a message with Tab and Enter while its tray is closed. See the [interrupted swipe test](../tests/swipe_row_tests.blood).
 
 ## Notifications
 
@@ -136,7 +138,9 @@ The default timeout is four seconds. Set `timeout_ms:0` for a persistent notice.
 
 Set `countdown:true` to show the remaining lifetime. A fixed progress value wins if both are present. Reduced motion hides the running fill and shows the remaining fraction on pause. The dismissal deadline stays the same.
 
-The three newest cards stack at the lower right. Hover or press Alt+T to expand and pause. Escape collapses the stack. A held press pauses until release, including outside the card. Call `set_visible(false,e.time_ns,mut out)` while the page is hidden and pass true when it returns. For a vertical list of all visible messages use `f.toasts(app.updates,t,false)`. Only the close and action buttons enter the Tab order. While a popup owns input, the stack yields the surface to it.
+The three newest cards stack at the lower right. Hover or press Alt+T to expand and pause. Alt+T focuses the newest card's close button, or its action when the close button is hidden. Only these buttons enter the Tab order. Enter or Space activates the focused button. Escape collapses the stack and restores the previous page focus. The [remaining timers](../tests/toast_tests.blood) resume when focus returns to the page and the pointer is outside the stack. Moving keyboard focus to another toast keeps them paused. Removing a card with the pointer moves focus to the previous available target without a keyboard ring.
+
+A held press pauses until release, including outside the card. Call `set_visible(false,e.time_ns,mut out)` while the page is hidden and pass true when it returns. For a vertical list of all visible messages use `f.toasts(app.updates,t,false)`. Entering that list by Tab leaves Escape available to the app. Alt+T from a page control saves a return target for Escape. While a popup owns input, the stack yields the surface to it.
 
 The message body blocks presses on controls beneath it, including edge swipes. Leave enough room for essential controls on a compact screen. The close button has a 24 DIP hit area.
 
@@ -171,6 +175,30 @@ Call `app.gain.handle(e,f,mut out)` before shortcuts. Redraw when it returns tru
 Valid text updates the accepted value immediately. Typing a sign or a trailing point can leave the previous value in place. Enter and focus loss round and clamp a numeric draft or restore the last accepted number for malformed text. Set `preserve_invalid:true` to keep the draft for correction. Empty text gives `.None` unless `allow_empty:false`. Use `decimals:.Some(0)` for integer entry and `read_only:true` to allow selection and copy without edits.
 
 Input uses an ASCII decimal point and optional sign. The editor stores finite `f64` values with up to twelve configured decimal places. For exact currency, locale-dependent grouping or integers beyond the exact range of `f64`, keep the source text and validate it separately. See the [number field tests](../tests/number_field_tests.blood) and the [starter recipe](../tests/consumer/recipes.blood.in).
+
+### Number pad
+
+Place `number_pad` below a numeric editor. Each button sends a typed message. A pointer press keeps the editor focused and preserves the selection. The keypad stays out of the Tab order so keyboard users can continue typing in the field.
+
+~~~blood
+@derive(Copy, std.Json)
+enum Intent { Enter(salty.PadKey) }
+
+fn amount_entry(amount: salty.NumberField) -> salty.El {
+    let pad = salty.number_pad<Intent>("pad",.{ decimal:true, negative:true }) { key => Intent.Enter(key) }
+    salty.col().gap(8.0)
+        .child(salty.number_field("amount",amount,"Amount"))
+        .child(move pad)
+}
+~~~
+
+Use `show_actions<Intent>` and handle the editor first. When `f.action<Intent>(e)` matches `.Some(.Enter(key))`, call `app.amount.apply(key)`. This edits the draft and shares its undo history. A live composition or a read-only field rejects keypad edits. Set `disabled:true` on the pad when the field is disabled. Set bit `d` of `disabled_digits` to block digit `d` for an app-defined constraint.
+
+For a standalone keypad, set `focusable:true` to include each enabled key in the Tab order. Arrows move focus within the grid. Enter or Space activates the focused key. Typing a digit, a decimal point or a minus sign activates the matching enabled key. Backspace deletes, and Delete or Escape activates Clear when present.
+
+For a segmented date or time, pass `app.date.pad(f)` as the options and route each key through `app.date.apply(key,f,mut out)`. Keep focus in the field. The pad limits digits using the active segment, its partial input and the inclusive bounds. See the [date and time tests](../tests/date_field_tests.blood).
+
+For long presses, store `salty.NumberPadHold.new()` beside the field. Before dispatching editor actions, return `.Redraw` if `app.hold.handle(mut app.amount,f.path(["pad"]),e,f,mut out)` returns true. This suppresses the release tap after a hold. The default clears after 550 ms. With `salty.NumberPadHold.new(true)`, deletion starts after 400 ms and repeats every 80 ms. Reserve the pad's `backspace` key as the timer token. See the [input and timer examples](../tests/number_field_tests.blood).
 
 ## Values between paints
 
@@ -207,7 +235,7 @@ The heart reuses Atlas's original cubic silhouette in stroked and filled states.
 
 The pinned Rune comparison covers [button content and state](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-kit-core/src/controls/actions.rs#L294-L332) and [centering an icon in a rectangular target](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-kit-core/src/controls/actions/icon_button_tests.rs#L608-L622). SaltyUI's shared face and registration live in [widgets](../src/widgets.blood). The [content constructors](../src/button_content.blood) and [icon values](../src/icons.blood) use the existing scene and path protocol.
 
-On Windows x64, run the window-free checks with BLOOD 0.0.26 and LLVM on PATH.
+On Windows x64, run the window-free checks with BLOOD 0.0.27 and LLVM on PATH.
 
 ~~~powershell
 blood test tests/services/button_content_tests.blood tests/design_tests.blood tests/services/widgets_tests.blood examples/atlas.blood

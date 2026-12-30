@@ -189,8 +189,14 @@ priv fn vertical_range(mut d: Document, from: u64, first: u64, last: u64, extend
 }
 
 pub fn Document.replace(mut d: Document, text: str) {
-    let first = d.first()
-    let last = d.last()
+    let a = d.first()
+    let b = d.last()
+    d.replace_span(a,b,text)
+}
+
+// Delete a range without first selecting it. Undo must restore the actual
+// pre-edit caret, never an artificial selection or a partial grapheme.
+priv fn Document.replace_span(mut d: Document, first: u64, last: u64, text: str) {
     if first == last && text.is_empty() { return }
     let insert = normalize_text(text)
     let value = ""
@@ -204,6 +210,37 @@ pub fn Document.replace(mut d: Document, text: str) {
     if d.undo_stack.len() > 64 { let _ = d.undo_stack.try_remove(0) }
     d.redo_stack.clear()
     d.reindex()
+}
+
+// Rune rune-edit/src/replace.rs, prev_backspace at 4db55851 (MIT, see
+// NOTICE.md). Fields peel the last typed scalar from a decomposed letter,
+// but keep emoji and joined sequences together. Direct Document editing
+// retains whole-grapheme backspace.
+priv fn field_backspace(text: str, at: u64) -> u64 {
+    if at == 0 { return 0 }
+    if text.byte(at-1) < 128 && text.byte(at-1) != '\n' { return at-1 }
+    let first = previous_edge(text,at)
+    let scalar = std.text.floor_char_boundary(text,at-1)
+    if scalar == first || text.byte(at-1) == '\n' { return first }
+    for c in text[first..at].chars() {
+        if c == 0xfe0f || c == 0x20e3 || c == 0x200d || c >= 0x1f3fb && c <= 0x1f3ff ||
+            c >= 0x1f1e6 && c <= 0x1f1ff || c >= 0xe0020 && c <= 0xe007f { return first }
+    }
+    scalar
+}
+
+priv fn erase_text(mut d: Document, back: bool, word: bool, editor: bool = false) {
+    let first = d.first()
+    let last = d.last()
+    if first == last {
+        if back {
+            first = if word { previous_word(d.value.text,first) }
+                else if editor { field_backspace(d.value.text,first) } else { previous_edge(d.value.text,first) }
+        } else {
+            last = if word { next_word(d.value.text,last) } else { next_edge(d.value.text,last) }
+        }
+    }
+    d.replace_span(first,last,"")
 }
 
 pub fn Document.can_undo(d: Document) -> bool { !d.undo_stack.is_empty() }
@@ -229,6 +266,25 @@ pub fn Document.redo(mut d: Document) {
     }
 }
 
+// Rune rune-core/src/keys.rs edit_command_on at 4db55851. Keep the original
+// event key for clipboard replies while sharing one command path.
+priv fn edit_command(e: Event) -> u64 {
+    if e.kind != .KeyDown { return 0 }
+    let key = e.data.key
+    let mods = e.data.modifiers
+    if !(std.os.target() is .MacOs) {
+        if key == 45 && mods == 2 { return 67 }
+        if key == 45 && mods == 1 { return 86 }
+        if key == 46 && mods == 1 { return 88 }
+    }
+    if key == 90 && mods == 3 { return 90 }
+    if mods != 2 { return 0 }
+    match key {
+        65 | 67 | 86 | 88 | 89 | 90 => key
+        _ => 0
+    }
+}
+
 /// Route clipboard replies, including errors, back to this document. A cut
 /// commits only if the write succeeded and the selection has not changed.
 pub fn Document.edit(mut d: Document, e: Event, mut out: Commands) -> bool {
@@ -247,13 +303,14 @@ pub fn Document.edit(mut d: Document, e: Event, mut out: Commands) -> bool {
     }
     if e.kind == .Hit { d.select(e.data.key, e.shift() || e.data.kind == 5); return true }
     if e.kind != .KeyDown { return false }
-    if e.alt() { return false }
+    if e.alt() || reserved_chord(e) { return false }
     let key = e.data.key
     let extend = e.shift()
     let at = d.caret()
     let line = d.current_line()
-    if e.control() {
-        match key {
+    let command = edit_command(e)
+    if command != 0 {
+        match command {
             65 => { d.select(0, false); d.select(d.value.text.len(), true) }
             67 => { if d.first() != d.last() { out.send(.Copy(d.selected().to_owned())) } }
             88 => {
@@ -267,31 +324,28 @@ pub fn Document.edit(mut d: Document, e: Event, mut out: Commands) -> bool {
             86 => out.send(.Paste)
             90 => { if extend { d.redo() } else { d.undo() } }
             89 => d.redo()
+            _ => return false
+        }
+        return true
+    }
+    if e.control() {
+        match key {
             36 => d.select(0, extend)
             35 => d.select(d.value.text.len(), extend)
             37 => d.move_to(previous_word(d.value.text, at), extend)
             39 => d.move_to(next_word(d.value.text, at), extend)
-            8 => {
-                if d.first() == d.last() { d.move_to(previous_word(d.value.text, at), true) }
-                d.replace("")
+            38 | 40 => {
+                if std.os.target() is .MacOs { return false }
+                let target = if key == 40 { line+1 } else if at == d.start(line) && line > 0 { line-1 } else { line }
+                d.move_to(d.start(target),extend)
             }
-            46 => {
-                if d.first() == d.last() { d.move_to(next_word(d.value.text, at), true) }
-                d.replace("")
-            }
+            8 | 46 => erase_text(mut d,key == 8,true)
             _ => return false
         }
         return true
     }
     match key {
-        8 => {
-            if d.first() == d.last() { d.move_to(previous_edge(d.value.text, at), true) }
-            d.replace("")
-        }
-        46 => {
-            if d.first() == d.last() { d.move_to(next_edge(d.value.text, at), true) }
-            d.replace("")
-        }
+        8 | 46 => erase_text(mut d,key == 8,false)
         13 => d.replace("\n")
         37 => d.move_to(if !extend && d.first() < d.last() { d.first() } else { previous_edge(d.value.text, at) }, extend)
         39 => d.move_to(if !extend && d.first() < d.last() { d.last() } else { next_edge(d.value.text, at) }, extend)

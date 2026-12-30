@@ -2,11 +2,13 @@
 
 ## Editor replay
 
-For a headless check of the [plain-text field](form-field.md), run `blood test tests/text_area_tests.blood tests/render/caret_tests.blood tests/picker_tests.blood tests/binding_tests.blood --engine native` with BLOOD 0.0.26. The Linux run uses simulated composition events and measured text.
+For a headless check of the [plain-text field](form-field.md), run `blood test tests/document_tests.blood tests/text_area_tests.blood tests/render/caret_tests.blood tests/picker_tests.blood tests/binding_tests.blood --engine native` with BLOOD 0.0.27. The Linux run uses simulated composition events and measured text.
 
 Preedit replaces the displayed selection, including across hard lines. A host `Text` event commits one undoable edit. Escape and focus loss clear preedit. A pointer press sends the displayed line for shaping and maps the resulting byte offset back to the original document. In Rune 4db55851, a pointer press can [finish composition](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-runtime/src/runtime/input/app_ime.rs#L684-L742) by committing preedit. SaltyUI waits for the host commit so an OS result arriving after the press cannot insert the same text twice.
 
 During composition, the editor reserves navigation and Return. Search can receive preedit after its trigger opens and before the first popup paint. Only committed text filters the results. A held Escape cancels composition once and leaves search open. After a window `Blur`, delayed text, paste and ordinary key presses cannot edit or submit a retained form. A `Focus` event restores keyboard input. Headless callers can still assign a plain editor's focus key before the first window event. Numeric drafts require live focus.
+
+After commit, Backspace in a field can remove the last combining mark from a decomposed letter. For example, typing `e` and a combining acute accent, then pressing Backspace, leaves `e`. Flags, keycaps, emoji with skin tones and joined emoji delete together. SaltyUI conservatively keeps all zero-width joiner sequences together. [Rune](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-edit/src/replace.rs#L12-L41) applies that rule to pictographic joins. Delete and unmodified arrows use whole graphemes. Direct `Document.edit` keeps its whole-grapheme Backspace behavior. Undo restores the caret and selection from before the edit.
 
 The active end of a selection supplies the candidate anchor while the insertion bar is hidden. The anchor follows the clipped row during growth and scroll. A row filling its wrap width uses one DIP of right padding for the caret. A read-only editor or an offscreen row has no anchor. These checks exercise the editor and graphics backend. Windows input contexts require the desktop probe below.
 
@@ -19,6 +21,18 @@ The candidate rectangle follows the live field through scaled groups and clips. 
 Measured fields use the complete shaped line for scrolling, pointer origins and preedit decoration. A right-to-left line starts at the right edge. One DIP of padding keeps the insertion bar visible there. Left and Right follow the visible insertion positions on the active line. Shift extends the selection. Ctrl+Left and Ctrl+Right choose visual stops using the document’s word classes. At the start of an embedded right-to-left run the backward and forward walks can differ. This follows [Rune’s visual word movement](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-text/src/layout/cursor/selection.rs#L673-L725). Dictionary segmentation, nested isolates and platform-specific word conventions can still differ. Pure replay uses the supplied widths or estimates.
 
 If a modal or a focus switch removes an editor, the next paint and key event must ignore its old preedit. Check this with `blood test tests/color_picker_tests.blood tests/number_field_tests.blood tests/text_area_tests.blood --engine native`. The first Escape belongs to the input method. A restored numeric draft accepts a new increment immediately.
+
+## Editor shortcuts
+
+On Linux and Windows, Ctrl+Insert copies, Shift+Insert requests paste and Shift+Delete requests a cut. As with Ctrl+X, the document keeps the selection until the host confirms a successful clipboard write. Ctrl+Shift+Z redoes an edit. Ctrl+Shift+A, C, V, X or Y are available to app shortcuts. During composition the editor reserves these keys for the input method.
+
+Ctrl+Up moves to the start of the current paragraph, then the preceding paragraph. Ctrl+Down moves to the next paragraph or document end. Shift extends from the same anchor. These jumps follow hard line breaks even when a narrow editor wraps the text.
+
+## Accessible editor selection
+
+On GTK, route `SelectText` through the same `Field.handle` call as keyboard events. Redraw after a handled request. The host counts Unicode scalars and sends byte positions in committed UTF-8. The editor preserves selection direction and snaps each position inside a grapheme to its start. A read-only field still supports selection. The request never replaces text or adds an undo entry.
+
+A request belongs to the focused editor and the frame that published it. A later paint, changed value or selection, disabled field, active composition or numeric draft makes it ineligible. The [editor tests](../tests/text_area_tests.blood) cover stale requests, invalid offsets, direction and multiline text. The inspector continues to omit editor contents.
 
 ## Native cursor offsets
 
@@ -42,9 +56,26 @@ BLOOD chooses complete grapheme boundaries and maps the physical arrow to a visu
 
 The Windows bridge compares [leading and trailing hits](https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nf-dwrite-idwritetextlayout-hittesttextposition) at the start of an embedded run. It prefers the [lower bidirectional level](https://learn.microsoft.com/en-us/windows/win32/api/dwrite/ns-dwrite-dwrite_hit_test_metrics) where the two sides disagree. At the end of a single bidirectional line it also checks the outer edges, including [trailing whitespace](https://learn.microsoft.com/en-us/windows/win32/api/dwrite/ns-dwrite-dwrite_text_metrics). Run `blood test tests/render/caret_tests.blood tests/text_area_tests.blood --engine native` on each host. The Windows and macOS mixed-direction paths still need desktop verification.
 
-The focused field keeps stops for its mixed-direction line. A focused text area with mixed text keeps them for each visible row so that several arrow events can change rows between paints. A wrapped row can start with a run in the opposite direction from its paragraph. The shaper gets a direction mark for that row. The document, selection and clipboard keep the original bytes. A rejected paint restores the previously published stops. See the [queued movement tests](../tests/text_area_tests.blood).
+The focused field keeps stops for its mixed-direction line. A focused multiline editor keeps stops for visible rows and up to one page on either side. Up and Down preserve the measured horizontal position across short lines and changes of paragraph direction, even between paints. Rows without stops use the logical grapheme column. A wrapped row can start with a run in the opposite direction from its paragraph. The shaper gets a direction mark for that row. The document, selection and clipboard keep the original bytes. A rejected paint restores the previously published stops. See the [queued movement tests](../tests/text_area_tests.blood).
 
 Above 4,096 graphemes on one visual line the editor falls back to line direction. Pango can [walk the run list](https://github.com/GNOME/pango/blob/1.56.4/pango/pango-layout.c#L1686-L1740) and [scan the glyphs](https://github.com/GNOME/pango/blob/1.56.4/pango/glyphstring.c#L399-L489) at each requested position. This limit bounds the number of those queries. It leaves typed text, copying and wrapping intact.
+
+## Find in a document
+
+`Document.find(query, case_sensitive = false, whole_word = false, language = "")` returns non-overlapping, half-open UTF-8 byte ranges in `document.text()` order. The document and query use LF line endings. An empty query gives no matches. Searching leaves the selection and undo history alone.
+
+```blood
+let document = salty.Document.new("Café and cafe")
+let hits = document.find("cafe")
+if !hits.is_empty() {
+    document.select(hits[0].0,false)
+    document.select(hits[0].1,true)
+}
+```
+
+By default `cafe` finds both spellings above and `café` finds only the accented one. A match for `ss` in `Straße` covers the original `ß`. As in [Rune search](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-kit-core/src/search.rs), pass a language tag such as `tr-TR` or `az` to pair `I` with `ı` and `İ` with `i`. Case-sensitive searches preserve accents and width. Both modes compare canonically decomposed characters and keep matches on whole graphemes. Whole-word mode rejects a match next to a letter, number, mark or underscore. See the [document cases](../tests/document_tests.blood) for source offsets.
+
+The [FindRecipe example](../tests/consumer/recipes.blood.in) uses `salty.field("query", app.query, "Find", .{}, true)` to show the search icon and inset in a single-line editor. The last argument defaults to false and has no effect on multiline fields. For nonempty queries, `salty.status("matches", count_text)` publishes the Status accessibility role without adding a Tab stop. The example recomputes ranges when the committed query changes and supplies them to a paragraph as `TextMark` values. If the body can change, recompute when it changes too. Enter and Shift+Enter wrap through the results. During preedit the field gets first use of Enter and Escape.
 
 ## Static selection
 
@@ -71,7 +102,7 @@ Run the following from the repository root on an interactive Windows desktop.
 & .\tests\services\ime.ps1
 ~~~
 
-The [PowerShell runner](../tests/services/ime.ps1) prints the configured languages and input methods, stages the current library and native sources in a temporary directory and builds a short-lived [BLOOD application](../tests/services/ime.blood.in). Pass `-Blood` to select an installed BLOOD 0.0.26 executable. The [test-only Windows bridge](../tests/services/ime_win.cpp.in) checks the class, thread and process owning the test window before sending an allowlisted message or reading the input context. It uses no system-wide input simulation, keyboard layout changes or clipboard operations.
+The [PowerShell runner](../tests/services/ime.ps1) prints the configured languages and input methods, stages the current library and native sources in a temporary directory and builds a short-lived [BLOOD application](../tests/services/ime.blood.in). Pass `-Blood` to select an installed BLOOD 0.0.27 executable. The [test-only Windows bridge](../tests/services/ime_win.cpp.in) checks the class, thread and process owning the test window before sending an allowlisted message or reading the input context. It uses no system-wide input simulation, keyboard layout changes or clipboard operations.
 
 ## What the probe observes
 

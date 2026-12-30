@@ -89,12 +89,45 @@ test "fixed header and cells share bounded tracks, focus, and clipped semantic b
     }
 }
 
+test "reordering mounted rows cancels a press even when the original order returns before release" {
+    for reduced in [false,true] {
+        let a = batches()
+        a.count = 3
+        let f = batch_frame()
+        f.set_reduced_motion(reduced)
+        let owner = batch_paint(a,mut f)
+        let first = f.find_key(owner,"1") ?? 0
+        batch_event(mut a,mut f,.Down,1,0,34.0,42.0,10000000)
+        assert first != 0 && f.pressed == first
+        a.table.descending = true
+        let _ = batch_paint(a,mut f,20000000)
+        assert f.pressed == 0 && f.has_focus(owner)
+        a.table.descending = false
+        let _ = batch_paint(a,mut f,30000000)
+        assert f.hit(34.0,42.0) == first
+        batch_event(mut a,mut f,.Up,1,0,34.0,42.0,40000000)
+        assert a.table.selection.selected.is_empty() && a.opened == 0
+
+        // The middle row stays put when the order reverses.
+        let middle = f.find_key(owner,"2") ?? 0
+        batch_event(mut a,mut f,.Down,1,0,34.0,70.0,50000000)
+        a.table.descending = true
+        let _ = batch_paint(a,mut f,60000000)
+        assert middle != 0 && f.pressed == middle
+        batch_event(mut a,mut f,.Up,1,0,34.0,70.0,70000000)
+        assert a.table.selection.selected.contains(2)
+    }
+}
+
 test "page selection survives repeated navigation before paint and End reveals a ten thousandth row in a short pane" {
     let a = batches()
     let f = batch_frame()
     let owner = batch_paint(a,mut f)
     batch_event(mut a,mut f,.KeyDown,9)
     assert f.focus == owner
+    let out = Commands.new()
+    assert a.table.handle(.{kind:.KeyDown,data:.{key:40,modifiers:16}},f,mut out,a.count,{ i => i+1 }) == .Ignored
+    assert a.table.selection.cursor == 0
     batch_event(mut a,mut f,.KeyDown,40)
     batch_event(mut a,mut f,.KeyDown,40,1)
     batch_event(mut a,mut f,.KeyDown,40,1,0.0,0.0,0,1.0)
@@ -286,6 +319,46 @@ test "a stale divider cannot transfer capture or held arrows to the next column"
     assert !a.table.widths.contains(3)
     batch_event(mut a,mut f,.KeyDown,39)
     assert a.table.widths.contains(3)
+}
+
+test "a divider double click belongs to one column pair and cannot span cancellation" {
+    for hide in [false,true] {
+        let a = batches()
+        let f = batch_frame()
+        f.set_reduced_motion(true)
+        let _ = batch_paint(a,mut f)
+        batch_event(mut a,mut f,.Down,1,0,70.0,15.0,10000000)
+        batch_event(mut a,mut f,.Up,1,0,94.0,15.0,20000000)
+        let _ = batch_paint(a,mut f,30000000)
+        for ms in [50u64,150,250] {
+            batch_event(mut a,mut f,.Down,1,0,94.0,15.0,ms*1000000)
+            batch_event(mut a,mut f,.Up,1,0,94.0,15.0,(ms+10)*1000000)
+            if ms == 50 {
+                if hide { a.table.columns[1].hidden = true }
+                else { batch_event(mut a,mut f,.Cancel,0) }
+            }
+            let _ = batch_paint(a,mut f,(ms+20)*1000000)
+            if ms < 250 { assert (a.table.widths.get(1) ?? 0.0) == 94.0 }
+            else { assert !a.table.widths.contains(1) }
+        }
+        assert a.sorts == 0 && a.opened == 0
+    }
+}
+
+test "table row navigation keeps the pointer cue until Tab shows the pane outline" {
+    let a = batches()
+    let f = batch_frame()
+    f.set_reduced_motion(true)
+    let owner = batch_paint(a,mut f)
+    for kind in [Kind.Down,Kind.Up] { batch_event(mut a,mut f,kind,1,0,54.0,42.0) }
+    for (ms,key,mods) in [(200u64,40u64,0u32),(250,40,1),(300,27,0),(350,34,0),(400,9,0)] {
+        batch_event(mut a,mut f,.KeyDown,key,mods)
+        let _ = batch_paint(a,mut f,ms*1000000)
+        assert f.access.find(owner,.Table,.{ focused:true,multiselectable:true }).is_some()
+        assert (f.pointer_focus == owner) == (key != 9)
+        assert f.scene.commands.any({ cmd => cmd is .Box { stroke,.. } && stroke == 3.0 }) == (key == 9)
+        assert f.scene.commands.any({ cmd => cmd is .Box { stroke,rect,.. } && stroke == 1.0 && rect.h == 27.0 && rect.w == 455.0 })
+    }
 }
 
 test "native row focus transfers the cursor to the table without selecting it" {
@@ -755,6 +828,33 @@ test "table and tree notched wheels follow Rune's Chromium curve, retarget veloc
         tf.commit()
         assert (pane_offset(tf,towner)-expected).abs() < 0.02
         assert tf.animating() == (ms < 200)
+    }
+}
+
+test "precise wheel handoff before paint keeps direct steps and discards only the pending glide" {
+    for reduced in [false,true] {
+        let a = batches()
+        let f = batch_frame()
+        f.set_reduced_motion(reduced)
+        let owner = batch_paint(a,mut f,1000000000)
+        batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,1001000000,-1.0)
+        batch_event(mut a,mut f,.Wheel,1,0,24.0,72.0,1002000000,0.125)
+        let _ = batch_paint(a,mut f,1010000000)
+        let first = if reduced { 70.0f32 } else { 0.0f32 }
+        assert pane_offset(f,owner) == first && !f.animation.playing
+        batch_event(mut a,mut f,.Wheel,1,0,24.0,72.0,1011000000,-0.5)
+        batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,1012000000,-1.0)
+        let _ = batch_paint(a,mut f,1012000000)
+        let next = if reduced { 190.0f32 } else { 40.0f32 }
+        assert pane_offset(f,owner) == next && f.animation.playing != reduced
+        batch_event(mut a,mut f,.Wheel,1,0,24.0,72.0,1013000000,-0.25)
+        batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,1014000000,-1.0)
+        batch_event(mut a,mut f,.Wheel,1,0,24.0,72.0,1015000000,0.125)
+        let _ = batch_paint(a,mut f,1030000000)
+        let final_y = if reduced { 280.0f32 } else { 50.0f32 }
+        assert pane_offset(f,owner) == final_y && !f.animation.playing
+        let _ = batch_paint(a,mut f,1500000000)
+        assert pane_offset(f,owner) == final_y && !f.animating()
     }
 }
 

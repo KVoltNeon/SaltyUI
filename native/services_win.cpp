@@ -369,6 +369,7 @@ public:
             if (item.state & 4) state |= STATE_SYSTEM_CHECKED;
             if (item.state & 64) state |= STATE_SYSTEM_MIXED;
             if (item.state & 256) state |= STATE_SYSTEM_READONLY;
+            if (item.state & SUI_MASKED) state |= STATE_SYSTEM_PROTECTED;
             if (item.state & 512) state |= STATE_SYSTEM_MULTISELECTABLE;
             if (item.state & SUI_OFFSCREEN) state |= STATE_SYSTEM_OFFSCREEN;
             if (item.state & 8) state |= STATE_SYSTEM_SELECTED;
@@ -450,7 +451,7 @@ public:
 extern "C" uint32_t sui_accessibility_publish(uint64_t handle, const SemanticEntry *entries,
         size_t count, const char *bytes, size_t len) {
     HWND hwnd = owner(handle);
-    if (!hwnd || count > LONG_MAX || count > len / 2) return 0;
+    if (!hwnd || count > LONG_MAX || count > len / 2 || (count && (!entries || !bytes))) return 0;
     Child *next = count ? (Child *)LocalAlloc(LPTR, count * sizeof(Child)) : nullptr;
     if (count && !next) return 0;
     size_t pos = 0;
@@ -459,7 +460,10 @@ extern "C" uint32_t sui_accessibility_publish(uint64_t handle, const SemanticEnt
         if (entries[i].role >= ARRAYSIZE(roles)) { free_children(next, (long)count); return 0; }
         for (int part = 0; part < 2; ++part) {
             const char *end = (const char *)memchr(bytes + pos, 0, len - pos);
-            if (!end) { free_children(next, (long)count); return 0; }
+            if (!end || (part && !sui_valid_value(&entries[i],end - (bytes + pos)))) {
+                free_children(next, (long)count);
+                return 0;
+            }
             BSTR text = utf16(bytes + pos, end - (bytes + pos));
             if (!text) { free_children(next, (long)count); return 0; }
             (part ? next[i].value : next[i].name) = text;

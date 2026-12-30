@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 from headless_wheel import FIXTURE, REF, ROOT
+from compiler_env import child_env
 
 
 DESCRIBE = r"""
@@ -58,8 +59,7 @@ def trace(source, folder, legacy):
     case = case.replace("// PAINT", "salty.draw(app,mut f,packet)" if legacy else
                         "salty.draw_at(app,mut f,packet,now+4000000)")
     (folder/"atlas.blood").write_text(code+case+EMIT, encoding="utf8")
-    env = dict(os.environ, BLOOD_CPU="x86-64")
-    env.pop("BLOOD_DB", None)
+    env = child_env(cpu="x86-64")
     exe = folder/("scene.exe" if os.name == "nt" else "scene")
     subprocess.run(["blood", "build", "salty.atlas.main", "--release", "-o", exe.name],
                    cwd=folder, check=True, env=env)

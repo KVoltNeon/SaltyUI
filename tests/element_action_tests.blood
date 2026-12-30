@@ -337,21 +337,40 @@ test "a passive data cell has a name and no second action over its row" {
     assert f.action<ShelfAction>(.{ kind: .Activate,data: .{ key } }).is_none()
 }
 
+test "a query icon shares the field hit, placeholder and IME text origin" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,24.0))
+    f.focused = true
+    f.focus = 90
+    for (search,height,left) in [(false,24.0f32,8.0f32),(true,24.0,28.0),(true,36.0,30.0)] {
+        f.begin(.{ width:180.0,height })
+        assert f.show(field("query",Field.new(90),"Find",.{},search))
+        f.commit()
+        assert f.access.find(90,.Editor,.{ focused:true }).is_some() && f.hit(12.0,12.0) == 90
+        assert f.fields.len() == 1 && f.fields[0].x == left && f.scene.ime_target > 0
+        assert f.scene.commands[f.scene.ime_target-1] is .Mark { rect,.. } && rect.x == left
+        assert f.scene.commands.any({ c => c is .Text { rect,.. } && rect.x == left })
+    }
+}
+
 test "a numeric segment keeps the field route and never leaks its draft to inspection" {
     let f = Frame.new(0,0,Rect.new(0.0,0.0,120.0,40.0))
     f.enable_inspection(true)
     let draft = Field.new(90,"241")
     draft.spin = true
-    for locked in [false,true] {
-        f.begin(.{ width: 120.0,height: 40.0 })
-        draft.read_only = locked
-        assert f.show(field("red",draft,"Red"))
-        f.commit()
-        assert !f.access.actionable(90)
-        if locked { assert f.access.find(90,.Editor,.{ read_only: true }).is_some() }
-        else {
-            assert f.access.find(90,.SpinButton).is_some()
-            assert f.snapshot().nodes.any({ n => n.key == 90 && n.role == "spinbutton" && n.label.is_empty() })
+    for focused in [false,true] {
+        f.focused = focused
+        f.focus = if focused { 90 } else { 0 }
+        for locked in [false,true] {
+            f.begin(.{ width: 120.0,height: 40.0 })
+            draft.read_only = locked
+            assert f.show(field("red",draft,"Red"))
+            f.commit()
+            assert !f.access.actionable(90) && f.access.editor.is_none()
+            if locked { assert f.access.find(90,.Editor,.{ read_only: true,focused }).is_some() }
+            else {
+                assert f.access.find(90,.SpinButton,.{ focused }).is_some()
+                assert f.snapshot().nodes.any({ n => n.key == 90 && n.role == "spinbutton" && n.label.is_empty() })
+            }
         }
     }
 }
@@ -436,4 +455,172 @@ test "direction controls can wrap meaningful names but cannot supply one" {
     assert f.show_actions<ShelfAction>(row().named("save").press(name,ShelfAction.Pin(1)))
     f.commit()
     assert f.access.contains(f.path(["save"])) && has_name("👩‍💻")
+}
+
+priv struct HoldShelf {
+    priv target: u64 = 2
+    priv disabled: bool = false
+    priv taps: u64 = 0
+    priv holds: u64 = 0
+}
+
+priv fn hold_item(a: HoldShelf) -> El {
+    el().named("book").h(40.0).press("Read",ShelfAction.Read(1))
+        .long_press(ShelfAction.Pin(a.target)).disabled(a.disabled)
+}
+
+impl Application for HoldShelf {
+    fn view(a: HoldShelf, mut f: Frame) {
+        let _ = f.show_actions<ShelfAction>(hold_item(a))
+    }
+    fn event(mut a: HoldShelf, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if f.action<ShelfAction>(e) is .Some(.Pin(2)) {
+            assert f.change<ShelfAction>(e) is .Some(c) && c.change is .Press && c.action is .Pin(2)
+            a.holds += 1
+            return .Redraw
+        }
+        if f.action<ShelfAction>(e) is .Some(.Read(1)) {
+            a.taps += 1
+            return .Redraw
+        }
+        .Quiet
+    }
+}
+
+test "long press dispatch consumes pointer and keyboard releases once even with repeat and text echo" {
+    for trigger in [1u64,13u64,32u64] {
+        for long in [false,true] {
+            let a = HoldShelf {}
+            let t = Tape.new()
+            let p = Packet { width:100.0,height:40.0 }
+            let d = Packet { key:trigger,x:10.0,y:10.0 }
+            t.record(.{ kind:.Focus,data:.{} })
+            t.record(.{ kind:.Paint,data:p })
+            t.record(.{ kind:.KeyDown,data:.{ key:9 } })
+            if trigger == 1 {
+                t.record(.{ kind:.Down,data:d,time_ns:100 })
+                t.record(.{ kind:.Move,data:.{ x:14.0,y:14.0 },time_ns:1000 })
+            } else {
+                t.record(.{ kind:.KeyDown,data:d,time_ns:100 })
+                t.record(.{ kind:.KeyDown,data:.{ key:trigger,delta:1.0 },time_ns:1000 })
+                if trigger == 32 { t.record(.{ kind:.Text,data:.{},text:" ",time_ns:2000 }) }
+            }
+            t.record(.{ kind:.Paint,data:p,time_ns:500000099 })
+            let release = if long { 500000100u64 } else { 500000099u64 }
+            if long { t.record(.{ kind:.Paint,data:p,time_ns:release }) }
+            t.record(.{ kind:if trigger == 1 { .Up } else { .KeyUp },data:d,time_ns:release })
+            t.record(.{ kind:.Paint,data:p,time_ns:900000000 })
+            let result = t.run(mut a,0,Rect.new(0.0,0.0,p.width,p.height))
+            assert result.frame.issue().is_none() && result.frame.pressed == 0
+            assert a.holds + a.taps == 1 && (a.holds == 1) == long
+        }
+    }
+}
+
+test "long press cancellation survives pointer return, lost focus, replacement and disabling" {
+    for kind in [Kind.Move,.Blur,.Cancel,.Wheel,.KeyDown,.Paint,.Focus] {
+        let a = HoldShelf {}
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,40.0))
+        let out = Commands.new()
+        let p = Packet { width:100.0,height:40.0 }
+        f.focused = true
+        draw_at(a,mut f,p,0)
+        let key = f.path(["book"])
+        let _ = dispatch(mut a,mut f,.{ kind:.Down,data:.{ key:1,x:10.0,y:10.0 } },mut out)
+        assert f.hold.key == key && key != 0
+        if kind == .Paint || kind == .Focus {
+            a.disabled = kind == .Focus
+            if !a.disabled { a.target = 3 }
+            draw_at(a,mut f,p,1000)
+            if !a.disabled { assert f.path(["book"]) != key }
+        } else {
+            let _ = dispatch(mut a,mut f,.{ kind,data:.{ key:27,x:14.1,y:10.0,delta:1.0 } },mut out)
+            let _ = dispatch(mut a,mut f,.{ kind:.Move,data:.{ x:10.0,y:10.0 } },mut out)
+        }
+        assert f.hold.key == 0 && poll_hold(mut f,600000000).is_none()
+    }
+}
+
+test "long press validates hidden messages and keeps the last published binding after rejection" {
+    invalid_shelf(el().named("b").press("B",ShelfAction.Read(1)).long_press(7u64).shown(false),"action")
+    invalid_shelf(el().named("b").press("B",ShelfAction.Read(1)).long_press(ShelfAction.Pin(2),0),"long_press")
+    invalid_shelf(el().named("b").press("B",ShelfAction.Read(1)).checked(true).long_press(ShelfAction.Pin(2)),"long_press")
+    let a = HoldShelf {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,40.0))
+    let out = Commands.new()
+    f.focused = true
+    draw_at(a,mut f,.{ width:100.0,height:40.0 },0)
+    let _ = dispatch(mut a,mut f,.{ kind:.Down,data:.{ key:1,x:10.0,y:10.0 } },mut out)
+    f.begin(.{ width:100.0,height:40.0 })
+    assert !f.show_actions<ShelfAction>(col().child(hold_item(a)).child(hold_item(a)))
+    f.commit()
+    assert poll_hold(mut f,499999999).is_none()
+    if poll_hold(mut f,500000000) is .Some(event) {
+        assert dispatch(mut a,mut f,event,mut out) == .Redraw
+    }
+    assert a.holds == 1 && a.taps == 0 && poll_hold(mut f,500000001).is_none()
+}
+
+test "long press keyboard focus must remain continuous and action position uses committed bounds" {
+    let a = HoldShelf {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,40.0))
+    let out = Commands.new()
+    f.focused = true
+    draw_at(a,mut f,.{ width:100.0,height:40.0 },0)
+    let key = f.path(["book"])
+    let _ = f.request_focus(key)
+    let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key:13 } },mut out)
+    assert f.hold.key == key
+    assert f.request_focus(0) && f.request_focus(key)
+    assert poll_hold(mut f,500000000).is_none()
+    let _ = dispatch(mut a,mut f,.{ kind:.KeyUp,data:.{ key:13 } },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key:13 },time_ns:600000000 },mut out)
+    if poll_hold(mut f,1100000000) is .Some(event) {
+        assert event.data.x == 50.0 && event.data.y == 20.0
+        let _ = dispatch(mut a,mut f,event,mut out)
+    }
+    let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key:13,delta:1.0 },time_ns:1200000000 },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind:.KeyUp,data:.{ key:13 },time_ns:1200000001 },mut out)
+    assert f.hold.key == 0 && a.taps == 0 && a.holds == 1
+}
+
+test "long press suppresses competing activation keys during pointer capture" {
+    let a = HoldShelf {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,40.0))
+    let out = Commands.new()
+    f.focused = true
+    draw_at(a,mut f,.{ width:100.0,height:40.0 },0)
+    let p = Packet { key:1,x:10.0,y:10.0 }
+    let _ = dispatch(mut a,mut f,.{ kind:.Down,data:p },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind:.Move,data:.{ x:12.0,y:13.0 } },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key:13 } },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind:.KeyUp,data:.{ key:13 } },mut out)
+    assert a.taps == 0 && f.hold.trigger == 0
+    if poll_hold(mut f,500000000) is .Some(event) {
+        assert event.data.x == 12.0 && event.data.y == 13.0
+        let _ = dispatch(mut a,mut f,event,mut out)
+    }
+    let _ = dispatch(mut a,mut f,.{ kind:.Up,data:p },mut out)
+    assert a.holds == 1 && a.taps == 0
+}
+
+test "long press activation keys keep pointer focus until keyboard navigation" {
+    let a = HoldShelf {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,40.0))
+    let out = Commands.new()
+    f.focused = true
+    draw_at(a,mut f,.{ width:100.0,height:40.0 },0)
+    let key = f.path(["book"])
+    let p = Packet { key:1,x:10.0,y:10.0 }
+    let _ = dispatch(mut a,mut f,.{ kind:.Down,data:p },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind:.Up,data:p },mut out)
+    for trigger in [13u64,32u64] {
+        let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key:trigger } },mut out)
+        assert f.pointer_focus == key && f.focus == key
+        let _ = dispatch(mut a,mut f,.{ kind:.KeyUp,data:.{ key:trigger } },mut out)
+        assert f.pointer_focus == key && f.focus == key
+    }
+    assert a.taps == 3 && a.holds == 0
+    let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key:9 } },mut out)
+    assert f.pointer_focus == 0 && f.focus == key
 }

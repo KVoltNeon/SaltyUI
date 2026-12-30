@@ -2,7 +2,6 @@
 import argparse
 from datetime import datetime, timezone
 import json
-import os
 from pathlib import Path
 import shutil
 import statistics
@@ -10,6 +9,7 @@ import subprocess
 import tempfile
 
 from compare import ROOT, REF, digest, machine
+from compiler_env import child_env
 
 # Count time on the paint thread from just before BeginDraw to just before
 # EndDraw. Emit the trace after the last interval only. No production timers.
@@ -42,13 +42,12 @@ def change(text, source, dest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--blood", type=Path, default=REF/"blood-0.0.26/bin/blood.exe")
+    parser.add_argument("--blood", type=Path, default=REF/"blood-0.0.27/bin/blood.exe")
     parser.add_argument("--output", type=Path, default=ROOT/"build/atlas-profile.json")
     parser.add_argument("--pairs", type=int, default=4)
     args = parser.parse_args()
     compiler = args.blood.resolve(strict=True)
-    env = dict(os.environ)
-    env.pop("BLOOD_DB", None)
+    env = child_env()
     env.pop("SALTY_D2D", None)
     records = []
     report = dict(utc=datetime.now(timezone.utc).isoformat(), machine=machine(),

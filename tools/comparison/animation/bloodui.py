@@ -5,18 +5,20 @@ import platform
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from compiler_env import child_env
 REFS = ROOT.parent / "SaltyUI-references"
 BLOODUI = REFS / "BloodUI"
 PIN = "8e129c536e8def87f799469c1e4cc00bcd188736"
 
 
 def run(cwd, *cmd):
-    env = os.environ.copy()
-    env.pop("BLOOD_DB", None)
+    env = child_env()
     return subprocess.check_output(list(map(str, cmd)), cwd=cwd, env=env, text=True).strip()
 
 
@@ -24,11 +26,11 @@ def sample(tmp):
     if run(BLOODUI, "git", "rev-parse", "HEAD") != PIN or run(BLOODUI, "git", "status", "--porcelain"):
         raise SystemExit(f"Expected clean BloodUI at {PIN}")
     compiler = shutil.which(os.environ.get("BLOOD", "blood"))
-    if not compiler or not run(tmp, compiler, "--version").startswith("blood 0.0.26 "):
-        raise SystemExit("Expected BLOOD 0.0.26")
+    if not compiler or not run(tmp, compiler, "--version").startswith("blood 0.0.27 "):
+        raise SystemExit("Expected BLOOD 0.0.27")
     print(platform.platform(), platform.machine(), run(tmp, compiler, "--version"))
     (tmp / "workspace.blood").write_text(
-        'Workspace { members: ["salty", "bloodui", "sample"], toolchain: "0.0.26" }\n')
+        'Workspace { members: ["salty", "bloodui", "sample"], toolchain: "0.0.27" }\n')
     for name in ["salty", "bloodui", "sample"]:
         (tmp / name).mkdir()
     for name, files in {"salty": [ROOT / "src/motion.blood", ROOT / "src/timeline.blood"],

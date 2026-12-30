@@ -247,3 +247,206 @@ test "a restored number editor discards old preedit before accepting a new step"
     numeric_event(mut n,mut f,.KeyDown,38)
     assert n.gain.text() == "1.50"
 }
+
+@derive(Copy,std.Json)
+priv enum PadIntent { Entry(PadKey) }
+
+priv struct PadTrial {
+    priv amount: NumberField
+    priv pad: NumberPad = .{ decimal:true,negative:true,clear:true }
+    priv hold: NumberPadHold = .{}
+}
+
+impl Application for PadTrial {
+    fn view(app: PadTrial, mut f: Frame) {
+        let pad = number_pad<PadIntent>("pad",app.pad) { key => PadIntent.Entry(key) }
+        assert f.show_actions<PadIntent>(col().gap(8.0)
+            .child(number_field("amount",app.amount,"Amount")).child(move pad),WidgetTheme.dark())
+    }
+    fn event(mut app: PadTrial, e: Event, f: Frame, mut out: Commands) -> Update {
+        if app.hold.handle(mut app.amount,f.path(["pad"]),e,f,mut out) { return .Redraw }
+        if app.amount.handle(e,f,mut out) { return .Redraw }
+        if f.action<PadIntent>(e) is .Some(.Entry(key)) && app.amount.apply(key) { return .Redraw }
+        .Quiet
+    }
+}
+
+test "keypad actions preserve focus, accessible names, draft history and blocked digits" {
+    for width in [184.0f32,388.0] {
+        let app = PadTrial { amount:NumberField.new(11) }
+        app.pad.disabled_digits = 4
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,360.0))
+        f.focused = true
+        f.focus = 11
+        f.set_reduced_motion(true)
+        let p = Packet { width,height:360.0 }
+        let out = Commands.new()
+        draw(app,mut f,p)
+        assert f.access.find(f.path(["pad"]),.Group).is_some() && f.tab_order() == [11u64]
+        for (name,label) in [("decimal","Decimal point"),("sign","Negative sign"),("backspace","Delete"),("clear","Clear")] {
+            let id = f.path(["pad",name.clone()])
+            let .Some(i) = f.access.entries.find_index({ node => node.key == id }) else { assert false; return }
+            assert semantic_name_at(f,i) == label
+        }
+        let two = f.path(["pad","2"])
+        assert f.access.find(two,.Button,.{disabled:true}).is_some() && !f.access.actionable(two)
+        assert f.action<PadIntent>(.{kind:.Activate,data:.{key:two}}).is_none()
+        let .Some(one) = f.target_bounds(f.path(["pad","1"])) else { assert false; return }
+        assert one.h == 52.0 && (one.w*3.0+16.0-width).abs() < 0.01
+        let tap = Packet {key:1,x:one.center().x,y:one.center().y}
+        let _ = dispatch(mut app,mut f,.{kind:.Down,data:tap},mut out)
+        let _ = dispatch(mut app,mut f,.{kind:.Up,data:tap},mut out)
+        assert f.focus == 11 && app.amount.text() == "1"
+        for name in ["decimal","decimal","5","sign"] {
+            let key = f.path(["pad",name.clone()])
+            let _ = dispatch(mut app,mut f,.{kind:.Activate,data:.{key}},mut out)
+        }
+        assert app.amount.text() == "-1.5" && app.amount.value() == .Some(-1.5)
+        let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:90,modifiers:2}},mut out)
+        assert app.amount.text() == "1.5"
+        let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:65,modifiers:2}},mut out)
+        assert app.amount.apply(.Digit(3)) && app.amount.text() == "3"
+        let _ = dispatch(mut app,mut f,.{kind:.Composition,data:.{},text:"文"},mut out)
+        assert !app.amount.apply(.Clear) && app.amount.text() == "3"
+    }
+}
+
+test "optional keypad arrows skip disabled keys, keep columns and leave activation to deliberate presses" {
+    let app = PadTrial {amount:NumberField.new(11)}
+    app.pad.focusable = true
+    app.pad.disabled_digits = 4
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,280.0,360.0))
+    f.focused = true
+    f.focus = 11
+    let out = Commands.new()
+    draw(app,mut f,.{width:280.0,height:360.0})
+    let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:9}},mut out)
+    assert f.focus == f.path(["pad","1"])
+    for (code,name) in [(39u64,"3"),(39,"3"),(40,"6"),(40,"9"),(40,"backspace"),(40,"clear"),(37,"sign")] {
+        let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:code}},mut out)
+        assert f.focus == f.path(["pad",name.clone()]) && app.amount.text().is_empty()
+    }
+    let _ = dispatch(mut app,mut f,.{kind:.Text,data:.{},text:"2"},mut out)
+    let _ = dispatch(mut app,mut f,.{kind:.Text,data:.{modifiers:2},text:"8"},mut out)
+    let _ = dispatch(mut app,mut f,.{kind:.Text,data:.{modifiers:16},text:"8"},mut out)
+    let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:13,delta:1.0}},mut out)
+    assert app.amount.text().is_empty()
+    let _ = dispatch(mut app,mut f,.{kind:.Text,data:.{},text:"7"},mut out)
+    assert f.focus == f.path(["pad","sign"]) && app.amount.text() == "7"
+    let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:13}},mut out)
+    assert app.amount.text() == "-7"
+    let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:8}},mut out)
+    assert app.amount.text() == "-" && f.focus == f.path(["pad","sign"])
+    let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:46}},mut out)
+    assert app.amount.text().is_empty() && f.focus == f.path(["pad","sign"])
+    for digit in ["1",".","5"] {
+        let _ = dispatch(mut app,mut f,.{kind:.Text,data:.{},text:digit.clone()},mut out)
+    }
+    assert app.amount.text() == "1.5" && app.amount.value() == .Some(1.5)
+    let .Some(box) = f.target_bounds(f.path(["pad","1"])) else { assert false; return }
+    let tap = Packet {key:1,x:box.center().x,y:box.center().y}
+    let _ = dispatch(mut app,mut f,.{kind:.Down,data:tap},mut out)
+    let _ = dispatch(mut app,mut f,.{kind:.Up,data:tap},mut out)
+    assert f.focus == f.path(["pad","sign"]) && app.amount.text() == "1.51"
+    assert f.pointer_focus == f.focus
+    let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:39}},mut out)
+    assert f.focus == f.path(["pad","clear"]) && f.pointer_focus == 0
+}
+
+test "keypad hold clears or catches up repeated deletes and suppresses the trailing tap" {
+    for repeat in [false,true] {
+        let app = PadTrial {amount:NumberField.new(11,.Some(123456.0)),hold:.{repeat}}
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,280.0,360.0))
+        f.focused = true
+        f.focus = 11
+        let out = Commands.new()
+        draw(app,mut f,.{width:280.0,height:360.0})
+        let key = f.path(["pad","backspace"])
+        let .Some(box) = f.target_bounds(key) else { assert false; return }
+        let down = Packet {key:1,x:box.center().x,y:box.center().y}
+        let _ = dispatch(mut app,mut f,.{kind:.Down,data:down},mut out)
+        assert out.items.len() == 1 && out.items[0] is .After {token,ms} && token == key &&
+            ms == (if repeat { 400 } else { 550 })
+        let _ = dispatch(mut app,mut f,.{kind:.Timeout,data:.{key},time_ns:399000000},mut out)
+        assert app.amount.text() == "123456"
+        let _ = dispatch(mut app,mut f,.{kind:.Timeout,data:.{key},time_ns:560000000},mut out)
+        let expected = if repeat { "123" } else { "" }
+        assert app.amount.text() == expected
+        let _ = dispatch(mut app,mut f,.{kind:.Up,data:down,time_ns:570000000},mut out)
+        assert app.amount.text() == expected
+        let _ = dispatch(mut app,mut f,.{kind:.Down,data:down,time_ns:600000000},mut out)
+        let _ = dispatch(mut app,mut f,.{kind:.Cancel,data:.{},time_ns:610000000},mut out)
+        let _ = dispatch(mut app,mut f,.{kind:.Timeout,data:.{key},time_ns:1300000000},mut out)
+        assert app.amount.text() == expected
+    }
+}
+
+test "keypad restrictions allow replacing a selected decimal but reject duplicates and invalid digits" {
+    let n = NumberField.new(11,.Some(12.5))
+    assert !n.apply(.Digit(10)) && !n.apply(.Decimal) && n.text() == "12.5"
+    n.editor.document.select(0,false)
+    n.editor.document.select(1,true)
+    assert n.apply(.Digit(1)) && n.editor.document.selected().is_empty()
+    n.editor.document.select(1,false)
+    n.editor.document.select(3,true)
+    assert n.apply(.Decimal) && n.text() == "1.5"
+    assert n.apply(.Sign) && n.text() == "-1.5"
+    assert n.apply(.Sign) && n.text() == "1.5"
+    assert n.apply(.Backspace) && n.text() == "1." && n.value() == .Some(1.5)
+    assert n.apply(.Clear) && n.value().is_none() && !n.apply(.Clear)
+    let whole = NumberField.new(12,.None,.{min:.Some(0.0),decimals:.Some(0)})
+    assert !whole.apply(.Decimal) && !whole.apply(.Sign) && whole.text().is_empty()
+    let locked = NumberField.new(13,.Some(4.0),.{read_only:true})
+    assert !locked.apply(.Clear) && !locked.apply(.Backspace) && !locked.apply(.Digit(0))
+    assert locked.text() == "4"
+}
+
+test "a short Delete tap fires once and disabled pads revoke a pending hold" {
+    let app = PadTrial {amount:NumberField.new(11,.Some(123.0)),pad:.{}}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,280.0,320.0))
+    f.focused = true
+    f.focus = 11
+    let out = Commands.new()
+    let p = Packet {width:280.0,height:320.0}
+    draw(app,mut f,p)
+    let key = f.path(["pad","backspace"])
+    assert f.path(["pad","decimal"]) == 0 && f.path(["pad","sign"]) == 0
+    let .Some(box) = f.target_bounds(key) else { assert false; return }
+    let press = Packet {key:1,x:box.center().x,y:box.center().y}
+    let _ = dispatch(mut app,mut f,.{kind:.Down,data:press},mut out)
+    let _ = dispatch(mut app,mut f,.{kind:.Up,data:press,time_ns:100000000},mut out)
+    assert app.amount.text() == "12" && f.focus == 11
+    let _ = dispatch(mut app,mut f,.{kind:.Down,data:press,time_ns:200000000},mut out)
+    let _ = dispatch(mut app,mut f,.{kind:.Timeout,data:.{key},time_ns:550000000},mut out)
+    assert app.amount.text() == "12"
+    app.pad.disabled = true
+    draw_at(app,mut f,p,600000000)
+    assert !f.access.actionable(key) && f.access.find(key,.Button,.{disabled:true}).is_some()
+    let _ = dispatch(mut app,mut f,.{kind:.Timeout,data:.{key},time_ns:750000000},mut out)
+    let _ = dispatch(mut app,mut f,.{kind:.Up,data:press,time_ns:800000000},mut out)
+    assert app.amount.text() == "12"
+}
+
+test "leaving Delete or pressing Escape cancels its timer and release even after returning" {
+    let app = PadTrial {amount:NumberField.new(11,.Some(123.0)),pad:.{}}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,280.0,320.0))
+    f.focused = true
+    f.focus = 11
+    let out = Commands.new()
+    draw(app,mut f,.{width:280.0,height:320.0})
+    let key = f.path(["pad","backspace"])
+    let .Some(box) = f.target_bounds(key) else { assert false; return }
+    let press = Packet {key:1,x:box.center().x,y:box.center().y}
+    for start in [0u64,1000000000] {
+        let _ = dispatch(mut app,mut f,.{kind:.Down,data:press,time_ns:start},mut out)
+        if start == 0 {
+            let _ = dispatch(mut app,mut f,.{kind:.Move,data:.{x:1.0,y:1.0},time_ns:start+100000000},mut out)
+            let _ = dispatch(mut app,mut f,.{kind:.Move,data:press,time_ns:start+200000000},mut out)
+        } else {
+            let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:27},time_ns:start+100000000},mut out)
+        }
+        let _ = dispatch(mut app,mut f,.{kind:.Timeout,data:.{key},time_ns:start+550000000},mut out)
+        let _ = dispatch(mut app,mut f,.{kind:.Up,data:press,time_ns:start+600000000},mut out)
+        assert app.amount.text() == "123" && f.focus == 11
+    }
+}

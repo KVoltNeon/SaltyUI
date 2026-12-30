@@ -10,11 +10,14 @@ import platform
 import shutil
 import struct
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import zipfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from compiler_env import child_env
 REFS = ROOT.parent / "SaltyUI-references"
 TESTS = ROOT / "tests/rune_parity_tests.blood"
 REPORT = ROOT / "benchmarks/rune-motion.json"
@@ -24,7 +27,7 @@ PRESETS = {"ease": "Ease", "ease_in": "EaseIn", "ease_out": "EaseOut", "ease_in_
 
 
 def output(cwd, *args):
-    return subprocess.check_output(list(map(str, args)), cwd=cwd, encoding="utf-8").strip()
+    return subprocess.check_output(list(map(str, args)), cwd=cwd, env=child_env(), encoding="utf-8").strip()
 
 
 def run_rune(ref, tmp, study=False):
@@ -58,9 +61,9 @@ def run_rune(ref, tmp, study=False):
 
 def run_blood(blood, tmp):
     compiler = output(tmp, blood, "--version")
-    if PINS["blood"]["version"] not in compiler:
+    if compiler.split()[:2] != ["blood", PINS["blood"]["version"]]:
         raise SystemExit("Use the pinned BLOOD compiler")
-    (tmp / "package.blood").write_text('Package { name: "salty", toolchain: "0.0.26", entry: "salty.main" }\n', encoding="utf-8")
+    (tmp / "package.blood").write_text('Package { name: "salty", toolchain: "0.0.27", entry: "salty.main" }\n', encoding="utf-8")
     shutil.copyfile(ROOT / "src/motion.blood", tmp / "motion.blood")
     shutil.copyfile(HERE / "motion.blood.in", tmp / "main.blood")
     binary = tmp / ("actual.exe" if os.name == "nt" else "actual")

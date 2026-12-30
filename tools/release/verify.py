@@ -2,16 +2,18 @@
 import argparse
 from hashlib import sha256
 import io
-import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
 
 import catalog
 import package
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from compiler_env import child_env
 
 BASE = "https://github.com/KVoltNeon/SaltyUI/releases/download"
 
@@ -42,8 +44,7 @@ def exercise(root, compiler, published, pinned=False):
     check(orig == f"{version} {sha256(tar).hexdigest()}\n".encode(), "Starter pin mismatch")
     check(cache.read_bytes() == tar, "Mismatched archives")
     catalog.verify_starter(work, version, tar)
-    env = os.environ.copy()
-    env.pop("BLOOD_DB", None)
+    env = child_env()
 
     def blood(*args, refusal=None):
         result = subprocess.run([compiler, *args], cwd=work, env=env, timeout=150,

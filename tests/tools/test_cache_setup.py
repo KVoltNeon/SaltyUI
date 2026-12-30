@@ -55,6 +55,25 @@ class CacheSetupTests(unittest.TestCase):
     def test_zsh(self):
         self.check_shell("zsh", "-c", ZDOTDIR=str(self.home / "zsh config"))
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js required for bridge builds")
+    def test_bridge_builds_cap_cache_and_stop_on_compiler_failure(self):
+        root = SETUP.parents[2]
+        (self.home / "src").mkdir()
+        for path in ("web/build.mjs", "web/build-bridge.mjs", "web/package.blood.in", "web/bridge.blood.in",
+                     "mobile/build.mjs", "mobile/commands.h", "mobile/commands.c", "examples/hello.blood"):
+            target = self.home / path
+            target.parent.mkdir(exist_ok=True)
+            shutil.copyfile(root / path, target)
+        compiler = self.home / "blood"
+        compiler.write_text('#!/bin/sh\nset -eu\ntest -s src/hello.blood\ntest -s package.blood\n'
+                            'printf "%s %s %s\\n" "$1" "$BLOOD_CACHE_MAX_GB" "${BLOOD_DB-unset}"\nexit 23\n')
+        for args in (["web/build.mjs"], ["mobile/build.mjs", "android-arm64", "--ir"]):
+            for value, expected in (("off", "2"), ("9", "2"), ("1", "1")):
+                result = subprocess.run(["node", *args], cwd=self.home, text=True, capture_output=True,
+                                        env=dict(self.env, BLOOD_CACHE_MAX_GB=value, BLOOD_DB="external"), timeout=10)
+                self.assertEqual(result.returncode, 23, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [f"build {expected} unset"])
+
     def test_fish(self):
         self.check_shell("fish", "-c", XDG_CONFIG_HOME=str(self.home / "fish config"))
 

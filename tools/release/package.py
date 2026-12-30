@@ -99,6 +99,7 @@ def app_files(version, data):
         "LICENSE": source_bytes(ROOT / "LICENSE"),
         "README.md": source_bytes(ROOT / "tools/release/starter.md"),
         "AGENTS.md": source_bytes(ROOT / "tools/release/app-agents.md"),
+        "tools/compiler_env.py": source_bytes(ROOT / "tools/compiler_env.py"),
         **{f"tools/premium/{name}": source_bytes(ROOT / "tools/premium" / name)
            for name in ("offscreen.py", "scene.blood.in", "bitmap.cpp.in")},
     }

@@ -100,7 +100,7 @@ typedef struct {
     gsize picture_bytes;
     GtkIMContext *im;
     GHashTable *keys_down;
-    gboolean composing;
+    gboolean composing, masked;
     cairo_surface_t *surface;
     cairo_t *cr;
     int width, height, scale;
@@ -124,6 +124,7 @@ static void emit(Window *w, unsigned kind, uint64_t key, double x, double y, dou
     if (n >= UINT32_MAX) return;
     unsigned mods = (state & GDK_SHIFT_MASK ? 1 : 0) | (state & GDK_CONTROL_MASK ? 2 : 0) |
                     (state & GDK_MOD1_MASK ? 4 : 0);
+    if ((kind == KEY_DOWN || kind == KEY_UP) && (state & (GDK_SUPER_MASK | GDK_MOD4_MASK))) mods |= 16;
     SuiEvent packet = {w->id, key, kind, mods, x, y, w->width, w->height, w->scale, delta};
     Message *m = g_queue_peek_tail(&queue);
     if ((kind == PAINT_FRAME || kind == POINTER_MOVE) && m &&
@@ -175,20 +176,26 @@ static gboolean request_close(GtkWidget *win, GdkEvent *event, Window *w) {
 static uint64_t key_code(guint code) {
     switch (code) {
     case GDK_KEY_BackSpace: return 8;
-    case GDK_KEY_ISO_Left_Tab: case GDK_KEY_Tab: return 9;
+    case GDK_KEY_KP_Tab: case GDK_KEY_ISO_Left_Tab: case GDK_KEY_Tab: return 9;
     case GDK_KEY_KP_Enter: case GDK_KEY_Return: return 13;
+    case GDK_KEY_Shift_L: case GDK_KEY_Shift_R: return 16;
+    case GDK_KEY_Control_L: case GDK_KEY_Control_R: return 17;
+    case GDK_KEY_Alt_L: case GDK_KEY_Alt_R: return 18;
     case GDK_KEY_Escape: return 27;
     case GDK_KEY_space: case GDK_KEY_KP_Space: return 32;
-    case GDK_KEY_Page_Up: return 33;
-    case GDK_KEY_Page_Down: return 34;
-    case GDK_KEY_End: return 35;
-    case GDK_KEY_Home: return 36;
-    case GDK_KEY_Left: return 37;
-    case GDK_KEY_Up: return 38;
-    case GDK_KEY_Right: return 39;
-    case GDK_KEY_Down: return 40;
-    case GDK_KEY_Insert: return 45;
-    case GDK_KEY_Delete: return 46;
+    case GDK_KEY_KP_Page_Up: case GDK_KEY_Page_Up: return 33;
+    case GDK_KEY_KP_Page_Down: case GDK_KEY_Page_Down: return 34;
+    case GDK_KEY_KP_End: case GDK_KEY_End: return 35;
+    case GDK_KEY_KP_Home: case GDK_KEY_Home: return 36;
+    case GDK_KEY_KP_Left: case GDK_KEY_Left: return 37;
+    case GDK_KEY_KP_Up: case GDK_KEY_Up: return 38;
+    case GDK_KEY_KP_Right: case GDK_KEY_Right: return 39;
+    case GDK_KEY_KP_Down: case GDK_KEY_Down: return 40;
+    case GDK_KEY_Print: return 44;
+    case GDK_KEY_KP_Insert: case GDK_KEY_Insert: return 45;
+    case GDK_KEY_KP_Delete: case GDK_KEY_Delete: return 46;
+    case GDK_KEY_Super_L: return 91;
+    case GDK_KEY_Super_R: return 92;
     case GDK_KEY_Menu: return 93;
     // Keep printable punctuation separate from navigation and editing commands.
     case ';': case ':': return 186;
@@ -219,6 +226,12 @@ static gboolean input(GtkWidget *widget, GdkEvent *event, Window *w) {
         GdkEventKey *e = &event->key;
         uint64_t key = key_code(e->keyval);
         unsigned kind = event->type == GDK_KEY_PRESS ? KEY_DOWN : KEY_UP;
+        // GDK supplies the modifier mask before the transition. Keep the
+        // original event for the IM and report the chord visible after it.
+        GdkModifierType changed = key == 16 ? GDK_SHIFT_MASK : key == 17 ? GDK_CONTROL_MASK :
+            key == 18 ? GDK_MOD1_MASK : (key == 91 || key == 92) ? GDK_SUPER_MASK | GDK_MOD4_MASK : 0;
+        if (kind == KEY_DOWN) mods |= changed;
+        else mods &= ~changed;
         // GDK sends another press for a held key. Track the physical key
         // before filtering, since the IM can consume either edge.
         gboolean repeat = FALSE;
@@ -242,6 +255,7 @@ static gboolean input(GtkWidget *widget, GdkEvent *event, Window *w) {
         else {
             g_clear_pointer(&w->keys_down,g_hash_table_unref);
             gtk_im_context_focus_out(w->im);
+            w->composing = FALSE;
             signal_only(w, FOCUS_OUT);
         }
         return FALSE;
@@ -269,6 +283,7 @@ static gboolean input(GtkWidget *widget, GdkEvent *event, Window *w) {
 }
 
 static void preedit(GtkIMContext *im, Window *w) {
+    if (w->masked) return;
     char *text = NULL;
     gint cursor = -1;
     gtk_im_context_get_preedit_string(im, &text, NULL, &cursor);
@@ -281,8 +296,21 @@ static void preedit(GtkIMContext *im, Window *w) {
     g_free(text);
 }
 static void commit(GtkIMContext *im, const char *text, Window *w) {
+    // A commit may arrive without a final empty preedit-changed signal.
+    w->composing = FALSE;
     if (text && *text && (unsigned char)text[0] >= 32 && *text != 127)
         emit(w, TEXT_INPUT, 0, 0, 0, 0, 0, text);
+}
+static void set_masked(Window *w, gboolean masked) {
+    if (masked == w->masked) return;
+    // Switching input purpose can flush the old preedit. Do not send either
+    // reset callback to a different field.
+    w->masked = masked;
+    w->composing = FALSE;
+    g_signal_handlers_block_matched(w->im,G_SIGNAL_MATCH_DATA,0,0,NULL,NULL,w);
+    gtk_im_context_reset(w->im);
+    g_object_set(w->im,"input-purpose",masked ? GTK_INPUT_PURPOSE_PASSWORD : GTK_INPUT_PURPOSE_FREE_FORM,NULL);
+    g_signal_handlers_unblock_matched(w->im,G_SIGNAL_MATCH_DATA,0,0,NULL,NULL,w);
 }
 static void dropped(GtkWidget *area, GdkDragContext *drag, int x, int y, GtkSelectionData *data,
                     unsigned info, unsigned time, Window *w) {
@@ -966,6 +994,141 @@ static void sui_node_class_init(SuiNodeClass *klass) {
     klass->get_index_in_parent = node_index;
 }
 static void sui_node_init(SuiNode *node) { node->index = -1; }
+
+// Only ordinary editors implement AtkText. ATK offsets count Unicode scalars.
+// The description is already the owned, committed value from the current tree.
+typedef struct { SuiNode parent; gint length, anchor, caret; guint64 revision; } SuiEditor;
+typedef SuiNodeClass SuiEditorClass;
+static const char *editor_text(AtkText *text) {
+    const char *s = ((SuiNode *)text)->id ? atk_object_get_description(ATK_OBJECT(text)) : NULL;
+    return s ? s : "";
+}
+static gint editor_length(AtkText *text) {
+    return ((SuiNode *)text)->id ? ((SuiEditor *)text)->length : 0;
+}
+static gchar *editor_range(AtkText *text, gint start, gint end) {
+    gint length = editor_length(text);
+    if (end == -1 || end > length) end = length;
+    if (start < 0 || start > end) return NULL;
+    return g_utf8_substring(editor_text(text), start, end);
+}
+static gunichar editor_char(AtkText *text, gint offset) {
+    if (offset < 0 || offset >= editor_length(text)) return 0;
+    return g_utf8_get_char(g_utf8_offset_to_pointer(editor_text(text), offset));
+}
+static gboolean editor_boundary(PangoLogAttr a, AtkTextGranularity granularity) {
+    if (granularity == ATK_TEXT_GRANULARITY_WORD) return a.is_word_start;
+    if (granularity == ATK_TEXT_GRANULARITY_SENTENCE) return a.is_sentence_start;
+    return a.is_mandatory_break;
+}
+static gchar *editor_segment(AtkText *text, gint offset, AtkTextGranularity granularity,
+                             gint *start, gint *end) {
+    gint length = editor_length(text);
+    if (offset < 0 || offset >= length || granularity < ATK_TEXT_GRANULARITY_CHAR ||
+        granularity > ATK_TEXT_GRANULARITY_PARAGRAPH) {
+        if (start) *start = -1;
+        if (end) *end = -1;
+        return NULL;
+    }
+    gint a = offset, b = offset + 1;
+    if (granularity != ATK_TEXT_GRANULARITY_CHAR) {
+        // Request logical word, sentence and hard line boundaries on demand.
+        PangoLogAttr *attrs = g_new0(PangoLogAttr, length + 1);
+        pango_get_log_attrs(editor_text(text), -1, -1, pango_language_get_default(), attrs, length + 1);
+        while (a && !editor_boundary(attrs[a], granularity)) --a;
+        while (b < length && !editor_boundary(attrs[b], granularity)) ++b;
+        g_free(attrs);
+    }
+    if (start) *start = a;
+    if (end) *end = b;
+    return editor_range(text, a, b);
+}
+static gint editor_caret(AtkText *text) {
+    SuiEditor *e = (SuiEditor *)text;
+    return e->parent.id && e->revision ? e->caret : -1;
+}
+static gint editor_selections(AtkText *text) {
+    SuiEditor *e = (SuiEditor *)text;
+    return editor_caret(text) >= 0 && e->anchor != e->caret;
+}
+static gchar *editor_selection(AtkText *text, gint index, gint *start, gint *end) {
+    if (index || !editor_selections(text)) return NULL;
+    SuiEditor *e = (SuiEditor *)text;
+    gint a = MIN(e->anchor,e->caret), b = MAX(e->anchor,e->caret);
+    if (start) *start = a;
+    if (end) *end = b;
+    return editor_range(text,a,b);
+}
+// Queue a request against the published revision. Only the app can change
+// the selection. A late request is checked against the focused document.
+static gboolean editor_request(AtkText *text, gint anchor, gint caret) {
+    SuiEditor *e = (SuiEditor *)text;
+    Window *w = lookup(e->parent.id);
+    if (!w || !e->revision || anchor < 0 || anchor > e->length || caret < 0 || caret > e->length) return FALSE;
+    const char *s = editor_text(text);
+    char request[64];
+    g_snprintf(request,sizeof request,"[%" G_GUINT64_FORMAT ",%d,%d]", e->revision,
+               (int)(g_utf8_offset_to_pointer(s,anchor) - s), (int)(g_utf8_offset_to_pointer(s,caret) - s));
+    emit(w, SELECT_TEXT, e->parent.data.key, 0, 0, 0, 0, request);
+    return TRUE;
+}
+static gboolean editor_set_caret(AtkText *text, gint caret) { return editor_request(text, caret, caret); }
+static gboolean editor_add_selection(AtkText *text, gint a, gint b) {
+    return editor_request(text,a,b == -1 ? editor_length(text) : b);
+}
+static gboolean editor_set_selection(AtkText *text, gint index, gint a, gint b) {
+    return !index && editor_add_selection(text,a,b);
+}
+static gboolean editor_remove_selection(AtkText *text, gint index) {
+    return !index && editor_set_caret(text,editor_caret(text));
+}
+static void editor_iface(AtkTextIface *iface) {
+    iface->get_character_count = editor_length;
+    iface->get_character_at_offset = editor_char;
+    iface->get_text = editor_range;
+    iface->get_string_at_offset = editor_segment;
+    iface->get_caret_offset = editor_caret;
+    iface->get_n_selections = editor_selections;
+    iface->get_selection = editor_selection;
+    iface->set_caret_offset = editor_set_caret;
+    iface->add_selection = editor_add_selection;
+    iface->set_selection = editor_set_selection;
+    iface->remove_selection = editor_remove_selection;
+}
+G_DEFINE_TYPE_WITH_CODE(SuiEditor, sui_editor, sui_node_get_type(),
+                        G_IMPLEMENT_INTERFACE(ATK_TYPE_TEXT, editor_iface))
+static void sui_editor_class_init(SuiEditorClass *klass) { (void)klass; }
+static void sui_editor_init(SuiEditor *editor) { editor->caret = editor->anchor = -1; }
+
+static void editor_update(AtkObject *obj, const char *value, gboolean fresh) {
+    SuiEditor *editor = (SuiEditor *)obj;
+    const char *old = editor_text(ATK_TEXT(obj));
+    if (!fresh && !strcmp(old, value)) return;
+    const char *a = old, *b = value, *old_end = old + strlen(old), *new_end = value + strlen(value);
+    gint start = 0;
+    while (*a && *b && g_utf8_get_char(a) == g_utf8_get_char(b)) {
+        a = g_utf8_next_char(a);
+        b = g_utf8_next_char(b);
+        ++start;
+    }
+    while (old_end > a && new_end > b &&
+           g_utf8_get_char(g_utf8_prev_char(old_end)) == g_utf8_get_char(g_utf8_prev_char(new_end))) {
+        old_end = g_utf8_prev_char(old_end);
+        new_end = g_utf8_prev_char(new_end);
+    }
+    if (!fresh && a != old_end) {
+        gchar *removed = g_strndup(a, old_end - a);
+        g_signal_emit_by_name(obj, "text-remove", start, (gint)g_utf8_strlen(removed, -1), removed);
+        g_free(removed);
+    }
+    editor->length = (gint)g_utf8_strlen(value, -1);
+    atk_object_set_description(obj, value);
+    if (!fresh && b != new_end) {
+        gchar *added = g_strndup(b, new_end - b);
+        g_signal_emit_by_name(obj, "text-insert", start, (gint)g_utf8_strlen(added, -1), added);
+        g_free(added);
+    }
+}
 static gint child_count(AtkObject *obj) { return ((SuiAccessible *)obj)->children->len; }
 static AtkObject *child_at(AtkObject *obj, gint i) {
     SuiAccessible *a = (SuiAccessible *)obj;
@@ -993,6 +1156,7 @@ static void remove_child(SuiAccessible *root, unsigned i) {
     SuiNode *node = g_ptr_array_steal_index(root->children, i);
     node->id = 0;
     node->index = -1;
+    if (node->data.role == SUI_EDITOR) atk_object_set_description(ATK_OBJECT(node), "");
     atk_object_set_parent(ATK_OBJECT(node), NULL);
     atk_object_notify_state_change(ATK_OBJECT(node), ATK_STATE_DEFUNCT, TRUE);
     g_signal_emit_by_name(root, "children-changed::remove", i, node);
@@ -1022,17 +1186,29 @@ static guint8 *live_changes(SuiAccessible *root, const SemanticEntry *items, siz
     return changed;
 }
 #endif
-uint32_t sui_accessibility_publish(uint64_t id, const SemanticEntry *items, size_t count, const char *strings, size_t n) {
+uint32_t sui_accessibility_publish_editor(uint64_t id, const SemanticEntry *items, size_t count,
+        const char *strings, size_t n, uint64_t key, uint64_t anchor, uint64_t caret, uint64_t revision) {
     Window *w = lookup(id);
     if (!w || count > INT_MAX || (count && (!strings || !items))) return 0;
     size_t off = 0;
+    gboolean masked = FALSE;
     for (size_t i = 0; i < 2 * count; i++) {
         if (off >= n) return 0;
         const char *end = memchr(strings + off, 0, n - off);
         if (!end) return 0;
+        if ((i & 1) && !sui_valid_value(&items[i / 2],end - (strings + off))) return 0;
+        if ((i & 1) && items[i / 2].role == SUI_EDITOR) {
+            if ((items[i / 2].state & (SUI_MASKED | 1)) == (SUI_MASKED | 1)) masked = TRUE;
+            const char *s = strings + off;
+            size_t bytes = (size_t)(end - s);
+            if (bytes >= G_MAXINT || !g_utf8_validate(s, bytes, NULL)) return 0;
+            if (revision && items[i / 2].key == key && (anchor > bytes || caret > bytes ||
+                (s[anchor] & 0xc0) == 0x80 || (s[caret] & 0xc0) == 0x80)) return 0;
+        }
         off = end - strings + 1;
     }
     if (off != n) return 0;
+    set_masked(w,masked);
     SuiAccessible *root = (SuiAccessible *)gtk_widget_get_accessible(w->area);
     static const AtkRole roles[] = { ATK_ROLE_UNKNOWN, ATK_ROLE_PUSH_BUTTON, ATK_ROLE_LABEL,
         ATK_ROLE_ENTRY, ATK_ROLE_CHECK_BOX, ATK_ROLE_LIST, ATK_ROLE_LIST_ITEM, ATK_ROLE_LINK,
@@ -1058,13 +1234,16 @@ uint32_t sui_accessibility_publish(uint64_t id, const SemanticEntry *items, size
     const char *p = strings;
     for (size_t i = 0; i < count; i++) {
         SuiNode *node = i < root->children->len ? g_ptr_array_index(root->children, i) : NULL;
-        if (node && node->data.key != items[i].key) {
+        gboolean hidden = (items[i].state & SUI_MASKED) != 0;
+        gboolean editor = items[i].role == SUI_EDITOR && !hidden;
+        if (node && (node->data.key != items[i].key || ATK_IS_TEXT(node) != editor ||
+                     ((node->data.state ^ items[i].state) & SUI_MASKED))) {
             remove_child(root, i);
             node = NULL;
         }
         gboolean fresh = !node;
         if (fresh) {
-            node = g_object_new(sui_node_get_type(), NULL);
+            node = g_object_new(editor ? sui_editor_get_type() : sui_node_get_type(), NULL);
             atk_object_initialize(ATK_OBJECT(node), NULL);
             node->id = id;
             node->index = (int)i;
@@ -1074,10 +1253,25 @@ uint32_t sui_accessibility_publish(uint64_t id, const SemanticEntry *items, size
         AtkObject *a = ATK_OBJECT(node);
         SemanticEntry previous = node->data;
         node->data = items[i];
-        atk_object_set_role(a, roles[items[i].role < G_N_ELEMENTS(roles) ? items[i].role : 0]);
+        atk_object_set_role(a, hidden ? ATK_ROLE_PASSWORD_TEXT :
+            roles[items[i].role < G_N_ELEMENTS(roles) ? items[i].role : 0]);
         atk_object_set_name(a, p);
         p += strlen(p) + 1;
-        atk_object_set_description(a, p);
+        if (editor) {
+            SuiEditor *e = (SuiEditor *)node;
+            gint before = e->caret, prior = e->anchor;
+            e->revision = 0;
+            editor_update(a, p, fresh);
+            if (revision && key == node->data.key && (node->data.state & (1 | 2 | SUI_OFFSCREEN)) == 1) {
+                e->anchor = (gint)g_utf8_pointer_to_offset(p, p + anchor);
+                e->caret = (gint)g_utf8_pointer_to_offset(p, p + caret);
+                e->revision = revision;
+            } else e->anchor = e->caret = -1;
+            if (!fresh && before != e->caret && e->caret >= 0)
+                g_signal_emit_by_name(a, "text-caret-moved", e->caret);
+            if (!fresh && (prior != before || e->anchor != e->caret) && (prior != e->anchor || before != e->caret))
+                g_signal_emit_by_name(a, "text-selection-changed");
+        } else atk_object_set_description(a, p);
         p += strlen(p) + 1;
         if (fresh) g_signal_emit_by_name(root, "children-changed::add", (unsigned)i, a);
         if (!fresh && (previous.x != node->data.x || previous.y != node->data.y ||
@@ -1110,4 +1304,9 @@ uint32_t sui_accessibility_publish(uint64_t id, const SemanticEntry *items, size
     g_free(changed);
 #endif
     return 1;
+}
+
+uint32_t sui_accessibility_publish(uint64_t id, const SemanticEntry *items, size_t count,
+                                   const char *strings, size_t n) {
+    return sui_accessibility_publish_editor(id,items,count,strings,n,0,0,0,0);
 }

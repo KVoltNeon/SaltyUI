@@ -417,3 +417,96 @@ test "a daily clock cap can exclude the first or last day of a combined interval
     input_key(mut app,mut f,13)
     assert app.reply == .Invalid && app.field.value() == old
 }
+
+test "date keypad rejects unreachable digits while keeping the focused segment draft" {
+    let app = input_trial(.Date)
+    let f = input_frame(app)
+    let out = Commands.new()
+    assert !app.field.pad(f).disabled && app.field.pad(f).disabled_digits == 0
+    assert app.field.apply(.Digit(1),f,mut out) == .Ignored
+    f.focus = f.path(["due","month"])
+    assert app.field.apply(.Digit(1),f,mut out) == .Changed
+    assert app.field.pad(f).disabled_digits == 1016
+    assert app.field.apply(.Digit(3),f,mut out) == .Ignored
+    assert app.field.apply(.Digit(2),f,mut out) == .Changed
+    assert app.field.value().date == CivilDate.new(2024,12,29)
+    app.field.set(.{date:CivilDate.new(2023,2,14)})
+    assert segment_mask(app.field,.Day,"2") == 512
+    app.field.set(.{date:CivilDate.new(2024,2,14)})
+    assert segment_mask(app.field,.Day,"2") == 0
+    app.field.min = .{date:CivilDate.new(2024,2,25)}
+    app.field.max = .{date:CivilDate.new(2024,2,27)}
+    assert segment_mask(app.field,.Day,"2") == 799
+    app.field.read_only = true
+    assert app.field.pad(f).disabled
+}
+
+test "time keypad honors calendar endpoints, noon and the nonnumeric period" {
+    let app = input_trial(.Time)
+    app.field.min = .{time:ClockTime.new(11,0)}
+    app.field.max = .{time:ClockTime.new(12,59)}
+    assert segment_mask(app.field,.Period,"") == 1023
+    app.field.set(.{time:ClockTime.new(12,0)})
+    assert segment_mask(app.field,.Hour,"1") == 1019
+    app.field.set(.{time:ClockTime.new(11,0)})
+    assert segment_mask(app.field,.Hour,"1") == 1021
+    app.field.set(.{})
+    let f = input_frame(app)
+    f.focus = f.path(["due","hour"])
+    type_digits(mut app,mut f,"1")
+    assert app.field.pad(f).disabled_digits == 1017
+    app.field.set(.{time:ClockTime.new(11,0)})
+    app.field.format.twelve_hour = false
+    assert segment_mask(app.field,.Hour,"1") == 1017
+    app.field.min = .{time:ClockTime.new(11,45)}
+    assert segment_mask(app.field,.Minute,"4") == 31
+    app.field.max = .{time:ClockTime.new(10,0)}
+    assert segment_mask(app.field,.Hour,"") == 1023
+}
+
+test "a bounded keypad applies year prefixes and clock limits only at their date endpoints" {
+    let app = input_trial(.Both)
+    app.field.format = .{}
+    app.field.min = .{date:CivilDate.new(1900,1,1),time:ClockTime.new(9,15,30)}
+    app.field.max = .{date:CivilDate.new(2026,12,31),time:ClockTime.new(17,34,24)}
+    assert segment_mask(app.field,.Year,"") == 1017
+    assert segment_mask(app.field,.Year,"1") == 511
+    assert segment_mask(app.field,.Year,"202") == 896
+    assert segment_mask(app.field,.Hour,"0") == 0
+    app.field.set(app.field.min)
+    assert segment_mask(app.field,.Hour,"0") == 511
+    assert segment_mask(app.field,.Minute,"1") == 31
+    assert segment_mask(app.field,.Second,"2") == 1023
+    app.field.set(app.field.max)
+    assert segment_mask(app.field,.Hour,"1") == 768
+    assert segment_mask(app.field,.Minute,"3") == 992
+    assert segment_mask(app.field,.Second,"2") == 992
+}
+
+test "pressing a focus-preserving keypad does not settle a partial month" {
+    let app = input_trial(.Date)
+    let f = input_frame(app)
+    f.focus = f.path(["due","month"])
+    type_digits(mut app,mut f,"1")
+    f.begin(.{width:280.0,height:300.0})
+    let input = f.date_time_field(app.field,"Booking",1u64)
+    let pad = number_pad<u64>("pad",app.field.pad(f)) { key =>
+        if key is .Digit(d) { d } else { 10u64 }
+    }
+    assert f.show_actions<u64>(col().child(move input).child(move pad))
+    f.commit()
+    let key = f.path(["pad","2"])
+    let .Some(cell) = f.target_bounds(key) else { assert false; return }
+    let .Some(three) = f.access.entry(f.path(["pad","3"])) else { assert false; return }
+    for x in [cell.x-4.0,three.x+three.width*0.5] {
+        let point = Packet {key:1,x,y:cell.center().y}
+        input_event(mut app,mut f,.{kind:.Down,data:point})
+        input_event(mut app,mut f,.{kind:.Up,data:point})
+        assert f.focus == f.path(["due","month"]) && app.field.digits == "1"
+    }
+    input_event(mut app,mut f,.{kind:.Down,data:.{key:1,x:cell.center().x,y:cell.center().y}})
+    assert f.focus == f.path(["due","month"]) && app.field.digits == "1"
+    let out = Commands.new()
+    assert app.field.apply(.Digit(2),f,mut out) == .Changed
+    assert app.field.value().date == CivilDate.new(2024,12,29)
+}

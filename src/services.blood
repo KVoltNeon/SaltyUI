@@ -8,6 +8,8 @@ pub extern service Services {
     fn choose_file(hwnd: u64, save: u32, mut output: [u8]) -> u64 = "sui_file_dialog"
     fn show_menu(hwnd: u64, labels: [u8]) -> u32 = "sui_context_menu"
     fn publish(hwnd: u64, nodes: [SemanticEntry], strings: [u8]) -> u32 = "sui_accessibility_publish"
+    fn publish_editor(hwnd: u64, nodes: [SemanticEntry], strings: [u8], key: u64,
+        anchor: u64, caret: u64, revision: u64) -> u32 = "sui_accessibility_publish_editor"
 }
 
 priv fn decoded(output: [u8], count: u64) -> str {
@@ -159,12 +161,23 @@ pub struct SemanticEntry {
     pub height: f32
 }
 
+// Byte offsets into the committed value. first locates it in the shared
+// string buffer so late platform requests can be checked without a copy.
+@derive(Copy)
+priv struct EditorMark {
+    priv key: u64
+    priv anchor: u64
+    priv caret: u64
+    priv first: u64
+}
+
 /// A single frame of accessibility information in paint order for one window.
 pub struct AccessibilityTree {
     priv entries: Vec<SemanticEntry>
     priv clips: Vec<(u64,Rect)> = []
     priv lists: Vec<ListSpan> = []
     priv strings: std.bytes.Bytes
+    priv editor: Option<EditorMark> = .None
     priv keys: Set<u64>
     priv focused: bool
 }
@@ -179,6 +192,7 @@ pub fn AccessibilityTree.clear(mut tree: AccessibilityTree) {
     tree.clips.clear()
     tree.lists.clear()
     tree.strings.clear()
+    tree.editor = .None
     tree.keys.clear()
     tree.focused = false
 }
@@ -196,11 +210,11 @@ priv const OFFSCREEN: u32 = 1024
 /// A platform default action may target an enabled semantic child without a pointer target.
 pub fn AccessibilityTree.actionable(tree: AccessibilityTree, key: u64) -> bool {
     tree.entry(key) is .Some(n) && (n.state & (2 | 256 | OFFSCREEN)) == 0 &&
-        (button_role(n.role) || n.role == semantic_role(.Link) || n.role == semantic_role(.ListItem))
+        (button_role(n.role) || n.role == semantic_role(.ListItem))
 }
 
 priv fn button_role(role: u32) -> bool {
-    role == semantic_role(.Button) || role == semantic_role(.CheckBox) || role == semantic_role(.Switch) ||
+    role == semantic_role(.Button) || role == semantic_role(.Link) || role == semantic_role(.CheckBox) || role == semantic_role(.Switch) ||
         role == semantic_role(.RadioButton) || role == semantic_role(.Tab) ||
         role == semantic_role(.MenuItem) || role == semantic_role(.CheckMenuItem) ||
         role == semantic_role(.ComboBox) || role == semantic_role(.RadioMenuItem) ||
@@ -227,6 +241,8 @@ pub struct AccessibleState {
     pub multiselectable: bool = false
     /// Progress without a numeric target, even when it has custom value text.
     pub indeterminate: bool = false
+    /// Single-line editor whose value must stay out of the accessibility snapshot.
+    pub masked: bool = false
 }
 
 /// Snapshot an entry by stable key, without exposing internal storage.
@@ -247,6 +263,7 @@ priv fn AccessibleState.bits(flags: AccessibleState) -> u32 {
     if flags.read_only { state |= 256 }
     if flags.multiselectable { state |= 512 }
     if flags.indeterminate { state |= 2048 }
+    if flags.masked { state |= 4096 }
     state
 }
 
@@ -272,6 +289,7 @@ pub fn AccessibilityTree.add(mut tree: AccessibilityTree, key: u64, role: Access
     label: str, value: str, rect: Rect, flags: AccessibleState = .{}) -> bool {
     if flags.mixed && (!(role is .CheckBox) || flags.checked) { return false }
     if flags.indeterminate && !(role is .ProgressBar) { return false }
+    if flags.masked && (!(role is .Editor) || flags.multiline || !value.is_empty()) { return false }
     if flags.multiline && !(role is .Editor) { return false }
     if flags.read_only && !(role is .Editor | .ColumnHeader | .SpinButton) { return false }
     if flags.multiselectable && !(role is .List | .Table | .Tree | .Grid) { return false }
@@ -316,6 +334,17 @@ priv fn clipped_entries(tree: AccessibilityTree) -> Vec<SemanticEntry> {
 
 /// Replace the whole native snapshot. An empty tree clears all descendants.
 pub fn AccessibilityTree.publish(tree: AccessibilityTree, hwnd: u64) -> bool needs { Services } {
-    if !tree.clips.is_empty() { return Services.publish(hwnd, clipped_entries(tree), tree.strings) != 0 }
-    Services.publish(hwnd, tree.entries, tree.strings) != 0
+    publish_access(tree,hwnd,0)
+}
+
+priv fn publish_access(tree: AccessibilityTree, hwnd: u64, revision: u64) -> bool needs { Services } {
+    if !tree.clips.is_empty() { return publish_nodes(tree,hwnd,revision,clipped_entries(tree)) }
+    publish_nodes(tree,hwnd,revision,tree.entries)
+}
+
+priv fn publish_nodes(tree: AccessibilityTree, hwnd: u64, revision: u64, nodes: [SemanticEntry]) -> bool needs { Services } {
+    if std.os.target() is .Linux && revision != 0 && tree.editor is .Some(m) {
+        return Services.publish_editor(hwnd,nodes,tree.strings,m.key,m.anchor,m.caret,revision) != 0
+    }
+    Services.publish(hwnd,nodes,tree.strings) != 0
 }

@@ -1,0 +1,227 @@
+namespace salty
+
+priv struct BindKeys {
+    priv recorder: ShortcutRecorder
+    priv other: bool = false
+    priv changes: u64 = 0
+}
+
+impl Application for BindKeys {
+    fn view(a: BindKeys, mut f: Frame) {
+        let theme = WidgetTheme.light()
+        assert f.show_actions<u64>(col().pad(10.0).gap(8.0)
+            .child(shortcut_recorder("copy",a.recorder,"Copy shortcut",1u64,theme))
+            .child(button("next","Next",2u64)),theme)
+    }
+    fn event(mut a: BindKeys, e: Event, f: Frame, mut out: Commands) -> Update {
+        match a.recorder.handle(e,f) {
+            .Propose(next) => {
+                let taken = next == .Some(Keystroke.new(75,2))
+                assert a.recorder.finish(if taken { "Already in use" } else { "" })
+                if !taken { a.changes += 1 }
+                return .Redraw
+            }
+            .Consumed | .Changed => return .Redraw
+            .Ignored => {}
+        }
+        if f.action<u64>(e) is .Some(action) {
+            if action == 1 { a.recorder.begin(e.data.key) }
+            else { a.other = true }
+            return .Redraw
+        }
+        .Quiet
+    }
+}
+
+priv fn bind_frame(a: BindKeys) -> Frame {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,172.0))
+    f.focused = true
+    f.set_reduced_motion(true)
+    draw_at(a,mut f,.{width:320.0,height:172.0},0)
+    assert f.issue().is_none()
+    assert f.request_focus(f.path(["copy"]))
+    move f
+}
+
+priv fn bind_key(mut a: BindKeys, mut f: Frame, key: u64, mods: u32 = 0, kind: Kind = .KeyDown, repeat: bool = false) {
+    let out = Commands.new()
+    let at = f.time_ns + 16000000
+    let _ = dispatch(mut a,mut f,.{kind,data:.{key,modifiers:mods,delta:if repeat { 1.0 } else { 0.0 }},time_ns:at},mut out)
+    draw_at(a,mut f,.{width:f.bounds.w,height:f.bounds.h},at)
+    assert f.issue().is_none()
+}
+
+test "a recorder starts on Space, records modified Return, and leaves button defaults intact" {
+    let a = BindKeys { recorder:ShortcutRecorder.new() }
+    let f = bind_frame(a)
+    bind_key(mut a,mut f,13)
+    bind_key(mut a,mut f,13,0,.KeyUp)
+    assert !a.recorder.recording() && !a.other
+    bind_key(mut a,mut f,32)
+    bind_key(mut a,mut f,32,0,.KeyUp)
+    assert a.recorder.recording()
+    bind_key(mut a,mut f,13,2)
+    assert a.recorder.value() == .Some(Keystroke.new(13,2)) && a.changes == 1
+    bind_key(mut a,mut f,13,2,.KeyUp)
+    bind_key(mut a,mut f,9)
+    bind_key(mut a,mut f,13)
+    assert a.other && !a.recorder.recording()
+}
+
+test "a recorder validates candidates before replacing the accepted shortcut" {
+    let a = BindKeys { recorder:ShortcutRecorder.new(.Some(Keystroke.new(67,2))) }
+    let f = bind_frame(a)
+    let owner = f.path(["copy"])
+    assert f.access.find(owner,.Button,.{}).is_some() && f.tab_order().len() == 2
+    bind_key(mut a,mut f,32)
+    assert a.recorder.recording()
+    bind_key(mut a,mut f,65,1)
+    assert !a.recorder.error().is_empty() && a.changes == 0
+    assert !a.recorder.finish()
+    assert a.recorder.value() == .Some(Keystroke.new(67,2))
+    bind_key(mut a,mut f,65,1,.KeyUp)
+    bind_key(mut a,mut f,17,2)
+    assert a.recorder.error().is_empty() && a.recorder.recording()
+    bind_key(mut a,mut f,75,2)
+    assert a.recorder.error() == "Already in use"
+    assert !a.recorder.finish() && a.recorder.value() == .Some(Keystroke.new(67,2))
+    bind_key(mut a,mut f,75,2,.KeyUp)
+    bind_key(mut a,mut f,73,3)
+    assert !f.inspect && !a.recorder.recording() && a.changes == 1
+    assert a.recorder.value() == .Some(Keystroke.new(73,3))
+    bind_key(mut a,mut f,73,3,.KeyDown,true)
+    bind_key(mut a,mut f,73,3,.KeyUp)
+    assert a.changes == 1 && !a.other && f.focus == owner
+}
+
+test "a recorder distinguishes plain cancel and clear from modified keys" {
+    let a = BindKeys { recorder:ShortcutRecorder.new() }
+    let f = bind_frame(a)
+    bind_key(mut a,mut f,32)
+    bind_key(mut a,mut f,27,2)
+    assert a.recorder.value() == .Some(Keystroke.new(27,2))
+    bind_key(mut a,mut f,27,2,.KeyUp)
+    bind_key(mut a,mut f,32)
+    bind_key(mut a,mut f,27)
+    assert !a.recorder.recording() && a.changes == 1
+    assert a.recorder.handle(.{kind:.KeyDown,data:.{key:27,delta:1.0}},f) == .Consumed
+    assert a.recorder.handle(.{kind:.KeyUp,data:.{key:27}},f) == .Consumed
+    assert a.recorder.handle(.{kind:.KeyUp,data:.{key:27}},f) == .Ignored
+    bind_key(mut a,mut f,32)
+    bind_key(mut a,mut f,8)
+    assert !a.recorder.recording() && a.recorder.value().is_none() && a.changes == 2
+    bind_key(mut a,mut f,8,0,.KeyUp)
+    bind_key(mut a,mut f,32)
+    bind_key(mut a,mut f,116)
+    assert a.recorder.value() == .Some(Keystroke.new(116,0)) && a.changes == 3
+    bind_key(mut a,mut f,116,0,.KeyUp)
+    bind_key(mut a,mut f,32)
+    bind_key(mut a,mut f,116)
+    assert !a.recorder.recording() && a.changes == 3
+}
+
+test "recording owns Tab only during capture and cancels on focus loss or preedit" {
+    let a = BindKeys { recorder:ShortcutRecorder.new() }
+    let f = bind_frame(a)
+    let owner = f.focus
+    bind_key(mut a,mut f,32)
+    bind_key(mut a,mut f,9)
+    assert f.focus == owner && a.recorder.recording() && !a.recorder.error().is_empty()
+    bind_key(mut a,mut f,9,0,.KeyUp)
+    bind_key(mut a,mut f,9,2)
+    assert a.recorder.value() == .Some(Keystroke.new(9,2))
+    bind_key(mut a,mut f,9,2,.KeyUp)
+    bind_key(mut a,mut f,9)
+    assert f.focus == f.path(["next"])
+    for kind in [Kind.Blur,Kind.Cancel,Kind.Composition,Kind.Focus] {
+        if !f.has_focus(owner) { assert f.request_focus(owner) }
+        assert f.has_focus(owner)
+        a.recorder.begin(owner)
+        if kind == .Focus { assert f.request_focus(f.path(["next"])) }
+        let _ = a.recorder.handle(.{kind,data:.{},text:"かな"},f)
+        assert !a.recorder.recording() && !a.recorder.finish()
+    }
+    a.recorder.disabled = true
+    a.recorder.begin(owner)
+    assert !a.recorder.recording()
+}
+
+test "keycaps keep one spoken label without adding keyboard targets" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,260.0,100.0))
+    let keys = Keystroke.new(75,7).keycaps()
+    if !(std.os.target() is .MacOs) { assert keys == ["Ctrl","Alt","Shift","K"] }
+    assert Keystroke.new(135,0).keycaps() == ["F24"]
+    assert Keystroke.new(37,0).keycaps() == ["←"]
+    assert f.show(col().child(keycaps("hints",["Ctrl","g"])).child(keycaps("empty",[])))
+    f.commit()
+    assert f.tab_order().is_empty()
+    let group = f.path(["hints"])
+    assert f.access.find(group,.Group,.{}).is_some()
+    assert f.access.entries.len() == 1
+    assert f.scene.commands.any({ cmd => cmd is .Text { first,last,.. } &&
+        std.text.from_utf8_lossy(f.scene.bytes[first..last]) == "G" })
+}
+
+test "a pointer activation captures Tab and the inspector chord before the next paint" {
+    let a = BindKeys { recorder:ShortcutRecorder.new() }
+    let f = bind_frame(a)
+    let owner = f.path(["copy"])
+    let .Some(box) = f.target_bounds(owner) else { assert false; return }
+    let click = Packet { key:1,x:box.center().x,y:box.center().y }
+    let out = Commands.new()
+    let _ = dispatch(mut a,mut f,.{kind:.Down,data:click},mut out)
+    let _ = dispatch(mut a,mut f,.{kind:.Up,data:click},mut out)
+    assert f.focus == owner && a.recorder.recording()
+    let _ = dispatch(mut a,mut f,.{kind:.KeyDown,data:.{key:9}},mut out)
+    assert f.focus == owner && a.recorder.recording() && !a.recorder.error().is_empty()
+    let _ = dispatch(mut a,mut f,.{kind:.KeyUp,data:.{key:9}},mut out)
+    let _ = dispatch(mut a,mut f,.{kind:.KeyDown,data:.{key:73,modifiers:3}},mut out)
+    assert !f.inspect && !a.recorder.recording() && a.changes == 1
+    assert a.recorder.value() == .Some(Keystroke.new(73,3)) && !a.other
+}
+
+test "semantic activation starts capture from another focus target and Tab leaves immediately after acceptance" {
+    let a = BindKeys { recorder:ShortcutRecorder.new() }
+    let f = bind_frame(a)
+    let owner = f.path(["copy"])
+    let next = f.path(["next"])
+    assert f.request_focus(next)
+    let out = Commands.new()
+    let _ = dispatch(mut a,mut f,.{kind:.Activate,data:.{key:owner}},mut out)
+    assert f.focus == owner && a.recorder.recording()
+    draw_at(a,mut f,.{width:f.bounds.w,height:f.bounds.h},16000000)
+    let _ = dispatch(mut a,mut f,.{kind:.KeyDown,data:.{key:44}},mut out)
+    assert a.recorder.value() == .Some(Keystroke.new(44,0)) && a.changes == 1
+    let _ = dispatch(mut a,mut f,.{kind:.KeyUp,data:.{key:44}},mut out)
+    let _ = dispatch(mut a,mut f,.{kind:.KeyDown,data:.{key:9}},mut out)
+    assert f.focus == next && !a.other && !a.recorder.recording()
+}
+
+test "binding retry, held modifiers and paired text stay with the recorder that captured them" {
+    let a = BindKeys { recorder:ShortcutRecorder.new(.Some(Keystroke.new(74,16))) }
+    a.recorder.unregistered = true
+    let f = bind_frame(a)
+    let owner = f.focus
+    a.recorder.begin(owner)
+    let r = a.recorder
+    let j = Event { kind:.KeyDown,data:.{ key:74,modifiers:16 } }
+    let text = Event { kind:.Text,data:.{},text:"j" }
+    assert r.handle(.{ kind:.KeyDown,data:.{ key:91,modifiers:16 } },f) == .Consumed
+    assert r.handle(j,f) == .Propose(.Some(Keystroke.new(74,16)))
+    assert r.finish("Busy") && r.unregistered && r.recording()
+    assert r.handle(.{ kind:.KeyUp,data:j.data },f) == .Consumed
+    assert r.handle(j,f) == .Propose(.Some(Keystroke.new(74,16)))
+    assert r.finish() && !r.unregistered && !r.recording()
+    assert r.handle(.{ kind:.KeyUp,data:j.data },f) == .Consumed
+    assert r.handle(text,f) == .Consumed && r.handle(text,f) == .Ignored
+    r.begin(owner)
+    assert r.handle(j,f) == .Changed && !r.recording()
+    assert r.handle(j,f) == .Ignored
+    assert r.handle(text,f) == .Ignored
+    r.begin(owner)
+    assert r.handle(j,f) == .Changed
+    assert f.request_focus(f.path(["next"]))
+    assert r.handle(text,f) == .Ignored
+    assert r.handle(.{ kind:.KeyUp,data:j.data },f) == .Ignored
+    assert Keystroke.new(74,16).keycaps() == ["Super","J"]
+}

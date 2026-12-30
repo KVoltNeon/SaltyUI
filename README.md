@@ -13,7 +13,7 @@ Build a screen as one `El` tree. The [starter](tests/consumer/starter.blood.in) 
   <a href="examples/gallery.blood"><img src="https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/030/release/gallery-1280-light.png" width="900" alt="Gallery with appearance controls, a preset editor, adjustable spring preview and component search"></a>
 </p>
 
-Build this branch with BLOOD 0.0.26. Run Gallery to reverse a spring, try the compact dark theme, or filter 10,000 samples. Atlas now expands thumbnails into reversible previews and searches by title or location.
+Build this branch with BLOOD 0.0.27. Run Gallery to reverse a spring, try the compact dark theme, or filter 10,000 samples. Atlas now expands thumbnails into reversible previews and searches by title or location.
 
 <p align="center">
   Build native desktop apps in <a href="https://blood-lang.org/">BLOOD</a>.<br>
@@ -106,7 +106,7 @@ The [photo counter](tests/consumer/starter.blood.in) exposes the icon and changi
 
 ## Build from source
 
-Open `Framework` in the ZIP or use a Git checkout. Use BLOOD 0.0.26 and the native toolchain for your platform. GitHub's language breakdown currently omits `.blood` files.
+Use BLOOD 0.0.27 for this checkout or 0.0.26 for `Framework` in the v0.4.0 ZIP. Both require the native toolchain for your platform. GitHub's language breakdown currently omits `.blood` files.
 
 | Source | What runs there |
 | --- | --- |
@@ -131,7 +131,7 @@ Open `Framework` in the ZIP or use a Git checkout. Use BLOOD 0.0.26 and the nati
 ./motion
 ~~~
 
-The repository build scripts and validation runner default to a [2 GiB BLOOD cache threshold](docs/toolchain.md#shared-build-cache). On Linux and macOS, `./blood.sh` applies it without changing your shell profile. For [bare `blood` commands on Linux](docs/toolchain.md#bare-commands-on-linux), run `./tools/toolchain/setup-cache.sh` once and open a new terminal.
+The repository build scripts and validation runner enforce a [maximum BLOOD cache threshold of 2 GiB](docs/toolchain.md#shared-build-cache). On Linux and macOS, `./blood.sh` applies it without changing your shell profile. For [bare `blood` commands on Linux](docs/toolchain.md#bare-commands-on-linux), run `./tools/toolchain/setup-cache.sh` once and open a new terminal.
 
 ## Documentation
 

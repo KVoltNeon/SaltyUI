@@ -51,6 +51,56 @@ priv fn show_area(mut f: Frame, model: Field, width: f32 = 180.0) -> Rect {
     f.target_bounds(model.key) ?? Rect.new(0.0,0.0,0.0,0.0)
 }
 
+test "accessible text selection preserves direction and snaps scalar positions to graphemes" {
+    for multi in [false,true] {
+        let body = if multi { "Aé\nc\u{301}" } else { "Aé🇯🇵c\u{301}" }
+        let note = if multi { Field.multiline(10,body) } else { Field.new(10,body) }
+        note.read_only = multi
+        let app = NoteForm { note:move note,draft:Field.new(11,"Other") }
+        let f = area_frame()
+        let out = Commands.new()
+        let size = Packet { width:360.0,height:240.0 }
+        draw(app,mut f,size)
+        let end = body.len()
+        let select = Event { kind:.SelectText,data:.{ key:10 },text:"[${f.revision},$end,3]" }
+        assert dispatch(mut app,mut f,select,mut out) == .Redraw
+        assert app.note.document.selected() == body[3..end] && app.note.document.caret() == 3
+        assert !app.note.document.can_undo() && app.draft.document.selected().is_empty()
+        draw(app,mut f,size)
+        assert f.access.editor is .Some(mark) && mark.key == 10 && mark.anchor == end && mark.caret == 3
+        assert !f.snapshot().json().contains("Aé") && !app.note.handle(select,f,mut out)
+        let at = if multi { 5u64 } else { 7u64 }
+        let collapse = Event { kind:.SelectText,data:.{ key:10 },text:"[${f.revision},$at,$at]" }
+        assert app.note.handle(collapse,f,mut out)
+        assert app.note.document.caret() == (if multi { 4u64 } else { 3u64 })
+        assert app.note.document.selected().is_empty() && app.note.document.text() == body && out.items.is_empty()
+    }
+}
+
+test "accessible text requests reject invalid bytes, stale values, preedit and inactive owners" {
+    let field = Field.new(10,"Aé")
+    let f = area_frame()
+    let out = Commands.new()
+    let _ = show_area(mut f,field)
+    let rev = f.revision
+    for bad in ["", "[]", "[$rev,0]", "[$rev,0,3,0]", "[$rev,0,2]", "[$rev,4,3]",
+        "[$rev,-1,0]", "[$rev,0,\"3\"]", "[0,0,3]", "[$rev,0,3]                                                            "] {
+        assert !field.handle(.{ kind:.SelectText,data:.{ key:10 },text:bad.clone() },f,mut out)
+    }
+    let request = Event { kind:.SelectText,data:.{ key:10 },text:"[$rev,0,3]" }
+    assert !field.handle(.{ kind:.SelectText,data:.{ key:11 },text:request.text.clone() },f,mut out)
+    let replacement = Field.new(10,"Bé")
+    assert !replacement.handle(request,f,mut out)
+    f.focus = 11
+    assert !field.handle(request,f,mut out)
+    f.focus = 10
+    assert field.handle(area_event(.Composition,"仮"),f,mut out)
+    assert !field.handle(request,f,mut out) && field.composing()
+    let _ = show_area(mut f,field)
+    assert f.access.editor.is_none()
+    assert field.document.caret() == 3 && field.document.selected().is_empty() && out.items.is_empty()
+}
+
 test "multiline forms share El focus and preserve the pinned two-editor sequence" {
     for w in [240.0f32,360.0,680.0] {
         let start = "One line\nSecond line, with a longer passage to wrap.\nThird line"
@@ -109,6 +159,39 @@ test "multiline input preserves tabs and line breaks across paste history and ty
     assert d.handle(area_key(90,2),f,mut out) && d.document.lines() == 7
 }
 
+test "Ctrl paragraph jumps use hard breaks and preserve Shift anchors through soft wraps" {
+    if std.os.target() is .MacOs { return }
+    let d = Field.multiline(10,"abcdef\n\né界")
+    let f = area_frame()
+    let out = Commands.new()
+    let _ = show_area(mut f,d,50.0)
+    d.document.select(4,false)
+    assert d.handle(area_key(40,3),f,mut out) && d.document.selected() == "ef\n"
+    assert d.handle(area_key(40,3),f,mut out) && d.document.selected() == "ef\n\n"
+    assert d.handle(area_key(40,2),f,mut out) && d.document.caret() == 13
+    for byte in [8u64,7,0,0] {
+        assert d.handle(area_key(38,2),f,mut out) && d.document.caret() == byte
+    }
+    assert d.document.selected().is_empty() && !d.document.can_undo() && out.items.is_empty()
+}
+
+test "extra clipboard modifiers reach app shortcuts and preedit keeps Insert and Delete" {
+    let d = Field.new(10,"abc")
+    let f = area_frame()
+    let out = Commands.new()
+    let _ = show_area(mut f,d)
+    d.document.select(0,true)
+    for key in [45u64,65,67,86,88,89] {
+        assert !d.handle(area_key(key,3),f,mut out)
+        assert !d.handle(area_key(key,6),f,mut out)
+    }
+    assert d.handle(area_event(.Composition,"仮"),f,mut out)
+    for e in [area_key(45,1),area_key(45,2),area_key(46,1),area_key(40,2)] {
+        assert d.handle(e,f,mut out) && d.composing()
+    }
+    assert d.document.selected() == "abc" && !d.document.can_undo() && out.items.is_empty()
+}
+
 test "read-only fields retain selection and copy but block composition and mutation" {
     for multi in [false,true] {
         let d = if multi { Field.multiline(10,"a\nb") } else { Field.new(10,"a\nb") }
@@ -128,6 +211,11 @@ test "read-only fields retain selection and copy but block composition and mutat
         }
         assert d.document.selected() == value && !d.document.can_undo() && !d.composing()
         assert out.items.len() == 1 && out.items[0] is .Copy(text) && text == value
+        if !(std.os.target() is .MacOs) {
+            assert d.handle(area_key(45,1),f,mut out) && d.handle(area_key(46,1),f,mut out)
+            assert d.handle(area_key(45,2),f,mut out) && out.items.len() == 2 && out.items[1] is .Copy(_)
+            assert d.document.selected() == value && !d.document.can_undo()
+        }
     }
 }
 
@@ -150,6 +238,13 @@ test "multiline visual rows wrap long tokens and keep end affinity across keyboa
     assert show_area(mut f,d,50.0).h == 103.5
     d.document.select(2,false)
     assert d.handle(area_key(35),f,mut out) && d.document.caret() == 4
+    for key in [16u64,17,18,91] {
+        assert !d.handle(area_key(key),f,mut out) && d.upstream == .Some(4)
+    }
+    for key in [8u64,13,35,36,37,38,39,40,46] {
+        assert !d.handle(area_key(key,16),f,mut out) && d.upstream == .Some(4)
+        assert d.document.caret() == 4 && !d.document.can_undo()
+    }
     assert d.handle(area_key(36,1),f,mut out) && d.document.selected() == "abcd"
     d.document.select(3,false)
     assert d.handle(area_key(40),f,mut out) && d.document.caret() == 6
@@ -158,6 +253,38 @@ test "multiline visual rows wrap long tokens and keep end affinity across keyboa
     assert d.handle(area_key(33,1),f,mut out) && d.document.caret() == 3
     assert d.handle(area_key(35,2),f,mut out) && d.document.caret() == d.document.text().len()
     assert show_area(mut f,d,360.0).h == 68.5
+}
+
+test "Backspace corrects a committed scalar after preedit while arrows and Delete use whole graphemes" {
+    for multi in [false,true] {
+        let d = if multi { Field.multiline(10,"aXb") } else { Field.new(10,"aXb") }
+        let f = area_frame()
+        let out = Commands.new()
+        d.document.select(1,false)
+        d.document.select(2,true)
+        let _ = show_area(mut f,d)
+        assert d.handle(area_event(.Composition,"e\u{301}"),f,mut out)
+        for key in [8u64,46,37,39] {
+            assert d.handle(area_key(key),f,mut out)
+            assert d.composing() && d.document.selected() == "X" && !d.document.can_undo()
+        }
+        assert d.handle(area_event(.Text,"e\u{301}"),f,mut out)
+        assert d.document.caret() == 4 && d.document.text() == "ae\u{301}b"
+        assert d.handle(area_key(37),f,mut out) && d.document.caret() == 1
+        assert d.handle(area_key(46),f,mut out) && d.document.text() == "ab"
+        assert d.handle(area_key(90,2),f,mut out) && d.document.caret() == 1 && d.document.selected().is_empty()
+        assert d.handle(area_key(39),f,mut out) && d.document.caret() == 4
+        assert d.handle(area_key(8),f,mut out) && d.document.text() == "aeb" && d.document.caret() == 2
+        assert d.handle(area_key(90,2),f,mut out) && d.document.caret() == 4 && d.document.selected().is_empty()
+        assert d.handle(area_key(90,2),f,mut out) && d.document.selected() == "X" && !d.document.can_undo()
+        for cluster in ["👩‍🚀","🇦🇹","🦊","✍🏾","1\u{fe0f}\u{20e3}"] {
+            assert d.handle(area_event(.Text,cluster),f,mut out)
+            assert d.handle(area_key(8),f,mut out) && d.document.text() == "ab"
+            d.document.undo()
+            d.document.undo()
+            assert d.document.selected() == "X" && !d.document.can_undo()
+        }
+    }
 }
 
 test "IME preedit over multiline selection stays temporary and cannot submit or steal focus" {
@@ -403,6 +530,10 @@ test "multiline prompt validation and disabled state preserve public names and h
         f.commit()
         assert f.access.len() == 1 && f.path(["body","input"]) == 10
         assert f.access.find(10,.Editor,.{ multiline:true,disabled,focused:!disabled }).is_some()
+        assert f.access.editor.is_some() != disabled
+        if disabled {
+            assert !d.handle(.{ kind:.SelectText,data:.{ key:10 },text:"[${f.revision},0,2]" },f,mut out)
+        }
         assert !f.snapshot().json().contains("private")
         assert d.handle(area_event(.Text,"!"),f,mut out) != disabled
     }
@@ -886,7 +1017,44 @@ test "queued arrows enter a mixed row in visual order before another paint" {
     }
 }
 
-test "queued vertical moves and replacements never borrow the previous line direction" {
+test "measured vertical moves keep the painted column across hard breaks and reversals" {
+    // Rune 4db55851 rune-text move_line and rune-edit finish_vertical_move.
+    provide { Graphics } {
+        for width in [140.0f32,460.0] {
+            let p = Packet { width,height:260.0 }
+            let f = area_frame()
+            let out = Commands.new()
+            let app = NoteForm { note:Field.multiline(10,"abc\nאבג\nabc"),draft:Field.new(11) }
+            app.note.document.select(1,false)
+            draw_measured(app,mut f,p,0)
+            // The nearest edge of the right-aligned paragraph is its logical end.
+            assert app.note.handle(area_key(40,1),f,mut out) && app.note.document.caret() == 10
+            assert app.note.document.selected() == "bc\nאבג"
+            assert app.note.handle(area_key(40,1),f,mut out) && app.note.document.caret() == 12
+            draw_measured(app,mut f,p,1000000)
+            assert app.note.handle(area_key(38,1),f,mut out) && app.note.document.caret() == 10
+            assert app.note.handle(area_key(38,1),f,mut out) && app.note.document.caret() == 1
+            assert app.note.document.selected().is_empty()
+            app.note = Field.multiline(10,"WWWW\nilll\nWWWW")
+            app.note.document.select(3,false)
+            draw_measured(app,mut f,p,2000000)
+            assert app.note.handle(area_key(40),f,mut out) && app.note.document.caret() == 9
+            assert app.note.handle(area_key(40),f,mut out) && app.note.document.caret() == 13
+            assert app.note.handle(area_key(38),f,mut out) && app.note.document.caret() == 9
+            assert app.note.handle(area_key(38),f,mut out) && app.note.document.caret() == 3
+            assert app.note.handle(area_key(38),f,mut out) && app.note.document.caret() == 0
+            assert app.note.handle(area_key(40),f,mut out) && app.note.document.caret() == 9
+            // A queued edit starts a logical column while the old layout is stale.
+            assert app.note.handle(area_key(65,2),f,mut out)
+            assert app.note.handle(area_event(.Text,"abcd\nabcd\na"),f,mut out)
+            assert app.note.handle(area_key(38),f,mut out) && app.note.document.caret() == 6
+            draw_measured(app,mut f,p,3000000)
+            assert app.note.handle(area_key(38),f,mut out) && app.note.document.caret() == 1
+        }
+    }
+}
+
+test "vertical moves without batched stops retain logical columns and line direction" {
     provide { Graphics } {
         let p = Packet { width:460.0,height:260.0 }
         let app = NoteForm { note:Field.multiline(10,"abc\nאבג"),draft:Field.new(11) }
@@ -894,11 +1062,34 @@ test "queued vertical moves and replacements never borrow the previous line dire
         let out = Commands.new()
         app.note.document.select(1,false)
         draw_measured(app,mut f,p,0)
+        // Simulate a host with single-position direction geometry but no
+        // batched cursor stops. Vertical navigation retains logical columns.
+        f.metrics.cursors.clear()
         assert app.note.handle(area_key(40),f,mut out) && app.note.document.caret() == 6
         assert app.note.handle(area_key(37),f,mut out) && app.note.document.caret() == 8
         draw_measured(app,mut f,p,1000000)
+        f.metrics.cursors.clear()
         assert app.note.handle(area_key(38),f,mut out) && app.note.document.caret() == 2
         assert app.note.handle(area_key(39),f,mut out) && app.note.document.caret() == 3
+        assert out.items.is_empty()
+    }
+}
+
+test "queued vertical moves and replacements never borrow the previous line direction" {
+    provide { Graphics } {
+        let p = Packet { width:460.0,height:260.0 }
+        let app = NoteForm { note:Field.multiline(10,"abc\nאבג"),draft:Field.new(11) }
+        let f = area_frame()
+        let out = Commands.new()
+        app.note.document.select(1,false)
+        // With stops, Left at the RTL paragraph's final byte resets the
+        // previous x. Up now approaches the first line from its right.
+        draw_measured(app,mut f,p,0)
+        assert app.note.handle(area_key(40),f,mut out) && app.note.document.caret() == 10
+        assert app.note.handle(area_key(37),f,mut out) && app.note.document.caret() == 10
+        draw_measured(app,mut f,p,1000000)
+        assert app.note.handle(area_key(38),f,mut out) && app.note.document.caret() == 3
+        assert app.note.handle(area_key(39),f,mut out) && app.note.document.caret() == 4
         for multi in [false,true] {
             app.note = if multi { Field.multiline(10,"אב גד") } else { Field.new(10,"אב גד") }
             app.note.document.select(0,false)
@@ -960,6 +1151,15 @@ test "visual stops use entire graphemes and skip pure and abnormally long runs" 
         for _ in 0..4096 { long.push("a") }
         request_cursor_line(mut m,10,0,long,13.0)
         assert !resolve_cursor_line(mut m.cursors[1]) && m.cursors[1].positions.is_empty()
+        request_cursor_line(mut m,11,0,long,13.0,.None,true)
+        assert !resolve_cursor_line(mut m.cursors[2]) && m.cursors[2].positions.is_empty()
+        let f = area_frame()
+        let app = NoteForm {note:Field.multiline(10,"a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl",2,2),draft:Field.new(11)}
+        app.note.document.select(0,false)
+        draw_measured(app,mut f,.{width:460.0,height:260.0},0)
+        // Two visible rows and one page ahead, independent of document size.
+        assert f.metrics.cursors.len() == 4
+        for line in f.metrics.cursors { assert line.first <= 6 && !line.pending }
     }
 }
 

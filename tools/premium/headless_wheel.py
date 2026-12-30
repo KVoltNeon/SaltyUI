@@ -9,9 +9,12 @@ import platform
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from compiler_env import child_env
 REF = ROOT.parent / "SaltyUI-references"
 FIXTURE = Path(__file__).with_name("atlas_wheel.blood.in")
 FIELDS = [f"{step}_p{q}_ns" for step in ("dispatch", "assembly", "total") for q in (50, 95, 99)]
@@ -70,8 +73,7 @@ def stage(source, directory, compiler, legacy):
                    .replace("// INPUT_RESPONSE", RESPONSE))
     (directory/"atlas.blood").write_text(code+fixture, encoding="utf8", newline="\n")
     exe = directory/("wheel_model.exe" if os.name == "nt" else "wheel_model")
-    env = dict(os.environ, BLOOD_CPU="x86-64")
-    env.pop("BLOOD_DB", None)
+    env = child_env(cpu="x86-64")
     subprocess.run([compiler, "build", "salty.atlas.main", "--release", "-o", exe.name],
                    cwd=directory, env=env, check=True)
     return exe, dict(exe=digest(exe), atlas=digest(atlas), src=sources_digest(directory/"src"))
@@ -100,9 +102,9 @@ def main():
     args = parser.parse_args()
     compiler = shutil.which(args.blood)
     if not compiler or args.rounds < 1:
-        parser.error("Select BLOOD 0.0.26 and a positive round count")
+        parser.error("Select BLOOD 0.0.27 and a positive round count")
     version = subprocess.check_output([compiler, "--version"], text=True).strip()
-    if not version.startswith("blood 0.0.26 "):
+    if not version.startswith("blood 0.0.27 "):
         parser.error(version)
     old = REF/"salty-020"
     tag = subprocess.check_output(["git","rev-parse","v0.2.0^{commit}"], cwd=ROOT, text=True).strip()

@@ -13,6 +13,7 @@ from animation import insert, stats
 from compare import ROOT, REF, click, digest, machine, place, post, user, wheel, windows
 from windows_smoke import wait_for
 from isolated_windows import desktop
+from compiler_env import child_env
 
 HOOK = r"""
 #include <stdio.h>
@@ -51,8 +52,7 @@ def instrument(source, stage):
                          ("if (surf->requestHardware)", 8)):
         code = insert(code, marker, f"mark({kind}); "+marker)
     render.write_text(code, encoding="utf8")
-    env = dict(os.environ, BLOOD_CPU="x86-64")
-    env.pop("BLOOD_DB", None)
+    env = child_env(cpu="x86-64")
     subprocess.run(["blood","build","salty.atlas.main","-o","atlas.exe"], cwd=stage, env=env, check=True)
     return stage/"atlas.exe"
 

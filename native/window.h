@@ -5,6 +5,7 @@
 typedef struct SuiEvent {
     uint64_t window, key;
     // On secondary POINTER_DOWN, modifier bit 3 requests Windows menu repost.
+    // On KEY_DOWN and KEY_UP, bit 4 denotes Super on GTK and Win32.
     uint32_t kind, modifiers;
     // WHEEL uses key = 1 for a precise device, otherwise 0.
     // COMPOSING uses 1 + the UTF-8 cursor offset, or 0 for the end.
@@ -60,7 +61,13 @@ enum SuiRole {
     SUI_NOTE, SUI_DESCRIPTION_LIST, SUI_TERM, SUI_DEFINITION
 };
 
-enum { SUI_OFFSCREEN = 1024, SUI_INDETERMINATE = 2048 };
+enum { SUI_OFFSCREEN = 1024, SUI_INDETERMINATE = 2048, SUI_MASKED = 4096 };
+
+// Masked inputs publish only their label, never a value or even its length.
+static inline int sui_valid_value(const SemanticEntry *item, size_t length) {
+    return !(item->state & SUI_MASKED) ||
+        (item->role == SUI_EDITOR && !(item->state & 128) && !length);
+}
 
 static inline int sui_live(const SemanticEntry *item) {
     return item->role == SUI_STATUS || item->role == SUI_ALERT;
@@ -84,7 +91,10 @@ static inline int sui_actionable(const SemanticEntry *item) {
 enum SuiKind {
     PAINT_FRAME = 1, REQUEST_CLOSE, POINTER_DOWN, POINTER_UP, POINTER_MOVE, WHEEL,
     KEY_DOWN, KEY_UP, TEXT_INPUT, FOCUS_IN, FOCUS_OUT, MENU, DROP_PATH, ACTIVATE,
-    COMPOSING, CANCEL_POINTER, POINTER_LEAVE, IDLE
+    COMPOSING, CANCEL_POINTER, POINTER_LEAVE, IDLE,
+    // SELECT_TEXT uses the editor key and a UTF-8 JSON array of three unsigned
+    // integers, the published revision and the anchor and caret byte offsets.
+    SELECT_TEXT
 };
 
 #ifdef _WIN32

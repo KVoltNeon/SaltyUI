@@ -4,11 +4,11 @@ The [report](../../../benchmarks/rune-motion.json) records 114 scalar samples fr
 
 ## Reproduce
 
-Use Python 3.10 or newer, Git, Rust 1.99.1 and BLOOD 0.0.26 with its native build prerequisites. Keep the clean Rune checkout outside SaltyUI at the [locked revision](../../../upstream.lock.json). From the repository root run the following on Windows.
+Use Python 3.10 or newer, Git, Rust 1.99.1 and BLOOD 0.0.27 with its native build prerequisites. Keep the clean Rune checkout outside SaltyUI at the [locked revision](../../../upstream.lock.json). From the repository root run the following on Windows.
 
 ```powershell
 $env:Path = "C:\Program Files\LLVM\bin;$env:Path"
-$env:BLOOD = (Resolve-Path ..\SaltyUI-references\blood-0.0.26\bin\blood.exe).Path
+$env:BLOOD = (Resolve-Path ..\SaltyUI-references\blood-0.0.27\bin\blood.exe).Path
 python tools/comparison/rune/compare.py --rune ..\SaltyUI-references\rune
 ```
 

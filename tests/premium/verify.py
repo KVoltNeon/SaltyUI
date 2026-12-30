@@ -1,14 +1,16 @@
 """Build isolated Windows probes for image rendering and SVG path recording."""
 import argparse
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT / "tools"))
+from compiler_env import child_env
 
 
 def run(compiler, folder, mode):
@@ -20,11 +22,7 @@ def run(compiler, folder, mode):
         shutil.copytree(ROOT / name, folder / name)
     for name in ("profile", "paint_probe", "cache_probe", "diagnostic"):
         shutil.copy2(HERE / (name + ".blood.in"), folder / (name + ".blood"))
-    env = os.environ.copy()
-    env.pop("BLOOD_DB", None)
-    llvm = Path(os.environ["ProgramFiles"]) / "LLVM" / "bin"
-    if (llvm / "clang.exe").is_file():
-        env["PATH"] = str(llvm) + os.pathsep + env["PATH"]
+    env = child_env()
 
     def blood(*args):
         subprocess.run([str(compiler), *args], cwd=folder, check=True, env=env, timeout=180)

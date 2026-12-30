@@ -5,6 +5,7 @@ priv struct BarPage {
     priv hits: Vec<u64> = []
     priv released: u64 = 0
     priv invalid: bool = false
+    priv fail_on_popup: bool = false
 }
 
 priv fn bar_page() -> BarPage {
@@ -31,7 +32,7 @@ impl Application for BarPage {
         let page = col().pad(16.0).gap(14.0)
             .child(menu_bar("main",app.bar,"Application menu"))
             .child(button("after","After",10u64))
-        if app.invalid { page.push(button("after","Repeated",11u64)) }
+        if app.invalid || app.fail_on_popup && !f.has_focus(80) { page.push(button("after","Repeated",11u64)) }
         let _ = f.show_actions<u64>(move page,WidgetTheme.dark())
     }
 
@@ -64,6 +65,97 @@ priv fn bar_input(mut app: BarPage, mut f: Frame, kind: Kind, key: u64, x: f32 =
     let _ = dispatch(mut app,mut f,Event { kind,data:.{ key,x,y },time_ns:now },mut out)
     draw_at(app,mut f,.{ width:440.0,height:270.0 },now)
     assert f.issue().is_none()
+}
+
+test "plain F10 arms the first enabled menu and restores page focus through nested menus" {
+    let app = bar_page()
+    assert app.bar.update(80,.{ disabled:true })
+    let f = bar_frame(app)
+    let out = Commands.new()
+    let after = f.path(["after"])
+    assert f.request_focus(after)
+    let hotkey = Event { kind:.KeyDown,data:.{ key:121 } }
+    f.composing_field = after
+    assert app.bar.handle(hotkey,f,mut out) is .Ignored
+    f.composing_field = 0
+    for modifiers in [1u32,2,4,16] {
+        assert app.bar.handle(.{ kind:.KeyDown,data:.{ key:121,modifiers } },f,mut out) is .Ignored
+    }
+    bar_input(mut app,mut f,.KeyDown,121)
+    if std.os.target() is .MacOs {
+        assert f.has_focus(after)
+        return
+    }
+    assert f.has_focus(100) && f.popup_trigger() == 0
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:121,delta:1.0 } },mut out)
+    assert f.has_focus(100)
+    bar_input(mut app,mut f,.Blur,0)
+    bar_input(mut app,mut f,.Focus,0)
+    assert f.has_focus(100)
+    bar_input(mut app,mut f,.KeyDown,27)
+    assert f.has_focus(after)
+    assert app.bar.update(80,.{})
+    bar_input(mut app,mut f,.KeyUp,121)
+    for key in [121u64,40,40,39] { bar_input(mut app,mut f,.KeyDown,key) }
+    assert f.popup_trigger() == 82 && f.has_focus(91)
+    bar_input(mut app,mut f,.KeyDown,121)
+    assert f.popup_trigger() == 0 && f.has_focus(after) && app.hits.is_empty()
+}
+
+test "Alt mnemonics cycle enabled menus and preserve the original return target" {
+    let bar = MenuBar.new<u64>()
+    let file = Menu.new<u64>(80)
+    let share = Menu.new<u64>(82)
+    let view = Menu.new<u64>(100)
+    assert share.add(91,"Print",1u64,.{ access_key:"P" })
+    assert file.submenu("Share",move share,"s")
+    assert view.add(101,"Grid",2u64)
+    assert bar.add("file","File",move file,false,"f")
+    assert bar.add("locked","Locked",Menu.new<u64>(110),true,"F")
+    assert bar.add("view","View",move view,false,"F")
+    let app = BarPage { bar:move bar }
+    let f = bar_frame(app)
+    let after = f.path(["after"])
+    assert f.request_focus(after)
+    let out = Commands.new()
+    for mods in [0u32,5,6,20] {
+        assert app.bar.handle(.{ kind:.KeyDown,data:.{ key:70,modifiers:mods } },f,mut out) is .Ignored
+    }
+    if std.os.target() is .MacOs { return }
+    for id in [80u64,100,80] {
+        let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:70,modifiers:4}},mut out)
+        draw(app,mut f,.{width:440.0,height:270.0})
+        assert f.popup_trigger() == id
+        assert app.bar.handle(.{kind:.KeyDown,data:.{key:70,modifiers:4,delta:1.0}},f,mut out) is .Consumed
+    }
+    bar_input(mut app,mut f,.KeyDown,83)
+    let _ = dispatch(mut app,mut f,.{kind:.Text,data:.{},text:"s"},mut out)
+    draw(app,mut f,.{width:440.0,height:270.0})
+    assert f.popup_trigger() == 82 && f.has_focus(91)
+    bar_input(mut app,mut f,.KeyDown,121)
+    assert f.has_focus(after) && app.hits.is_empty()
+    bar_input(mut app,mut f,.KeyDown,121)
+    bar_input(mut app,mut f,.KeyDown,70)
+    let _ = dispatch(mut app,mut f,.{kind:.Text,data:.{},text:"f"},mut out)
+    draw(app,mut f,.{width:440.0,height:270.0})
+    assert f.popup_trigger() == 80
+}
+
+test "rejecting the corrective popup paint keeps the original trigger's keyboard focus" {
+    let app = bar_page()
+    let f = bar_frame(app)
+    bar_input(mut app,mut f,.KeyDown,9)
+    let out = Commands.new()
+    let revision = f.revision()
+    assert f.has_focus(80)
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:40 } },mut out)
+    app.fail_on_popup = true
+    draw(app,mut f,.{ width:440.0,height:270.0 })
+    assert f.issue().is_some() && f.revision() == revision
+    assert f.popup_trigger() == 0 && f.has_focus(80)
+    app.fail_on_popup = false
+    draw(app,mut f,.{ width:440.0,height:270.0 })
+    assert f.issue().is_none() && f.popup_trigger() == 80 && f.has_focus(81)
 }
 
 test "a disabled submenu row shields a covered parent command from direct press" {
@@ -279,6 +371,24 @@ test "nested bar menus keep the parent published, with one focused command and n
     assert app.hits == [1u64] && f.popup_trigger() == 0 && f.focus == 80
     bar_input(mut app,mut f,.Activate,92)
     assert app.hits == [1u64]
+}
+
+test "disabling an open submenu retires its children and skips its trigger until enabled" {
+    let app = bar_page()
+    let f = bar_frame(app)
+    for key in [9u64,40,40,39] { bar_input(mut app,mut f,.KeyDown,key) }
+    assert f.has_focus(91) && f.popup_trigger() == 82
+    assert !app.bar.update(82,.{ checked:.Some(true) })
+    assert !app.bar.update(82,.{ shortcut:"Ctrl+S" })
+    assert app.bar.update(82,.{ disabled:true })
+    bar_input(mut app,mut f,.Activate,91)
+    assert app.hits.is_empty() && f.popup_trigger() == 80 && f.has_focus(81)
+    assert !f.access.contains(91) && f.access.find(82,.MenuItem,.{ disabled:true,collapsed:true }).is_some()
+    bar_input(mut app,mut f,.KeyDown,40)
+    assert f.has_focus(84)
+    assert app.bar.update(82,.{})
+    for key in [38u64,39,13] { bar_input(mut app,mut f,.KeyDown,key) }
+    assert app.hits == [2u64] && f.has_focus(80)
 }
 
 test "a fading bar sibling cannot intercept an overlapping command in the live menu" {

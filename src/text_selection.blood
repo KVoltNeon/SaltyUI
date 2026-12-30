@@ -54,10 +54,16 @@ priv struct StaticSelection {
     priv end: u64 = 0
 }
 
-/// Read the selected run of static text, including separators between labels.
+priv fn selection_menu(f: Frame, owner: u64) -> bool {
+    f.popup is .Some(layer) && layer.context_target == owner
+}
+
+/// Read the selected run of static text, including separators between labels,
+/// while its owner or the owner's context menu has focus.
 /// Editor drafts and preedit text stay in their application-owned field.
 pub fn Frame.selected_text(f: Frame) -> Option<str> {
-    if f.reading is .Some(r) && editor_focus(f,r.owner) && r.document.first() < r.document.last() {
+    if f.reading is .Some(r) && (editor_focus(f,r.owner) || !f.blurred && selection_menu(f,r.owner)) &&
+        r.document.first() < r.document.last() {
         return .Some(r.document.selected().to_owned())
     }
     .None
@@ -68,7 +74,7 @@ pub fn Frame.selected_text(f: Frame) -> Option<str> {
 priv fn selection_press(f: Frame, key: u64) -> bool {
     let .Some(i) = f.order.find_index({ id => id == key }) else { return false }
     if !f.boxes[i].keep_selection || f.boxes[i].opens_search || f.labels.any({ l => l.key == key }) ||
-        f.segments.any({ group => group.enabled.contains(key) }) { return false }
+        f.segments.any({ group => group.pad == 0 && group.enabled.contains(key) }) { return false }
     let .Some(node) = f.access.entry(key) else { return false }
     // Expanded and collapsed identify disclosure triggers.
     node.role == semantic_role(.Button) && (node.state & 48) == 0
@@ -159,10 +165,14 @@ priv fn clear_selection(mut scene: Scene) {
     }
 }
 
+priv fn selection_source(f: Frame, r: StaticSelection) -> bool {
+    f.labels.any({ l => l.group == r.group && l.key == r.owner }) &&
+        label_source(f,r.group) == r.document.text()
+}
+
 priv fn commit_selection(mut f: Frame) {
-    if f.reading is .Some(r) && (f.focus != r.owner || f.ids.keys.lookup("?nav-selection") == .Some(r.owner) ||
-        !f.labels.any({ l => l.group == r.group && l.key == r.owner }) ||
-        label_source(f,r.group) != r.document.text()) {
+    if f.reading is .Some(r) && (f.ids.keys.lookup("?nav-selection") == .Some(r.owner) ||
+        !selection_menu(f,r.owner) && (f.focus != r.owner || !selection_source(f,r))) {
         f.reading = .None
         clear_selection(mut f.scene)
     }
@@ -239,6 +249,8 @@ priv fn label_navigation(f: Frame, mut r: StaticSelection, key: u64) -> bool {
 }
 
 priv fn label_input(mut f: Frame, e: Event, mut out: Commands) -> bool {
+    // The menu owns navigation and pointer presses until the next paint.
+    if f.reading is .Some(active) && selection_menu(f,active.owner) && !(e.kind is .Blur | .Cancel) { return false }
     if e.kind == .Down && e.data.key == 1 {
         let old = f.reading.take()
         let .Some(i) = f.labels.find_index({ l => l.key == f.pressed && l.bounds.contains(e.data.x,e.data.y) }) else { return false }
@@ -283,15 +295,16 @@ priv fn label_input(mut f: Frame, e: Event, mut out: Commands) -> bool {
             label_click(mut r,e.data.key)
         }
         handled = true
-    } else if e.kind == .KeyDown && editor_focus(f,r.owner) && !e.alt() {
+    } else if e.kind == .KeyDown && editor_focus(f,r.owner) && !e.alt() && !reserved_chord(e) {
         let key = e.data.key
         if e.shift() && !e.control() && (key == 35 || key == 36 || key == 38 || key == 40) {
             handled = label_navigation(f,mut r,key)
         }
-        if !handled && (e.control() && (key == 65 || key == 67 && r.document.first() < r.document.last()) ||
+        let command = edit_command(e)
+        if !handled && (command == 65 || command == 67 && r.document.first() < r.document.last() ||
             e.shift() && key >= 35 && key <= 40) {
             handled = r.document.edit(e,mut out)
-            if key != 67 { r.upstream = .None }
+            if command != 67 { r.upstream = .None }
         }
     }
     f.reading = .Some(move r)

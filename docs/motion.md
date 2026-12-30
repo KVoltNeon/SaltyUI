@@ -22,7 +22,7 @@ let _ = f.show_actions<PrintAction>(salty.row().gap(12.0).child(move trigger).ch
 - The drawer accepts input, Tab and accessible actions once open. Closing drops them immediately. Set `restore` to the name of a trigger in the same parent scope to return focus when a drawer control held it. During motion, the drawer reserves its moving clip against earlier pointer targets. Later overlays still work. Use a modal to exclude background keyboard actions.
 - Keep the name, role, binding and parent scope stable. The closing content comes from the current declaration. Removing the layer or a parent drops it immediately. A fully closed layer keeps its own name, occupies zero space and releases its child targets and motion. Use [page replacement](#page-changes) when a revision should dissolve from a retained picture.
 
-The [controlled tests](../tests/element_presence_tests.blood) exercise interrupted entry, pointer barriers, focus restoration, adjacent drawers, resizing, rollback and large live exits. Run `blood test tests/element_presence_tests.blood --engine vm` with BLOOD 0.0.26. These tests inspect layout and display commands. Host rendering and screen readers need separate checks.
+The [controlled tests](../tests/element_presence_tests.blood) exercise interrupted entry, pointer barriers, focus restoration, adjacent drawers, resizing, rollback and large live exits. Run `blood test tests/element_presence_tests.blood --engine vm` with BLOOD 0.0.27. These tests inspect layout and display commands. Host rendering and screen readers need separate checks.
 
 For a single line under a button, delay its fade until the row has room for the text. Give the line a stable name. This example reserves 40 DIPs for a centered 20-DIP caption. The offset keeps the caption centered as the opening grows. Test the threshold against your own type and focus ring.
 
@@ -60,7 +60,7 @@ By default `salty.page(id,revision,move body)` transfers ownership immediately, 
 
 With `.clip().radius(50.0).guarded()`, the descendant element's target must share some area with the combined rounded clips. Two circles that only touch leave no visible area, so the child loses its action, semantic entry and Tab stop. Partly visible actions keep their generous rectangular hits. This check applies to a `control(...)` layer as a whole. Keep individual actions inside an embedded View within visible bounds. The check uses layout geometry and ignores artwork transforms.
 
-The [controlled tests](../tests/element_motion_tests.blood) check display commands, bounds, dispatch, clipping, reversal, interrupted pages and wrapping. Run `blood test tests/element_motion_tests.blood` with BLOOD 0.0.26. These are window-free tests. Live renderer cadence, raster edges and assistive technology sessions need separate verification.
+The [controlled tests](../tests/element_motion_tests.blood) check display commands, bounds, dispatch, clipping, reversal, interrupted pages and wrapping. Run `blood test tests/element_motion_tests.blood` with BLOOD 0.0.27. These are window-free tests. Live renderer cadence, raster edges and assistive technology sessions need separate verification.
 
 ### Keep a toggle readable
 
@@ -74,7 +74,7 @@ Use `salty.master_detail(width,move list,move detail)` to show both panes. Pass 
 
 For one compact page at a time, store `salty.Navigation.new(1)` in that model. In a typed Open handler call `app.nav.push(2,"item","return")`. Give the invoking button `.identified("item")` and the destination Back button `.identified("return")`. On Back or an unhandled Escape call `app.nav.pop()`. It returns false at the root. Request a redraw after changing the stack.
 
-Build the current body from `app.nav.top()`, then call `let root = app.nav.page(mut f,88,move body)` before `f.show_actions`. Use one stable, unique host key per stack. The incoming page owns input throughout the dissolve. A held press ends at a route change, even when the new page reuses a control. Focus resolves once when the destination mounts. Use a visible, enabled target on the first paint. A missing target does not steal focus later.
+Build the current body from `app.nav.top()`, then call `let root = app.nav.page(mut f,88,move body)` before `f.show_actions`. Use one stable, unique host key per stack. The incoming page owns input throughout the dissolve. A held press ends at a route change, even when the new page reuses a control. Focus resolves once when the destination mounts. If the page or an enclosing page uses `.guarded()`, the request waits until the dissolve stops blocking input. Use a visible, enabled target on the first interactive paint. A missing target does not steal focus later.
 
 A live toolbar or resize grip outside the page keeps keyboard focus, even if it paints after the page. When opening a row programmatically after resizing a pane, focus the invoking row first if the next page should take focus. See the [packaged examples](../tests/consumer/recipes.blood.in) for both behaviors and the [navigation tests](../tests/page_navigation_tests.blood) for interrupted Back and reduced motion.
 

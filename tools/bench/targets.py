@@ -11,11 +11,12 @@ import time
 import zipfile
 
 from windows_lights import ROOT, REF, machine, summary, trial
+from compiler_env import child_env
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--blood", type=Path, default=REF / "blood-0.0.26/bin/blood.exe")
+    parser.add_argument("--blood", type=Path, default=REF / "blood-0.0.27/bin/blood.exe")
     parser.add_argument("--output", type=Path, default=ROOT / "build/windows-targets.json")
     parser.add_argument("--rounds", type=int, default=5)
     args = parser.parse_args()
@@ -48,7 +49,7 @@ def main():
                 text = text.replace("D2D1::RenderTargetProperties()",
                                     "D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_SOFTWARE)")
                 render.write_text(text, encoding="utf-8", newline="\n")
-            subprocess.run([compiler, "build", "salty.hello.main", "-o", "lights.exe"], cwd=root, check=True)
+            subprocess.run([compiler, "build", "salty.hello.main", "-o", "lights.exe"], cwd=root, env=child_env(), check=True)
             data["binary_sha256"][key] = hashlib.sha256((root / "lights.exe").read_bytes()).hexdigest()
         for i in range(args.rounds):
             for key in (variants[::-1] if i % 2 else variants):

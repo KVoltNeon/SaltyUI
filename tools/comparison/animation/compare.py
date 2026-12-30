@@ -7,18 +7,20 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from compiler_env import child_env
 REFS = ROOT.parent / "SaltyUI-references"
 PINS = json.loads((ROOT / "upstream.lock.json").read_text(encoding="utf-8"))
 SUFFIX = ".exe" if os.name == "nt" else ""
 
 
 def run(path, *args):
-    env = os.environ.copy()
-    env.pop("BLOOD_DB", None)
+    env = child_env()
     return subprocess.check_output(list(map(str, args)), cwd=path, env=env, encoding="utf-8").strip()
 
 
@@ -106,8 +108,8 @@ def main():
     args.add_argument("--write", action="store_true", help="Record a local run as checked-in evidence")
     config = args.parse_args()
     blood = shutil.which(config.blood)
-    if not blood or not run(ROOT, blood, "--version").startswith("blood 0.0.26 "):
-        raise SystemExit("Use BLOOD 0.0.26")
+    if not blood or not run(ROOT, blood, "--version").startswith("blood 0.0.27 "):
+        raise SystemExit("Use BLOOD 0.0.27")
     report = dict(platform=platform.platform(), arch=platform.machine(), blood=run(ROOT, blood, "--version"))
     with TemporaryDirectory(dir=REFS, prefix="salty-animation-") as directory:
         tmp = Path(directory)

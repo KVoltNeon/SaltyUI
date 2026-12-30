@@ -8,7 +8,7 @@ Use `python -B tools/check_changed.py --plan` and `python -B tools/check_changed
 
 The optional source inventory and timing reports read their original inputs from Git history. In a shallow clone, run `git fetch origin tag v0.3.0 tag v0.4.0` before running these reports or the integration suite. Building the framework and running `blood test` need neither tag.
 
-Run integration once on the release sources with BLOOD 0.0.26. On Windows use an unobstructed 96 DPI desktop.
+Run integration once on the release sources with BLOOD 0.0.27. On Windows use an unobstructed 96 DPI desktop.
 
 ~~~powershell
 python -B tools/check_changed.py --all --plan
@@ -20,6 +20,20 @@ The runner prints elapsed time per check and the three slowest commands. Up to t
 Windows runs each desktop command alone after headless work finishes. To split the run across desktop sessions, use `--all --no-gui --run` followed by `--all --gui-only --run` on the same sources. The desktop pass rebuilds its demos to avoid testing stale binaries. After a successful headless run you can repeat the desktop pass independently. Keep timing measurements separate from compilation and other validation work.
 
 ## Local 0.5.0 checks
+
+### Linux after the Windows sync
+
+2026-12-30, Arch Linux x86-64, BLOOD 0.0.27, Clang and GTK 3. From `933bc0f` through `b2ea9f5`, four commits changed 103 files. The baseline retained only the root workspace migration over the synced tree. Its source manifest in `../SaltyUI-references/parity-050/series/linux027-base/` starts with SHA-256 `36798945`. Logs are in the sibling `parity-050/linux027/` directory. Use the [Linux dependencies](linux.md) and an isolated Xvfb display at 96 DPI.
+
+- `xvfb-run -a ./blood.sh test` passed all 1,122 tests. Forcing `--engine native` passed 1,120 and refused two deterministic task cases. Forcing `--engine vm` on `tests/work_tests.blood` passed those two and refused two host cases. Both forced runs returned nonzero. Use automatic engine selection for the whole workspace.
+- `xvfb-run -a -s "-screen 0 1024x768x24 -dpi 96" dbus-run-session -- bash tests/services/picker.sh` passed the private font, image cache, GTK input and direct ATK checks. The input test injects GTK callbacks. Neither a live input method nor a screen reader was driven.
+- Snapshot `linux027-b`, source manifest prefix `5d98fe2d`, passed the 27 focused checks with `python -B tools/check_changed.py --run --jobs 1 --keep-going`. This included 1,135 BLOOD tests, 122 Python cases with three skips, 14 builds, Studio review, 34 offline client tests against each of the archive and checkout, the pinned 0.1.0 client and 10,000 web activations. The local candidate TAR SHA-256 was `b43b5e553bb4cc5d88fe6cfd600bfbc26a97cf29aef1a9098710ae2347527a4c`. Later controls need separate validation.
+
+The same snapshot passed all 12 Linux checks with `python -B tools/check_changed.py --all --run --jobs 1 --keep-going`, the four GTK probes above and Android ARM64 IR generation. The latter checks compiler output only. The Linux runner skips Windows GUI and Atlas desktop suites.
+
+Snapshot `linux027-c1` passed the probe, 2× and fairness programs on isolated X11 and Wayland displays. The GTK host logged icon theme warnings on Wayland. The local mirror upgrade test restored the manifest and complete original tree for v0.4.0, v0.3.0 and v0.2.0. Run `python -B tools/release/upgrade.py --from-version v0.4.0` and repeat with the two earlier versions. The cross build checked Win32 translation units with Clang and MinGW headers. It cannot establish Windows runtime behavior.
+
+Snapshot `linux027-k` (manifest prefix `c52d8542`) passed 534 targeted native tests and 37 installed client cases against each of the archive and checkout. Its local TAR SHA-256 was `0267a23ae356ad277087d8a007807589e5d55debbaad8c63bb4eba4c4b2b595c`. See the separate [paired control replays](engineering/authoring-0.5.0.md#linux-control-replay). These later partial checks do not cover every change.
 
 ### Windows follow-up and Linux handoff
 
@@ -153,7 +167,7 @@ For runtime measurements, see [windowless performance checks](quick-perf.md) and
 
 ## Replay a packaged application on Windows or Linux
 
-Use [offscreen.py](../tools/premium/offscreen.py) with BLOOD 0.0.26, LLVM and FFmpeg on PATH. A scratch build uses the checkout's Direct2D software renderer on Windows or a Cairo backing surface on little-endian Linux at scale one. It uses the [consumer manifest](../tests/consumer/package.blood.in) for downstream applications. Supply the entry source, its sibling BLOOD files and an expression that constructs the initial application. The [motion fixture](../tools/premium/reveal.blood.in) supplies the default `scene()` factory.
+Use [offscreen.py](../tools/premium/offscreen.py) with BLOOD 0.0.27, LLVM and FFmpeg on PATH. A scratch build uses the checkout's Direct2D software renderer on Windows or a Cairo backing surface on little-endian Linux at scale one. It uses the [consumer manifest](../tests/consumer/package.blood.in) for downstream applications. Supply the entry source, its sibling BLOOD files and an expression that constructs the initial application. The [motion fixture](../tools/premium/reveal.blood.in) supplies the default `scene()` factory.
 
 ~~~powershell
 python -B tools/premium/offscreen.py --app tests/consumer/main.blood.in --factory 'Counter {}' --width 220 --height 96 --scene count --times-ms 0 16 80 316 --click 16 35 32
@@ -229,7 +243,7 @@ python tools/inventory/rune.py "$refs/rune" --check
 python tools/inventory/gpui.py $refs --check
 python tools/inventory/report.py --check
 python tools/comparison/gpui/geometry.py --check
-python tools/comparison/rune/compare.py --blood (Join-Path $refs 'blood-0.0.26/bin/blood.exe')
+python tools/comparison/rune/compare.py --blood (Join-Path $refs 'blood-0.0.27/bin/blood.exe')
 ~~~
 
 The [GPUI fixture](../tools/comparison/gpui/README.md) measures eight operations on 100 ordered pairs of Bounds in Pixels. [The BLOOD test](../tests/gpui_geometry_tests.blood) checks all 800 observations from [the pinned release build](../benchmarks/gpui-geometry.json). This covers negative positions, touching edges, empty rectangles, negative extents and half-pixel centers. Generic arithmetic types, NaNs and infinities are outside this corpus. We also ran all three GPUI geometry unit tests in the external checkout with `cargo test --locked --release -j 3 -p gpui --lib geometry::tests::` on Windows x64. All three passed. Their BLOOD counterparts exercise saturation including NaN and infinities, empty-region joins and strict intersection.

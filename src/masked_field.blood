@@ -1,0 +1,91 @@
+namespace salty
+
+// Single-line mask and editing behavior follow Rune's SecretInput at 4db55851
+// (MIT, see NOTICE.md). The regular Field only ever owns bullets.
+/// A masked text entry for display privacy. Input events still carry plaintext.
+/// Do not record them or clone this model. Call clear or take before disposal.
+pub struct MaskedField {
+    priv display: Field
+    priv value: std.Redacted<str>
+}
+
+pub fn MaskedField.new(key: u64) -> MaskedField {
+    let display = Field.new(key)
+    display.masked = true
+    MaskedField { display:move display,value:std.Redacted.new("") }
+}
+
+/// Only the masked projection enters the authored tree and measurement cache.
+pub fn masked_field(name: str, model: MaskedField, label: str, style: Style = .{}) -> El {
+    field(name,model.display,label,style)
+}
+
+/// Transfer ownership and reset the field. The caller owns the returned value.
+pub fn MaskedField.take(mut model: MaskedField) -> std.Redacted<str> {
+    model.display.document = Document.new("")
+    model.display.offset = 0.0
+    std.mem.replace(mut model.value,std.Redacted.new(""))
+}
+
+/// Erase the current value and remove its mask.
+pub fn MaskedField.clear(mut model: MaskedField) {
+    let old = model.take().into_inner()
+    std.text.zeroize(mut old)
+}
+
+// The display uses one three-byte bullet per Unicode scalar. Convert only the
+// two selected positions, without retaining a copy or an offset table.
+priv fn masked_replace(mut model: MaskedField, text: str, erase: u64 = 0, word: bool = false) {
+    let first = model.display.document.first()/3
+    let last = model.display.document.last()/3
+    let count = model.display.document.text().len()/3
+    if first == last {
+        if erase == 8 { first = if word { 0 } else { first.saturating_sub(1) } }
+        if erase == 46 { last = if word { count } else { std.num.min(count,last+1) } }
+        if first == last && text.is_empty() { return }
+    }
+    let old = std.mem.replace(mut model.value,std.Redacted.new("")).into_inner()
+    let a = 0u64
+    for _ in 0..first { a += std.text.scalar_len(old.byte(a)) }
+    let b = a
+    for _ in first..last { b += std.text.scalar_len(old.byte(b)) }
+    let value = std.text.with_capacity(old.len()-(b-a)+text.len())
+    value.push(old[..a])
+    let added = 0u64
+    for c in text.chars() {
+        if c == 0 || c == 10 || c == 13 || c == 0x2028 || c == 0x2029 { continue }
+        std.text.push_char(mut value,c)
+        added += 1
+    }
+    if erase == 0 && added == 0 {
+        std.text.zeroize(mut value)
+        model.value = std.Redacted.new(move old)
+        return
+    }
+    value.push(old[b..old.len()])
+    std.text.zeroize(mut old)
+    model.value = std.Redacted.new(move value)
+    model.display.document = Document.new(std.text.repeat("•",count-(last-first)+added))
+    model.display.document.select((first+added)*3,false)
+}
+
+/// Route before app shortcuts. Copy, cut, history and composition are disabled.
+pub fn MaskedField.handle(mut model: MaskedField, e: Event, f: Frame, mut out: Commands) -> bool {
+    let key = model.display.key
+    if !f.has_focus(key) || f.blurred || !(field_hit(f,key) is .Some(i) && f.fields[i].masked) { return false }
+    if e.kind is .Composition | .Copied { return true }
+    if e.kind == .SelectText { return false }
+    if e.kind is .Text | .Paste {
+        masked_replace(mut model,e.text)
+        return true
+    }
+    if e.kind == .KeyDown {
+        let command = edit_command(e)
+        if command == 67 || command == 88 || command == 89 || command == 90 { return true }
+        if (e.data.key == 8 || e.data.key == 46) && !e.alt() && !reserved_chord(e) {
+            masked_replace(mut model,"",e.data.key,e.control())
+            return true
+        }
+    }
+    model.display.handle(e,f,mut out)
+}

@@ -18,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE.parent))
 from isolated_windows import desktop
+from compiler_env import child_env
 
 
 def build(folder, apps=("atlas",), *, reduce=False):
@@ -50,8 +51,7 @@ def build(folder, apps=("atlas",), *, reduce=False):
         raise ValueError("Unknown release hook")
     source = source.replace(release, release+"\n    privateRelease(hwnd);")
     render.write_text(source, encoding="utf8")
-    env = dict(os.environ, BLOOD_CPU="x86-64")
-    env.pop("BLOOD_DB", None)
+    env = child_env(cpu="x86-64")
     output = folder/"build/gui"
     output.mkdir(parents=True)
     for app in apps:

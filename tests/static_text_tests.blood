@@ -60,6 +60,20 @@ priv fn reading_up(mut f: Frame, x: f32, y: f32) {
     assert app.actions == 0 && out.items.is_empty() && f.pressed == 0
 }
 
+test "static text accepts Ctrl Insert only for exact copy chords" {
+    let f = reading_frame(paragraph("body","Copy this").selectable())
+    reading_hit(mut f,0,2.0,4.0)
+    reading_up(mut f,2.0,4.0)
+    let _ = reading_key(mut f,65)
+    let out = reading_key(mut f,45)
+    if std.os.target() is .MacOs { assert out.items.is_empty() }
+    else { assert out.items.len() == 1 && out.items[0] is .Copy(value) && value == "Copy this" }
+    for (key,mods) in [(45u64,1u32),(45,3),(46,1),(67,3)] {
+        assert reading_key(mut f,key,mods).items.is_empty()
+    }
+    assert f.selected_text() == .Some("Copy this")
+}
+
 test "a page replacement drops an old selection even when name and content are reused" {
     let f = Frame.new(0,0,Rect.new(0.0,0.0,340.0,260.0))
     f.focused = true
@@ -211,6 +225,103 @@ test "selectable text keeps one static node, skips Tab and never turns keys into
         let _ = reading_key(mut f,key,0)
         assert reading_copy(mut f) == "one café three"
     }
+}
+
+test "a search status keeps its identity beside the editor and stays out of the tab order" {
+    let query = Field.new(70,"cafe")
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,64.0))
+    f.focused = true
+    f.set_reduced_motion(true)
+    let id = 0u64
+    for width in [320.0f32,780.0] {
+        let text = if id == 0 { "1 of 2" } else { "No matches" }
+        f.begin(.{width,height:64.0})
+        assert f.show(row().gap(4.0).child(field("query",query,"Find").grow()).child(status("matches",text).w(88.0)))
+        f.commit()
+        if id == 0 { id = f.path(["matches"]) }
+        assert id != 0 && f.path(["matches"]) == id && f.tab_order() == [70u64]
+        let .Some(input) = f.access.entry(70) else { assert false; return }
+        let .Some(count) = f.access.find(id,.Status) else { assert false; return }
+        assert count.x >= input.x+input.width && count.x+count.width <= width
+        assert semantic_name_at(f,1) == text && !f.access.actionable(id)
+    }
+}
+
+priv struct ReadingMenu {
+    priv menu: Menu<u64>
+    priv source: str = "one café three"
+    priv picks: u64 = 0
+}
+
+impl Application for ReadingMenu {
+    fn view(app: ReadingMenu, mut f: Frame) {
+        assert f.show(label("line",app.source).selectable())
+        assert f.context_menu(["line"],app.menu,"Selection")
+    }
+    fn event(mut app: ReadingMenu, e: Event, f: Frame, mut out: Commands) -> Update {
+        match app.menu.handle(e,f,mut out) {
+            .Changed => .Redraw
+            .Run(id) => {
+                app.picks += id
+                if f.selected_text() is .Some(text) { out.send(.Copy(move text)) }
+                .Redraw
+            }
+            _ => .Quiet
+        }
+    }
+}
+
+test "a label context menu keeps its selected bytes through Escape and activation but rejects changed text" {
+    let app = ReadingMenu { menu:Menu.new<u64>(80) }
+    assert app.menu.add(81,"Copy",1u64)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,340.0,260.0))
+    let size = Packet { width:340.0,height:260.0 }
+    f.focused = true
+    f.set_reduced_motion(true)
+    draw(app,mut f,size)
+    let owner = f.path(["line"])
+    reading_hit(mut f,4,42.0,130.0)
+    reading_hit(mut f,9,78.0,130.0,true)
+    reading_up(mut f,78.0,130.0)
+    for key in [93u64,2,121] {
+        let out = Commands.new()
+        if key == 2 {
+            for kind in [Kind.Down,.Up] {
+                let _ = dispatch(mut app,mut f,.{ kind,data:.{ key,x:56.0,y:130.0 } },mut out)
+            }
+        } else {
+            let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key,modifiers:if key == 121 { 1 } else { 0 } } },mut out)
+        }
+        draw(app,mut f,size)
+        assert f.has_focus(81) && !f.access.contains(owner) && f.selected_text() == .Some("café")
+        assert f.scene.commands.any({ cmd => cmd is .Mark {transient:true,..} })
+        if key == 121 {
+            app.source = "one tea three"
+            draw(app,mut f,size)
+            assert f.popup_trigger() == 0 && f.selected_text().is_none()
+            let _ = dispatch(mut app,mut f,.{ kind:.Activate,data:.{ key:81 } },mut out)
+            assert out.items.is_empty() && app.picks == 1
+        } else {
+            let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:if key == 2 { 13 } else { 27 } } },mut out)
+            draw(app,mut f,size)
+            assert f.has_focus(owner) && f.selected_text() == .Some("café")
+            if key == 2 { assert out.items.len() == 1 && out.items[0] is .Copy(value) && value == "café" }
+            else { assert out.items.is_empty() && app.picks == 0 }
+        }
+    }
+    // A same-key replacement during a secondary press also retires the gesture.
+    reading_hit(mut f,0,42.0,130.0)
+    reading_up(mut f,42.0,130.0)
+    let _ = reading_key(mut f,65)
+    assert f.selected_text() == .Some("one tea three")
+    let out = Commands.new()
+    let press = Packet { key:2,x:56.0,y:130.0 }
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:press },mut out)
+    app.source = "replacement"
+    draw(app,mut f,size)
+    let _ = dispatch(mut app,mut f,.{ kind:.Up,data:press },mut out)
+    draw(app,mut f,size)
+    assert f.popup_trigger() == 0 && f.selected_text().is_none() && app.picks == 1
 }
 
 test "word and paragraph gestures preserve the anchor across reversed and shifted selection" {

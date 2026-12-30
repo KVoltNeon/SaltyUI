@@ -29,6 +29,8 @@ priv struct DateSlots {
     priv minute: i32 = -1
     priv second: i32 = -1
     priv period: i32 = -1
+    // The implicit AM fallback on the first 12-hour digit leaves PM reachable.
+    priv explicit_period: bool = false
 }
 
 /// A segmented civil field. Use a unique name in each window. The minimum
@@ -175,6 +177,7 @@ pub fn DateTimeField.set(mut field: DateTimeField, value: DateTimeValue) {
     }
     if field.kind != .Date && value.time is .Some(t) {
         s.hour = t.h; s.minute = t.min; s.second = t.sec; s.period = t.h/12
+        s.explicit_period = true
     }
     field.slots = s
     if !field.invalid() { field.accepted = date_draft(field) }
@@ -235,6 +238,7 @@ priv fn edit_date_part(mut s: DateSlots, part: DatePart, v: i32, twelve: bool) {
         .Second => s.second = v
         .Period => {
             s.period = v
+            s.explicit_period = v >= 0
             if s.hour >= 0 && v >= 0 { s.hour = s.hour%12+v*12 }
         }
     }
@@ -277,6 +281,7 @@ priv fn step_date_part(mut field: DateTimeField, part: DatePart, key: u64) -> Da
         next = if bounded || part == .Year { std.num.clamp(low+next,low,high) } else { low+(next+span)%span }
     }
     edit_date_part(mut field.slots,part,next,twelve)
+    if part == .Hour && next >= 0 && !field.format.twelve_hour { field.slots.explicit_period = true }
     sync_date(mut field,true)
 }
 
@@ -328,6 +333,7 @@ priv fn type_date(mut field: DateTimeField, text: str, f: Frame, mut out: Comman
     if part == .Year && !advance { field.partial_year = .Some(value); return .Changed }
     field.partial_year = .None
     edit_date_part(mut field.slots,part,value,field.format.twelve_hour)
+    if part == .Hour && !field.format.twelve_hour { field.slots.explicit_period = true }
     if advance { move_date_part(mut field,f,mut out,parts,index,true,true) }
     sync_date(mut field)
 }
@@ -361,6 +367,7 @@ priv fn paste_date(mut field: DateTimeField, raw: str) -> DateTimeReply {
 /// Route all events including Tab, pointer presses and focus changes. Ctrl+V
 /// requests clipboard input. A paste reply must return to the same segment.
 pub fn DateTimeField.handle(mut field: DateTimeField, e: Event, f: Frame, mut out: Commands) -> DateTimeReply {
+    if reserved_chord(e) { return .Ignored }
     let group = f.identified(field.name)
     if field.disabled || group == 0 || !f.access.contains(group) {
         field.active = 0
@@ -389,7 +396,11 @@ pub fn DateTimeField.handle(mut field: DateTimeField, e: Event, f: Frame, mut ou
     }
     let index = slot ?? 0
     let part = parts[index]
-    if field.active != f.focus || e.kind == .Down { settle_part(mut field); field.active = f.focus }
+    // A keypad button preserves the editor's focus and partial segment.
+    if field.active != f.focus || e.kind == .Down && f.hover == f.focus {
+        settle_part(mut field)
+        field.active = f.focus
+    }
     if e.kind == .KeyDown && !e.control() && !e.alt() && (e.data.key == 37 || e.data.key == 39) {
         move_date_part(mut field,f,mut out,parts,index,e.data.key == 39)
         return .Changed
@@ -414,6 +425,84 @@ pub fn DateTimeField.handle(mut field: DateTimeField, e: Event, f: Frame, mut ou
         8 | 33 | 34 | 35 | 36 | 38 | 40 | 46 => step_date_part(mut field,part,e.data.key)
         _ => .Ignored
     }
+}
+
+// Rune 4db55851 number_pad/segments.rs (MIT). Limits apply when the more
+// significant slots match. A time can also have an independent daily bound.
+priv fn pad_bound(s: DateSlots, part: DatePart, bound: DateTimeValue, fallback: i32) -> i32 {
+    if bound.date is .Some(day) {
+        if part == .Year { return day.y }
+        if s.year != day.y { return fallback }
+        if part == .Month { return day.m }
+        if s.month != day.m { return fallback }
+        if part == .Day { return day.d }
+        if s.day != day.d { return fallback }
+    }
+    if bound.time is .Some(clock) {
+        if part == .Hour { return clock.h }
+        if s.hour != clock.h { return fallback }
+        if part == .Minute { return clock.min }
+        if part == .Second && s.minute == clock.min { return clock.sec }
+    }
+    fallback
+}
+
+priv fn segment_mask(field: DateTimeField, part: DatePart, digits: str) -> u64 {
+    let (minimum,maximum) = date_limits(field)
+    let width = if part == .Year { 4u64 } else { 2 }
+    if part == .Period || digits.len() >= width || civil_before(maximum,minimum) { return 1023 }
+    let s = field.slots
+    let (low,high) = date_part_bounds(s,part,false)
+    let lo = std.num.max(low,pad_bound(s,part,minimum,low))
+    let hi = std.num.min(high,pad_bound(s,part,maximum,high))
+    if lo > hi { return 1023 }
+    let prefix = numeric_part(digits,0,4)
+    let scale = 1i32
+    for _ in digits.len()+1..width { scale *= 10 }
+    let mask = 0u64
+    for d in 0..10u64 {
+        let next = prefix*10+d.to_i32()
+        let allowed = false
+        if part == .Hour && field.format.twelve_hour {
+            for h in lo..hi+1 {
+                if s.explicit_period && h/12 != s.period { continue }
+                let display = hour12(h)
+                if display == next || scale > 1 && display/10 == next { allowed = true; break }
+            }
+        } else if scale > 1 && next*10 <= hi {
+            allowed = next*scale <= hi && (next+1)*scale > lo
+        } else { allowed = next >= lo && next <= hi }
+        if !allowed { mask |= 1u64 << d }
+    }
+    mask
+}
+
+/// Keypad options for the focused segment, including partial digits and inclusive
+/// bounds. An unavailable field disables the whole pad.
+pub fn DateTimeField.pad(field: DateTimeField, f: Frame) -> NumberPad {
+    let group = f.identified(field.name)
+    if !field.disabled && !field.read_only && group != 0 && f.has_focus(f.focus) {
+        for part in date_parts(field) {
+            if f.find_key(group,date_part_id(part)) == .Some(f.focus) {
+                let digits = if field.active == f.focus { field.digits.clone() } else { "" }
+                return NumberPad {disabled_digits:segment_mask(field,part,digits)}
+            }
+        }
+    }
+    // Rune leaves the idle grid visible. The field still ignores input
+    // until one of its segments owns focus.
+    NumberPad {disabled:field.disabled || field.read_only}
+}
+
+/// Route a digit or Delete to the active segment through normal field editing.
+pub fn DateTimeField.apply(mut field: DateTimeField, key: PadKey, f: Frame, mut out: Commands) -> DateTimeReply {
+    let pad = field.pad(f)
+    if pad.disabled { return .Ignored }
+    if key == .Backspace { return field.handle(.{kind:.KeyDown,data:.{key:8}},f,mut out) }
+    if key is .Digit(d) && d <= 9 && (pad.disabled_digits & (1u64 << d)) == 0 {
+        return field.handle(.{kind:.Text,data:.{},text:"$d"},f,mut out)
+    }
+    .Ignored
 }
 
 priv fn date_display(field: DateTimeField, part: DatePart, focused: bool) -> str {
@@ -442,7 +531,7 @@ pub fn Frame.date_time_field<T: std.Json>(mut f: Frame, field: DateTimeField, la
     theme: WidgetTheme = .{}, labels: DateLabels = .{}) -> El {
     let group = f.identified(field.name)
     let root = row().named(field.name).identified(field.name).gap(1.0).padding(8.0,0.0)
-        .align(.Start,.Center).radius(theme.radius).fill(theme.surface)
+        .align(.Start,.Center).radius(theme.radius).fill(theme.surface).motion(.Still)
         .size(if field.kind == .Both { 260.0 } else { 164.0 },theme.height)
     root.role = .Some(.Group)
     root.name = label.clone()
@@ -473,12 +562,13 @@ pub fn Frame.date_time_field<T: std.Json>(mut f: Frame, field: DateTimeField, la
         let height = std.num.max(18.0,f.metrics.labels[run].height.ceil())
         // Keep digits on the spinbutton. A separate clipped text child
         // would expose the draft in diagnostic labels.
-        let segment = text(shown).named(name).size(width,height).center().radius(2.0)
+        let segment = text(shown).named(name).size(width,height).center().radius(2.0).motion(.Still)
             .font(theme.size,400).line_height(16.0).color(if empty { theme.muted } else { theme.text })
             .press(date_part_label(labels,part),action).disabled(field.disabled).press_scale(1.0)
         if focus { segment = segment.fill(mix_color(0,theme.focus,0.29)) }
         else { segment = segment.hover(control_hover(theme)) }
         segment.role = .Some(.SpinButton)
+        segment.keyboard = .DateSegment
         segment.group_state.read_only = field.read_only
         segment.value = if empty { date_word(labels.empty,"empty") } else { shown.clone() }
         root.push(move segment)

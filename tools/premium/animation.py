@@ -2,7 +2,6 @@
 import argparse
 import json
 import math
-import os
 from pathlib import Path
 import shutil
 import statistics
@@ -12,6 +11,7 @@ import time
 
 from compare import ROOT, REF, digest, machine, user
 from review import ACTIONS, demo, action
+from compiler_env import child_env
 
 
 def insert(text, old, new):
@@ -101,11 +101,10 @@ def trace(name, reduced, executable, refresh, stage):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--blood", type=Path, default=REF/"blood-0.0.26/bin/blood.exe")
+    parser.add_argument("--blood", type=Path, default=REF/"blood-0.0.27/bin/blood.exe")
     parser.add_argument("--output", type=Path, default=ROOT/"build/animation.json")
     args = parser.parse_args()
-    env = dict(os.environ, BLOOD_CPU="x86-64")
-    env.pop("BLOOD_DB", None)
+    env = child_env(cpu="x86-64")
     report = dict(machine=machine(), trials=[])
     with tempfile.TemporaryDirectory(prefix="motion-", dir=ROOT/"build") as folder:
         stage = Path(folder)

@@ -6,11 +6,13 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 ## 0.5.0 development
 
+- [ ] **Review next work session** · All work from the 12 Neon XHigh Rune parity sessions (N01 through N12) is pending review. Check `../SaltyUI-references/parity-050/neon-xhigh-20261230-1915/README.md` for interrupted sessions, saved IDs and any drafts. No changes have been integrated or approved.
+
 **Linux handoff** · [18 reviews and regression cases](docs/engineering/gemini-0.5.0/README.md#windows-follow-up-on-933bc0f) · [Windows control comparisons](docs/engineering/authoring-0.5.0.md#windows-comparison-of-existing-controls) · [Validation](docs/validation.md#running-checks-after-an-edit)
 
-Continue on `dev/0.5.0` with BLOOD 0.0.26. Run the native suite and the GTK service probes on the Linux checkout before extending the controls. The Windows follow-up covers input ownership, focus, clipping, mixed-direction editing and activity indicators. At the current study pin 130 capability rows are partial and 62 are missing. Every row remains open.
+Continue on `dev/0.5.0` with [BLOOD 0.0.27](docs/toolchain.md). The Linux checkout fast-forwarded from `933bc0f` to `b2ea9f5`. The [Linux baseline](docs/validation.md#linux-after-the-windows-sync) passed all 1,122 tests and four GTK probes. Run builds, captures and checks serially with `../SaltyUI-references/parity-050/limited` and `--jobs 1` on this machine. Exit 75 means defer until the desktop has enough memory. At the current study pin 136 capability rows are partial and 56 are missing. Every row remains open. The [Linux replay](docs/engineering/authoring-0.5.0.md#linux-control-replay) records the tested subsets and the largest outstanding differences.
 
-The [Windows table and tree replay](docs/engineering/authoring-0.5.0.md#table-and-tree-wheel-replay) matched all 126 wheel samples and 327 of 438 samples overall. With distinct column and row IDs in the Rune fixture, 339 of 438 matched. On Linux, use distinct IDs, check tree collapse and reversal at different frame intervals, and keep the stale-press protection. Shortcut handling during preedit and menu or toast keyboard activation also remain open.
+The [Windows table and tree replay](docs/engineering/authoring-0.5.0.md#table-and-tree-wheel-replay) matched all 126 wheel samples and 327 of 438 samples overall. With distinct column and row IDs in the Rune fixture, 339 of 438 matched. On Linux, keep distinct column and row IDs, test both sparse and dense frame schedules and preserve the stale-press protection. Focus and selection matched all 1,908 samples in the latest row comparison. Check clipped accessibility bounds, retiring-row pointer cues, live input methods and covered toast targets separately.
 
 [Rune control comparison](docs/engineering/authoring-0.5.0.md#rune-control-comparison) · The original neutral-controls comparison remains at `../SaltyUI-references/duel/parity/index.html`. The [capability audit](docs/engineering/rune-parity.md) tracks the separate Rune study pin `4db55851`. Unknown coverage is missing.
 
@@ -34,7 +36,7 @@ Use the [design workflow](docs/design-workflow.md) for the new products. Preserv
 
 Gate A approved by the user on 2026-12-29 for all three frozen builds in `../SaltyUI-references/Rune review/Review.html`. Luma (`9ce9c78d`), Bloom Studio (`2b22a812`) and Harbor (`4a97a4d0`) are identified by executable SHA-256 prefix. Each matches the native tours and resize captures. The user wrapped reference review before independent scoring. The three SaltyUI attempts were frozen before reproduction. See [iteration evidence](docs/engineering/rune-study/iterations.md).
 
-For this study only, the user explicitly delegated remaining design approval to independent blind reviewers on 2026-12-29. Keep these decisions distinct from personal approvals. Preserve the .25 packages and evidence. Development now uses BLOOD 0.0.26 at the user's request.
+For this study only, the user explicitly delegated remaining design approval to independent blind reviewers on 2026-12-29. Keep these decisions distinct from personal approvals. Preserve the .25 packages and evidence. The study was rebuilt with BLOOD 0.0.26 at the user's request.
 
 The delegated judge approved the three revised reproductions for the recorded paths on 2026-12-29. See [the second review and its limitations](docs/engineering/rune-study/iterations.md#second-blind-review). The local comparison page is `../SaltyUI-references/SaltyUI review 26/Review.html`. Keep the first attempts and previous review unchanged. These approvals cover design on the demonstrated paths. Release validation is separate.
 

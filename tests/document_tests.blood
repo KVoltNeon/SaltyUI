@@ -16,6 +16,46 @@ test "deletion follows combining sequences and supplementary scalars" {
     assert d.text() == "\n東京"
 }
 
+test "undoing a deletion restores the original collapsed caret and the next edit branches there" {
+    for key in [8u64,46] {
+        for modifiers in [0u32,2] {
+            let d = Document.new("one two")
+            d.select(4,false)
+            let out = Commands.new()
+            assert d.edit(.{kind:.KeyDown,data:.{key,modifiers}},mut out)
+            let after = d.text().to_owned()
+            assert after != "one two" && d.selected().is_empty()
+            d.undo()
+            assert d.text() == "one two" && d.caret() == 4 && d.selected().is_empty()
+            d.redo()
+            assert d.text() == after && d.selected().is_empty()
+            d.undo()
+            d.replace("x")
+            assert d.text() == "one xtwo" && !d.can_redo()
+        }
+    }
+}
+
+test "empty boundary deletions leave the last 64 undo steps and redo branch intact" {
+    let text = ""
+    for _ in 0..65 { text.push("é") }
+    let d = Document.new(text)
+    d.select(text.len(),false)
+    let out = Commands.new()
+    let back = Event {kind:.KeyDown,data:.{key:8}}
+    for _ in 0..66 { assert d.edit(back,mut out) }
+    assert d.text().is_empty()
+    for _ in 0..64 {
+        assert d.can_undo()
+        d.undo()
+        assert d.caret() == d.text().len() && d.selected().is_empty()
+    }
+    assert !d.can_undo() && d.caret() == 128 && d.can_redo()
+    assert d.edit(.{kind:.KeyDown,data:.{key:46}},mut out) && d.can_redo()
+    for _ in 0..64 { d.redo() }
+    assert d.text().is_empty() && !d.can_redo()
+}
+
 test "selection, paste, line indexing and branch after undo" {
     let d = Document.new("one\ntwo\n")
     assert d.lines() == 3
@@ -60,4 +100,41 @@ test "AltGr and Alt modifiers never trigger editing or clipboard shortcuts" {
         assert !d.edit(alt_key, mut out)
     }
     assert d.text() == "keep\u{105} this text" && d.caret() == caret
+}
+
+test "find maps decomposed accents and expansions to nonoverlapping document bytes" {
+    let d = Document.new("Café cafe\u{301} cafe Straße ﬃ Łódź")
+    assert d.find("cafe") == [(0u64,5u64),(6,12),(13,17)]
+    assert d.find("café") == [(0u64,5u64),(6,12)]
+    assert d.find("café",true) == [(6u64,12u64)]
+    assert d.find("STRASSE") == [(18u64,25u64)]
+    assert d.find("f") == [(2u64,3u64),(8,9),(15,16),(26,29)]
+    assert d.find("lodz") == [(30u64,37u64)]
+    assert d.find("cafe\u{301}",true) == [(6u64,12u64)]
+    assert d.find("ss") == [(22u64,24u64)]
+    assert d.find("ffi") == [(26u64,29u64)]
+    assert d.find("").is_empty() && Document.new("").find("abc").is_empty()
+}
+
+test "find respects whole words, graphemes, line normalization and the original selection" {
+    let d = Document.new("cat cats _cat cat1 cat.\r\nCat")
+    d.select(1,false)
+    d.select(3,true)
+    assert d.find("cat",false,true) == [(0u64,3u64),(19,22),(24,27)]
+    assert d.find("Cat",true,true) == [(24u64,27u64)]
+    assert d.find(".\r\ncat") == [(22u64,27u64)]
+    assert d.selected() == "at" && !d.can_undo()
+    let joined = Document.new("👩‍🚀👩")
+    assert joined.find("👩") == [(11u64,15u64)]
+    assert joined.find("🚀").is_empty()
+    assert Document.new("aaaaa").find("aa") == [(0u64,2u64),(2,4)]
+    assert Document.new("a\u{301}\u{323}").find("a\u{323}\u{301}") == [(0u64,5u64)]
+    assert Document.new("ＡＰＩ　ｶﾞ").find("api ガ") == [(0u64,18u64)]
+    assert Document.new("ＡＰＩ").find("API",true).is_empty()
+    assert Document.new("և").find("ւ") == [(0u64,2u64)]
+    assert Document.new("αcat catβ 1cat cat_").find("cat",false,true).is_empty()
+    assert Document.new("éée").find("ée") == [(2u64,5u64)]
+    assert Document.new("ᾳ").find("ι") == [(0u64,3u64)]
+    assert Document.new("İ I\u{307} I").find("i",false,false,"tr-TR") == [(0u64,2u64),(3,6)]
+    assert Document.new("I").find("ı",false,false,"az") == [(0u64,1u64)]
 }

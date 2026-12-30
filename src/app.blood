@@ -67,6 +67,7 @@ pub struct Frame {
     priv replacements: Vec<Replacement> = []
     priv pending_replacements: Vec<Replacement> = []
     priv scrolls: Vec<ScrollPane> = []
+    priv wheel_run: WheelRun = .{}
     priv pending_scrolls: Vec<ScrollPane> = []
     priv scrolling: bool = false
     priv scroll_clip: Option<Rect> = .None
@@ -74,6 +75,8 @@ pub struct Frame {
     priv staging: bool = false
     priv failure: Option<ViewIssue> = .None
     priv routes: Vec<Route> = []
+    priv holds: Vec<HoldTarget> = []
+    priv hold: PressHold = .{}
     priv revision: u64 = 0
     priv sliders: Vec<SliderTarget>
     priv strips: Vec<TabLane> = []
@@ -194,6 +197,7 @@ priv struct HitBox {
     priv rect: Rect
     priv moving: bool = false
     priv opens_search: bool = false
+    priv capture_keys: bool = false
     priv keep_selection: bool = false
     priv accordion: u64 = 0
 }
@@ -374,7 +378,7 @@ priv fn focus_input(mut f: Frame, key: u64) -> bool {
     f.pending_focus = if live { .None } else { .Some(key) }
     if target != f.focus {
         f.composing_field = 0
-        if !f.staging { retire_clipboard(mut f) }
+        if !f.staging { f.hold = .{}; retire_clipboard(mut f) }
     }
     f.focus = target
     changed
@@ -413,6 +417,7 @@ pub fn Frame.commit(mut f: Frame) {
     f.revision += 1
     std.mem.swap(mut f.replacements,mut f.pending_replacements)
     std.mem.swap(mut f.scrolls,mut f.pending_scrolls)
+    commit_wheel_run(mut f)
     f.pending_scrolls.clear()
     f.pending_replacements.clear()
     restore_panel_focus(mut f)
@@ -451,6 +456,7 @@ pub fn Frame.commit(mut f: Frame) {
         }) { f.pressed = 0 }
         if f.pressed != f.slider_grab.key { f.slider_grab = .{} }
     }
+    commit_hold(mut f)
     if f.inspect { f.draw_inspector() }
 }
 
@@ -498,6 +504,11 @@ priv fn route_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
         if prior == .Close { return prior }
     }
     let update = route_event(mut app,mut f,e,mut out)
+    if f.hold.fired { f.hold = .{} }
+    if e.kind == .SelectText && update != .Quiet {
+        f.pointer_focus = 0
+        retire_clipboard(mut f)
+    }
     for i in first..out.items.len() {
         if clipboard_reply_kind(out.items[i]) is .Some(reply) {
             f.clipboard_request = .Some(ClipboardRequest { focus:f.focus,trigger:f.popup_trigger(),
@@ -509,6 +520,10 @@ priv fn route_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
 }
 
 priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Commands) -> Update {
+    let old_hold = f.hold.key
+    if f.hold.key != 0 { cancel_stale_hold(mut f,e) }
+    if e.kind is .Down | .Up | .Blur | .Cancel | .Focus | .Leave | .KeyDown | .Activate ||
+        e.kind == .Wheel && (e.control() || e.shift() || e.alt()) { f.wheel_run = .{} }
     if e.kind is .Down | .Cancel | .Blur { f.repost = .None }
     let escape_repeat = e.kind == .KeyDown && e.data.key == 27 && e.key_repeat()
     if !escape_repeat && (e.kind is .KeyDown | .Down | .Up | .Blur | .Cancel | .Focus | .Activate | .Text | .Composition ||
@@ -526,8 +541,8 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
         if (e.data.key != 0 || e.kind == .Copied && request.is_some()) && !(request is .Some(owner) && !owner.retired &&
             owner.focus == f.focus && owner.reply == e.kind && (e.data.key == 0 || owner.key == e.data.key)) { return .Quiet }
     } else if e.kind is .KeyDown | .Down | .Blur | .Cancel | .Composition | .Text | .Error {
-        let held_cut = e.key_repeat() && e.control() && !e.alt() && e.data.key == 88 &&
-            f.clipboard_request is .Some(owner) && owner.focus == f.focus && owner.key == 88 && owner.reply == .Copied
+        let held_cut = e.key_repeat() && edit_command(e) == 88 &&
+            f.clipboard_request is .Some(owner) && owner.focus == f.focus && owner.key == e.data.key && owner.reply == .Copied
         if !held_cut { retire_clipboard(mut f) }
     }
     if f.blurred {
@@ -537,6 +552,7 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
         let media = (key >= 176 && key <= 179) || key == 0x1002e || key == 0x1002f
         if e.kind is .Text | .Composition || e.kind == .KeyDown && !media { return .Quiet }
     }
+    if reserved_chord(e) { return app.event(e,f,mut out) }
     let hint_changed = track_pointer(mut f,e)
     if f.popup is .Some(panel) && panel.grip.is_some() &&
         (e.kind != .Down || pointer_hit(f,e.data.x,e.data.y) == .Some(0)) &&
@@ -613,6 +629,7 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
             return .Redraw
         }
         if hit.is_none() || (f.popup is .Some(layer) && !layer.pass_through && !popup_contains(f,layer,e.data.x,e.data.y)) {
+            if hit.is_none() { mark_blocked_row_pointer(mut f,e) }
             if hit.is_some() && e.data.key == 2 && (e.data.modifiers & 8) != 0 && f.pressed == 0 &&
                 f.popup is .Some(top) && !top.alert && !top.modal &&
                 f.menu_layers.any({ menu => menu.trigger == top.trigger }) {
@@ -635,6 +652,16 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
         f.composing_field = 0
     }
     let composing = f.composing_field != 0 && f.focus == f.composing_field
+    // Capture can start and finish between two paints. Ask the recorder's
+    // current owner before acting on Tab, activation or inspector shortcuts.
+    let offered = e.kind == .KeyDown && !composing && recorder_target(f,f.focus)
+    if offered {
+        let reply = app.event(e,f,mut out)
+        if reply != .Quiet { return reply }
+        // A recorder starts on Space, pointer release or semantic activation.
+        // A captured Return was offered above and can itself be a shortcut.
+        if e.data.key == 13 { return .Quiet }
+    }
     if f.popup.is_none() && !composing &&
         e.kind == .KeyDown && e.control() && e.shift() && !e.alt() && e.data.key == 73 {
         f.inspect = !f.inspect
@@ -645,6 +672,7 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
         if key == 0 { return .Quiet }
         let enabled = if f.access.contains(key) { f.access.actionable(key) } else { f.order.contains(key) }
         if !enabled { return .Quiet }
+        if recorder_target(f,key) { let _ = focus_input(mut f,key) }
     }
     let old_focus = f.focus
     let old_pointer_focus = f.pointer_focus
@@ -659,10 +687,12 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
     let popup_escape = bare_escape && !e.key_repeat() && !cancel_drag && !hint_escape && f.popup.is_some()
     let keep_escape = cancel_drag || hint_escape || popup_escape || (bare_escape && e.key_repeat() && f.escape_dismissed)
     if (cancel_drag || hint_escape) && !e.key_repeat() { f.escape_dismissed = true }
-    if (e.kind == .KeyDown && !keep_escape) || (e.kind == .Focus && e.data.key != 0) { f.pointer_focus = 0 }
+    if e.kind == .KeyDown && !keep_escape && !keep_row_pointer_focus(f,e) ||
+        e.kind == .Focus && e.data.key != 0 { f.pointer_focus = 0 }
     let old_hover = f.hover
     let old_press = f.pressed
     let activate: u64 = 0
+    let held_key = false
     match e.kind {
         .Focus => {
             f.focused = true
@@ -683,10 +713,13 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
             if !keep_selection && (e.data.key != 2 || !f.ids.keys.contains("?secondary/$down_hit")) {
                 let _ = focus_input(mut f,f.hover)
                 f.pointer_focus = if f.focus == 0 { modal } else { f.focus }
+            } else if keep_selection && focused_pad_group(f).is_some() {
+                f.pointer_focus = f.focus
             }
             if e.data.key == 1 {
                 f.pressed = f.hover
                 f.pressed_list = list_owner(f.access,f.hover)
+                arm_pointer_hold(mut f,e)
             }
         }
         .Move => f.hover = hover_at(f,e.data.x,e.data.y)
@@ -698,6 +731,7 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
                 f.pressed = 0
             }
         }
+        .KeyUp => activate = release_key_hold(mut f,e)
         .KeyDown => {
             if !composing && !e.control() && !e.alt() {
                 // A context menu keeps its roving cursor on Tab.
@@ -714,7 +748,11 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
                 }
                 if !e.shift() {
                     if e.data.key == 13 || e.data.key == 32 {
-                        if !e.key_repeat() && f.pending_focus.is_none() { activate = f.focus }
+                        held_key = arm_key_hold(mut f,e)
+                        if held_key {
+                            if old_pointer_focus == f.focus { f.pointer_focus = old_pointer_focus }
+                            if e.data.key == 32 && !e.key_repeat() { f.space_echoes = .Some(1) }
+                        } else if !e.key_repeat() && f.pending_focus.is_none() { activate = f.focus }
                     } else if segment_step(f, e.data.key) is .Some(next) { activate = next }
                 }
             }
@@ -732,15 +770,25 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
     // search can still have focus on the trigger until its first paint.
     let opening = false
     if e.kind == .Composition {
-        let locked = f.access.entry(f.focus) is .Some(node) && (node.state & 256) != 0
+        let locked = f.access.entry(f.focus) is .Some(node) && (node.state & (256 | 4096)) != 0
         opening = f.popup.is_none() &&
             f.order.find_index({ key => key == f.focus }) is .Some(i) && f.boxes[i].opens_search
         f.composing_field = if !locked && !e.text.is_empty() && editor_focus(f,f.focus) &&
             (opening || field_hit(f,f.focus).is_some() || pending_editor(f,f.focus)) { f.focus } else { 0 }
     }
     let first = out.items.len()
-    let update = app.event(e, f, mut out)
+    let update = if offered { Update.Quiet } else { app.event(e, f, mut out) }
+    if held_key && update != .Quiet { f.hold = .{} }
     f.releasing = 0
+    // An editor can accept the key first. A keypad action leaves the roving
+    // cursor on its current key, even when the typed digit is elsewhere.
+    let pad: Option<u64> = if update == .Quiet && activate == 0 && !f.segments.is_empty() &&
+        !composing && !offered && f.pressed == 0 && f.focus == old_focus &&
+        (e.kind is .KeyDown | .Text) { pad_input(mut f,e) } else { .None }
+    if pad is .Some(target) {
+        if target == 0 { return .Redraw }
+        activate = target
+    }
     if popup_escape {
         if update != .Quiet {
             f.escape_dismissed = true
@@ -766,7 +814,7 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
     }
     if synthesize {
         // A handled navigation key belongs to the app. Move only for activation.
-        if e.kind == .KeyDown {
+        if e.kind == .KeyDown && pad.is_none() {
             let _ = focus_input(mut f,activate)
             if f.pending_focus == .Some(activate) { f.stepping = activate }
         }
@@ -785,9 +833,9 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
         let _ = focus_input(mut f,next)
         return .Redraw
     }
-    if scroll_event(mut f,e) || (e.kind == .KeyDown && e.data.key == 9 && f.pending_focus.is_some()) { return .Redraw }
+    if !held_key && scroll_event(mut f,e) || (e.kind == .KeyDown && e.data.key == 9 && f.pending_focus.is_some()) { return .Redraw }
     if f.feedback_key != 0 && (e.kind == .Activate || activate != 0) { return .Redraw }
-    if hint_changed || old_focus != f.focus || old_hover != f.hover || old_press != f.pressed ||
+    if hint_changed || old_hold != f.hold.key || old_focus != f.focus || old_hover != f.hover || old_press != f.pressed ||
         (old_pointer_focus != 0 && old_pointer_focus == f.focus && f.pointer_focus == 0) ||
         e.kind == .Blur || e.kind == .Focus { return .Redraw }
     .Quiet
@@ -894,7 +942,7 @@ pub fn run<A: Application>(mut app: A, specs: [WindowSpec]) -> u8
                 if windows.frames[i].focused && windows.frames[i].scene.ime_bounds() is .Some(caret) {
                     Desktop.ime(h, caret.x, caret.bottom())
                 }
-                let _ = windows.frames[i].access.publish(h)
+                let _ = publish_access(windows.frames[i].access,h,windows.frames[i].revision)
                 if windows.frames[i].ready { break }
                 windows.frames[i].ready = true
                 e.kind = .Ready

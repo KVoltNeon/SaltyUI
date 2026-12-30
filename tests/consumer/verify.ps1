@@ -7,7 +7,7 @@ if (!$Blood) { $Blood = & (Join-Path $root 'tools\toolchain\install.ps1') }
 $compiler = Get-Command $Blood -CommandType Application -ErrorAction Stop |
     Select-Object -First 1 -ExpandProperty Source
 $version = & $compiler --version
-if ($LASTEXITCODE -or $version -notmatch '^blood 0\.0\.26\b') { throw "Expected Blood 0.0.26, got $version" }
+if ($LASTEXITCODE -or $version -notmatch '^blood 0\.0\.27\b') { throw "Expected Blood 0.0.27, got $version" }
 
 function Confirm-DeniedCapability([string]$Manifest, [string]$Capability) {
     $ErrorActionPreference = 'Continue'
@@ -24,9 +24,11 @@ $temporary = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName.TrimEnd
 $name = 'salty-client-' + [guid]::NewGuid()
 $workspace = (New-Item -ItemType Directory -Path (Join-Path $temporary $name)).FullName
 $previousDb = $env:BLOOD_DB
+$previousCacheLimit = $env:BLOOD_CACHE_MAX_GB
 Push-Location -LiteralPath $workspace
 try {
     $env:BLOOD_DB = $null
+    if ($previousCacheLimit -ne '1') { $env:BLOOD_CACHE_MAX_GB = '2' }
     $library = (New-Item -ItemType Directory -Path 'salty').FullName
     $app = (New-Item -ItemType Directory -Path 'desk').FullName
     foreach ($directory in 'src', 'native') {
@@ -65,6 +67,7 @@ try {
     Write-Host 'API guide linked as an external client.'
 } finally {
     $env:BLOOD_DB = $previousDb
+    $env:BLOOD_CACHE_MAX_GB = $previousCacheLimit
     Pop-Location
     if ($Keep) {
         Write-Host "Retained consumer workspace at $workspace"

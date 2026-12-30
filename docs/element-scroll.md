@@ -19,6 +19,23 @@ priv fn notes() -> salty.El {
 
 Call `f.show_actions<Action>(notes())` in `Application.view`. In `event`, handle `f.action<Action>(e)` and return `.Quiet` for unhandled input. The frame routes scrolling after application handlers. No offset, extent or drag state is needed in the model.
 
+## Sticky section headers
+
+Use `.sticky_top()` on a header in a scrolling column. A header in an inner column stays at the top until the bottom of its section pushes it away. A direct child of the scroll owner stays up for the rest of the list. Use a fill to hide the rows moving underneath.
+
+~~~blood
+let section = salty.col().named("day-1")
+    .child(salty.text("Day 1").h(32.0).fill(0x203044ff).color(0xffffffff).sticky_top())
+    .child(salty.text("Trail report").h(120.0))
+let list = salty.col().named("Notes").scroll().child(move section)
+    .child(salty.text("Day 2").h(240.0))
+let _ = f.show(move list)
+~~~
+
+An optional inset in DIPs, such as `.sticky_top(4.0)`, leaves space above the header. Drawing, hit testing and accessible bounds move together. The header keeps its place in layout and Tab order. A covered row cannot receive a click through the header. Wheel input still scrolls the list.
+
+Use one flowing header per measured column. Multiple sections can each have one. A header outside a scroller has no effect. Direct virtual rows, absolute headers, horizontal pinning, bottom pinning and automatic sticky shadows are outside this scope.
+
 ## Large lists of fixed-height rows
 
 Use `Frame.virtual_rows` inside `view` when every entry has the same height. The callback receives a zero-based index and can read application data. Return one `El` per call.
@@ -48,7 +65,9 @@ For a tree, add parents before their children with `tree.add(id,label,parent)`. 
 
 Page Up and Page Down use the allocated body height, leaving one row of context. A clipped table or tree scrolls the cursor into the visible body. If the last row disappears before a queued End paints, the reveal stops at the new tail. Painting does not edit the app's selection. Home and End skip a lookup of the old cursor. Extending a selection or navigating from a missing ID can still scan all rows.
 
-The cursor and accessible selection update immediately. With reduced motion, row colors and newly expanded children can fade for up to 180 ms. Closing children lose their actions at once. The [tree](../tests/tree_tests.blood) still accepts wheel input over closing and displaced rows. After a wheel scroll, a stationary pointer waits 100 ms before lighting a different row. Moving the pointer or clicking uses the current row immediately. See the [row interaction tests](../tests/row_paint_tests.blood).
+The cursor and accessible selection update immediately. With reduced motion, row colors and newly expanded children can fade for up to 180 ms. Closing children lose their actions at once. A [tree](../tests/tree_tests.blood) holds each closing gap for 150 ms after a keyboard collapse. The first paint at or beyond that deadline advances the spring by the full frame interval. With reduced motion the gap closes at that paint. To compare intermediate positions, replay the same frame times as well as the same events.
+
+A [table](../tests/table_tests.blood) or tree cancels a held press if its row disappears or changes logical position, even if it moves back before release. Stationary rows keep their presses. After a pointer click, navigating rows keeps the focus on the pane and moves the row cursor. Tab restores the outer keyboard outline. A tree still accepts wheel input over closing and displaced rows. After a wheel scroll, a stationary pointer waits 100 ms before lighting a different row. Moving the pointer or clicking uses the current row immediately. See the [row interaction tests](../tests/row_paint_tests.blood).
 
 ## Reading position
 
@@ -65,7 +84,11 @@ The cursor and accessible selection update immediately. With reduced motion, row
 
 A wheel notch moves 80 DIPs. Tables and trees ease a notch over 200 ms at scale 1. Longer moves shorten the duration down to 100 ms at 480 device pixels. A second notch starts from the current position and velocity, even when the direction changes. Ordinary scrolling columns keep their existing easing.
 
-Precise input, fractional deltas below one notch and thumb drags move directly. Reduced motion settles immediately. Click the track to page. Release a drag outside the list or press Escape to stop dragging.
+Precise input, fractional deltas below one notch and thumb drags move directly. Before a paint, successive precise events accumulate from the last direct position. A precise event cancels a pending glide without jumping to its destination. Reduced motion settles immediately.
+
+A timed wheel gesture near a shared edge stays with its first scrolling pane while the pointer remains less than 10 DIPs from the start and events arrive at most 500 ms apart. Once the pane has moved, reaching its edge keeps the same owner until the gesture ends. An initial wheel event that cannot move the pane never claims it. Changing focus, swapping panes or opening a popup ends that gesture. Untimed events use the current hit.
+
+Click the track to page. Release a drag outside the list or press Escape to stop dragging.
 
 Tab and Shift Tab reveal the next eligible control, including rows outside the viewport. A control inside the viewport rectangle but entirely hidden by a guarded corner is skipped. Inset small targets from rounded edges so keyboard access stays consistent as the list moves.
 

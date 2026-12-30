@@ -107,6 +107,10 @@ priv fn row_input(mut s: RowSelection, e: Event, f: Frame, mut out: Commands,
     .Ignored
 }
 
+priv fn row_step_key(key: u64) -> bool {
+    key >= 33 && key <= 36 || key == 38 || key == 40
+}
+
 priv fn row_key(mut s: RowSelection, e: Event, f: Frame, owner: u64, count: u64,
     position: Option<u64>, id_at: u64 -> u64) -> RowReply {
     if !f.has_focus(owner) || e.kind != .KeyDown || e.alt() || count == 0 { return .Ignored }
@@ -120,7 +124,7 @@ priv fn row_key(mut s: RowSelection, e: Event, f: Frame, owner: u64, count: u64,
         return .Changed
     }
     let key = e.data.key
-    if !(key == 13 || key == 27 || key >= 33 && key <= 36 || key == 38 || key == 40) { return .Ignored }
+    if key != 13 && key != 27 && !row_step_key(key) { return .Ignored }
     // Home and End choose an edge independently of the old cursor. A
     // missing ID otherwise requires checking every row in the data source.
     let at = if position.is_some() || key == 35 || key == 36 { position } else { row_index_of(s.cursor,s.index,count,id_at) }
@@ -258,6 +262,7 @@ priv fn table_widths(t: Table, width: f32) -> Vec<TrackSpan> {
 @derive(Copy)
 priv struct Divider {
     priv key: u64
+    priv line: u64
     priv left: u64
     priv right: u64
     priv a: f32
@@ -287,10 +292,11 @@ priv fn table_divider(t: Table, f: Frame, owner: u64, key: u64) -> Option<Divide
         let right = t.columns[j]
         // The line is named for its committed right neighbor. Reject a
         // stale hit after visibility or order changed before the next paint.
-        if !right.resizable || f.find_key(key,"${right.id}").is_none() { break }
+        if !right.resizable { break }
+        let .Some(line) = f.find_key(key,"${right.id}") else { break }
         let sizes = table_widths(t,pane.viewport.w)
         let total = sizes[i].size+sizes[j].size
-        return .Some(Divider { key,left:left.id,right:right.id,a:sizes[i].size.to_f32(),b:sizes[j].size.to_f32(),
+        return .Some(Divider { key,line,left:left.id,right:right.id,a:sizes[i].size.to_f32(),b:sizes[j].size.to_f32(),
             min:std.num.max(left.track.minimum,total-right.track.maximum).to_f32(),
             max:std.num.min(left.track.maximum,total-right.track.minimum).to_f32(),
             restore_a:try t.widths.get(left.id),restore_b:try t.widths.get(right.id) })
@@ -311,6 +317,7 @@ priv fn set_pair(mut t: Table, d: Divider, width: f32) {
 }
 
 priv fn release_divider(mut t: Table, d: Divider, reset: bool) {
+    t.click = .{}
     set_width(mut t,d.left,if reset { .None } else { d.restore_a })
     set_width(mut t,d.right,if reset { .None } else { d.restore_b })
     t.resize = .None
@@ -321,10 +328,11 @@ priv fn resize_event(mut t: Table, e: Event, f: Frame, owner: u64) -> bool {
     let up = e.kind == .Up && e.data.key == 1
     let key = e.kind == .KeyDown && !e.alt() && !e.control()
     let x = e.data.x
+    if e.kind is .Cancel | .Blur | .KeyDown | .Wheel { t.click = .{} }
     if t.resize is .Some(previous) {
         let d = previous
         let current = table_divider(t,f,owner,d.key)
-        let same = current is .Some(pair) && pair.left == d.left && pair.right == d.right &&
+        let same = current is .Some(pair) && pair.line == d.line && pair.left == d.left && pair.right == d.right &&
             pair.min == d.min && pair.max == d.max
         if !same || e.kind == .Cancel || e.kind == .Blur || key && e.data.key == 27 && !e.shift() {
             if d.held || !same || key && e.data.key == 27 {
@@ -340,13 +348,13 @@ priv fn resize_event(mut t: Table, e: Event, f: Frame, owner: u64) -> bool {
             }
             if !up && e.kind != .Move { return false }
             d.dragged = d.dragged || x != start
-            if d.dragged { set_pair(mut t,d,d.a+(x-start)) }
-            else if up && f.hover == d.key {
-                if double_click(mut t.click,d.key,e.time_ns) { release_divider(mut t,d,true) }
-            }
             if d.dragged {
+                set_pair(mut t,d,d.a+(x-start))
                 t.click = .{}
                 if up { t.release_frame = f.revision()+1 }
+            } else if up {
+                if f.hover != d.key { t.click = .{} }
+                else if double_click(mut t.click,d.line,e.time_ns) { release_divider(mut t,d,true) }
             }
             t.resize = if up { .None } else { .Some(d) }
             return true
@@ -355,11 +363,14 @@ priv fn resize_event(mut t: Table, e: Event, f: Frame, owner: u64) -> bool {
         }
     }
     if down {
-        if f.pressed != t.click.key { t.click = .{} }
         if x.is_finite() && table_divider(t,f,owner,f.pressed) is .Some(d) {
+            // The grip's key names only the left column. Its line belongs
+            // to the pair, so a changed neighbor starts a fresh click.
+            if d.line != t.click.key { t.click = .{} }
             t.resize = .Some(Divider { origin:x,held:true,..d })
             return true
         }
+        t.click = .{}
     }
     if !key || !t.keyboard_resize || !f.has_focus(f.focus) { return false }
     let .Some(d) = table_divider(t,f,owner,f.focus) else { return false }
@@ -390,14 +401,27 @@ priv fn header_grip(f: Frame, cell: El) -> u64 {
     f.find_key(cell.scope,"resize-${cell.local_name}") ?? 0
 }
 
-priv fn table_header<T: std.Json>(table: Table, width: f32, columns: [TrackSpan], message: T, t: WidgetTheme) -> El {
+priv fn table_header<T: std.Json>(mut f: Frame, table: Table, width: f32, columns: [TrackSpan], message: T, t: WidgetTheme) -> El {
     let header = row().named("${table.name}/header").identified("${table.name}/header")
         .size(width,TABLE_HEADER).motion(.Still).clip()
+    // Virtual cells commit to the data width immediately. Divider and
+    // heading feedback can still retarget while a key is held.
+    let header_key = f.identified("${table.name}/header")
+    // A final Up can land past the last Move. Honor that last position
+    // immediately. A rollback starts at its input time even on a late paint.
+    let direct = el_resized(f) || table.release_frame == f.revision()+1 || table.resize is .Some(d) && d.held
+    let changed = if table.resize_time > f.animation.painted_ns && table.resize_time < f.time_ns {
+        table.resize_time
+    } else { control_start(f) }
     let rule = control_separator(t)
     for i in 0..columns.len() {
         let c = table.columns[i]
         if c.hidden { continue }
         let w = columns[i].size.to_f32()
+        if header_key != 0 && f.find_key(header_key,"${c.id}") is .Some(key) {
+            let curve = if direct { Tempo.Still } else { Tempo.Settle }
+            w = f.animate_since(key,651,w,curve.curve(),changed)
+        }
         let sorted = table.sorted == c.id
         let label = text(c.title).font(t.size,t.button_weight).line_height(t.size*1.5).color(if sorted { t.text } else { t.muted })
         let cell = row().size(w,TABLE_HEADER).padding(10.0,0.0).gap(2.0).align(c.align,.Center)
@@ -414,11 +438,16 @@ priv fn table_header<T: std.Json>(table: Table, width: f32, columns: [TrackSpan]
         }
         header.push(move cell)
     }
+    let drawn = 0.0f64
+    let cell = 0u64
     header.push(el().size(width,1.0).absolute(0.0,TABLE_HEADER-1.0).fill(rule))
     for i in 0..columns.len() {
         let c = table.columns[i]
         if c.hidden { continue }
-        let x = (columns[i].start+columns[i].size).to_f32()
+        let shown = header.children[cell].width
+        drawn += shown.to_f64()
+        cell += 1
+        let x = drawn.to_f32()
         let .Some(j) = next_column(table,i) else { break }
         if x >= width { continue }
         if c.resizable && table.columns[j].resizable {
@@ -428,7 +457,8 @@ priv fn table_header<T: std.Json>(table: Table, width: f32, columns: [TrackSpan]
                     .size(1.0,TABLE_HEADER-12.0).fill(rule))
             handle.role = .Some(.Slider)
             handle.inset_focus = true
-            handle.value = "${columns[i].size.to_f32()}"
+            handle.grip_travel = .Some((columns[i].start+columns[i].size-drawn).to_f32())
+            handle.value = "$shown"
             handle.skip_tab = !table.keyboard_resize
             header.push(move handle)
         } else { header.push(el().absolute(x-1.0,8.0).size(1.0,TABLE_HEADER-16.0).fill(rule)) }
@@ -489,30 +519,7 @@ pub fn Frame.table<T: std.Json>(mut f: Frame, table: Table, count: u64, width: f
         move item
     }
     let list = row_pane(move rows,name,.Table,table.selection)
-    // Virtual cells commit to the data width immediately. Divider and
-    // heading feedback can still retarget while a key is held.
-    let header_key = f.identified("$name/header")
-    // A final Up can land past the last Move. Honor that last position
-    // immediately. A rollback starts at its input time even on a late paint.
-    let direct = el_resized(f) || table.release_frame == f.revision()+1 || table.resize is .Some(d) && d.held
-    let changed = if table.resize_time > f.animation.painted_ns && table.resize_time < f.time_ns {
-        table.resize_time
-    } else { control_start(f) }
-    if header_key != 0 {
-        let start = 0.0f64
-        for i in 0..columns.len() {
-            columns[i].start = start
-            let c = table.columns[i]
-            if c.hidden { continue }
-            if f.find_key(header_key,"${c.id}") is .Some(key) {
-                let curve = if direct { Tempo.Still } else { Tempo.Settle }
-                let size = f.animate_since(key,651,columns[i].size.to_f32(),curve.curve(),changed)
-                columns[i].size = size.to_f64()
-            }
-            start += columns[i].size
-        }
-    }
-    let header = table_header(table,width,columns,message,theme)
+    let header = table_header(mut f,table,width,columns,message,theme)
     el().w(width).child(col().child(el().h(TABLE_HEADER)).child(list.grow()))
         .child(header.absolute(0.0,0.0))
 }
@@ -520,6 +527,7 @@ pub fn Frame.table<T: std.Json>(mut f: Frame, table: Table, count: u64, width: f
 /// Give the table each event before handling other shortcuts. Keep id_at
 /// cheap. Navigation rechecks cached positions against the current data.
 pub fn Table.handle(mut t: Table, e: Event, f: Frame, mut out: Commands, count: u64, id_at: u64 -> u64) -> RowReply {
+    if reserved_chord(e) { return .Ignored }
     let owner = f.identified(t.name)
     if resize_event(mut t,e,f,owner) { t.resize_time = e.time_ns; return .Changed }
     if owner == 0 || !f.order.contains(owner) { return .Ignored }

@@ -14,6 +14,8 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(HERE.parent))
+from compiler_env import child_env
 STARTER = (ROOT/"salty.lock").is_file()
 RUNTIME = ROOT/"salty" if STARTER else ROOT
 MAIN = """
@@ -166,6 +168,8 @@ def stage_renderer(tmp, w, h):
         shutil.copytree(RUNTIME/d, tmp/d)
     with (tmp/"src/app.blood").open("a", encoding="utf8") as app:
         app.write(DRIVER)
+        poll = "poll_hold(mut f,now)" if "fn poll_hold(" in (tmp/"src/actions.blood").read_text() else ".None"
+        app.write(f"\npub fn sample_hold(mut f: Frame, now: u64) -> Option<Event> {{ {poll} }}\n")
     if sys.platform == "linux":
         shutil.copy2(RUNTIME/"package.blood", tmp/"package.blood")
         stage_cairo(tmp/"native/desktop_linux.c", w, h)
@@ -241,11 +245,11 @@ def stage(tmp, w, h, movie, demo, program=None):
 
 def key_parts(spec):
     *mods, vk = str(spec).lower().split("+")
-    bits = {"shift": 1, "ctrl": 2, "alt": 4}
+    bits = {"shift": 1, "ctrl": 2, "alt": 4, "super": 16}
     if not re.fullmatch(r"[0-9]{1,3}", vk) or not 1 <= int(vk) <= 254:
         raise ValueError("Use a virtual key from 1 to 254")
     if len(mods) != len(set(mods)) or any(m not in bits for m in mods):
-        raise ValueError("Prefix a key with shift+, ctrl+ or alt+ once each")
+        raise ValueError("Prefix a key with shift+, ctrl+, alt+ or super+ once each")
     return int(vk), sum(bits[m] for m in mods)
 
 
@@ -291,13 +295,17 @@ def scene_events(clicks, keys, times, width, height, taps=(), pointers=(), input
                 if !salty.sample_effects(mut app,mut frame,mut out,mut timers,.{{ kind: 3 }},now) {{ return 4 }}
             }}""")
     for ms, spec in keys:
-        key, modifiers = key_parts(spec)
+        phase, _, suffix = str(spec).lower().partition("+")
+        kinds = {"down": "salty.Kind.KeyDown", "up": "salty.Kind.KeyUp", "repeat": "salty.Kind.KeyDown"}
+        key, modifiers = key_parts(suffix if phase in kinds else spec)
+        transitions = kinds.get(phase, "salty.Kind.KeyDown, salty.Kind.KeyUp")
+        repeat = ", delta: 1.0" if phase == "repeat" else ""
         if ms not in times[1:]:
             raise ValueError("Keys need a sample after the initial paint")
         events.append(f"""
             if ms == {ms} {{
-                for kind in [salty.Kind.KeyDown, salty.Kind.KeyUp] {{
-                    let event = salty.Event {{ kind, data: .{{ key: {key}, modifiers: {modifiers} }}, time_ns: now }}
+                for kind in [{transitions}] {{
+                    let event = salty.Event {{ kind, data: .{{ key: {key}, modifiers: {modifiers}{repeat} }}, time_ns: now }}
                     if salty.dispatch(mut app,mut frame,event,mut out) == .Close {{ return 4 }}
                     {effects}
                 }}
@@ -596,7 +604,7 @@ def main():
     parser.add_argument("--assets", type=Path, help="copy this directory to assets/ in the scratch scene")
     parser.add_argument("--out", type=Path, help="directory for exported frames and reports")
     parser.add_argument("--key", nargs=2, action="append", default=[], metavar=("MS","VK"),
-                        help="dispatch key down and up, e.g. --key 60 ctrl+shift+35")
+                        help="send a key chord like ctrl+35, or prefix with down+, repeat+ or up+ for one transition")
     pointer_actions = ("move", "down", "up", "secondary-down", "secondary-up")
     for action in pointer_actions:
         parser.add_argument("--"+action, dest=action, nargs=3, type=int, action="append", default=[], metavar=("MS","X","Y"))
@@ -620,7 +628,7 @@ def main():
     parser.add_argument("--max-step", type=float, default=48, help="per-sample limit for each bounds component (DIPs)")
     parser.add_argument("--allow-snap", action="store_true", help="allow an instant state change")
     parser.add_argument("--allow-overshoot", action="store_true", help="allow motion beyond its destination")
-    parser.add_argument("--blood", help="path to BLOOD 0.0.26")
+    parser.add_argument("--blood", help="path to BLOOD 0.0.27")
     args = parser.parse_args()
     if STARTER:
         if not (RUNTIME/"src/app.blood").is_file():
@@ -676,7 +684,7 @@ def main():
         compiler = str(Path(compiler).resolve())
     ffmpeg = shutil.which("ffmpeg")
     if not compiler or not ffmpeg:
-        parser.error("BLOOD 0.0.26 and FFmpeg required")
+        parser.error("BLOOD 0.0.27 and FFmpeg required")
     out = args.out or ROOT/"build/offscreen"
     (ROOT/"build").mkdir(exist_ok=True)
     out.mkdir(exist_ok=True, parents=True)
@@ -697,8 +705,7 @@ def main():
 def capture(args, compiler, ffmpeg, out):
     w, h = args.width, args.height
     demo = "atlas" if args.atlas else "gallery"
-    env = dict(os.environ, BLOOD_CPU="x86-64")
-    env.pop("BLOOD_DB",None)
+    env = child_env(cpu="x86-64")
     with tempfile.TemporaryDirectory(dir=ROOT/"build",prefix="bitmap-") as tmp:
         path = Path(tmp)
         if args.app:

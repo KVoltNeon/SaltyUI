@@ -21,6 +21,11 @@ import sys
 from time import perf_counter
 from typing import Callable, Iterable, Mapping, Sequence
 
+if __package__:
+    from .compiler_env import child_env
+else:
+    from compiler_env import child_env
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 # These commands stage private BLOOD workspaces, with separate outputs per
@@ -88,7 +93,8 @@ _ROW_TESTS = ("tests/table_tests.blood", "tests/tree_tests.blood", "tests/row_pa
 _FIELD_TESTS = ("tests/number_field_tests.blood", "tests/color_picker_tests.blood", "tests/date_field_tests.blood")
 FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
     **{f"src/{module}.blood": (("tests/authoring_tests.blood", "tests/binding_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood",
-                               "tests/render/animation_tests.blood"), ("console", "library"), ("windows-smoke",))
+                               "tests/element_action_tests.blood", "tests/render/animation_tests.blood"),
+                              ("console", "library"), ("windows-smoke",))
        for module in ("actions", "inspection", "interaction")},
     "src/view_check.blood": (("tests/authoring_tests.blood", "tests/binding_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood",
                               "tests/render/animation_tests.blood", "tests/segmented_tests.blood", "tests/form_field_tests.blood",
@@ -98,7 +104,8 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
                                "tests/render/animation_tests.blood", "tests/reflow_tests.blood", "examples/preferences.blood"),
                               ("console", "library", "preferences"), ("windows-smoke",)),
     "src/transaction.blood": (("tests/authoring_tests.blood", "tests/binding_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood",
-                               "tests/render/animation_tests.blood", "tests/segmented_tests.blood", "tests/form_field_tests.blood"),
+                               "tests/render/animation_tests.blood", "tests/element_action_tests.blood",
+                               "tests/segmented_tests.blood", "tests/form_field_tests.blood"),
                               ("console", "library"), ("windows-smoke",)),
     **{f"src/{module}.blood": (("tests/segmented_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood",
                                "examples/preferences.blood"), ("preferences",), ()) for module in ("segmented", "radio")},
@@ -131,13 +138,15 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
                             ("gallery", "atlas", "workspace"), ("atlas-interaction", "windows-smoke")),
     **{f"src/{module}.blood": (("tests/picker_tests.blood", "tests/dispatch_tests.blood", "tests/form_field_tests.blood",
                                "tests/menu_tests.blood", "tests/menubar_tests.blood", "tests/multiselect_tests.blood", "tests/text_area_tests.blood",
-                               "tests/element_popup_tests.blood", *(_FIELD_TESTS if module == "field" else ()),
+                               "tests/element_popup_tests.blood", "tests/command_queue_tests.blood",
+                               *(_FIELD_TESTS if module == "field" else ()),
                                "examples/atlas.blood", "examples/gallery.blood"),
                               ("gallery", "atlas"), ("atlas-interaction", "picker-probe", "ime-probe"))
        for module in ("popup", "overlay", "drawer", "picker", "field", "menu", "menubar", "multiselect", "text_area")},
     **{f"src/{module}.blood": (("tests/date_time_tests.blood", "tests/calendar_tests.blood",
-                               "tests/date_field_tests.blood", "tests/binding_tests.blood"), (), ())
-       for module in ("date_time", "date_labels", "calendar", "date_field")},
+                               "tests/date_field_tests.blood", "tests/wheel_picker_tests.blood", "tests/binding_tests.blood",
+                               "tests/picker_tests.blood"), (), ())
+       for module in ("date_time", "date_labels", "calendar", "date_field", "wheel_picker")},
     **{f"src/{module}.blood": ((*_ROW_TESTS, "tests/element_scroll_tests.blood",
                                "tests/layout/row_heights_tests.blood"), (), ())
        for module in ("table", "tree")},
@@ -172,14 +181,19 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
     "src/composition.blood": (("tests/layout/composition_tests.blood", "examples/prism.blood"), ("prism",), ("prism-interaction",)),
     "src/caret.blood": (("tests/render/caret_tests.blood", "tests/editor_caret_tests.blood"), ("editor",), ("windows-smoke", "ime-probe")),
     "src/input.blood": (("tests/layout/input_tests.blood", "tests/keymap_tests.blood", "tests/dispatch_tests.blood", "tests/segmented_tests.blood"), ("workspace",), ("windows-smoke",)),
-    "src/keymap.blood": (("tests/keymap_tests.blood",), (), ()),
+    "src/keymap.blood": (("tests/keymap_tests.blood", "tests/shortcut_tests.blood"), (), ()),
+    "src/shortcut.blood": (("tests/shortcut_tests.blood", "tests/keymap_tests.blood", "tests/dispatch_tests.blood"), (), ()),
     "src/motion.blood": (("tests/render/motion_tests.blood", "tests/render/timeline_tests.blood", "tests/motion_showcase_tests.blood",
-                          "tests/rune_parity_tests.blood", "tests/segmented_tests.blood", "tests/reflow_tests.blood"),
+                          "tests/rune_parity_tests.blood", "tests/segmented_tests.blood", "tests/reflow_tests.blood",
+                          "tests/element_popup_tests.blood", "tests/swipe_row_tests.blood", "tests/wheel_picker_tests.blood"),
                          ("motion", "gallery", "prism"), ("windows-smoke", "prism-interaction")),
     "src/timeline.blood": (("tests/render/timeline_tests.blood", "tests/render/stepped_tests.blood", "examples/prism.blood"), ("prism",), ("prism-interaction",)),
     "src/path.blood": (("tests/render/path_tests.blood", "tests/premium_tests.blood", "examples/prism.blood"), ("prism", "probe"), ("premium-pixels", "prism-interaction")),
     "src/premium.blood": (("tests/premium_tests.blood", "tests/render/path_tests.blood"), ("atlas", "prism", "probe"), ("premium-pixels", "atlas-interaction", "prism-interaction")),
-    "src/document.blood": (("tests/document_tests.blood", "tests/navigation_tests.blood", "tests/clipboard_tests.blood"), ("editor",), ("windows-smoke",)),
+    "src/find.blood": (("tests/document_tests.blood", "tests/text_area_tests.blood"), ("editor",), ()),
+    "src/document.blood": (("tests/document_tests.blood", "tests/navigation_tests.blood", "tests/clipboard_tests.blood",
+                            "tests/text_area_tests.blood", "tests/static_text_tests.blood", "tests/command_queue_tests.blood"),
+                           ("editor",), ("windows-smoke",)),
     "src/state.blood": (("tests/state_tests.blood", "tests/view_tests.blood"), ("workspace",), ("windows-smoke",)),
     "src/view.blood": (("tests/view_tests.blood", "tests/dispatch_tests.blood", "tests/authoring_tests.blood", "tests/binding_tests.blood",
                         "tests/control_polish_tests.blood", *_RANGE_TESTS,
@@ -192,8 +206,10 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
                            "tests/view_tests.blood", "tests/dispatch_tests.blood", "tests/segmented_tests.blood",
                            "tests/form_field_tests.blood"),
                           ("hello", "gallery", "workspace"), ("accessibility-probe", "windows-smoke")),
-    "src/services.blood": (("tests/services/services_tests.blood", "tests/services/widgets_tests.blood", "tests/clipboard_tests.blood"), ("hello", "editor", "probe"), ("accessibility-probe", "windows-smoke")),
-    "src/replay.blood": (("tests/replay_tests.blood", "tests/dispatch_tests.blood"), (), ()),
+    "src/services.blood": (("tests/services/services_tests.blood", "tests/services/widgets_tests.blood", "tests/clipboard_tests.blood",
+                            "tests/element_controls_tests.blood", "tests/number_field_tests.blood", "tests/text_area_tests.blood"),
+                           ("hello", "editor", "probe"), ("accessibility-probe", "picker-probe", "windows-smoke")),
+    "src/replay.blood": (("tests/replay_tests.blood", "tests/dispatch_tests.blood", "tests/element_action_tests.blood"), (), ()),
     "src/work.blood": (("tests/work_tests.blood",), (), ()),
 }
 
@@ -247,26 +263,10 @@ def resolve_blood(root: Path, explicit: str | None = None, is_windows: bool | No
         return env_blood
     win = (os.name == "nt") if is_windows is None else is_windows
     exe = "blood.exe" if win else "blood"
-    sibling = root.parent / "SaltyUI-references" / "blood-0.0.26" / "bin" / exe
+    sibling = root.parent / "SaltyUI-references" / "blood-0.0.27" / "bin" / exe
     if sibling.is_file():
         return str(sibling)
     return which(exe) or which("blood") or (str(sibling) if win else "blood")
-
-
-def child_env(is_windows: bool | None = None, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
-    env = dict(os.environ if base_env is None else base_env)
-    env["BLOOD_CACHE_MAX_GB"] = env.get("BLOOD_CACHE_MAX_GB") or "2"
-    # A database inherited from another workspace can select unrelated tests.
-    env.pop("BLOOD_DB", None)
-    win = (os.name == "nt") if is_windows is None else is_windows
-    if win:
-        llvm_bin = Path(env.get("ProgramFiles", r"C:\Program Files")) / "LLVM" / "bin"
-        if (llvm_bin / "clang.exe").is_file():
-            current = env.get("PATH", "")
-            parts = [p for p in current.split(os.pathsep) if p]
-            if not parts or os.path.normcase(parts[0]) != os.path.normcase(str(llvm_bin)):
-                env["PATH"] = str(llvm_bin) + (os.pathsep + current if current else "")
-    return env
 
 
 def _git_bytes(root: Path, args: Sequence[str]) -> bytes:
@@ -496,13 +496,14 @@ def build_plan(
         if release:
             _add(special, "release-verify", [path])
 
+    if any(path in normalized for path in ("tests/services/picker.sh", "tests/services/picker_atk.c",
+                                            "tests/services/picker_fixture.h", "native/desktop_linux.c")):
+        notes.append("Run tests/services/picker.sh on a Linux display for the native accessibility probe.")
     for path in normalized:
         if path in ("native/window.h", "native/desktop_linux.c", "tests/services/picker.sh",
                     "tests/services/font_linux.c", "tests/services/image_linux.c", "tests/services/ime_linux.c"):
             _add(special, "linux-services", [path])
             if path.startswith("tests/"):
-                if path.endswith("picker.sh"):
-                    notes.append("Run tests/services/picker.sh on a display for the native accessibility probe.")
                 continue
         if path in SHARED_CORE_BLOOD:
             mark_broad(path, "shared core BLOOD module changed", ALL_BUILD_PS1_DEMOS, consumer=True)
@@ -596,8 +597,10 @@ def build_plan(
                 _add(focused_tests, path, [path])
             else:
                 mark_broad(path, "deleted or non-existent BLOOD test file triggered full suite")
-        elif path in ("tools/check_changed.py", "tools/premium/quick.py") or path.startswith("tests/tools/"):
+        elif path in ("tools/check_changed.py", "tools/compiler_env.py", "tools/premium/quick.py") or path.startswith("tests/tools/"):
             _add(special, "tools-unittest", [path])
+            if path == "tools/compiler_env.py":
+                _add(special, "release-verify", [path])
         elif path in ("tools/bench/inspection.py", "tools/bench/inspection.blood.in"):
             _add(special, "inspection-cost", [path])
         elif path in ("tests/consumer/starter.blood.in", "tests/consumer/recipes.blood.in"):
@@ -670,7 +673,7 @@ def build_plan(
             _add(focused_tests, "tests/rune_parity_tests.blood", [path])
         elif path.startswith("web/"):
             _add(special, "web-test", [path])
-            if path == "web/bridge.blood.in":
+            if path in ("web/bridge.blood.in", "web/build-bridge.mjs"):
                 _add(special, "mobile-bridge", [path])
         elif path.startswith("mobile/"):
             _add(special, "mobile-bridge", [path])
@@ -957,7 +960,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--jobs", type=int, default=3, help="maximum concurrent headless commands (default 3, use 1 for serial logs)")
     parser.add_argument("--all", action="store_true", help="plan or run platform integration checks including bridge builds (Node.js), release and inventory. Windows adds consumer, renderer, input and interactive checks.")
     parser.add_argument("--keep-going", action="store_true", help="continue running remaining checks after a failure (still exits non-zero)")
-    parser.add_argument("--blood", help="explicit path to the BLOOD 0.0.26 executable")
+    parser.add_argument("--blood", help="explicit path to the BLOOD 0.0.27 executable")
     parser.add_argument("--root", type=Path, default=REPO_ROOT, help="repository root directory")
     parser.add_argument("--json", action="store_true", help="output the plan as JSON")
     args = parser.parse_args(argv)

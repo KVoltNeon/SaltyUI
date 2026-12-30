@@ -15,13 +15,16 @@ pub struct NumberOptions {
     pub read_only: bool = false
 }
 
+@derive(Copy,Eq)
+priv enum NumberDraft { Settled, Typed, Pad }
+
 /// Keep this editor in app state. The accepted value can differ from the
 /// live text during incomplete, out-of-bounds and over-precision edits.
 pub struct NumberField {
     priv editor: Field
     priv accepted: Option<f64>
     priv options: NumberOptions
-    priv edited: bool = false
+    priv draft: NumberDraft = .Settled
 }
 
 priv fn finite_number(x: Option<f64>) -> Option<f64> {
@@ -113,8 +116,8 @@ pub fn number_field(name: str, model: NumberField, label: str, style: Style = .{
     field(name,model.editor,label,style)
 }
 
-priv fn number_draft(mut n: NumberField) {
-    n.edited = true
+priv fn number_draft(mut n: NumberField, source: NumberDraft = .Typed) {
+    n.draft = source
     let o = n.options
     let s = n.text().trim()
     n.editor.invalid = false
@@ -138,7 +141,7 @@ priv fn settle_number(mut n: NumberField, value: Option<f64>) {
         n.editor.document.select(text.len(),false)
     }
     n.accepted = value
-    n.edited = false
+    n.draft = .Settled
     n.editor.invalid = false
 }
 
@@ -146,7 +149,7 @@ priv fn commit_number(mut n: NumberField) {
     let o = n.options
     let s = n.text().trim()
     if s.is_empty() && o.allow_empty { settle_number(mut n,.None); return }
-    if n.accepted is .Some(v) && number_limit(o,v) == v && (!n.edited || s == number_text(o,v)) {
+    if n.accepted is .Some(v) && number_limit(o,v) == v && (n.draft == .Settled || s == number_text(o,v)) {
         settle_number(mut n,.Some(v))
         return
     }
@@ -172,9 +175,14 @@ priv fn step_number(mut n: NumberField, delta: f64) {
 /// keys step farther, Enter and focus loss commit, and Escape discards the
 /// draft. Losing focus leaves the event available to its new target.
 pub fn NumberField.handle(mut n: NumberField, e: Event, f: Frame, mut out: Commands) -> bool {
+    if reserved_chord(e) { return false }
     let key = n.editor.key
     if e.kind == .Blur || !editor_focus(f,key) {
-        if n.edited && field_hit(f,key).is_some() { commit_number(mut n) }
+        // A pad can own keyboard focus or receive taps before the field is
+        // focused. Neither case should settle "1." between consecutive keys.
+        let entering = n.draft == .Pad && e.kind != .Blur && (focused_pad_group(f).is_some() ||
+            f.focus == 0 && (e.kind != .Down || selection_press(f,f.hover)))
+        if !entering && n.draft != .Settled && field_hit(f,key).is_some() { commit_number(mut n) }
         let _ = n.editor.handle(e,f,mut out)
         return false
     }
@@ -186,7 +194,7 @@ pub fn NumberField.handle(mut n: NumberField, e: Event, f: Frame, mut out: Comma
         match e.data.key {
             13 => { commit_number(mut n); return true }
             27 => {
-                if n.edited { let saved = n.accepted; settle_number(mut n,saved) }
+                if n.draft != .Settled { let saved = n.accepted; settle_number(mut n,saved) }
                 out.send(.Focus { key:0 })
                 return true
             }
@@ -203,4 +211,231 @@ pub fn NumberField.handle(mut n: NumberField, e: Event, f: Frame, mut out: Comma
     let handled = n.editor.handle(e,f,mut out)
     if n.text() != before { number_draft(mut n) }
     handled
+}
+
+// Rune Kit 4db55851 number_pad grid and utility order (MIT, see NOTICE.md).
+@derive(Copy,Eq,std.Json)
+pub enum PadKey { Digit(u64), Decimal, Sign, Backspace, Clear }
+
+@derive(Copy)
+pub struct NumberPad {
+    pub decimal: bool = false
+    pub negative: bool = false
+    pub clear: bool = false
+    /// Bit d disables digit d, for example while entering a month.
+    pub disabled_digits: u64 = 0
+    pub disabled: bool = false
+    /// Make enabled keys reachable with Tab and directional arrows.
+    pub focusable: bool = false
+}
+
+priv fn pad_button<T: std.Json>(key: PadKey, action: T, pad: NumberPad) -> El {
+    let (name,label,face) = match key {
+        .Digit(d) => ("$d","$d","$d")
+        .Decimal => ("decimal","Decimal point",".")
+        .Sign => ("sign","Negative sign","−")
+        .Backspace => ("backspace","Delete","")
+        .Clear => ("clear","Clear","C")
+    }
+    let content = if key == .Backspace {
+        icon(Icon.new("M7.4 4.5H16.2C17 4.5 17.6 5.1 17.6 5.9V14.1C17.6 14.9 17 15.5 16.2 15.5H7.4L2.8 10Z M10.2 7.8L14.2 12.2M14.2 7.8L10.2 12.2",
+            .{view_box:Rect.new(0.0,0.0,20.0,20.0),stroke:1.4}),20.0)
+    } else if key == .Clear { text(face).font(13.0,500).line_height(20.0).center() }
+    else { text(face).font(21.0,500).line_height(24.15).center() }
+    let disabled = pad.disabled || (key is .Digit(d) && (pad.disabled_digits & (1u64 << d)) != 0)
+    let cell = visual_button(name,label,action,move content,.Secondary)
+        .grow().h(52.0).center().radius(8.0).press_scale(0.97).disabled(disabled)
+    cell.skip_tab = !pad.focusable
+    cell.keyboard = if key is .Digit(_) { .PadDigit } else { .PadUtility }
+    // The neutral digit's half-pixel rim and shadow extend past the cell.
+    if cell.keyboard == .PadDigit { cell.mask = false }
+    move cell
+}
+
+/// Compose a three-column keypad. Map each key to an app action at build time.
+/// Pointer input leaves focus and selection in the active editor.
+pub fn number_pad<T: std.Json>(name: str, pad: NumberPad, message: |PadKey| -> T) -> El {
+    let root = col().named(name).gap(8.0).keep_selection()
+    root.role = .Some(.Group)
+    root.name = "Number pad"
+    root.group_state.disabled = pad.disabled
+    if !pad.disabled { root.keyboard = if pad.focusable { .FocusablePad } else { .Pad } }
+    for i in 0..3u64 {
+        let line = row().gap(8.0)
+        for j in 0..3u64 {
+            let key = PadKey.Digit(i*3+j+1)
+            line.push(pad_button(key,message(key),pad))
+        }
+        root.push(move line)
+    }
+    let utilities: Vec<PadKey> = []
+    if pad.decimal { utilities.push(.Decimal) }
+    if pad.negative { utilities.push(.Sign) }
+    if pad.clear { utilities.push(.Clear) }
+    let bottom = row().gap(8.0)
+    if utilities.is_empty() { bottom.push(el().grow().h(52.0)) }
+    else { bottom.push(pad_button(utilities[0],message(utilities[0]),pad)) }
+    for key in [PadKey.Digit(0),.Backspace] { bottom.push(pad_button(key,message(key),pad)) }
+    root.push(move bottom)
+    if utilities.len() > 1 {
+        let extra = row().gap(8.0)
+        for key in utilities[1..] { extra.push(pad_button(key,message(key),pad)) }
+        root.push(move extra)
+    }
+    move root
+}
+
+// Keep disabled cells in their original columns. The enabled set comes from
+// committed hit targets, so a clipped or disabled key cannot receive focus.
+priv fn pad_targets(mut f: Frame, e: El, first: u64) {
+    if first == f.order.len() { return }
+    let group = SegmentGroup { pad:e.id,enabled:[],members:[] }
+    for line in e.children {
+        for cell in line.children {
+            group.members.push(cell.id)
+            if cell.has_press && f.order[first..].any({ key => key == cell.id }) { group.enabled.push(cell.id) }
+        }
+    }
+    f.segments.push(move group)
+}
+
+priv fn pad_neighbor(group: SegmentGroup, current: u64, code: u64) -> u64 {
+    let .Some(at) = group.members.find_index({ key => key == current }) else { return 0 }
+    let vertical = code == 38 || code == 40
+    let backwards = code == 37 || code == 38
+    let pos = if vertical { at/3 } else { at }
+    while pos < group.members.len() {
+        if backwards {
+            if pos == 0 { return 0 }
+            pos -= 1
+        } else { pos += 1 }
+        if vertical {
+            let start = pos*3
+            if start >= group.members.len() { return 0 }
+            let end = std.num.min(start+3,group.members.len())
+            let target = group.members[std.num.min(start+at%3,end-1)]
+            if group.enabled.contains(target) { return target }
+            for key in group.members[start..end] { if group.enabled.contains(key) { return key } }
+        } else {
+            if pos >= group.members.len() || pos/3 != at/3 { return 0 }
+            let target = group.members[pos]
+            if group.enabled.contains(target) { return target }
+        }
+    }
+    0
+}
+
+priv fn focused_pad_group(f: Frame) -> Option<u64> {
+    f.segments.find_index({ group => group.pad != 0 && group.enabled.contains(f.focus) })
+}
+
+// A zero target means an arrow moved focus without activating the key.
+priv fn pad_input(mut f: Frame, e: Event) -> Option<u64> {
+    if e.control() || e.alt() || (e.data.modifiers & 16) != 0 || e.key_repeat() ||
+        f.pending_focus.is_some() || !f.has_focus(f.focus) { return .None }
+    let code = e.data.key
+    if e.kind == .KeyDown && !(code >= 37 && code <= 40 || code == 8 || code == 46 || code == 27) { return .None }
+    let .Some(index) = focused_pad_group(f) else { return .None }
+    if e.kind == .KeyDown && code >= 37 && code <= 40 {
+        let target = pad_neighbor(f.segments[index],f.focus,code)
+        if target != 0 && focus_input(mut f,target) { return .Some(0) }
+        return .None
+    }
+    let name = if e.kind == .Text {
+        if e.text == "." { "decimal" } else if e.text == "-" { "sign" }
+        else if numeric_part(e.text,1,1) >= 0 { e.text.clone() } else { return .None }
+    } else if code == 8 { "backspace" } else { "clear" }
+    if f.find_key(f.segments[index].pad,name) is .Some(key) && f.segments[index].enabled.contains(key) { return .Some(key) }
+    .None
+}
+
+/// Apply an app-routed key through the draft's selection and undo history.
+pub fn NumberField.apply(mut n: NumberField, key: PadKey) -> bool {
+    if n.editor.read_only || n.editor.composing() { return false }
+    let before = n.text().to_owned()
+    let a = n.editor.document.first()
+    let b = n.editor.document.last()
+    match key {
+        .Digit(d) => {
+            if d > 9 { return false }
+            n.editor.document.replace("$d")
+        }
+        .Decimal => {
+            if n.options.decimals == .Some(0) || before[..a].contains(".") || before[b..].contains(".") { return false }
+            n.editor.document.replace(".")
+        }
+        .Sign => {
+            let negative = before.starts_with("-")
+            if !negative && n.options.min is .Some(lo) && lo >= 0.0 { return false }
+            n.editor.document.select(0,false)
+            if negative || before.starts_with("+") { n.editor.document.select(1,true) }
+            n.editor.document.replace(if negative { "" } else { "-" })
+            let end = n.text().len()
+            n.editor.document.select(end,false)
+        }
+        .Clear => {
+            n.editor.document.select(0,false)
+            n.editor.document.select(before.len(),true)
+            n.editor.document.replace("")
+        }
+        .Backspace => {
+            let out = Commands.new()
+            let _ = n.editor.document.edit(.{kind:.KeyDown,data:.{key:8}},mut out)
+        }
+    }
+    // Replacing a selected digit with itself still collapses the selection.
+    if n.text() == before { return a != b }
+    number_draft(mut n,.Pad)
+    true
+}
+
+/// Optional Backspace gesture for a number field. The default hold clears
+/// after 550 ms. Repeat starts at 400 ms, then deletes every 80 ms.
+pub struct NumberPadHold {
+    pub repeat: bool = false
+    priv key: u64 = 0
+    priv due: u64 = 0
+    priv fired: bool = false
+}
+
+/// Create the optional gesture state. Set repeat for continuous deletion.
+pub fn NumberPadHold.new(repeat: bool = false) -> NumberPadHold { NumberPadHold { repeat } }
+
+/// Call before ordinary actions. Return Redraw when handled so the release
+/// after a hold cannot also trigger a tap. Reserve the Delete key as a timer.
+pub fn NumberPadHold.handle(mut hold: NumberPadHold, mut n: NumberField, root: u64,
+    e: Event, f: Frame, mut out: Commands) -> bool {
+    let down = e.kind == .Down && e.data.key == 1
+    if !down && hold.key == 0 { return false }
+    let key = if root == 0 { 0u64 } else { f.find_key(root,"backspace") ?? 0 }
+    if down { hold.key = key; hold.fired = false }
+    if key == 0 || key != hold.key || !captured_press(f,key) || !f.access.actionable(key) ||
+        e.kind is .Blur | .Cancel {
+        hold.key = 0
+        return false
+    }
+    if down {
+        hold.due = e.time_ns.saturating_add(if hold.repeat { 400000000 } else { 550000000 })
+        overlay_wake(mut out,key,e.time_ns,hold.due)
+    } else if e.kind == .Up && e.data.key == 1 {
+        hold.key = 0
+        return hold.fired || hold.due == 0
+    } else if e.kind == .Leave || (e.kind == .Move && f.hover != key) ||
+        (e.kind == .KeyDown && e.data.key == 27 && !reserved_chord(e) && !e.control() && !e.alt() && !n.editor.composing()) {
+        // Keep the capture identity until release. Returning over the key
+        // must not turn a cancelled hold into a fresh tap.
+        hold.due = 0
+        return e.kind == .KeyDown
+    } else if e.kind == .Timeout && e.data.key == key && hold.due != 0 && e.time_ns >= hold.due && (!hold.fired || hold.repeat) {
+        hold.fired = true
+        if !hold.repeat { let _ = n.apply(.Clear); return true }
+        // Match Rune's bounded repeat burst when an event loop stalls.
+        let count = std.num.min(32,1+(e.time_ns-hold.due)/80000000)
+        for _ in 0..count { if !n.apply(.Backspace) { break } }
+        hold.due = hold.due.saturating_add(count*80000000)
+        if hold.due <= e.time_ns { hold.due = e.time_ns.saturating_add(80000000) }
+        overlay_wake(mut out,key,e.time_ns,hold.due)
+        return true
+    }
+    false
 }

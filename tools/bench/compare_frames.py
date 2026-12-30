@@ -11,11 +11,12 @@ import tempfile
 import zipfile
 
 from windows_lights import ROOT, REF, machine
+from compiler_env import child_env
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--blood", type=Path, default=REF / "blood-0.0.26/bin/blood.exe")
+    parser.add_argument("--blood", type=Path, default=REF / "blood-0.0.27/bin/blood.exe")
     parser.add_argument("--output", type=Path, default=ROOT / "build/windows-frames.json")
     args = parser.parse_args()
     compiler = args.blood.resolve(strict=True)
@@ -56,7 +57,7 @@ pub fn AccessibilityTree.clear(mut tree: AccessibilityTree) {
                 service.write_text(service.read_text(encoding="utf-8") + method, encoding="utf-8", newline="\n")
             executable = stage / (key + ".exe")
             subprocess.run([compiler, "build", "salty.frame_profile.main", "-o", executable.name],
-                           cwd=stage, check=True)
+                           cwd=stage, env=child_env(), check=True)
             data["binary_sha256"][key] = hashlib.sha256(executable.read_bytes()).hexdigest()
         for i in range(3):
             for key in (variants[::-1] if i % 2 else variants):

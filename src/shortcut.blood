@@ -1,0 +1,224 @@
+namespace salty
+
+// Rune 4db55851, rune-headless/shortcut.rs and Kit Keybind (MIT).
+// The host supplies desktop key codes. Registration stays with the application.
+priv fn cap_label(key: u64) -> str {
+    if key >= 48 && key <= 57 || key >= 65 && key <= 90 {
+        let label = ""
+        std.text.push_char(mut label,std.text.Char(key.to_u32()))
+        return move label
+    }
+    if key >= 112 && key <= 135 { return "F${key-111}" }
+    match key {
+        8 => "Backspace"
+        9 => "Tab"
+        13 => if std.os.target() is .MacOs { "↩" } else { "Return" }
+        27 => "Escape"
+        32 => "Space"
+        33 => "Page Up"
+        34 => "Page Down"
+        35 => "End"
+        36 => "Home"
+        37 => "←"
+        38 => "↑"
+        39 => "→"
+        40 => "↓"
+        44 => "Print Screen"
+        45 => "Insert"
+        46 => "Delete"
+        186 => ";"
+        187 => "="
+        188 => ","
+        189 => "-"
+        190 => "."
+        191 => "/"
+        192 => "`"
+        219 => "["
+        220 => "\\"
+        221 => "]"
+        222 => "'"
+        _ => ""
+    }
+}
+
+/// Labels for the desktop key and its modifiers, in display order.
+pub fn Keystroke.keycaps(stroke: Keystroke) -> Vec<str> {
+    let caps: Vec<str> = []
+    let mac = std.os.target() is .MacOs
+    if !mac && stroke.modifiers & 2 != 0 { caps.push("Ctrl") }
+    if stroke.modifiers & 4 != 0 { caps.push(if mac { "⌥" } else { "Alt" }) }
+    if stroke.modifiers & 1 != 0 { caps.push(if mac { "⇧" } else { "Shift" }) }
+    if mac && stroke.modifiers & 2 != 0 { caps.push("⌘") }
+    if stroke.modifiers & 16 != 0 { caps.push("Super") }
+    let key = cap_label(stroke.key)
+    if !key.is_empty() { caps.push(move key) }
+    move caps
+}
+
+priv fn cap_row(keys: [str], theme: WidgetTheme, ghost: bool, keep_case: bool) -> El {
+    let group = row().gap(2.0).align(.Start,.Center)
+    for key in keys {
+        if !group.name.is_empty() { group.name.push(" ") }
+        group.name.push(key)
+        let label = if !keep_case && key.len() == 1 { std.text.upper(key) } else { key.clone() }
+        let ink = if ghost { theme.disabled } else { theme.muted }
+        let cap = text(label).font(11.0,500).line_height(11.0).color(ink).center()
+            .padding(4.0,0.0).h(14.0).radius(2.0).motion(.Still)
+        if !ghost { cap = cap.fill(theme.track) }
+        cap.decorative_label = true
+        group.push(move cap)
+    }
+    move group
+}
+
+/// Display a chord as one accessible group. Preserve case for case-sensitive bindings.
+pub fn keycaps(name: str, keys: [str], theme: WidgetTheme = .{}, ghost: bool = false, keep_case: bool = false) -> El {
+    let group = cap_row(keys,theme,ghost,keep_case).named(name)
+    if !keys.is_empty() { group.role = .Some(.Group) }
+    move group
+}
+
+@derive(Copy, Eq)
+pub enum ShortcutReply { Ignored, Consumed, Changed, Propose(Option<Keystroke>) }
+
+pub struct ShortcutRecorder {
+    pub disabled: bool = false
+    pub allow_unmodified: bool = false
+    /// Set after registration fails at launch to retry even an unchanged binding.
+    pub unregistered: bool = false
+    priv value: Option<Keystroke>
+    priv owner: u64 = 0
+    priv finishing: u64 = 0
+    priv paired: u64 = 0
+    priv held: u64 = 0
+    priv pending: Option<Option<Keystroke>> = .None
+    priv error: str = ""
+}
+
+/// Create a recorder with an optional existing binding.
+pub fn ShortcutRecorder.new(value: Option<Keystroke> = .None) -> ShortcutRecorder {
+    ShortcutRecorder { value }
+}
+
+/// Return the last accepted binding, including while editing.
+pub fn ShortcutRecorder.value(r: ShortcutRecorder) -> Option<Keystroke> { r.value }
+/// Whether the recorder is capturing the next key.
+pub fn ShortcutRecorder.recording(r: ShortcutRecorder) -> bool { r.owner != 0 && !r.disabled }
+/// Message for the most recently refused proposal, empty if valid.
+pub fn ShortcutRecorder.error(r: ShortcutRecorder) -> view str { r.error }
+
+/// Begin on the recorder's typed activation. Pass the activating event's key.
+pub fn ShortcutRecorder.begin(mut r: ShortcutRecorder, key: u64) {
+    if r.disabled || key == 0 { return }
+    r.reset_capture()
+    r.paired = 0
+    r.finishing = 0
+    r.owner = key
+}
+
+priv fn ShortcutRecorder.reset_capture(mut r: ShortcutRecorder) {
+    r.owner = 0
+    r.held = 0
+    r.error = ""
+    r.pending = .None
+}
+
+/// Resolve the current proposal immediately. A refusal preserves the prior shortcut.
+pub fn ShortcutRecorder.finish(mut r: ShortcutRecorder, error: str = "") -> bool {
+    let .Some(next) = r.pending else { return false }
+    if !r.recording() || !r.error.is_empty() { return false }
+    if !error.is_empty() { r.error = error.clone(); return true }
+    r.value = next
+    r.unregistered = false
+    r.reset_capture()
+    true
+}
+
+/// Give the recorder events before window shortcuts. A finishing key stays
+/// consumed through its release, even when Escape or validation ended capture.
+pub fn ShortcutRecorder.handle(mut r: ShortcutRecorder, e: Event, f: Frame) -> ShortcutReply {
+    if r.owner == 0 && r.finishing == 0 && r.paired == 0 { return .Ignored }
+    let key = e.data.key
+    if e.kind is .Blur | .Cancel || r.disabled || r.owner != 0 && !f.has_focus(r.owner) ||
+        r.paired != 0 && !f.has_focus(r.paired) || e.kind == .Composition && !e.text.is_empty() {
+        r.finishing = 0
+        r.paired = 0
+        r.reset_capture()
+        return .Ignored
+    }
+    if e.kind == .Text && r.paired != 0 {
+        r.paired = 0
+        return .Consumed
+    }
+    if e.kind == .Down || e.kind == .Composition { r.paired = 0 }
+    let mods = e.data.modifiers.to_u64() & 23
+    if r.recording() && (e.kind is .KeyDown | .KeyUp) {
+        if mods & r.held != mods { r.error = ""; r.pending = .None }
+        r.held = mods
+    }
+    if r.finishing != 0 && key == r.finishing && (e.kind == .KeyUp || e.key_repeat()) {
+        if e.kind == .KeyUp { r.finishing = 0 }
+        return .Consumed
+    }
+    if e.kind == .KeyDown && !modifier_key(key) { r.paired = 0; r.finishing = 0 }
+    if !r.recording() { return .Ignored }
+    if e.kind == .Text { return .Consumed }
+    if !(e.kind is .KeyDown | .KeyUp) { return .Ignored }
+    if e.kind == .KeyUp || modifier_key(key) || e.key_repeat() { return .Consumed }
+    r.finishing = key
+    r.paired = r.owner
+    if mods == 0 && key == 27 { r.reset_capture(); return .Changed }
+    r.error = ""
+    r.pending = .None
+    let next: Option<Keystroke> = .None
+    if key != 8 || mods != 0 {
+        if cap_label(key).is_empty() {
+            r.error = "That key can't be part of a shortcut."
+            return .Changed
+        }
+        next = .Some(Keystroke.new(key,mods))
+        if !r.allow_unmodified && mods & 22 == 0 && key != 44 && !(key >= 112 && key <= 135) {
+            r.pending = .Some(next)
+            r.error = if std.os.target() is .MacOs { "Add ⌘, ⌃ or ⌥." } else { "Add Ctrl, Alt or Super." }
+            return .Changed
+        }
+    }
+    if next == r.value && !r.unregistered { r.reset_capture(); return .Changed }
+    r.pending = .Some(next)
+    .Propose(next)
+}
+
+priv fn recorder_target(f: Frame, key: u64) -> bool {
+    key != 0 && f.order.find_index({ id => id == key }) is .Some(at) && f.boxes[at].capture_keys
+}
+
+/// A typed activation starts capture. Display the selected chord or the
+/// rejected candidate, with one focus target and a separate validation alert.
+pub fn shortcut_recorder<T: std.Json>(name: str, model: ShortcutRecorder, label: str, message: T,
+    theme: WidgetTheme = .{}) -> El {
+    let active = model.recording()
+    let stroke = if active { model.pending ?? .Some(Keystroke.new(0,model.held)) } else { model.value }
+    let caps = (stroke ?? Keystroke.new(0,0)).keycaps()
+    let invalid = active && !model.error.is_empty()
+    let line = if invalid { control_danger(theme) } else if active { theme.focus } else { control_border(theme) }
+    let field = row().named(name).press(label,message).align(.Start,.Center).h(32.0).padding(8.0,0.0)
+        .radius(theme.radius).border(line).fill(theme.canvas).hover(0).press_scale(1.0).disabled(model.disabled).clip()
+    field.keyboard = .Capture
+    if caps.is_empty() {
+        field.value = if active { "Press shortcut" } else { "Record shortcut" }
+        let caption = text(field.value).font(13.0).color(theme.muted)
+        caption.decorative_label = true
+        field.push(move caption)
+    } else {
+        let keys = cap_row(caps,theme,false,false)
+        field.value = keys.name.clone()
+        field.push(move keys)
+    }
+    let group = col().w(240.0).gap(4.0).child(move field)
+    if invalid {
+        let alert = View.body("$name-error",model.error)
+        alert.text_role = .Alert
+        group.push(measured(move alert).color(control_danger(theme)).font(11.0,500).line_height(12.0))
+    }
+    move group
+}

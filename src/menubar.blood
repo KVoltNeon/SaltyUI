@@ -5,12 +5,15 @@ priv struct MenuSlot<T> {
     priv label: str
     priv menu: Menu<T>
     priv disabled: bool
+    priv access: u64
 }
 
 /// A row of command menus. The app owns the open branch and the typed actions.
 pub struct MenuBar<T> {
     priv slots: Vec<MenuSlot<T>> = []
     priv over: u64 = 0
+    priv return_focus: Option<u64> = .None
+    priv mnemonic: u64 = 0
 }
 
 /// Start an empty command bar. Add a menu for each named trigger.
@@ -22,8 +25,9 @@ priv fn in_bar(mut p: Picker) {
 }
 
 /// Use a unique name for each trigger. All command keys share the window's namespace.
-pub fn MenuBar.add<T>(mut bar: MenuBar<T>, name: str, label: str, move menu: Menu<T>, disabled: bool = false) -> bool {
-    if !has_name(name) || !has_name(label) || name.contains("\u{0}") || label.contains("\u{0}") { return false }
+pub fn MenuBar.add<T>(mut bar: MenuBar<T>, name: str, label: str, move menu: Menu<T>, disabled: bool = false,
+    access_key: str = "") -> bool {
+    if !has_name(name) || !has_name(label) || name.contains("\u{0}") || label.contains("\u{0}") || !valid_access_key(access_key) { return false }
     // Reject a collision before update() can route a key to the wrong menu.
     let keys = Map.new<str,u64>()
     if !editor_slot(mut keys,menu.rows.trigger) || !choice_slots(mut keys,menu.rows,1) { return false }
@@ -34,7 +38,7 @@ pub fn MenuBar.add<T>(mut bar: MenuBar<T>, name: str, label: str, move menu: Men
     close_menu(mut menu.rows)
     in_bar(mut menu.rows)
     menu.aim = .{}
-    bar.slots.push(MenuSlot { name:name.clone(),label:label.clone(),menu:move menu,disabled })
+    bar.slots.push(MenuSlot { name:name.clone(),label:label.clone(),menu:move menu,disabled,access:menu_key(access_key) })
     true
 }
 
@@ -42,7 +46,7 @@ pub fn MenuBar.add<T>(mut bar: MenuBar<T>, name: str, label: str, move menu: Men
 pub fn MenuBar.update<T>(mut bar: MenuBar<T>, key: u64, options: MenuItem) -> bool {
     for slot in mut bar.slots {
         if slot.menu.rows.trigger == key {
-            if options.checked.is_some() || options.radio || !options.shortcut.is_empty() { return false }
+            if options.checked.is_some() || options.radio || !options.shortcut.is_empty() || !options.access_key.is_empty() { return false }
             slot.disabled = options.disabled
             if slot.disabled {
                 close_menu(mut slot.menu.rows)
@@ -75,6 +79,7 @@ priv fn switch_slot<T>(mut bar: MenuBar<T>, next: u64, last: bool = false) {
     let i = 0u64
     for slot in mut bar.slots {
         slot.menu.aim = .{}
+        slot.menu.mnemonic = 0
         if slot.menu.rows.open { close_menu(mut slot.menu.rows) }
         if i == next {
             slot.menu.rows.selected = 0
@@ -101,11 +106,27 @@ priv fn bar_branch(p: Picker, right: bool) -> bool {
     false
 }
 
-/// Handle press, hover and arrows on the bar. The open Menu owns its command rows.
+/// Handle press, hover and arrows on the bar. Plain F10 toggles keyboard
+/// focus on Windows, Linux and web. The open Menu owns its command rows.
 pub fn MenuBar.handle<T: std.Clone>(mut bar: MenuBar<T>, e: Event, f: Frame, mut out: Commands) -> MenuReply<T> {
     let key = e.data.key
     let open = bar.slots.find_index { slot => slot.menu.rows.open }
+    if reserved_chord(e) {
+        bar.mnemonic = 0
+        if open is .Some(i) { bar.slots[i].menu.mnemonic = 0 }
+        return .Ignored
+    }
     if e.kind == .Leave || e.kind == .Blur || e.kind == .Cancel { bar.over = 0 }
+    let armed = open.is_none() && bar.slots.any({ slot => slot.menu.rows.trigger == f.focus && live_slot(slot,f) })
+    if e.kind == .Down || e.kind == .KeyDown && key == 9 ||
+        e.kind == .Focus && key != 0 && !armed && open.is_none() { bar.return_focus = .None }
+    let plain = menu_commit(mut bar.mnemonic,e,f,armed)
+    if plain != 0 {
+        if bar.slots.find_index({ slot => slot.access == plain && live_slot(slot,f) }) is .Some(i) {
+            switch_slot(mut bar,i)
+            return .Changed
+        }
+    }
     if e.kind is .Move | .Activate || ((e.kind is .Down | .Up) && key == 1) {
         let prior = bar.over
         let target = if e.kind == .Activate { key } else { f.hit(e.data.x,e.data.y) }
@@ -124,12 +145,42 @@ pub fn MenuBar.handle<T: std.Clone>(mut bar: MenuBar<T>, e: Event, f: Frame, mut
             return .Changed
         }
     }
-    if e.kind == .KeyDown && !e.alt() && !e.control() && !e.shift() {
+    if e.kind == .KeyDown && !e.control() && !e.shift() {
         let current = if open.is_some() { open } else { bar.slots.find_index { s => s.menu.rows.trigger == f.focus } }
-        if current is .Some(i) && live_slot(bar.slots[i],f) && f.focused {
+        // Rune 4db55851, menu/access_key.rs. Only a live bar may arm or
+        // restore focus. Leave Shift+F10 and editor preedit to their owners.
+        let ready = !(std.os.target() is .MacOs) && f.focused && f.pending_focus.is_none() &&
+            f.pressed == 0 && (f.composing_field == 0 || f.composing_field != f.focus)
+        if e.alt() && key != 0 && ready {
+            let start = if open is .Some(i) { i+1 } else { 0u64 }
+            for step in 0..bar.slots.len() {
+                let target = (start+step)%bar.slots.len()
+                if bar.slots[target].access != key || !live_slot(bar.slots[target],f) { continue }
+                if e.key_repeat() { return .Consumed }
+                if current.is_none() { bar.return_focus = .Some(f.focus) }
+                switch_slot(mut bar,target)
+                return .Changed
+            }
+        }
+        if !e.alt() && key == 121 && ready {
+            let .Some(first) = bar.slots.find_index({ slot => live_slot(slot,f) }) else { return .Ignored }
+            if e.key_repeat() { return .Consumed }
+            if open.is_some() || (current.is_some() && bar.return_focus.is_some()) {
+                if open is .Some(i) {
+                    close_menu(mut bar.slots[i].menu.rows)
+                    bar.slots[i].menu.aim = .{}
+                }
+                if bar.return_focus.take() is .Some(target) { out.send(.Focus(target)) }
+            } else {
+                bar.return_focus = .Some(if current.is_some() { 0 } else { f.focus })
+                if current.is_none() { out.send(.Focus(bar.slots[first].menu.rows.trigger)) }
+            }
+            return .Changed
+        }
+        if !e.alt() && current is .Some(i) && live_slot(bar.slots[i],f) && f.focused {
             if open.is_none() {
                 if key == 27 && e.key_repeat() { return .Consumed }
-                if key == 27 { out.send(.Focus(0)); return .Changed }
+                if key == 27 { out.send(.Focus(bar.return_focus.take() ?? 0)); return .Changed }
                 if key == 13 || key == 32 || key == 38 || key == 40 {
                     if e.key_repeat() { return .Consumed }
                     switch_slot(mut bar,i,key == 38)

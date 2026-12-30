@@ -25,6 +25,8 @@ The pointer previews a branch after 200 ms. Moving to a sibling switches or clos
 
 For mutually exclusive commands, use `.{ radio:true, checked:.Some(selected == id) }` on each item and update the group after `.Run`. Omitting `checked` in this mode rejects the declaration.
 
+Use `app.file.update(82,.{ disabled:true })` to disable the Export submenu and close its open descendants. Re-enable it with `app.file.update(82,.{})`. Submenu triggers accept only the disabled flag. A modified or repeated Escape leaves the active menu open.
+
 ### A menu bar
 
 Move the same menus into a [MenuBar](../src/menubar.blood) when several triggers share a row and a single Tab stop. Create it once in the application model.
@@ -32,12 +34,16 @@ Move the same menus into a [MenuBar](../src/menubar.blood) when several triggers
 ~~~blood
 let bar = salty.MenuBar.new<Intent>()
 let edit = salty.Menu.new<Intent>(100)
-let _ = edit.add(101,"Undo",Intent.Undo)
+let _ = edit.add(101,"Undo",Intent.Undo,.{ access_key:"U" })
 let _ = bar.add("file","File",move file)
-let _ = bar.add("edit","Edit",move edit)
+let _ = bar.add("edit","Edit",move edit,false,"E")
 ~~~
 
-Place `salty.menu_bar("commands",app.bar,"Document commands")` in the layout. Call `app.bar.handle(e,f,mut out)` before other shortcuts. Use the same four replies as for a single menu. On `.Consumed`, return `.Quiet` so an ordinary pointer release can still deliver its activation. Call `app.bar.update(101,.{ disabled:!app.can_undo })` when the command changes. Use the trigger key to disable its entire menu. All triggers and nested rows need distinct positive keys below 2⁶³.
+Place `salty.menu_bar("commands",app.bar,"Document commands")` in the layout. Call `app.bar.handle(e,f,mut out)` before other shortcuts. Use the same four replies as for a single menu. On `.Consumed`, return `.Quiet` so an ordinary pointer release can still deliver its activation. Call `app.bar.update(101,.{ disabled:!app.can_undo,access_key:"U" })` when the command changes. Use the trigger key to disable its entire menu. All triggers and nested rows need distinct positive keys below 2⁶³.
+
+On Windows and Linux, press F10 from the page to focus the first enabled trigger. Press F10 again to close the menu chain and restore the prior focus. Escape closes one level at a time and returns to the page from a closed bar. Shift+F10 remains available for context menus.
+
+Access keys are optional ASCII letters or digits. In this example Alt+E or F10 followed by E opens Edit, then U invokes Undo. Pass a key after the child in `menu.submenu("Share",move share,"S")` to open that branch. Repeating an Alt chord cycles enabled triggers. A shared key inside an open menu moves the cursor among matching rows. A row requires a fresh key press followed by matching text. Committed text alone still uses typeahead. Composition interrupts a pending press and reported Ctrl+Alt chords, including AltGr, cannot invoke a command. The desktop host must distinguish those modifiers. The shortcut caption remains a hint for an app-owned binding. Lone Alt, underlined access cues and non-ASCII mnemonics remain open.
 
 Left and Right move between enabled triggers. Down enters the first enabled command, Up enters the last. A focused submenu takes precedence over sibling navigation. A press opens a menu and moving onto another enabled trigger switches menus. A pointer already parked on another trigger does not steal a keyboard opening. The previous menu fades without intercepting clicks on the new one. The [bar tests](../tests/menubar_tests.blood) and the packaged `menu bar` recipe exercise these transitions.
 
@@ -55,9 +61,23 @@ let _ = f.context_menu(["note"],app.options,"Note actions",theme)
 
 Declare it on every paint and route events through `app.options.handle(e,f,mut out)` even while closed. The return values are the same as for a command menu. A matching secondary press and release opens at the release point. Disabling the control, detaching its menu, fully clipping it or covering it with a modal cancels a held press. A partially visible target uses its clipped bounds. A pending open consumes Enter and Space until the menu has focus. Menu or Shift+F10 opens below the focused target, subject to available space. Tab stays in the context menu. A command or Escape returns focus to the invoking control, including inside a dialog. A new click after dismissal reaches the page while the old menu fades. See the [independent consumer](../tests/consumer/recipes.blood.in) and [cancellation and restoration tests](../tests/menu_tests.blood).
 
+For a selection menu, attach the context menu to a named [selectable label](ime.md#static-selection). Its selected text stays highlighted while the menu is open. In your Copy command's `.Run` handler, use `if f.selected_text() is .Some(text) { out.send(.Copy(move text)) }`. Escape returns to the label without copying. Changing the selected source cancels the pending menu. See the [selection tests](../tests/static_text_tests.blood). Editor selections remain in the app's field model.
+
 On Windows, a secondary press outside a dismissible command menu can open a different context menu on release. Both points must hit the same target after dismissal. Moving across controls, cancelling or opening another modal prevents this transfer. Other hosts consume an outside press. The macOS binding maps Control-click to the secondary button through release. Windows and AppKit behavior needs live desktop validation.
 
 An offscreen row keeps its logical name and bounds. Its native clip is empty and it has no default action until revealed. Use the separate [native menu](services.md) command for a host-owned flat list.
+
+## Wheel choices
+
+Keep `salty.Wheel.new()` beside a plain picker. Set `wheel.looping` for a circular list or `wheel.glide` for a spring after release. Both default to false. Give the picker a unique trigger and select an enabled option. Show the five rows in 220 DIP of height.
+
+~~~blood
+let duration = f.wheel_picker("duration",app.duration,app.wheel,"Duration",Intent.Duration,160.0,t)
+~~~
+
+Route `app.wheel.handle(mut app.duration,e,f,mut out)` before page shortcuts and scrolling. Redraw on any reply except `.Ignored`. A `.Chosen(id)` reply has already updated `selected`. A column is one spin button. Up and Down skip disabled choices, Page Up and Page Down move five rows, and Home and End find the ends. Typing a prefix searches the labels. Dragging, clicking a row and scrolling use the same choices. Forward timeout events for precise scrolling.
+
+For civil columns initialize a `DateTimeField` with a complete value. Use `f.date_time_wheel(app.field,app.wheel,"Departure",Intent.Departure,width,t)` in place of the segmented field and route `app.wheel.handle_date(mut app.field,e,f,mut out)`. Pass the same custom `DateLabels` to both calls. Left and Right move between columns. Years default to 1900 through 2100, expanded to include the initial year. Set explicit date bounds for a different range. Minute steps snap to the nearest choice with earlier ties.
 
 ## A searchable choice
 
@@ -174,7 +194,7 @@ app.current = action
 .Redraw
 ```
 
-- A popover shares the background Tab order. Escape restores the trigger if focus was in the popover. The default outside click dismisses on release and consumes the click. Set `pass_through:true` to dismiss on press and let the underlying control receive the click. A zero width fits content between 200 and 320 DIP. The panel keeps an 8 DIP viewport margin, flips around its trigger and clips excess content. Use a scrolling child for a long body.
+- A popover shares the background Tab order. Escape restores the trigger if focus was in the popover. The default outside click dismisses on release and consumes the click. Set `pass_through:true` to dismiss on press and let the underlying control receive the click. A zero width fits content between 200 and 320 DIP. The panel keeps an 8 DIP viewport margin, flips around its trigger and clips excess content. Across the attachment axis, a size that fits keeps its fractional DIPs. A larger size rounds down to the available whole DIPs. Use a scrolling child for a long body.
 - For a centered modal use `f.dialog_actions<SurfaceAction>(["options"],app.current == .Options,"Options",move body,SurfaceAction.Close,t,.{ width:320.0,height:160.0 })`. The default size is 480 by 368 DIP with a 16 DIP viewport margin. The first enabled control receives focus. Tab stays inside. The close button at `["options","header","close"]` uses the supplied action. Reserve `header` for the title and close button. Set `alert:true` to require a deliberate close action or Escape instead of an outside press.
 - Use `.placement` of `.Left` or `.Right` for a full-height drawer. Its default width is 300 DIP, capped at 85 percent of the viewport. Supply a close action in the body or set `close_button:.Some(true)`. Set `edge_drag:true` on an ordinary drawer with a visible button trigger to open from the outer 24 DIP. The gesture waits for more than 8 DIP of horizontal travel. A click still activates the original control. Drag back toward the edge to dismiss.
 

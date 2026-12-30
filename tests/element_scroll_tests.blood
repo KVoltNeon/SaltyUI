@@ -518,9 +518,11 @@ test "scrollbar capture survives pointer exit, releases outside and cancels on E
     assert log_paint(a,mut f).offset == 110.0
 }
 
-priv fn log_split(a: LogDemo, mut f: Frame, modal: bool = false) {
+priv fn log_split(a: LogDemo, mut f: Frame, modal: bool = false, swap: bool = false) {
     f.begin(.{ width: 480.0,height: 100.0 })
-    assert f.show(row().child(log_list(a,"Left").grow()).child(log_list(a,"Right").grow()))
+    let first = if swap { "Right" } else { "Left" }
+    let last = if swap { "Left" } else { "Right" }
+    assert f.show(row().child(log_list(a,first).grow()).child(log_list(a,last).grow()))
     if modal { f.begin_modal() }
     f.commit()
 }
@@ -551,6 +553,80 @@ test "sibling viewports route one wheel each and a modal shields both" {
     log_split(a,mut f)
     assert f.scroll_info(r) is .Some(right) && right.offset == 120.0
     assert f.scroll_info(l) is .Some(left) && left.offset == 240.0
+}
+
+test "a timed wheel stays on the first sibling until distance, idle or a new input breaks the run" {
+    for mode in [0u64,1,2,3,4] {
+        let a = LogDemo { end:50 }
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,480.0,100.0))
+        f.set_reduced_motion(true)
+        log_split(a,mut f)
+        let left = f.path(["Left"])
+        let right = f.path(["Right"])
+        let _ = log_event(mut a,mut f,.{ kind:.Wheel,time_ns:100000000,data:.{ x:241.0,y:40.0,delta:-1.0 } })
+        log_split(a,mut f)
+        assert f.scroll_info(right) is .Some(r) && r.offset == 80.0
+        if mode == 2 { let _ = log_event(mut a,mut f,.{ kind:.Cancel,time_ns:150000000,data:.{} }) }
+        if mode == 3 { log_split(a,mut f,true); log_split(a,mut f) }
+        let time_ns = if mode == 1 { 600000001u64 } else { 600000000u64 }
+        let _ = log_event(mut a,mut f,.{ kind:.Wheel,time_ns,data:.{ x:232.0,y:40.0,delta:-1.0 } })
+        log_split(a,mut f)
+        let held = mode == 0 || mode == 4
+        assert f.scroll_info(left) is .Some(l) && l.offset == (if held { 0.0 } else { 80.0 })
+        assert f.scroll_info(right) is .Some(r) && r.offset == (if held { 160.0 } else { 80.0 })
+        if held {
+            // Slop is measured from the first event, idle from the last.
+            let x = if mode == 0 { 231.0f32 } else { 232.0f32 }
+            let _ = log_event(mut a,mut f,.{ kind:.Wheel,time_ns:800000000,data:.{ x,y:40.0,delta:1.0 } })
+            log_split(a,mut f)
+            assert f.scroll_info(right) is .Some(r) && r.offset == (if mode == 0 { 160.0 } else { 80.0 })
+        }
+    }
+}
+
+test "wheel run stops at the original edge and rechecks ownership after a sibling reorder" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,480.0,100.0))
+    f.set_reduced_motion(true)
+    log_split(a,mut f)
+    let left = f.path(["Left"])
+    let right = f.path(["Right"])
+    let _ = log_event(mut a,mut f,.{ kind:.Wheel,time_ns:100000000,data:.{ x:241.0,y:40.0,delta:-3.0 } })
+    log_split(a,mut f)
+    let _ = log_event(mut a,mut f,.{ kind:.Wheel,time_ns:110000000,data:.{ x:239.0,y:40.0,delta:-1.0 } })
+    log_split(a,mut f)
+    assert f.scroll_info(right) is .Some(r) && r.offset == 200.0
+    assert f.scroll_info(left) is .Some(l) && l.offset == 0.0
+    log_split(a,mut f,false,true)
+    let _ = log_event(mut a,mut f,.{ kind:.Wheel,time_ns:120000000,data:.{ x:241.0,y:40.0,delta:-1.0 } })
+    log_split(a,mut f,false,true)
+    assert f.scroll_info(left) is .Some(l) && l.offset == 80.0
+}
+
+test "invalid wheel events cannot refresh a run or send input through a popover" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,480.0,100.0))
+    f.set_reduced_motion(true)
+    log_split(a,mut f)
+    let left = f.path(["Left"])
+    let right = f.path(["Right"])
+    let _ = log_event(mut a,mut f,.{ kind:.Wheel,time_ns:100000000,data:.{ x:241.0,y:40.0,delta:-1.0 } })
+    for delta in [std.f32.NAN,std.f32.INFINITY,std.f32.MAX,0.0f32] {
+        let _ = log_event(mut a,mut f,.{ kind:.Wheel,time_ns:550000000,data:.{ x:241.0,y:40.0,delta } })
+    }
+    let _ = log_event(mut a,mut f,.{ kind:.Wheel,time_ns:650000000,data:.{ x:239.0,y:40.0,delta:-1.0 } })
+    log_split(a,mut f)
+    assert f.scroll_info(left) is .Some(l) && l.offset == 80.0
+    assert f.scroll_info(right) is .Some(r) && r.offset == 80.0
+    f.begin(.{ width:480.0,height:100.0 })
+    assert f.show(row().child(log_list(a,"Left").grow()).child(log_list(a,"Right").grow()))
+    assert f.popover_actions<LogAction>(["Left","item-3","read"],true,"Tools",el().h(20.0))
+    f.commit()
+    assert f.popup_trigger() != 0 && f.hit(241.0,40.0) == 0
+    let _ = log_event(mut a,mut f,.{ kind:.Wheel,time_ns:700000000,data:.{ x:241.0,y:40.0,delta:-1.0 } })
+    log_split(a,mut f)
+    assert f.scroll_info(left) is .Some(l) && l.offset == 80.0
+    assert f.scroll_info(right) is .Some(r) && r.offset == 80.0
 }
 
 test "scroll publication rolls back after late invalid layout including focus and geometry" {
@@ -995,4 +1071,203 @@ test "virtual rows keep short wheel deltas and Tab targets after End past the f3
     let _ = log_event(mut a,mut f,.{kind:.KeyDown,data:.{key:36}})
     let _ = many_rows(mut f,count,80)
     assert f.hit(10.0,1.0) == (f.find_key(pane,"item-0") ?? 0) && !f.access.contains(last)
+}
+
+priv fn sticky_log(mut f: Frame, section: bool, clock: u64, popup: bool = false, inert: bool = false) -> ScrollInfo {
+    f.begin_at(.{ width:240.0,height:100.0 },clock)
+    let heading = el().named("heading").h(24.0).sticky_top(4.0).fill(0x173654ff)
+    if !inert { heading = heading.press("Heading",LogAction.Read(10)) }
+    let group = if section { col().named("section") } else { col().named("Journal").scroll().child(el().h(36.0)) }
+    group.push(move heading)
+    for id in 1..4u64 {
+        group.push(el().named("body-$id").h(40.0).press("Body $id",LogAction.Read(id)))
+    }
+    let root = if section { col().named("Journal").scroll().child(el().h(36.0)).child(move group) } else { move group }
+    root.push(el().named("next").h(160.0).press("Next",LogAction.Read(4)))
+    assert f.show_actions<LogAction>(move root)
+    if popup { assert f.popover_actions<LogAction>(["Journal","heading"],true,"Tools",el().h(20.0)) }
+    f.commit()
+    assert f.scene.is_balanced() && f.issue().is_none()
+    let .Some(info) = f.scroll_info(f.path(["Journal"])) else { assert false; return .{ viewport:f.bounds,content:0.0 } }
+    info
+}
+
+test "a sticky header keeps the layout slot, covers body hits and preserves Tab and reveal order" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    f.focused = true
+    f.set_reduced_motion(true)
+    assert sticky_log(mut f,false,1).content == 340.0
+    let header = f.path(["Journal","heading"])
+    let first = f.path(["Journal","body-1"])
+    let second = f.path(["Journal","body-2"])
+    assert f.hit(12.0,42.0) == header && f.hit(12.0,65.0) == first
+    let _ = log_event(mut a,mut f,.{kind:.Wheel,data:.{x:12.0,y:44.0,delta:-1.0}})
+    let info = sticky_log(mut f,false,20000000)
+    assert info.offset == 80.0 && info.content == 340.0
+    assert f.hit(12.0,12.0) == header && f.hit(12.0,35.0) == second
+    assert f.target_bounds(header) == .Some(Rect.new(0.0,4.0,228.0,24.0))
+    assert f.access.entry(header) is .Some(node) && node.y == 4.0 && node.height == 24.0
+    let order = f.tab_order()
+    assert order.len() >= 3 && order[0] == header && order[1] == first && order[2] == second
+    for kind in [Kind.Down,Kind.Up] {
+        let _ = log_event(mut a,mut f,.{kind,data:.{x:12.0,y:12.0,key:1}})
+    }
+    assert f.focus == header && a.clicked == 10
+    assert sticky_log(mut f,false,40000000).offset == 80.0
+    let _ = log_event(mut a,mut f,.{kind:.KeyDown,data:.{ key:9 }})
+    assert f.focus == first && sticky_log(mut f,false,60000000).offset == 32.0
+    assert f.hit(12.0,30.0) == first && f.hit(12.0,12.0) == header
+    let _ = log_event(mut a,mut f,.{kind:.KeyDown,data:.{ key:9,modifiers:1 }})
+    assert f.focus == header
+    let _ = sticky_log(mut f,false,80000000,true)
+    assert f.popup_trigger() == header && f.hit(12.0,12.0) != header
+    let _ = sticky_log(mut f,false,100000000)
+    assert f.focus == header && f.tab_order()[0] == header
+}
+
+test "a section pushes its sticky header out and a passive header blocks covered presses but keeps wheel input" {
+    let a = LogDemo {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    f.set_reduced_motion(true)
+    assert sticky_log(mut f,true,1).content == 340.0
+    let header = f.path(["Journal","section","heading"])
+    let _ = log_event(mut a,mut f,.{kind:.Wheel,data:.{x:12.0,y:12.0,delta:-1.0}})
+    assert sticky_log(mut f,true,20000000).offset == 80.0
+    assert f.hit(12.0,12.0) == header
+    let _ = log_event(mut a,mut f,.{kind:.Wheel,data:.{x:12.0,y:12.0,key:1,delta:-1.1}})
+    assert sticky_log(mut f,true,40000000).offset == 168.0
+    assert f.target_bounds(header) == .Some(Rect.new(0.0,0.0,228.0,12.0))
+    assert f.hit(12.0,8.0) == header && f.hit(12.0,14.0) == f.path(["Journal","next"])
+    let _ = sticky_log(mut f,true,60000000,false,true)
+    assert f.hit(12.0,8.0) == 0
+    let _ = log_event(mut a,mut f,.{kind:.Wheel,data:.{x:12.0,y:8.0,delta:-0.25}})
+    assert sticky_log(mut f,true,80000000,false,true).offset == 188.0
+    assert f.hit(12.0,8.0) == f.path(["Journal","next"])
+}
+
+test "a blocking popover cancels a background scrollbar drag even when reduced motion changes during capture" {
+    for pass in [false,true] {
+        let a = LogDemo {}
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+        let start = log_paint(a,mut f)
+        let x = start.thumb.center().x
+        let _ = log_event(mut a,mut f,.{kind:.Down,data:.{x,y:8.0,key:1}})
+        assert f.scrolls[0].input.grip.is_some()
+        f.set_reduced_motion(true)
+        f.begin(.{width:240.0,height:100.0})
+        assert f.show_actions<LogAction>(log_list(a,"Journal"))
+        assert f.popover_actions<LogAction>(["Journal","item-1","read"],true,"Tools",el().h(20.0),.{},.{pass_through:pass})
+        f.commit()
+        assert f.popup_trigger() != 0 && f.scrolls[0].input.grip.is_some() == pass
+        let _ = log_event(mut a,mut f,.{kind:.Move,data:.{x,y:190.0}})
+        let _ = log_event(mut a,mut f,.{kind:.Up,data:.{x,y:190.0,key:1}})
+        assert log_paint(a,mut f).offset == (if pass { 200.0 } else { 0.0 })
+        assert f.scrolls[0].input.grip.is_none() && a.clicks == 0
+    }
+}
+
+priv struct RefreshLog {
+    priv pull: PullToRefresh = .{}
+    priv requests: u64 = 0
+    priv reads: u64 = 0
+}
+
+impl Application for RefreshLog {
+    fn view(a: RefreshLog, mut f: Frame) {
+        let list = col().named("Log").scroll()
+            .child(el().h(128.0))
+            .child(button("read","Read",LogAction.Read(1)).h(28.0))
+            .child(el().named("last").h(260.0))
+        assert f.show_actions<LogAction>(col()
+            .child(button("refresh","Refresh",LogAction.Jump).h(28.0).disabled(a.pull.refreshing()))
+            .child(list.grow()))
+    }
+    fn event(mut a: RefreshLog, e: Event, f: Frame, mut _out: Commands) -> Update {
+        match a.pull.handle(e,f,f.path(["Log"])) {
+            .Refresh => { a.requests += 1; return .Redraw }
+            .Changed => return .Redraw
+            .Ignored => {}
+        }
+        if f.action<LogAction>(e) is .Some(.Jump) && a.pull.trigger() {
+            a.requests += 1
+            return .Redraw
+        }
+        if f.action<LogAction>(e) is .Some(.Read(_)) { a.reads += 1; return .Redraw }
+        .Quiet
+    }
+}
+
+priv fn refresh_pointer(mut a: RefreshLog, mut f: Frame, kind: Kind, y: f32, x: f32 = 48.0) {
+    let out = Commands.new()
+    let _ = dispatch(mut a,mut f,.{ kind,data:.{ key:1,x,y } },mut out)
+}
+
+test "pull to refresh arms only on direct drag, disarms on reversal and shares a busy guard with Refresh" {
+    let a = RefreshLog {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,200.0))
+    let out = Commands.new()
+    f.focused = true
+    draw_at(a,mut f,.{ width:200.0,height:200.0 },0)
+    let refresh = f.path(["refresh"])
+    assert f.access.actionable(refresh)
+    refresh_pointer(mut a,mut f,.Down,50.0)
+    refresh_pointer(mut a,mut f,.Move,82.0)
+    assert a.pull.progress() == 0.5
+    refresh_pointer(mut a,mut f,.Move,114.0)
+    assert a.pull.progress() == 1.0 && !a.pull.refreshing() && a.requests == 0
+    refresh_pointer(mut a,mut f,.Move,66.0)
+    refresh_pointer(mut a,mut f,.Up,66.0)
+    assert a.pull.progress() == 0.0 && a.requests == 0
+    refresh_pointer(mut a,mut f,.Down,50.0)
+    refresh_pointer(mut a,mut f,.Move,114.0)
+    draw_at(a,mut f,.{ width:200.0,height:200.0 },100)
+    refresh_pointer(mut a,mut f,.Up,114.0)
+    assert a.pull.refreshing() && a.requests == 1
+    let _ = dispatch(mut a,mut f,.{ kind:.Activate,data:.{ key:refresh } },mut out)
+    assert a.requests == 1
+    a.pull.finish()
+    refresh_pointer(mut a,mut f,.Up,114.0)
+    assert a.requests == 1 && a.pull.progress() == 0.0
+    let _ = dispatch(mut a,mut f,.{ kind:.Activate,data:.{ key:refresh } },mut out)
+    assert a.requests == 2 && a.pull.refreshing()
+}
+
+test "pull to refresh leaves normal scrolling, buttons, lost capture and queued reveals independent" {
+    let a = RefreshLog { pull:PullToRefresh.new(std.f32.NAN) }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,200.0))
+    let out = Commands.new()
+    f.focused = true
+    draw_at(a,mut f,.{ width:200.0,height:200.0 },0)
+    let pane = f.path(["Log"])
+    for kind in [Kind.Cancel,Kind.Wheel,Kind.KeyDown] {
+        refresh_pointer(mut a,mut f,.Down,50.0)
+        refresh_pointer(mut a,mut f,.Move,114.0)
+        let _ = dispatch(mut a,mut f,.{ kind,data:.{ key:if kind == .Wheel { 1 } else { 27 },x:48.0,y:110.0,delta:1.0 } },mut out)
+        refresh_pointer(mut a,mut f,.Up,114.0)
+        assert a.requests == 0 && a.pull.progress() == 0.0
+    }
+    refresh_pointer(mut a,mut f,.Down,160.0)
+    refresh_pointer(mut a,mut f,.Up,160.0)
+    assert a.reads == 1
+    refresh_pointer(mut a,mut f,.Down,50.0)
+    refresh_pointer(mut a,mut f,.Move,114.0)
+    a.pull.set_disabled(true)
+    assert !a.pull.trigger() && a.pull.progress() == 0.0
+    a.pull.set_disabled(false)
+    refresh_pointer(mut a,mut f,.Up,114.0)
+    assert a.requests == 0
+    refresh_pointer(mut a,mut f,.Down,50.0)
+    refresh_pointer(mut a,mut f,.Move,114.0)
+    assert request_row(mut f,f.path(["Log","last"]))
+    refresh_pointer(mut a,mut f,.Up,114.0)
+    assert a.requests == 0 && a.pull.progress() == 0.0
+    draw_at(a,mut f,.{ width:200.0,height:200.0 },1000)
+    let _ = dispatch(mut a,mut f,.{kind:.Wheel,data:.{ key:1,x:48.0,y:50.0,delta:-1.0 }},mut out)
+    draw_at(a,mut f,.{ width:200.0,height:200.0 },2000)
+    assert f.scroll_info(pane) is .Some(info) && info.offset > 0.0
+    refresh_pointer(mut a,mut f,.Down,50.0)
+    refresh_pointer(mut a,mut f,.Move,120.0)
+    refresh_pointer(mut a,mut f,.Up,120.0)
+    assert a.requests == 0
 }

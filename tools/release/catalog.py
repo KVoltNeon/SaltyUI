@@ -1111,6 +1111,11 @@ def _analyze_recipes(
             close_paren = _find_matching(clean, open_paren, "(", ")")
             args_src = clean[open_paren + 1 : close_paren]
             args = _split_top_level(args_src, ",", angles=False) if args_src.strip() else []
+            # BLOOD can place a callback literal after the closing parenthesis.
+            if props and props[-1]["type"].startswith("|"):
+                callback = re.compile(r"\s*\{\s*(?:\w+\s*,\s*)*\w*\s*=>").match(clean, close_paren + 1)
+                if callback:
+                    args.append(callback.group())
             min_args = sum(1 for p in props if p["required"])
             max_args = len(props)
             if not (min_args <= len(args) <= max_args):
@@ -1288,7 +1293,7 @@ def build(
     if expected_version != version:
         raise ValueError(f"Catalog version {version} does not match package.blood ({expected_version})")
 
-    toolchain = "0.0.26"
+    toolchain = "0.0.27"
     if workspace is not None:
         m_tc = re.search(r'toolchain:\s*"([^"]+)"', _normalize_text(workspace))
         if m_tc:
@@ -1343,6 +1348,8 @@ def build(
         "AccessibleRole": _parse_enum(src_texts["src/services.blood"], "AccessibleRole"),
         "Change": _parse_enum(src_texts["src/actions.blood"], "Change"),
         "MenuReply": _parse_enum(src_texts["src/menu.blood"], "MenuReply"),
+        "PadKey": _parse_enum(src_texts["src/number_field.blood"], "PadKey"),
+        "ShortcutReply": _parse_enum(src_texts["src/shortcut.blood"], "ShortcutReply"),
         "PickerReply": _parse_enum(src_texts["src/picker.blood"], "PickerReply"),
         "CalendarReply": _parse_enum(src_texts["src/calendar.blood"], "CalendarReply"),
         "ColorReply": _parse_enum(src_texts["src/color_picker.blood"], "ColorReply"),
@@ -1505,10 +1512,12 @@ def build(
                          **{f"Frame.{fn.name}": describe("Frame", fn.name) for fn in all_fns
                             if fn.vis == "pub" and fn.owner == "Frame" and fn.return_type == "El"}},
         "commands": model_methods("Menu", "MenuBar", "ToastStack", "HoverCard", "Sheet", "DialogStyle"),
-        "editors": model_methods("Field", "Picker", "NumberField", "SliderRange", "ColorPicker", "Calendar", "DateTimeField"),
+        "editors": {**model_methods("Field", "Picker", "Wheel", "NumberField", "NumberPadHold", "SliderRange",
+                                    "ColorPicker", "Calendar", "DateTimeField", "ShortcutRecorder"),
+                    "Document.find": describe("Document", "find")},
         "collections": model_methods("Table", "Tree", "TabStrip", "Sortable", "SwipeRows"),
         "navigation": model_methods("Navigation", "AppBar", "SplitPane"),
-        "values": model_methods("DateTimeFormat", "DateRange", "CivilDate", "ClockTime", "Hsva"),
+        "values": model_methods("Keystroke", "DateTimeFormat", "DateRange", "CivilDate", "ClockTime", "Hsva"),
         "modifiers": {fn.name: describe("El", fn.name) for fn in all_fns
                       if fn.vis == "pub" and fn.owner == "El"},
     }
@@ -1549,6 +1558,7 @@ def build(
             "icon_style": defaults("icons", "IconStyle"),
             "menu_item": defaults("menu", "MenuItem"),
             "number_options": defaults("number_field", "NumberOptions"),
+            "number_pad": defaults("number_field", "NumberPad"),
             "slider_range": defaults("range_slider", "SliderRange"),
             "date_time_format": defaults("date_time", "DateTimeFormat"),
             "date_labels": defaults("date_labels", "DateLabels"),

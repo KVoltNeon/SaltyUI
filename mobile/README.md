@@ -2,7 +2,7 @@
 
 These two hosts bind the same [BLOOD switch](../examples/hello.blood), [exported
 step function](../web/bridge.blood.in), frame dispatcher and scene as the web demo.
-Run the commands below from the repository root with BLOOD 0.0.26 and Node.js on
+Run the commands below from the repository root with BLOOD 0.0.27 and Node.js on
 PATH. The build creates an isolated temporary package with the framework sources,
 the example and its bridge. The native libraries contain BLOOD machine code. These
 apps need no WebView, Rust toolchain or runtime compiler.
@@ -52,7 +52,7 @@ the [Canvas view](android/Lights.java), assembles a 16 KiB aligned APK and verif
 its signature. It generates a temporary debug identity for each build. An APK
 from another build has a different signer and cannot update an existing install.
 No release credentials are read. The command adapter registers the Java method
-via `JNI_OnLoad`. BLOOD's [Android export policy](https://github.com/anomalyco/blood/blob/5e39bf1df33b6f948a10ad29dc8060682bf0233d/compiler/drive_core/link_policy.blood#L1548)
+via `JNI_OnLoad`. BLOOD's [Android export policy](https://github.com/anomalyco/blood/blob/635fdfc3b31d20361847ba01d5da6d3fd8193937/compiler/drive_core/link_policy.blood#L1548)
 preserves the loader hook and can hide other native symbols.
 
 ## Transfer format and limits

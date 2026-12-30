@@ -85,6 +85,7 @@ bool enqueue(HWND hwnd, uint32_t kind, uint64_t key = 0, int x = 0, int y = 0,
     float s = scale(hwnd);
     uint32_t mods = context | (GetKeyState(VK_SHIFT) < 0 ? 1 : 0) |
                     (GetKeyState(VK_CONTROL) < 0 ? 2 : 0) | (GetKeyState(VK_MENU) < 0 ? 4 : 0);
+    if ((kind == KEY_DOWN || kind == KEY_UP) && (GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0)) mods |= 16;
     SuiEvent e = { (uint64_t)hwnd, key, kind, mods, x/s, y/s, r.right/s, r.bottom/s, s, delta };
     if ((kind == PAINT_FRAME || kind == POINTER_MOVE) && tail &&
         tail->event.window == e.window && tail->event.kind == kind) {

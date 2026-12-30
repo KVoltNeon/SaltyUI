@@ -17,6 +17,7 @@ import zipfile
 
 import package
 from verify import BASE, check
+from compiler_env import child_env
 
 # Published runtime and starter SHA-256 pairs, independent of the download route.
 BASELINES = {
@@ -105,8 +106,7 @@ def main():
         parser.error("--candidate and --sha256 must be supplied together")
     old = args.from_version
     old_sha = BASELINES[old][0]
-    env = dict(os.environ)
-    env.pop("BLOOD_DB", None)
+    env = child_env()
     scratch = package.ROOT / "build/upgrade-050"
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="rollback-", dir=scratch) as folder:
@@ -132,13 +132,13 @@ def main():
                 work = work / "App"
             else:
                 z.extractall(work)
-        # BLOOD 0.0.26 refuses older checkout pins. Migrate the scratch client
+        # BLOOD 0.0.27 refuses older checkout pins. Migrate the scratch client
         # exactly as an existing user would, leaving the release archive intact.
         workspace = work / "workspace.blood"
         old_workspace = workspace.read_bytes()
         old_pin = b'toolchain: "0.0.26"' if old == "v0.4.0" else b'toolchain: "0.0.25"'
         check(old_workspace.count(old_pin) == 1, "Unexpected starter toolchain")
-        migrated = old_workspace.replace(old_pin, b'toolchain: "0.0.26"')
+        migrated = old_workspace.replace(old_pin, b'toolchain: "0.0.27"')
         workspace.write_bytes(migrated)
         script = work / "salty.blood"
         updater = script.read_bytes()

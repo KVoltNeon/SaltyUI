@@ -12,6 +12,7 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from windows_smoke import click, pixel, post, rect, send_key, user, wait_for, windows
+from compiler_env import child_env
 
 
 def build(stage, blood):
@@ -49,9 +50,7 @@ def build(stage, blood):
             raise RuntimeError(f"Unexpected recovery hook: {old}")
         code = code.replace(old, new)
     render.write_text(code, encoding="utf-8")
-    env = os.environ.copy()
-    env.pop("BLOOD_DB", None)
-    env["PATH"] = str(Path(os.environ["ProgramFiles"]) / "LLVM/bin") + os.pathsep + env["PATH"]
+    env = child_env()
     subprocess.run([blood, "build", "salty.hello.main", "-o", "recovery.exe"], cwd=stage,
                    env=env, check=True, timeout=180)
 

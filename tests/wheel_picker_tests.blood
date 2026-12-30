@@ -1,0 +1,189 @@
+namespace salty
+
+// Pinned Rune wheel_picker/tests.rs keyboard, disabled row and snap cases.
+priv struct WheelTrial {
+    priv picker: Picker
+    priv wheel: Wheel
+    priv reply: PickerReply = .Ignored
+}
+
+priv fn minute_trial() -> WheelTrial {
+    let p = Picker.new(91,0,10)
+    for n in [10u64,15,20,30,45,60] { assert p.add(n,"$n min",n == 20) }
+    WheelTrial {picker:move p,wheel:Wheel.new()}
+}
+
+impl Application for WheelTrial {
+    fn view(a: WheelTrial, mut f: Frame) {
+        let t = WidgetTheme.light()
+        let column = f.wheel_picker("minutes",a.picker,a.wheel,"Duration",1u64,160.0,t)
+        assert f.show_actions<u64>(col().pad(12.0).align(.Start,.Start).child(move column),t)
+    }
+    fn event(mut a: WheelTrial, e: Event, f: Frame, mut out: Commands) -> Update {
+        a.reply = a.wheel.handle(mut a.picker,e,f,mut out)
+        if a.reply == .Ignored { .Quiet } else { .Redraw }
+    }
+}
+
+priv fn wheel_event(mut a: WheelTrial, mut f: Frame, kind: Kind, key: u64, ms: u64, y: f32 = 122.0,
+    delta: f32 = 0.0, value: str = "", modifiers: u32 = 0) {
+    let out = Commands.new()
+    let now = ms*1000000
+    let _ = dispatch(mut a,mut f,.{kind,data:.{key,x:80.0,y,delta,modifiers},time_ns:now,text:value.clone()},mut out)
+    draw_at(a,mut f,.{width:240.0,height:260.0},now)
+}
+
+test "wheel prefix retries, modified input and interrupted trackpad settles preserve ownership" {
+    let a = minute_trial()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,260.0))
+    f.focused = true
+    draw(a,mut f,.{width:240.0,height:260.0})
+    let key = f.path(["minutes"])
+    assert f.request_focus(key)
+    wheel_event(mut a,mut f,.Text,0,50,122.0,0.0," 1 ")
+    assert a.picker.selected == 15
+    wheel_event(mut a,mut f,.Text,0,100,122.0,0.0,"4")
+    assert a.picker.selected == 45
+    wheel_event(mut a,mut f,.Text,0,140,122.0,0.0,"6",16)
+    assert a.picker.selected == 45
+    wheel_event(mut a,mut f,.Wheel,1,200,122.0,-0.55)
+    assert a.wheel.owner == key && a.picker.selected == 45
+    wheel_event(mut a,mut f,.KeyDown,36,225)
+    assert a.wheel.owner == 0 && a.picker.selected == 10
+    wheel_event(mut a,mut f,.Timeout,key,300)
+    assert a.picker.selected == 10
+}
+
+test "wheel keyboard traversal skips disabled options and announces one current value" {
+    let a = minute_trial()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,260.0))
+    f.focused = true
+    draw(a,mut f,.{width:240.0,height:260.0})
+    let key = f.path(["minutes"])
+    assert f.tab_order() == [key] && f.access.find(key,.SpinButton).is_some()
+    assert f.access.len() == 1 && !f.access.actionable(key)
+    assert std.text.from_utf8_lossy(f.access.strings.view_of()).contains("Duration\u{0}10 min\u{0}")
+    assert f.request_focus(key)
+    let ms = 0u64
+    for (code,chosen) in [(40u64,15u64),(40,30),(35,60),(36,10),(34,60),(33,10)] {
+        ms += 20
+        wheel_event(mut a,mut f,.KeyDown,code,ms)
+        assert a.reply == .Chosen(chosen) && a.picker.selected == chosen
+    }
+    wheel_event(mut a,mut f,.Text,0,200,122.0,0.0,"4")
+    assert a.picker.selected == 45
+    wheel_event(mut a,mut f,.Text,0,1000,122.0,0.0,"1")
+    wheel_event(mut a,mut f,.Text,0,1020,122.0,0.0,"5")
+    assert a.picker.selected == 15
+    wheel_event(mut a,mut f,.Down,1,1100,166.0)
+    wheel_event(mut a,mut f,.Up,1,1150,166.0)
+    assert a.picker.selected == 15
+    wheel_event(mut a,mut f,.Down,1,1200,210.0)
+    wheel_event(mut a,mut f,.Up,1,1250,210.0)
+    assert a.picker.selected == 30
+    wheel_event(mut a,mut f,.Wheel,0,1300,122.0,-1.0)
+    assert a.picker.selected == 45
+    wheel_event(mut a,mut f,.Wheel,1,1350,122.0,0.5)
+    assert a.picker.selected == 45
+    wheel_event(mut a,mut f,.Timeout,key,1450)
+    assert a.picker.selected == 30
+}
+
+test "wheel projection, interrupted glides and reduced motion retain selection" {
+    let a = minute_trial()
+    a.wheel.glide = true
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,260.0))
+    f.focused = true
+    draw(a,mut f,.{width:240.0,height:260.0})
+    let key = f.path(["minutes"])
+    wheel_event(mut a,mut f,.Down,1,100,180.0)
+    wheel_event(mut a,mut f,.Move,0,130,132.0)
+    wheel_event(mut a,mut f,.Up,1,150,88.0)
+    assert a.picker.selected == 60
+    let shown = f.animated_value(key,WHEEL_TRACK) ?? -1.0
+    assert shown > 0.0 && shown < 5.0
+    wheel_event(mut a,mut f,.Down,1,165)
+    assert (a.wheel.origin-shown).abs() < 0.01
+    wheel_event(mut a,mut f,.Cancel,0,200)
+    assert a.picker.selected == 60 && a.wheel.owner == 0
+    a.wheel.looping = true
+    f.set_reduced_motion(true)
+    wheel_event(mut a,mut f,.KeyDown,40,300)
+    assert a.picker.selected == 10 && !f.animating()
+    assert wheel_nearest(a.picker,2.0,false) == .Some(1)
+    assert wheel_nearest(a.picker,5.5,true) == .Some(0)
+    assert wheel_wrap(-0.00000001,6) == 0.0
+    assert wheel_wrap(2.0,0) == 0.0
+}
+
+priv struct CivilWheelTrial {
+    priv field: DateTimeField
+    priv wheel: Wheel
+}
+
+impl Application for CivilWheelTrial {
+    fn view(a: CivilWheelTrial, mut f: Frame) {
+        let columns = f.date_time_wheel(a.field,a.wheel,"Appointment",1u64)
+        assert f.show_actions<u64>(col().align(.Start,.Start).child(move columns))
+    }
+    fn event(mut a: CivilWheelTrial, e: Event, f: Frame, mut out: Commands) -> Update {
+        if a.wheel.handle_date(mut a.field,e,f,mut out) == .Ignored { .Quiet } else { .Redraw }
+    }
+}
+
+priv fn civil_key(mut a: CivilWheelTrial, mut f: Frame, key: u64) {
+    let out = Commands.new()
+    let _ = dispatch(mut a,mut f,.{kind:.KeyDown,data:.{key}},mut out)
+    draw_at(a,mut f,.{width:340.0,height:240.0},f.time_ns+50000000)
+}
+
+test "date wheels follow field order and clamp leap days and partial endpoints" {
+    let field = DateTimeField.new("when",.Date,.{date:CivilDate.new(2024,2,29)})
+    field.format.order = .DayFirst
+    field.min.date = CivilDate.new(2020,3,15)
+    field.max.date = CivilDate.new(2026,6,30)
+    let a = CivilWheelTrial {field:move field,wheel:Wheel.new()}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,340.0,240.0))
+    f.focused = true
+    draw(a,mut f,.{width:340.0,height:240.0})
+    let year = f.path(["when","year"])
+    let month = f.path(["when","month"])
+    let day = f.path(["when","day"])
+    assert f.tab_order() == [day,month,year]
+    assert f.request_focus(year)
+    civil_key(mut a,mut f,40)
+    assert a.field.value().date == CivilDate.new(2025,2,28)
+    civil_key(mut a,mut f,36)
+    assert a.field.value().date == CivilDate.new(2020,3,15)
+    civil_key(mut a,mut f,37)
+    assert f.has_focus(month)
+    civil_key(mut a,mut f,38)
+    assert a.field.value().date == CivilDate.new(2020,12,15)
+    a.field.read_only = true
+    civil_key(mut a,mut f,40)
+    assert a.field.value().date == CivilDate.new(2020,12,15)
+    assert f.has_focus(month)
+    assert f.access.find(month,.SpinButton,.{focused:true,read_only:true}).is_some()
+}
+
+test "clock wheels snap steps with lower ties and skip disabled AM and noon slots" {
+    let field = DateTimeField.new("time",.Time,.{time:ClockTime.new(12,25)})
+    field.format.twelve_hour = true
+    field.minute_step = 10
+    field.min.time = ClockTime.new(12,15)
+    field.max.time = ClockTime.new(18,55)
+    let a = CivilWheelTrial {field:move field,wheel:Wheel.new()}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,340.0,240.0))
+    f.focused = true
+    draw(a,mut f,.{width:340.0,height:240.0})
+    let minute = f.path(["time","minute"])
+    assert f.request_focus(minute)
+    civil_key(mut a,mut f,40)
+    assert a.field.value().time == ClockTime.new(12,30)
+    civil_key(mut a,mut f,36)
+    assert a.field.value().time == ClockTime.new(12,20)
+    civil_key(mut a,mut f,39)
+    assert f.has_focus(f.path(["time","period"]))
+    civil_key(mut a,mut f,38)
+    assert a.field.value().time == ClockTime.new(12,20)
+}

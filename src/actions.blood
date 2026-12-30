@@ -45,6 +45,9 @@ priv fn check_el_bindings<T: std.Json>(e: El, depth: u64) -> Option<ViewIssue> {
         if e.message.is_empty() { return bad_view(e.name,"action","Use .named(...).press(label,message) for typed actions") }
         if check_message<T>(e.local_name,e.message) is .Some(issue) { return .Some(move issue) }
     }
+    if e.hold is .Some(h) && check_message<T>(e.local_name,h.message) is .Some(issue) {
+        return .Some(move issue)
+    }
     if e.widget is .Some(view) {
         if check_bindings<T>(view,depth+1) is .Some(issue) {
             return child_issue(e.local_name,move issue)
@@ -103,6 +106,12 @@ priv fn accepted_press(f: Frame, e: Event) -> bool {
 /// Match only semantic activation. Raw pointer and key events cannot trigger it twice.
 pub fn Frame.action<T: std.Json>(f: Frame, e: Event) -> Option<T> {
     if !accepted_press(f,e) { return .None }
+    if f.hold.fired {
+        for target in f.holds {
+            if target.key == e.data.key && f.hold.key == target.key { return try std.json.decode<T>(target.message) }
+        }
+        return .None
+    }
     for route in f.routes {
         if route.key == e.data.key { return try std.json.decode<T>(route.message) }
     }
@@ -124,6 +133,12 @@ pub fn Frame.change_from<T: std.Json>(f: Frame, e: Event, action: T, current: Ch
 }
 
 priv fn resolve_change<T: std.Json>(f: Frame, e: Event, message: str, current: Change) -> Option<ActionEvent<T>> {
+    if f.hold.fired {
+        if message.is_empty() && f.action<T>(e) is .Some(action) {
+            return .Some(ActionEvent<T> { action:move action,key:e.data.key,change:.Press })
+        }
+        return .None
+    }
     for route in f.routes {
         if !message.is_empty() {
             if message != route.message { continue }
@@ -158,7 +173,119 @@ priv fn resolve_change<T: std.Json>(f: Frame, e: Event, message: str, current: C
 priv fn bind_action(mut f: Frame, v: View, key: u64) {
     if v.message.is_empty() { return }
     let route = Route { key, message: v.message.clone(), boolean: v.kind is .Checkbox(_) | .Switch(_) }
-    if v.field_data is .Some(field) && !field.read_only { route.multiline = .Some(field.rows > 0) }
+    if v.field_data is .Some(field) && !field.read_only && !field.masked { route.multiline = .Some(field.rows > 0) }
     if v.kind is .Slider { value, .. } { route.range = .Some(value) }
     f.routes.push(move route)
+}
+
+// Publish only opted-in buttons alongside the ordinary typed routes. A
+// rejected paint leaves the previous bindings and deadline together.
+priv struct HoldTarget {
+    priv key: u64 = 0
+    priv message: str
+    priv delay_ms: u32
+}
+
+@derive(Copy)
+priv struct PressHold {
+    priv key: u64 = 0
+    priv trigger: u64 = 0
+    priv x: f32 = 0.0
+    priv y: f32 = 0.0
+    priv popup: u64 = 0
+    priv depth: u64 = 0
+    priv due: u64 = 0
+    priv fired: bool = false
+}
+
+priv fn arm_hold(mut f: Frame, e: Event, trigger: u64) -> bool {
+    if f.holds.is_empty() || f.pending_focus.is_some() || !f.has_focus(f.focus) { return false }
+    for h in f.holds {
+        if h.key != f.focus { continue }
+        // A pointer already owns the press. Claim the activation key
+        // without starting a competing hold or activating on key-down.
+        if trigger != 0 && f.pressed != 0 { return true }
+        if !e.key_repeat() {
+            f.hold = .{ key:h.key,trigger,x:e.data.x,y:e.data.y,popup:f.popup_trigger(),depth:f.modal_depth,
+                due:std.num.max(f.time_ns,e.time_ns).saturating_add(h.delay_ms.to_u64()*1000000) }
+        }
+        return true
+    }
+    false
+}
+
+priv fn arm_pointer_hold(mut f: Frame, e: Event) {
+    if f.pressed != 0 && f.pressed == f.focus { let _ = arm_hold(mut f,e,0) }
+}
+
+priv fn arm_key_hold(mut f: Frame, e: Event) -> bool {
+    arm_hold(mut f,e,e.data.key)
+}
+
+priv fn release_key_hold(mut f: Frame, e: Event) -> u64 {
+    if f.hold.key == 0 || f.hold.trigger == 0 || f.hold.trigger != e.data.key { return 0 }
+    let target = f.hold.key
+    f.hold = .{}
+    if (e.data.modifiers & 23) == 0 { target } else { 0 }
+}
+
+priv fn hold_live(f: Frame) -> bool {
+    let h = f.hold
+    if !f.has_focus(h.key) || f.pending_focus.is_some() || f.modal_depth != h.depth ||
+        f.popup_trigger() != h.popup || !f.access.actionable(h.key) { return false }
+    if h.trigger == 0 { f.pressed == h.key && f.pointer is .Some(p) && f.hit(p.x,p.y) == h.key }
+    else { f.pressed == 0 && f.order.contains(h.key) }
+}
+
+priv fn commit_hold(mut f: Frame) {
+    if f.hold.key != 0 && (!hold_live(f) || !f.holds.any({ h => h.key == f.hold.key })) {
+        f.hold = .{}
+    }
+}
+
+// Rune press_run::within_drag_slop_of uses 4 DIP per mouse axis. A
+// cancelled hold cannot restart when the pointer returns to its origin.
+priv fn cancel_stale_hold(mut f: Frame, e: Event) {
+    let h = f.hold
+    if h.fired {
+        if e.kind != .Activate || e.data.key != h.key { f.hold = .{} }
+        return
+    }
+    if hold_live(f) {
+        match e.kind {
+            .Move => {
+                if h.trigger != 0 || (e.data.x-h.x).abs() <= 4.0 && (e.data.y-h.y).abs() <= 4.0 &&
+                    f.hit(e.data.x,e.data.y) == h.key { return }
+            }
+            .Text => {
+                if h.trigger == 32 && e.text == " " && (f.space_echoes ?? 0) > 0 { return }
+            }
+            .KeyDown => {
+                if h.trigger == 0 && (e.data.key == 13 || e.data.key == 32) && (e.data.modifiers & 23) == 0 { return }
+                if e.key_repeat() && h.trigger == e.data.key && (e.data.modifiers & 23) == 0 { return }
+            }
+            .Down | .Up | .Blur | .Cancel | .Close | .Focus | .Wheel | .Leave | .Activate | .Composition => {}
+            _ => return
+        }
+    }
+    f.hold = .{}
+}
+
+// Consume the physical press before delivering one semantic activation.
+// No public timer token is reserved and a detached window has no wake.
+priv fn poll_hold(mut f: Frame, now: u64) -> Option<Event> {
+    let h = f.hold
+    if h.key == 0 || h.fired || h.due > now { return .None }
+    if !hold_live(f) { f.hold = .{}; return .None }
+    let data = Packet { window:f.handle,key:h.key }
+    if h.trigger == 0 && f.pointer is .Some(p) {
+        f.pressed = 0
+        data.x = p.x
+        data.y = p.y
+    } else if f.access.entry(h.key) is .Some(node) {
+        data.x = node.x + node.width * 0.5
+        data.y = node.y + node.height * 0.5
+    }
+    f.hold.fired = true
+    .Some(Event { kind:.Activate,time_ns:now,data })
 }

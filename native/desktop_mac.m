@@ -841,6 +841,7 @@ uint32_t sui_accessibility_publish(uint64_t token, const SemanticEntry *entries,
         size_t pos = 0;
         NSMutableArray<NSString *> *strings = [NSMutableArray arrayWithCapacity:count * 2];
         for (size_t i = 0; i < count * 2; ++i) {
+            if ((i & 1) && !sui_valid_value(&entries[i / 2],pos < len && bytes[pos])) return 0;
             NSString *string = takeString(bytes, len, &pos);
             if (!string) return 0;
             [strings addObject:string];
@@ -869,6 +870,7 @@ uint32_t sui_accessibility_publish(uint64_t token, const SemanticEntry *entries,
             [node setAccessibilityRole:roleFor(entry)];
             BOOL dialog = entry->role == SUI_DIALOG || entry->role == SUI_ALERT_DIALOG;
             [node setAccessibilitySubrole:dialog ? NSAccessibilityDialogSubrole :
+                entry->state & SUI_MASKED ? NSAccessibilitySecureTextFieldSubrole :
                 entry->role == SUI_SWITCH ? NSAccessibilitySwitchSubrole : nil];
             [node setAccessibilityLabel:strings[i * 2]];
             if (entry->role == SUI_CHECKBOX || entry->role == SUI_SWITCH || entry->role == SUI_RADIO ||
