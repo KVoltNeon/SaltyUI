@@ -73,19 +73,41 @@ priv fn virtual_column(mut f: Frame, name: str, count: u64, height: f32, request
     let key = f.identified(name)
     let y = 0.0f64
     let hidden = 0.0f32
+    let top_inset = 0.0f32
+    let wheel_span = false
+    let old_end = 0u64
     let version = 0u64
     for p in f.scrolls {
         if p.key != key { continue }
         if p.cursor is .Some(c) {
             version = c.version
             if !p.visible.is_empty() { hidden = std.num.max(0.0,p.visible.y-p.info.viewport.y) }
+            top_inset = if hidden > 0.0 { 0.0 } else { std.num.clamp(p.info.viewport.y-f.bounds.y,0.0,c.header) }
         }
-        y = p.input.goal + pane_motion(f,key,p.input,p.origin).value().to_f64()
-        if cursor is .Some(c) && c.version != version { y = p.origin }
+        if cursor.is_some() {
+            let total = count.to_f64()*height.to_f64()
+            let max_reach = std.num.max(0.0,f.bounds.h-top_inset+hidden).to_f64()
+            let old_reach = std.num.min(info_reach(p.info).to_f64(),max_reach)
+            let (_,at,_) = wheel_step(f,p.wheel,p.input,p.origin,std.num.max(0.0,total-old_reach))
+            y = at
+            // A pending notch can change duration as well as distance when
+            // the body or data resizes. Cover the previous body first and
+            // sample the largest visible body to bound its potential growth.
+            let limit = std.num.max(0.0,total-max_reach)
+            if !p.input.direct && !f.reduced_motion &&
+                (p.input.goal > limit || p.origin > limit || p.wheel.to > limit) {
+                let (_,grown,_) = wheel_step(f,p.wheel,p.input,p.origin,limit)
+                y = std.num.min(at,grown)
+                old_end = row_index(std.f64.ceil((at+old_reach)/height.to_f64()),count)
+                wheel_span = true
+            }
+        } else { y = p.input.goal + pane_motion(f,key,p.input,p.origin).value().to_f64() }
+        if cursor is .Some(c) && c.version != version { y = p.origin; wheel_span = false }
         if p.input.intent == .Focus {
             for stop in p.stops {
                 if stop.key == f.focus {
                     y = p.rows.reveal(stop.row,p.origin,p.info.viewport.h)
+                    wheel_span = false
                     break
                 }
             }
@@ -102,6 +124,14 @@ priv fn virtual_column(mut f: Frame, name: str, count: u64, height: f32, request
         y = std.num.max(0.0,y)+hidden.to_f64()
     }
     let range = visible_rows_at(count,height,y,extent,1)
+    if wheel_span && extent > 0.0 {
+        // Spend the existing overscan budget below the first possible row.
+        // Keep every previously visible row if the body stays the same size.
+        let first = row_index(std.f64.floor(y/height.to_f64()),count)
+        let cap = (extent/height).ceil().to_u64()+3
+        range.end = std.num.max(old_end,std.num.min(count,first.saturating_add(cap)))
+        range.first = std.num.max(range.first,range.end.saturating_sub(cap))
+    }
     let above = range.first.to_f64()*height.to_f64()
     let below = (count-range.end).to_f64()*height.to_f64()
     list.row_layout = .Fixed(.{ above,below,cursor })
@@ -171,6 +201,124 @@ priv fn pane_motion(f: Frame, key: u64, input: ScrollInput, origin: f64) -> Moti
     scroll_motion(f,key,650,0.0,input.changed,input.direct,false,from)
 }
 
+// Rune 4db55851 runtime/scroll/wheel.rs: Chromium kInverseDelta ease-in-out
+// (200 ms <= 120 dev px, 100 ms >= 480 dev px) with velocity continuity on
+// mid-motion retargets for composite table and tree wheel notches.
+priv const WHEEL_EPS: f64 = 0.01
+
+@derive(Copy)
+priv struct WheelEase {
+    priv from: f64 = 0.0
+    priv to: f64 = 0.0
+    priv y1: f64 = 0.0
+    priv duration: f64 = 0.0
+    priv start_ns: u64 = 0
+}
+
+priv fn wheel_scale(f: Frame) -> f64 {
+    if f.scale.is_finite() && f.scale > 0.0 { f.scale.to_f64() } else { 1.0 }
+}
+
+priv fn wheel_duration(delta: f64, scale: f64) -> f64 {
+    if !delta.is_finite() { return 0.0 }
+    let t = std.num.clamp(((delta*scale).abs()-120.0)/360.0,0.0,1.0)
+    (12.0-6.0*t)/60.0
+}
+
+priv fn wheel_land(offset: f64, limit: f64, scale: f64) -> f64 {
+    let hi = if limit.is_finite() && limit > 0.0 { limit } else { 0.0 }
+    let v = if offset.is_finite() { offset } else { 0.0 }
+    let scaled = v*scale
+    if scaled.is_finite() {
+        let snapped = scaled.round()/scale
+        if snapped.is_finite() { v = snapped }
+    }
+    if (hi-v)*scale < 1.0 { hi } else { std.num.clamp(v,0.0,hi) }
+}
+
+priv fn wheel_start(f: Frame, changed_ns: u64) -> u64 {
+    if changed_ns == 0 { f.time_ns } else { std.num.clamp(changed_ns,f.animation.painted_ns,f.time_ns) }
+}
+
+priv fn wheel_eval(w: WheelEase, now_ns: u64) -> (f64,f64,bool) {
+    if w.duration <= 0.0 { return (w.to,0.0,false) }
+    let t = now_ns.saturating_sub(w.start_ns).to_f64()/1000000000.0
+    if t >= w.duration { return (w.to,0.0,false) }
+    let (y,slope) = preset_cubic(t/w.duration,0.42,w.y1,0.58)
+    let span = w.to-w.from
+    let pos = w.from+span*y
+    let vel = span*slope/w.duration
+    if !pos.is_finite() || !vel.is_finite() { return (w.to,0.0,false) }
+    (pos,vel,true)
+}
+
+priv fn wheel_retarget(w: WheelEase, origin: f64, to: f64, start_ns: u64, scale: f64) -> WheelEase {
+    if !to.is_finite() { return WheelEase { from:origin,to:origin } }
+    let (at,v,active) = if w.duration > 0.0 { wheel_eval(w,start_ns) } else { (origin,0.0f64,false) }
+    if active && ((w.to-to)*scale).abs() < WHEEL_EPS { return WheelEase { to,..w } }
+    let delta = to-at
+    if !delta.is_finite() || (delta*scale).abs() < WHEEL_EPS { return WheelEase { from:to,to } }
+    let dur = wheel_duration(delta,scale)
+    if active && (v*scale).abs() >= WHEEL_EPS {
+        let bound = delta/v*2.5
+        if bound.is_finite() && bound >= 0.0 && bound < dur { dur = bound }
+    }
+    if !dur.is_finite() || dur < WHEEL_EPS { return WheelEase { from:to,to } }
+    let y1 = 0.0f64
+    if active && (v*scale).abs() >= WHEEL_EPS {
+        let slope = std.num.clamp(v*dur/delta,-1000.0,1000.0)
+        if slope.is_finite() { y1 = std.num.clamp(0.42*slope,-1000.0,1000.0) }
+    }
+    WheelEase { from:at,to,y1,duration:dur,start_ns }
+}
+
+priv fn wheel_clamp_bounds(w: WheelEase, limit: f64, now_ns: u64, scale: f64) -> WheelEase {
+    if w.duration <= 0.0 { return w }
+    let hi = if limit.is_finite() && limit > 0.0 { limit } else { 0.0 }
+    let to = std.num.clamp(w.to,0.0,hi)
+    let (cur,v,active) = wheel_eval(w,now_ns)
+    if cur > hi || cur < 0.0 || !w.from.is_finite() || !w.to.is_finite() {
+        let edge = std.num.clamp(cur,0.0,hi)
+        let delta = to-edge
+        if !active || !delta.is_finite() || (delta*scale).abs() < WHEEL_EPS {
+            return WheelEase { from:edge,to:edge }
+        }
+        let elapsed = now_ns.saturating_sub(w.start_ns).to_f64()/1000000000.0
+        let dur = std.num.min(std.num.max(0.0,w.duration-elapsed),wheel_duration(delta,scale))
+        let keep_v = if v*delta > 0.0 { v } else { 0.0 }
+        if (keep_v*scale).abs() >= WHEEL_EPS {
+            let bound = delta/keep_v*2.5
+            if bound.is_finite() && bound >= 0.0 && bound < dur { dur = bound }
+        }
+        if !dur.is_finite() || dur < WHEEL_EPS { return WheelEase { from:to,to } }
+        let y1 = 0.0f64
+        if (keep_v*scale).abs() >= WHEEL_EPS {
+            let slope = std.num.clamp(keep_v*dur/delta,0.0,1000.0)
+            if slope.is_finite() { y1 = std.num.clamp(0.42*slope,0.0,1.0) }
+        }
+        return WheelEase { from:edge,to,y1,duration:dur,start_ns:now_ns }
+    }
+    if to != w.to { return wheel_retarget(w,cur,to,now_ns,scale) }
+    w
+}
+
+priv fn wheel_step(f: Frame, prior: WheelEase, input: ScrollInput, origin: f64, limit: f64) -> (WheelEase,f64,bool) {
+    let hi = if limit.is_finite() && limit > 0.0 { limit } else { 0.0 }
+    let goal = std.num.clamp(input.goal,0.0,hi)
+    if input.direct || f.reduced_motion { return (WheelEase {},goal,false) }
+    let scale = wheel_scale(f)
+    let start = wheel_start(f,input.changed)
+    let w = if input.intent == .Manual {
+        wheel_retarget(wheel_clamp_bounds(prior,hi,start,scale),std.num.clamp(origin,0.0,hi),goal,start,scale)
+    } else { wheel_clamp_bounds(prior,hi,f.time_ns,scale) }
+    let (raw,_,active) = wheel_eval(w,f.time_ns)
+    if !active {
+        let landed = if w.duration > 0.0 { wheel_land(raw,hi,scale) } else { goal }
+        return (WheelEase {},landed,false)
+    }
+    (w,std.num.clamp(raw,0.0,hi),true)
+}
+
 // A candidate for keyboard traversal, never an offscreen hit or action.
 @derive(Copy)
 priv struct ScrollStop {
@@ -190,6 +338,7 @@ priv struct ScrollPane {
     priv visible: Rect
     priv masks: u64
     priv input: ScrollInput = .{}
+    priv wheel: WheelEase = .{}
     priv rows: RowHeights
     priv keys: Vec<u64>
     priv reveal: str
@@ -324,7 +473,7 @@ priv fn scroll_goal(mut p: ScrollPane, old: ScrollPane, options: Scroll, staged_
     }
     // Focus may have moved to a sibling, or its row may have disappeared.
     p.input.intent = .Auto
-    if offset == p.input.goal {
+    if offset == p.input.goal && old.wheel.duration <= 0.0 {
         if options.follow_end && offset >= pane_limit(old) { p.input.goal = pane_limit(p) }
         else if options.anchor && offset > 0.0 { p.input.goal = reading_position(old,p) }
         p.input.direct = true
@@ -402,6 +551,7 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
     p.cursor = data
     let version = 0u64
     let position = 0.0f64
+    let prior = WheelEase {}
     let resized = false
     let reveal = !p.reveal.is_empty()
     let focus: Option<Rect> = .None
@@ -413,6 +563,7 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
         if staged { f.pending_focus = .None }
         if old.cursor is .Some(c) { version = c.version }
         position = old.origin
+        prior = old.wheel
         resized = viewport.w != old.info.viewport.w || viewport.h != old.info.viewport.h
         if scroll_goal(mut p,old,options,staged,fixed) is .Some(stop) {
             let box = scroll_row_box(e,p,stop.row,width,position)
@@ -458,20 +609,46 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
     let goal = std.num.clamp(p.input.goal,0.0,limit)
     if !fixed { p.input.goal = goal }
     if !p.active { p.input.direct = true }
-    let motion = pane_motion(f,e.id,p.input,position)
+    let moving = false
+    let y = 0.0f64
+    if composite {
+        let (wheel,at,active) = wheel_step(f,prior,p.input,position,limit)
+        p.wheel = wheel
+        y = at
+        moving = active
+        // An extreme resize can put the newly sampled edge outside the
+        // fixed budget. Never expose a spacer. Rebuild at the new extent
+        // on the next frame, keeping the destination and clock intact.
+        if !p.input.direct && !f.reduced_motion && e.row_layout is .Fixed(shape) && !visible.is_empty() {
+            let hidden = std.num.max(0.0,visible.y-viewport.y).to_f64()
+            let lo = std.num.max(0.0,shape.above-hidden)
+            let hi = std.num.max(lo,limit-shape.below)
+            y = std.num.clamp(at,lo,hi)
+            if y != at { moving = true }
+        }
+        if moving { f.animation.playing = true }
+    } else {
+        let motion = pane_motion(f,e.id,p.input,position)
+        moving = motion.active()
+        y = p.input.goal+publish_scroll(mut f,e.id,650,motion).to_f64()
+    }
     if p.input.hover_due != 0 {
         if p.active && composite && !resized && f.pointer is .Some(point) && clip.contains(point.x,point.y) {
-            if motion.active() { p.input.hover_due = f.time_ns.saturating_add(ROW_HOVER_HOLD_NS) }
+            if moving { p.input.hover_due = f.time_ns.saturating_add(ROW_HOVER_HOLD_NS) }
             let due = p.input.hover_due
             if due <= f.time_ns { p.input.hover_due = 0 }
             else if f.hover == 0 { f.animation.waiting = .Some(std.num.min(due,f.animation.waiting ?? due)) }
         } else { p.input.hover_due = 0 }
     }
-    let y = p.input.goal+publish_scroll(mut f,e.id,650,motion).to_f64()
     p.origin = std.num.clamp(y,0.0,limit)
     p.info.offset = if p.origin == limit { info.limit() } else { std.num.min(info.limit(),p.origin.to_f32()) }
-    if p.input.goal != goal { p.input.direct = true }
-    p.input.goal = goal
+    if composite {
+        p.input.direct = !moving
+        p.input.goal = if moving { goal } else { p.origin }
+    } else {
+        if p.input.goal != goal { p.input.direct = true }
+        p.input.goal = goal
+    }
     p.input.intent = .Auto
     if !p.active || limit <= 0.0 { p.input.grip = .None }
     let label = if e.name.is_empty() { e.local_name } else { e.name }

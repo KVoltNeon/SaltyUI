@@ -63,7 +63,9 @@ The cursor and accessible selection update immediately. With reduced motion, row
 
 ## Input and limits
 
-A wheel notch moves 80 DIPs with the existing scroll easing. Fractional deltas below one notch and thumb drags move directly. Reduced motion settles immediately. Click the track to page. Release a drag outside the list or press Escape to stop dragging.
+A wheel notch moves 80 DIPs. Tables and trees ease a notch over 200 ms at scale 1. Longer moves shorten the duration down to 100 ms at 480 device pixels. A second notch starts from the current position and velocity, even when the direction changes. Ordinary scrolling columns keep their existing easing.
+
+Precise input, fractional deltas below one notch and thumb drags move directly. Reduced motion settles immediately. Click the track to page. Release a drag outside the list or press Escape to stop dragging.
 
 Tab and Shift Tab reveal the next eligible control, including rows outside the viewport. A control inside the viewport rectangle but entirely hidden by a guarded corner is skipped. Inset small targets from rounded edges so keyboard access stays consistent as the list moves.
 

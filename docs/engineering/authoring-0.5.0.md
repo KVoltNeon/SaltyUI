@@ -132,6 +132,33 @@ The menu and toast replay in `menu-check/` used 72 cases and 1,050 samples. The 
 
 The full pinned reference also has Windows failures. From the external Rune checkout, `cargo test --locked -p rune-kit --test integration -- --test-threads=1` with Rust 1.99.1 passed 590 tests, failed nine and ignored four. The failing cases cover combobox focus, diff labels, hover, right-to-left shortcuts, popup list motion, virtual columns, table fades and word selection. The Studio-only run without default features passed 590, failed eight and ignored four. Keep these logs (`logs/rune-default.txt` and `logs/rune-kit-serial.txt`) separate from the SaltyUI checks. An upstream assertion failure alone cannot establish expected behavior.
 
+### Table and tree wheel replay
+
+On the same Windows host, `table-check/schedule.py` drives seven scenarios at 264 × 142, 456 × 254 and 756 × 366 DIPs. The table has 10,000 rows. The tree has 29 nodes. The fixtures sample both before and after interrupted motion. Each sample checks focus, cursor, selection, expansion, activation, scroll ownership, viewport, offset, visible IDs and the target, visible bounds and hit result of each shared row. Numeric geometry uses a 0.01 DIP tolerance. A missing row or a different hit fails the sample.
+
+The initial Rune adapter omitted the notch flag. Discard that comparison. The corrected adapter passes `notch(true)` and the signed tick count for wheel notches and marks precise input separately. Both runs below use the same Rune trace at `4db55851` (SHA-256 `bc6371105d9a3b1397e75a6f8a1282fc00f23f01a7eb9ce306dfb3b746cc3c25`).
+
+| Scenario | Samples | Matched before | Matched after |
+| --- | ---: | ---: | ---: |
+| Table and tree wheel input | 126 | 18 | 126 |
+| Table and tree keyboard navigation | 90 | 78 | 78 |
+| Tree reversal, exit and held press | 222 | 123 | 123 |
+| All scenarios | 438 | 219 | 327 |
+
+The wheel sequence focuses the control, moves down one row, scrolls two notches at 48 and 96 ms, reverses at 144 ms, then sends precise deltas at 176 and 192 ms. After settling, it presses and releases at 564 and 580 ms. The [native regressions](../../tests/table_tests.blood) also check intermediate offsets, speed changes, reduced motion and interrupted layout. A growing table could omit the first visible row. Shrinking both the data and body could omit the last. The tests check actual pointer hits, the row construction bound and the final destination.
+
+The remaining 111 differences include 12 table samples after End then Home, 51 during a tree reversal, 33 during collapse and pointer input, and 15 with a held press. Rune reported the previous end offset after Home. In the held-press trace Rune selected row 3 on release while SaltyUI kept row 2. Preserve the guard against activating a moving row. All 4,332 shared target rectangles agreed within tolerance, but 230 visible rectangles and 660 hit probes differed. These measurements do not establish pixel parity or Linux behavior.
+
+The local comparison outputs are `table-check/before-wheel/comparison.json` (SHA-256 `48efa75731b5864228b96a10430b12814d50af540630005afc8ca59ef25e59e3`) and `table-check/comparison.json` (SHA-256 `8918ae6eec592f2edd6e61162f2642eac1b311207ab9d1a180f91c94fd45e9d8`). Replaying a clean `a0b2a5c` reproduced the first digest. To run the in-repository controls on Linux, use `blood test tests/table_tests.blood tests/tree_tests.blood tests/element_scroll_tests.blood tests/split_pane_tests.blood --engine native`.
+
+**End then Home.** A separate replay varied launch, idle time, selection, paging and repeated Home at all three sizes. Cursor and selection matched on all 228 samples. Offsets differed on 117. For a minimal case, use a 264 × 142 table with a 30 DIP header and 10,000 rows of 28 DIPs. Send Tab at 16 ms, End at 32 ms and Home at 80 ms. At both 80 and 1,096 ms, both selected row 1. Rune still showed rows 9,997 through 10,000 at offset 279,888. SaltyUI showed rows 1 through 4 at offset zero. Keep the selected row visible while investigating the reference. See `table-home/comparison.json` (SHA-256 `9ef92bb2cd2c433eb6a3f893c96d44aaa557b05e395c6c1e8781867bf2076ba5`).
+
+**Column ID collision.** Changing only the Rune column IDs from `1`, `2`, `3` to `c1`, `c2`, `c3` while preserving the displayed cell strings removed all 117 discrepancies in the separate Home replay. All 228 samples matched. With those IDs, the larger comparison matched 339 of 438 samples. All 99 remaining differences were in the three tree scenarios. This isolates the navigation discrepancy to the reference fixture's overlapping keys. Retain the original results above for before-and-after comparisons. The separate runs are in `home-distinct/` and `distinct/`.
+
+**Held tree press.** Expand node 1 and then node 2. Press row 3 at (34, 58) at 496 ms, collapse with Left at 512 ms, reopen with Right at 528 ms and release at 544 ms. Check that the old press cannot select the remounted child. The [tree tests](../../tests/tree_tests.blood) cover cancellation and stationary rows separately.
+
+**Frame timing.** In `tree-clock/`, collapse at 496 ms, reopen at 544 ms and collapse again at 576 ms. With a single step from 704 to 800 ms, row 5 at 264 × 142 reached y = 73.78125 DIPs in Rune and 75.347084 in SaltyUI. Inserting frames at 720 and 736 ms changed Rune's value at 800 ms to 78.546875 and left SaltyUI unchanged. Recheck how each implementation advances the spring across the 150 ms hold before changing easing or hit testing.
+
 ### Framework size and authoring cost
 
 Using the physical-line counts above, `v04` contains 17,506 framework lines, 4,918 native lines and 827 consumer template lines. The package-only snapshot `sdk7` contains 20,157, 5,128 and 1,029 respectively. Examples still total 9,615. The additions cover calendar and date fields, data grids and trees, typed selection, segmented and grouped tabs, menu gestures, overlays and host text metrics. The growth is material. The [table](../../src/table.blood) and [tree](../../src/tree.blood) share the variable-height index and one scroll path. Context commands and the menu bar share picker rows. The hover card reuses popover layout and keeps its timers out of the public style literal. Static labels and editor selection reuse shaped text metrics. Check these shared paths before adding more variants.

@@ -699,3 +699,262 @@ test "changing column constraints during a divider drag cancels both captured wi
     batch_event(mut a,mut f,.Up,1,0,120.0,15.0)
     assert a.table.resize.is_none() && !a.table.widths.contains(1) && !a.table.widths.contains(2)
 }
+
+priv fn pane_offset(f: Frame, owner: u64) -> f32 {
+    let .Some(info) = f.scroll_info(owner) else { assert false; return -1.0 }
+    info.offset
+}
+
+test "table and tree notched wheels follow Rune's Chromium curve, retarget velocity and reversal" {
+    let a = batches()
+    let f = batch_frame()
+    let owner = batch_paint(a,mut f,1000000000)
+    assert pane_offset(f,owner) == 0.0 && !f.animating()
+    batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,1000000000,-1.0)
+    for (ms,expected) in [(0u64,0.0f32),(16,1.0017),(32,4.1292),(48,9.5029),(100,40.0),(200,80.0)] {
+        let _ = batch_paint(a,mut f,(1000+ms)*1000000)
+        assert (pane_offset(f,owner)-expected).abs() < 0.02
+        assert f.animation.playing == (ms < 200)
+    }
+    assert !f.animating()
+    // Same-direction retarget at midpoint keeps speed instead of restarting from rest.
+    batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,2000000000,-1.0)
+    let _ = batch_paint(a,mut f,2100000000)
+    assert (pane_offset(f,owner)-120.0).abs() < 0.01 && f.animation.playing
+    batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,2100000000,-1.0)
+    let _ = batch_paint(a,mut f,2100000000)
+    assert (pane_offset(f,owner)-120.0).abs() < 0.01 && f.animation.playing
+    let _ = batch_paint(a,mut f,2116000000)
+    assert (pane_offset(f,owner)-131.52).abs() < 0.05 && f.animation.playing
+    let _ = batch_paint(a,mut f,2300000000)
+    assert pane_offset(f,owner) == 240.0 && !f.animating()
+    // Opposite-direction reversal turns smoothly without jumping backward.
+    batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,3000000000,-1.0)
+    let _ = batch_paint(a,mut f,3048000000)
+    let fwd = pane_offset(f,owner)
+    assert (fwd-249.5029).abs() < 0.02 && f.animation.playing
+    batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,3048000000,1.0)
+    let _ = batch_paint(a,mut f,3048000000)
+    assert (pane_offset(f,owner)-fwd).abs() < 0.001 && f.animation.playing
+    let _ = batch_paint(a,mut f,3064000000)
+    assert pane_offset(f,owner) > fwd && f.animation.playing
+    let _ = batch_paint(a,mut f,3248000000)
+    assert pane_offset(f,owner) == 240.0 && !f.animating()
+    // Composite Tree uses the same Chromium curve for notched wheel steps.
+    let tree = Tree.new("WheelTree")
+    for id in 1..31u64 { assert tree.add(id,"Item $id") }
+    let tf = Frame.new(0,0,Rect.new(0.0,0.0,264.0,240.0))
+    tf.begin_at(.{ width:264.0,height:240.0 },1000000000)
+    assert tf.show_actions<u64>(col().child(tf.tree(tree,1u64).h(188.0)))
+    tf.commit()
+    let towner = tf.identified("WheelTree")
+    assert scroll_event(mut tf,.{ kind:.Wheel,time_ns:1000000000,data:.{ x:24.0,y:24.0,delta:-1.0 } })
+    for (ms,expected) in [(0u64,0.0f32),(16,1.0017),(32,4.1292),(48,9.5029),(200,80.0)] {
+        tf.begin_at(.{ width:264.0,height:240.0 },(1000+ms)*1000000)
+        assert tf.show_actions<u64>(col().child(tf.tree(tree,1u64).h(188.0)))
+        tf.commit()
+        assert (pane_offset(tf,towner)-expected).abs() < 0.02
+        assert tf.animating() == (ms < 200)
+    }
+}
+
+test "notched wheel scales duration by device pixels and yields to precise input, reduced motion, keyboard and shrink" {
+    // 320 DIP = 480 dev px at 1.5x (100 ms ramp floor) vs 320 dev px at 1.0x (~144 ms).
+    for scale in [1.5f32,1.0] {
+        let a = batches()
+        let f = batch_frame()
+        let p = Packet { width:456.0,height:356.0,scale }
+        draw_at(a,mut f,p,1000000000)
+        let owner = f.identified("Batches")
+        batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,1000000000,-4.0)
+        draw_at(a,mut f,p,1050000000)
+        let half = pane_offset(f,owner)
+        if scale == 1.5 { assert (half-160.0).abs() < 0.05 && f.animation.playing }
+        else { assert half < 100.0 && f.animation.playing }
+        draw_at(a,mut f,p,1100000000)
+        let at100 = pane_offset(f,owner)
+        if scale == 1.5 {
+            assert at100 == 320.0 && !f.animation.playing && f.animation_deadline() == .Some(1150000000)
+        } else { assert at100 > 200.0 && at100 < 320.0 && f.animation.playing }
+        draw_at(a,mut f,p,1250000000)
+        assert pane_offset(f,owner) == 320.0 && !f.animating()
+    }
+    // Precise wheel, reduced motion, keyboard End and mid-flight shrink each behave cleanly.
+    let a = batches()
+    let f = batch_frame()
+    let owner = batch_paint(a,mut f,1000000000)
+    assert f.request_focus(owner)
+    batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,1000000000,-1.0)
+    let _ = batch_paint(a,mut f,1048000000)
+    let mid = pane_offset(f,owner)
+    assert (mid-9.5029).abs() < 0.02 && f.animation.playing
+    batch_event(mut a,mut f,.Wheel,1,0,24.0,72.0,1048000000,-0.25)
+    let _ = batch_paint(a,mut f,1056000000)
+    let precise = pane_offset(f,owner)
+    assert (precise-(mid+20.0)).abs() < 0.01 && !f.animation.playing
+    batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,1100000000,-1.0)
+    let _ = batch_paint(a,mut f,1148000000)
+    assert f.animation.playing
+    f.set_reduced_motion(true)
+    let _ = batch_paint(a,mut f,1156000000)
+    let red = pane_offset(f,owner)
+    assert (red-(precise+80.0)).abs() < 0.01 && !f.animation.playing
+    batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,1200000000,-1.0)
+    let _ = batch_paint(a,mut f,1200000000)
+    assert (pane_offset(f,owner)-(red+80.0)).abs() < 0.01 && !f.animation.playing
+    f.set_reduced_motion(false)
+    batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,1300000000,-1.0)
+    let _ = batch_paint(a,mut f,1348000000)
+    assert f.animation.playing
+    batch_event(mut a,mut f,.KeyDown,35)
+    let _ = batch_paint(a,mut f,1356000000)
+    assert f.scroll_info(owner) is .Some(end) && end.offset == end.limit() && !f.animating()
+    assert f.hit(12.0,141.0) == (f.find_key(owner,"10000") ?? 0)
+    batch_event(mut a,mut f,.KeyDown,36)
+    let _ = batch_paint(a,mut f,1400000000)
+    assert pane_offset(f,owner) == 0.0
+    batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,1400000000,-10.0)
+    let _ = batch_paint(a,mut f,1416000000)
+    let s1 = pane_offset(f,owner)
+    assert s1 > 30.0 && s1 < 60.0 && f.animation.playing
+    a.count = 15
+    let _ = batch_paint(a,mut f,1432000000)
+    let s2 = pane_offset(f,owner)
+    assert s2 > s1 && s2 < 308.0 && f.animation.playing
+    let _ = batch_paint(a,mut f,1700000000)
+    assert pane_offset(f,owner) == 308.0 && !f.animating()
+    a.count = 100
+    batch_event(mut a,mut f,.KeyDown,36)
+    let _ = batch_paint(a,mut f,1800000000)
+    batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,1800000000,-10.0)
+    let _ = batch_paint(a,mut f,1840000000)
+    assert pane_offset(f,owner) > 200.0 && f.animation.playing
+    a.count = 8
+    let _ = batch_paint(a,mut f,1848000000)
+    assert pane_offset(f,owner) == 112.0 && !f.animation.playing
+    assert f.hit(12.0,141.0) == (f.find_key(owner,"8") ?? 0)
+    let _ = batch_paint(a,mut f,1940000000)
+    assert !f.animating()
+}
+
+test "resizing during a notched wheel keeps the visible virtual rows under the pointer" {
+    let a = batches()
+    a.count = 30
+    a.height = 142.0
+    let f = batch_frame()
+    let p = Packet { width:456.0,height:356.0 }
+    draw_at(a,mut f,p,1000000000)
+    let owner = f.identified("Batches")
+    batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,1000000000,-10.0)
+    a.height = 330.0
+    draw_at(a,mut f,p,1050000000)
+    assert f.issue().is_none()
+    assert (pane_offset(f,owner)-270.0).abs() < 0.02
+    let first = f.find_key(owner,"10") ?? 0
+    assert first != 0 && f.hit(12.0,31.0) == first
+    assert f.target_bounds(first) is .Some(box) && box.contains(12.0,31.0)
+}
+
+test "notched wheel row coverage stays bounded across unresized ramp split, mid-flight resize and huge tail resize" {
+    let p = Packet { width:456.0,height:356.0 }
+    // Unresized short table near bottom keeps bottom rows covered without exceeding row budget.
+    let short = batches()
+    short.count = 22
+    short.height = 142.0
+    let sf = batch_frame()
+    draw_at(short,mut sf,p,1000000000)
+    let sowner = sf.identified("Batches")
+    batch_event(mut short,mut sf,.Wheel,0,0,24.0,72.0,1000000000,-10.0)
+    draw_at(short,mut sf,p,1080000000)
+    let r17 = sf.find_key(sowner,"17") ?? 0
+    let r21 = sf.find_key(sowner,"21") ?? 0
+    assert r17 != 0 && sf.hit(12.0,31.0) == r17 && r21 != 0 && sf.hit(12.0,141.0) == r21
+    draw_at(short,mut sf,p,1100000000)
+    assert pane_offset(sf,sowner) == 504.0 && sf.hit(12.0,141.0) == (sf.find_key(sowner,"22") ?? 0)
+    // Mid-flight growth clamps cleanly with live hits at both body edges.
+    let mid = batches()
+    mid.count = 30
+    mid.height = 142.0
+    let mf = batch_frame()
+    draw_at(mid,mut mf,p,1000000000)
+    let mowner = mf.identified("Batches")
+    batch_event(mut mid,mut mf,.Wheel,0,0,24.0,72.0,1000000000,-10.0)
+    draw_at(mid,mut mf,p,1020000000)
+    assert mf.animation.playing
+    mid.height = 330.0
+    draw_at(mid,mut mf,p,1080000000)
+    assert pane_offset(mf,mowner) == 540.0 && !mf.animation.playing
+    let top20 = mf.find_key(mowner,"20") ?? 0
+    let bot30 = mf.find_key(mowner,"30") ?? 0
+    assert top20 != 0 && mf.hit(12.0,31.0) == top20 && bot30 != 0 && mf.hit(12.0,329.0) == bot30
+    // Huge table at End growing during an upward notch keeps bounded row build and exact hits.
+    let huge = batches()
+    huge.count = 100000007
+    huge.height = 142.0
+    let hf = batch_frame()
+    draw_at(huge,mut hf,p,1000000000)
+    let howner = hf.identified("Batches")
+    assert hf.request_focus(howner)
+    batch_event(mut huge,mut hf,.KeyDown,35)
+    draw_at(huge,mut hf,p,1010000000)
+    batch_event(mut huge,mut hf,.Wheel,0,0,24.0,72.0,1010000000,1.0)
+    huge.height = 330.0
+    draw_at(huge,mut hf,p,1060000000)
+    let htop = hf.find_key(howner,"99999997") ?? 0
+    let hbot = hf.find_key(howner,"100000007") ?? 0
+    assert htop != 0 && hf.hit(12.0,31.0) == htop && hbot != 0 && hf.hit(12.0,329.0) == hbot
+    // Growing during a fast upward notch from End covers slower-ramp bottom rows too.
+    let up = batches()
+    up.count = 20
+    up.height = 110.0
+    let uf = batch_frame()
+    draw_at(up,mut uf,p,1000000000)
+    let uowner = uf.identified("Batches")
+    assert uf.request_focus(uowner)
+    batch_event(mut up,mut uf,.KeyDown,35)
+    draw_at(up,mut uf,p,1010000000)
+    batch_event(mut up,mut uf,.Wheel,0,0,24.0,72.0,1010000000,10.0)
+    up.height = 356.0
+    draw_at(up,mut uf,p,1100000000)
+    let u4 = uf.find_key(uowner,"4") ?? 0
+    let u16 = uf.find_key(uowner,"16") ?? 0
+    assert uf.issue().is_none() && u4 != 0 && uf.hit(12.0,31.0) == u4 && u16 != 0 && uf.hit(12.0,355.0) == u16
+}
+
+test "shrinking rows and viewport together keeps the last visible row mounted on a wheel tick" {
+    let a = batches()
+    a.count = 100
+    a.height = 330.0
+    let f = batch_frame()
+    let owner = batch_paint(a,mut f,1000000000)
+    batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,1000000000,-10.0)
+    a.height = 142.0
+    a.count = 22
+    let _ = batch_paint(a,mut f,1090000000)
+    let tail = f.find_key(owner,"22") ?? 0
+    assert tail != 0 && f.hit(12.0,141.0) == tail
+    assert f.target_bounds(tail) is .Some(box) && box.contains(12.0,141.0)
+}
+
+test "a fast notch over a shrinking body never exposes a virtual spacer at fractional scale" {
+    let a = batches()
+    a.count = 200
+    a.height = 94.0
+    let f = batch_frame()
+    let p = Packet { width:456.0,height:356.0,scale:0.75 }
+    draw_at(a,mut f,p,1000000000)
+    let owner = f.identified("Batches")
+    batch_event(mut a,mut f,.Wheel,0,0,24.0,46.0,1000000000,-16.0)
+    a.count = 23
+    a.height = 58.0
+    draw_at(a,mut f,p,1085000000)
+    for y in [31.0f32,57.0] {
+        let key = f.hit(12.0,y)
+        assert key != 0 && key != owner
+        assert f.target_bounds(key) is .Some(box) && box.contains(12.0,y)
+    }
+    draw_at(a,mut f,p,1250000000)
+    let last = f.find_key(owner,"23") ?? 0
+    assert last != 0 && f.hit(12.0,57.0) == last
+    assert pane_offset(f,owner) == 616.0 && !f.animating()
+}
