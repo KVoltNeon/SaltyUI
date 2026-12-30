@@ -604,6 +604,49 @@ test "preedit joins adjacent committed accents and emoji only in the displayed r
     }
 }
 
+test "a preedit at a soft break anchors both ends of its displayed grapheme" {
+    let d = Field.multiline(10,"abce")
+    let f = area_frame()
+    let out = Commands.new()
+    d.document.select(0,false)
+    let _ = show_area(mut f,d,41.0)
+    assert d.handle(area_key(35),f,mut out) && d.document.caret() == 3
+    for key in [0u64,1] {
+        assert d.handle(Event { kind:.Composition,data:.{ key },text:"\u{301}" },f,mut out)
+        let _ = show_area(mut f,d,41.0)
+        let edge = if key == 0 { 3u64 } else { 0 }
+        assert f.scene.ime_target > 0 && f.scene.commands[f.scene.ime_target-1] is .Mark { start,end,first,last,.. } &&
+            end-start == 3 && first == edge && last == edge
+        assert d.document.text() == "abce" && !d.document.can_undo()
+    }
+    assert d.handle(area_key(27),f,mut out)
+    let _ = show_area(mut f,d,41.0)
+    assert f.scene.ime_target > 0 && f.scene.commands[f.scene.ime_target-1] is .Mark { first,last,.. } &&
+        first == 3 && last == 3
+}
+
+test "a downstream preedit cursor stays on the next row when the marked text fills a wrap" {
+    provide { Graphics } {
+        let size = WidgetTheme.dark().size
+        let .Some(word) = measure_text("world ",size,400) else { assert false; return }
+        let p = Packet {width:word.width+49.0,height:260.0}
+        let app = NoteForm {note:Field.multiline(10,"a b"),draft:Field.new(11)}
+        let out = Commands.new()
+        let f = area_frame()
+        app.note.document.select(2,false)
+        draw_measured(app,mut f,p,0)
+        for key in [0u64,1,0] {
+            assert app.note.handle(.{kind:.Composition,data:.{key},text:"world "},f,mut out)
+            draw_measured(app,mut f,p,1000000)
+            assert f.fields[0].area is .Some(area) && area.rows.len() == 3 && area.rows[1].last == 8
+            let row = if key == 0 { 2.0 } else { 1.0 }
+            assert f.scene.ime_target > 0 && f.scene.commands[f.scene.ime_target-1] is .Mark {rect,first,last,..} &&
+                rect.y == 24.0+row*17.5 && first == 0 && last == 0
+            assert app.note.document.text() == "a b" && app.note.document.caret() == 2
+        }
+    }
+}
+
 test "measured preedit underlines the entire replacement even with a mid-string cursor" {
     provide { Graphics } {
         for multi in [false,true] {
@@ -674,7 +717,7 @@ priv fn check_mixed_arrows(text: str, order: [u64], multi: bool) needs { Graphic
     let out = Commands.new()
     let p = Packet { width:460.0,height:260.0 }
     draw_measured(app,mut f,p,0)
-    assert f.metrics.cursor.positions.len() == order.len() && !f.metrics.cursor.pending
+    assert f.metrics.cursors.len() == 1 && f.metrics.cursors[0].positions.len() == order.len() && !f.metrics.cursors[0].pending
     let size = WidgetTheme.dark().size
     let previous = -1.0f32
     for i in 0..order.len() {
@@ -750,6 +793,99 @@ test "word arrows use the displayed side of an embedded run and preserve selecti
     }
 }
 
+test "a soft break preserves paragraph direction across an opposite script" {
+    provide { Graphics } {
+        let size = WidgetTheme.dark().size
+        let .Some(a) = measure_text("שלום ",size,400) else { assert false; return }
+        let .Some(b) = measure_text("world",size,400) else { assert false; return }
+        let x = Vec.filled<f32>(6,0.0)
+        assert Graphics.cursor_stops("שלום ",size,400,[0,2,4,6,8,9],mut x) != 0
+        assert x[0] > x[4] && x[4] > x[5] && x[5].abs() < 0.5
+        let p = Packet { width:std.num.max(a.width,b.width)+49.0,height:260.0 }
+        let app = NoteForm { note:Field.multiline(10,"שלום world"),draft:Field.new(11) }
+        let f = area_frame()
+        let out = Commands.new()
+        app.note.document.select(8,false)
+        draw_measured(app,mut f,p,0)
+        assert f.fields[0].area is .Some(area) && area.rows.len() == 2 && area.rows[0].last == 9 && area.rows[0].rtl
+        // Rune TextEdit at 4db55851 distinguishes the two sides of byte 9.
+        assert app.note.handle(area_key(37),f,mut out) && app.note.document.caret() == 9
+        draw_measured(app,mut f,p,1000000)
+        assert app.note.upstream == .Some(9)
+        assert f.scene.ime_target > 0 && f.scene.commands[f.scene.ime_target-1] is .Mark { rect,.. } && rect.y == 24.0
+        assert f.scene.ime_bounds().is_some()
+        assert app.note.handle(area_key(37),f,mut out) && app.note.document.caret() == 10
+        assert app.note.handle(area_key(37),f,mut out) && app.note.document.caret() == 14
+        app.note.document.select(9,false)
+        draw_measured(app,mut f,p,2000000)
+        assert f.scene.ime_bounds() is .Some(down) && down.y >= 41.5 && down.x >= p.width-25.0
+        for at in [13u64,12,11,10,14] {
+            assert app.note.handle(area_key(37),f,mut out) && app.note.document.caret() == at
+        }
+        for at in [10u64,11,12,13,9,8] {
+            assert app.note.handle(area_key(39),f,mut out) && app.note.document.caret() == at
+        }
+    }
+}
+
+test "opposite soft rows keep a trailing space on the paragraph side" {
+    provide { Graphics } {
+        let size = WidgetTheme.dark().size
+        let .Some(a) = measure_text("abc ",size,400) else { assert false; return }
+        let .Some(b) = measure_text("אבג ",size,400) else { assert false; return }
+        let .Some(c) = measure_text("def",size,400) else { assert false; return }
+        let .Some(ink) = measure_text("אבג",size,400) else { assert false; return }
+        let p = Packet {width:std.num.max(std.num.max(a.width,b.width),c.width)+49.0,height:260.0}
+        let app = NoteForm {note:Field.multiline(10,"abc אבג def"),draft:Field.new(11)}
+        let f = area_frame()
+        let out = Commands.new()
+        app.note.document.select(4,false)
+        draw_measured(app,mut f,p,0)
+        assert app.note.handle(area_key(35,1),f,mut out) && app.note.document.caret() == 11
+        assert app.note.handle(area_key(37,1),f,mut out) && app.note.document.selected() == "אבג"
+        draw_measured(app,mut f,p,16000000)
+        assert f.scene.ime_bounds() is .Some(stop) && (stop.x-24.0-ink.width).abs() < 0.5
+        assert app.note.handle(area_key(39,1),f,mut out) && app.note.document.caret() == 11
+        assert app.note.handle(area_key(39),f,mut out) && app.note.document.caret() == 11
+        draw_measured(app,mut f,p,32000000)
+        assert f.scene.ime_bounds() is .Some(next) && next.y >= 59.0 && (next.x-24.0).abs() < 0.5
+        f.pressed = 10
+        assert app.note.handle(.{kind:.Down,data:.{key:1,x:24.0+ink.width,y:46.0}},f,mut out)
+        let .Hit {value,x,size:s,weight,start} = out.items[0] else { assert false; return }
+        let .Some(at) = text_hit(value,s,weight,x) else { assert false; return }
+        assert app.note.handle(.{kind:.Hit,data:.{key:start+at}},f,mut out)
+        assert app.note.document.caret() == 10 && app.note.document.text() == "abc אבג def"
+    }
+}
+
+test "a queued arrow after PageDown uses the first mixed row beyond the viewport" {
+    provide { Graphics } {
+        let app = NoteForm {note:Field.multiline(10,"abc\nabc\na אבג z",2,2),draft:Field.new(11)}
+        let f = area_frame()
+        let out = Commands.new()
+        app.note.document.select(2,false)
+        draw_measured(app,mut f,.{width:460.0,height:260.0},0)
+        assert app.note.handle(area_key(34),f,mut out) && app.note.document.caret() == 14
+        assert app.note.handle(area_key(39),f,mut out) && app.note.document.caret() == 12
+    }
+}
+
+test "queued arrows enter a mixed row in visual order before another paint" {
+    provide { Graphics } {
+        let app = NoteForm { note:Field.multiline(10,"abc\na אבג z"),draft:Field.new(11) }
+        let f = area_frame()
+        let out = Commands.new()
+        app.note.document.select(2,false)
+        draw_measured(app,mut f,.{ width:460.0,height:260.0 },0)
+        assert app.note.handle(area_key(40),f,mut out) && app.note.document.caret() == 10
+        assert app.note.handle(area_key(39),f,mut out) && app.note.document.caret() == 8
+        assert app.note.handle(area_key(37),f,mut out) && app.note.document.caret() == 10
+        app.note.document.select(6,false)
+        assert app.note.handle(area_key(39),f,mut out) && app.note.document.caret() == 10
+        assert app.note.handle(area_key(37,1),f,mut out) && app.note.document.selected() == "אב"
+    }
+}
+
 test "queued vertical moves and replacements never borrow the previous line direction" {
     provide { Graphics } {
         let p = Packet { width:460.0,height:260.0 }
@@ -786,11 +922,11 @@ test "a rejected frame restores mixed cursor stops through measurement and hover
         let app = NoteForm { note:Field.new(10,"a אבג z"),draft:Field.new(11) }
         app.note.document.select(2,false)
         draw_measured(app,mut f,p,0)
-        assert f.metrics.cursor.used && f.metrics.prior_cursor.is_none()
+        assert f.metrics.cursors.len() == 1 && f.metrics.cursors[0].used && f.metrics.cursors[0].published
         for sample in ["a و123","c גד d"] {
             f.begin_at(p,1000000)
             assert f.text_field(Field.new(10,sample),Rect.new(16.0,16.0,420.0,36.0),"Search")
-            assert resolve_labels(mut f) && f.metrics.cursor.text == sample
+            assert resolve_labels(mut f) && f.metrics.cursors.any({ line => line.used && line.text == sample })
             if sample == "a و123" { retry_ids(mut f) }
             else {
                 f.pointer = .Some(Point { x:24.0,y:24.0 })
@@ -799,8 +935,8 @@ test "a rejected frame restores mixed cursor stops through measurement and hover
         }
         assert !f.show(col().child(text("one").key(77)).child(text("two").key(77)))
         f.commit()
-        assert f.issue().is_some() && f.metrics.cursor.used && f.metrics.prior_cursor.is_none()
-        assert f.metrics.cursor.text == app.note.document.text() && !f.metrics.cursor.pending
+        assert f.issue().is_some() && f.metrics.cursors.len() == 1 && f.metrics.cursors[0].used && f.metrics.cursors[0].published
+        assert f.metrics.cursors[0].text == app.note.document.text() && !f.metrics.cursors[0].pending
         assert app.note.handle(area_key(39),f,mut out) && app.note.document.caret() == 6
         draw_measured(app,mut f,p,2000000)
         assert f.issue().is_none() && app.note.handle(area_key(37),f,mut out)
@@ -813,16 +949,145 @@ test "visual stops use entire graphemes and skip pure and abnormally long runs" 
         let m = new_label_metrics()
         for value in ["abc123","שלום לכולם","日本語","👩‍👧"] {
             request_cursor_line(mut m,10,0,value,13.0)
-            assert !m.cursor.used && !resolve_cursor_line(mut m.cursor)
+            assert m.cursors.is_empty()
         }
         request_cursor_line(mut m,10,0,"aא👩‍👧e\u{301}",13.0)
-        assert resolve_cursor_line(mut m.cursor) && m.cursor.offsets.len() == 5
-        assert m.cursor.offsets[2] == 3 && m.cursor.offsets[3] == 14 && m.cursor.offsets[4] == 17
+        assert resolve_cursor_line(mut m.cursors[0]) && m.cursors[0].offsets.len() == 5
+        assert m.cursors[0].offsets[2] == 3 && m.cursors[0].offsets[3] == 14 && m.cursors[0].offsets[4] == 17
         request_cursor_line(mut m,10,0,"aא👩‍👧e\u{301}",13.0)
-        assert !resolve_cursor_line(mut m.cursor)
+        assert m.cursors.len() == 1 && !resolve_cursor_line(mut m.cursors[0])
         let long = "א"
         for _ in 0..4096 { long.push("a") }
         request_cursor_line(mut m,10,0,long,13.0)
-        assert !resolve_cursor_line(mut m.cursor) && m.cursor.positions.is_empty()
+        assert !resolve_cursor_line(mut m.cursors[1]) && m.cursors[1].positions.is_empty()
+    }
+}
+
+test "narrow wrap hangs plain trailing spaces without hanging or splitting combining marks" {
+    provide { Graphics } {
+        let size = WidgetTheme.dark().size
+        let .Some(pair) = measure_text("abcd ef",size,400) else { assert false; return }
+        let .Some(spaced) = measure_text("abcd ef ",size,400) else { assert false; return }
+        assert pair.width < spaced.width
+        let mid = (pair.width+spaced.width)*0.5
+        let p = Packet { width:mid+48.0,height:260.0 }
+        let f = area_frame()
+        let out = Commands.new()
+        let app = NoteForm { note:Field.multiline(10,"abcd abcd ef jkl"),draft:Field.new(11) }
+        app.note.document.select(4,false)
+        draw_measured(app,mut f,p,0)
+        assert f.fields[0].area is .Some(area) && (area.bounds.w-mid).abs() < 0.01 &&
+            area.rows.len() == 3 && area.rows[0].last == 5 && area.rows[1].last == 13
+        assert app.note.handle(area_key(39),f,mut out) && app.note.document.caret() == 5
+        assert app.note.handle(area_key(35),f,mut out) && app.note.document.caret() == 13 && app.note.upstream == .Some(13)
+        draw_measured(app,mut f,p,500000)
+        assert f.scene.ime_bounds() is .Some(end1) && (end1.x-24.0-mid).abs() <= 0.1 &&
+            end1.w >= 0.99 && end1.y >= 41.5 && end1.bottom() <= 59.0
+        assert app.note.handle(area_key(39),f,mut out) && app.note.document.caret() == 14
+        assert app.note.handle(area_key(36),f,mut out) && app.note.document.caret() == 13 && app.note.upstream.is_none()
+        assert app.note.handle(area_key(38),f,mut out) && app.note.document.caret() == 5
+        // Overhanging spaces keep End + repaint carets, hits and IME anchors inside the clip.
+        app.note = Field.multiline(10,"abcd ef   jkl")
+        app.note.document.select(0,false)
+        draw_measured(app,mut f,p,1000000)
+        assert f.fields[0].area is .Some(multi) && multi.rows.len() == 2 && multi.rows[0].last == 10
+        assert app.note.handle(area_key(35),f,mut out) && app.note.document.caret() == 10 && app.note.upstream == .Some(10)
+        let stamp = 2000000u64
+        for scale in [1.0f32,2.0] {
+            stamp += 100000
+            draw_measured(app,mut f,.{ width:mid+48.0,height:260.0,scale },stamp)
+            let bar = editor_width(scale)
+            let .Some(anchor) = f.scene.ime_bounds() else { assert false; return }
+            assert (anchor.x-24.0-mid).abs() <= 0.1 && anchor.w >= 0.99 &&
+                anchor.right() <= 24.0+mid+bar+0.01 && anchor.y >= 24.0 && anchor.bottom() <= 41.5
+            assert f.scene.ime_target > 0
+            let .Mark { rect,start,end,first,last,size:em,weight,.. } = f.scene.commands[f.scene.ime_target-1] else { assert false; return }
+            assert first == 10 && last == 10
+            let .Some(ink) = editor_bar(rect,f.scene.bytes[start..end],first,em,weight,scale) else { assert false; return }
+            let clip = Rect.new(24.0,24.0,mid+bar,260.0)
+            assert ink.intersect(clip).w >= 0.99 && ink.y >= 24.0 && ink.bottom() <= 41.5
+        }
+        draw_measured(app,mut f,p,2500000)
+        assert app.note.handle(area_key(37),f,mut out) && app.note.document.caret() == 9
+        draw_measured(app,mut f,p,2600000)
+        assert f.scene.ime_bounds() is .Some(inner) && (inner.x-24.0-mid).abs() <= 0.1 && inner.w >= 0.99 && inner.y < 41.5
+        assert app.note.handle(area_key(39),f,mut out) && app.note.document.caret() == 10
+        draw_measured(app,mut f,p,2700000)
+        assert f.scene.ime_bounds() is .Some(next) && (next.x-24.0).abs() <= 0.1 && next.y >= 41.5
+        assert app.note.handle(area_key(38),f,mut out) && app.note.handle(area_key(35),f,mut out) && app.note.document.caret() == 10
+        assert app.note.handle(area_event(.Text,"x"),f,mut out) && app.note.document.text() == "abcd ef   xjkl"
+        assert app.note.handle(area_key(90,2),f,mut out) && app.note.document.text() == "abcd ef   jkl"
+        draw_measured(app,mut f,p,2800000)
+        let _ = dispatch(mut app,mut f,Event { kind:.Down,data:.{ kind:3,key:1,x:24.0+mid-0.25,y:32.0 } },mut out)
+        let .Hit { value:hv,x:hx,size:hem,weight:hw,start:hs } = out.items[0] else { assert false; return }
+        assert hv == "abcd ef   " && hs == 0
+        let .Some(hit) = text_hit(hv,hem,hw,hx) else { assert false; return }
+        assert hit >= 7 && hit <= 10
+        out.items.clear()
+        let _ = dispatch(mut app,mut f,Event { kind:.Hit,data:.{ kind:3,key:hs+hit } },mut out)
+        let _ = dispatch(mut app,mut f,Event { kind:.Cancel,data:.{} },mut out)
+        draw_measured(app,mut f,p,2900000)
+        assert app.note.document.caret() == hit && f.scene.ime_bounds() is .Some(clicked) &&
+            clicked.y >= 24.0 && clicked.bottom() <= 41.5 && clicked.x >= 24.0 &&
+            clicked.right() <= 24.0+mid+editor_width(f.scale)+0.01
+        app.note = Field.multiline(10,"abcd ef ")
+        draw_measured(app,mut f,p,3000000)
+        assert f.fields[0].area is .Some(tail) && tail.rows.len() == 1 && tail.rows[0].last == 8
+        assert f.scene.ime_bounds() is .Some(tail_bar) && (tail_bar.x-24.0-mid).abs() <= 0.1 &&
+            tail_bar.w >= 0.99 && tail_bar.y < 41.5
+        // Labels keep the default non-hanging wrap policy.
+        let box = Rect.new(0.0,0.0,mid,260.0)
+        let style = TextStyle { size,weight:400,overflow:.Wrap }
+        let fit = f.fit_text(box,"abcd ef ",style,WidgetTheme.dark())
+        while resolve_labels(mut f) { fit = f.fit_text(box,"abcd ef ",style,WidgetTheme.dark()) }
+        assert fit.lines == 2
+        // RTL overhanging spaces keep Home, End, hits and IME anchors inside the clip.
+        let .Some(heb) = measure_text("שלום בית",size,400) else { assert false; return }
+        let .Some(heb_sp) = measure_text("שלום בית ",size,400) else { assert false; return }
+        assert heb.width < heb_sp.width
+        let hmid = (heb.width+heb_sp.width)*0.5
+        let hp = Packet { width:hmid+48.0,height:260.0 }
+        app.note = Field.multiline(10,"שלום בית   foo")
+        app.note.document.select(0,false)
+        draw_measured(app,mut f,hp,3500000)
+        assert f.fields[0].area is .Some(rtl_area) && rtl_area.rows.len() == 2 &&
+            rtl_area.rows[0].last == 18 && rtl_area.rows[0].rtl
+        let .Some(rtl_home) = f.scene.ime_bounds() else { assert false; return }
+        assert (rtl_home.x-24.0-hmid).abs() <= 0.1 && rtl_home.w >= 0.99 && rtl_home.y < 41.5
+        let _ = dispatch(mut app,mut f,Event { kind:.Down,data:.{ kind:3,key:1,x:rtl_home.x-0.25,y:rtl_home.center().y } },mut out)
+        let .Hit { value:rv,x:rx,size:rem,weight:rw,start:rs } = out.items[0] else { assert false; return }
+        assert rv == "שלום בית   " && rs == 0 && text_hit(rv,rem,rw,rx) == .Some(0)
+        out.items.clear()
+        let _ = dispatch(mut app,mut f,Event { kind:.Cancel,data:.{} },mut out)
+        assert app.note.handle(area_key(35),f,mut out) && app.note.document.caret() == 18
+        draw_measured(app,mut f,hp,3600000)
+        assert f.scene.ime_bounds() is .Some(rtl_end) && (rtl_end.x-24.0).abs() <= 0.1 &&
+            rtl_end.w >= 0.99 && rtl_end.y < 41.5
+        let .Some(base) = measure_text("world",size,400) else { assert false; return }
+        let .Some(accented) = measure_text("world \u{301}",size,400) else { assert false; return }
+        let .Some(mark) = measure_text("world \u{301}h",size,400) else { assert false; return }
+        assert base.width < accented.width && accented.width < mark.width
+        let q = Packet { width:(accented.width+mark.width)*0.5+48.0,height:260.0 }
+        app.note = Field.multiline(10,"world hello")
+        app.note.document.select(0,false)
+        draw_measured(app,mut f,q,4000000)
+        assert f.fields[0].area is .Some(before) && before.rows.len() == 2 && before.rows[0].last == 6
+        assert app.note.handle(area_key(35),f,mut out) && app.note.document.caret() == 6
+        for key in [0u64,1] {
+            assert app.note.handle(Event { kind:.Composition,data:.{ key },text:"\u{301}" },f,mut out)
+            draw_measured(app,mut f,q,5000000+key*1000000)
+            let edge = if key == 0 { 8u64 } else { 5 }
+            assert f.fields[0].area is .Some(during) && during.rows.len() == 2 && during.rows[0].last == 8
+            assert f.scene.ime_target > 0 && f.scene.commands[f.scene.ime_target-1] is .Mark { rect,start,end,first,last,.. } &&
+                rect.y == 24.0 && end-start == 8 && first == edge && last == edge
+        }
+        assert app.note.handle(area_key(27),f,mut out)
+        draw_measured(app,mut f,q,7000000)
+        assert f.fields[0].area is .Some(after) && after.rows.len() == 2 && after.rows[0].last == 6
+        let tight = Packet { width:(base.width+accented.width)*0.5+48.0,height:260.0 }
+        app.note = Field.multiline(10,"world \u{301}hello")
+        draw_measured(app,mut f,tight,8000000)
+        assert f.fields[0].area is .Some(unsplit) && unsplit.rows.len() >= 2 &&
+            unsplit.rows[0].last == 5 && unsplit.rows[1].first == 5 && out.items.is_empty()
     }
 }

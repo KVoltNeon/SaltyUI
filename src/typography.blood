@@ -141,8 +141,14 @@ priv struct FittedLine {
     priv metrics: TextMetrics
 }
 
+priv fn plain_space(text: str, at: u64) -> bool {
+    at < text.len() && text.byte(at) == ' ' && std.text.next_grapheme(text, at) == at + 1
+}
+
+// TextArea opts into hanging standalone trailing spaces (Rune 4db55851) while
+// labels and other components keep the default non-hanging wrap policy.
 priv fn break_lines(mut f: Frame, caption: str, bounds: Rect, font: TextStyle,
-    mut fit: TextFit) -> Vec<FittedLine> {
+    mut fit: TextFit, hang_spaces: bool = false) -> Vec<FittedLine> {
     let lines: Vec<FittedLine> = []
     let wrap = font.overflow == .Wrap
     let start: u64 = 0
@@ -157,25 +163,32 @@ priv fn break_lines(mut f: Frame, caption: str, bounds: Rect, font: TextStyle,
         loop {
             let more = end < caption.len()
             let last = height + natural.height * 2.0 > bounds.h
-            let cut = paragraph.len()
+            let fitted = paragraph.len()
+            let cut = fitted
             let metrics = natural
             if wrap && natural.width > bounds.w {
-                cut = fit_prefix(mut f, paragraph, offset, bounds.w, font, "", mut fit)
+                fitted = fit_prefix(mut f, paragraph, offset, bounds.w, font, "", mut fit)
+                cut = fitted
+                if hang_spaces {
+                    while plain_space(paragraph, cut) { cut += 1 }
+                }
             }
-            if wrap && !last && cut < paragraph.len() {
-                if cut == offset {
-                    // An indivisible cluster exceeds the entire line.
-                    cut = std.text.next_grapheme(paragraph, offset)
-                } else {
-                    // Only break on a space that forms its own cluster.
-                    let cursor = offset
-                    let word = offset
-                    while cursor < cut {
-                        let next = std.text.next_grapheme(paragraph, cursor)
-                        if paragraph.byte(cursor) == ' ' && next == cursor + 1 { word = next }
-                        cursor = next
+            if wrap && !last && (cut < paragraph.len() || cut > fitted) {
+                if cut == fitted {
+                    if cut == offset {
+                        // An indivisible cluster exceeds the entire line.
+                        cut = std.text.next_grapheme(paragraph, offset)
+                    } else {
+                        // Only break on a space that forms its own cluster.
+                        let cursor = offset
+                        let word = offset
+                        while cursor < cut {
+                            let next = std.text.next_grapheme(paragraph, cursor)
+                            if paragraph.byte(cursor) == ' ' && next == cursor + 1 { word = next }
+                            cursor = next
+                        }
+                        if word > offset { cut = word }
                     }
-                    if word > offset { cut = word }
                 }
                 let piece = paragraph[offset..cut].clone()
                 metrics = line_metrics(mut f, piece, font, mut fit)
@@ -190,7 +203,11 @@ priv fn break_lines(mut f: Frame, caption: str, bounds: Rect, font: TextStyle,
             let ellipsis = false
             metrics = line_metrics(mut f, text, font, mut fit)
             if metrics.width > bounds.w || (more && (!wrap || last)) {
-                if font.overflow == .Clip { fit.shortened = true }
+                // A final indivisible cluster gets the same clipped line as
+                // during measurement. An ellipsis would erase its hit range.
+                let single = wrap && !more && offset < paragraph.len() &&
+                    std.text.next_grapheme(paragraph,offset) == paragraph.len()
+                if font.overflow == .Clip || single { fit.shortened = true }
                 else {
                     text = shorten_label(mut f, text, bounds.w, font, mut fit)
                     ellipsis = !text.is_empty()

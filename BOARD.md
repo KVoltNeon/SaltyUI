@@ -6,9 +6,9 @@ The deliverable is one independent BLOOD desktop framework. The first working de
 
 ## 0.5.0 development
 
-**Windows handoff** · [18 Gemini reviews and proposed tests](docs/engineering/gemini-0.5.0/README.md) · [Windows toolchain](docs/toolchain.md) · [Validation](docs/validation.md#running-checks-after-an-edit)
+**Linux handoff** · [18 reviews and regression cases](docs/engineering/gemini-0.5.0/README.md#windows-follow-up-on-933bc0f) · [Windows control comparisons](docs/engineering/authoring-0.5.0.md#windows-comparison-of-existing-controls) · [Validation](docs/validation.md#running-checks-after-an-edit)
 
-The Linux handoff passed 240 focused BLOOD tests across controls, input and rendering. The Gemini drafts still need independent reproduction. Follow the Windows checks on an unobstructed 96 DPI desktop with BLOOD 0.0.26. This checkpoint leaves full parity and host validation open.
+Continue on `dev/0.5.0` with BLOOD 0.0.26. Run the native suite and the GTK service probes on the Linux checkout before extending the controls. The Windows follow-up covers input ownership, focus, clipping, mixed-direction editing and activity indicators. At the current study pin 130 capability rows are partial and 62 are missing. Every row remains open. Start with table and tree wheel timing, held presses during tree collapse, shortcut handling during preedit and menu or toast keyboard activation. Preserve input safety when a reference behavior differs.
 
 [Rune control comparison](docs/engineering/authoring-0.5.0.md#rune-control-comparison) · The original neutral-controls comparison remains at `../SaltyUI-references/duel/parity/index.html`. The [capability audit](docs/engineering/rune-parity.md) tracks the separate Rune study pin `4db55851`. Unknown coverage is missing.
 

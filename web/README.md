@@ -35,8 +35,10 @@ state and supports keyboard focus. Size changes update the backing pixels and sc
 The 0.0.26 release build of Lights imports only frame begin/end, box, label and
 accessibility publication. The build also generates a separate test module,
 `out/paint_probe.wasm`. The browser app needs only `out/lights.wasm`.
-The [paint probe](paint_probe.blood.in) constructs a gradient in BLOOD so that
-the test can require and exercise `sui_render_premium` through the same Canvas host.
+The [paint probe](paint_probe.blood.in) constructs a gradient and queries
+`salty.text_caret` in BLOOD so that the test can require and exercise
+`sui_render_premium` and the no-native-metrics `sui_render_caret` fallback
+(returning `0`) through the same Canvas host.
 
 Canvas accepts
 rounded two-stop gradients, custom multi-stop linear and elliptical gradients

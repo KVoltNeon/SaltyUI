@@ -69,6 +69,15 @@ void sui_render_mark(uint64_t token, float x, float y, float w, float h,
     failed = 1;
 }
 
+// Scene.present references this entry for shaped editor carets. The mobile
+// bridge has no native text shaper, so return 0 without writing metrics.
+uint32_t sui_render_caret(float w, float h, const char *bytes, size_t len,
+                          uint64_t byte, float size, uint32_t weight, void *out) {
+    (void)w; (void)h; (void)bytes; (void)len;
+    (void)byte; (void)size; (void)weight; (void)out;
+    return 0;
+}
+
 // Scene.present references this entry even when Lights records no such commands.
 // The fixed mobile packet cannot represent images, gradients or path segments.
 void sui_render_premium(uint64_t token, uint32_t kind, float x, float y, float w, float h,

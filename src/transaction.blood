@@ -14,7 +14,7 @@ priv struct Publication {
     priv routes: Vec<Route> = []
     priv sliders: Vec<SliderTarget> = []
     priv strips: Vec<TabLane> = []
-    priv segments: Vec<Vec<u64>> = []
+    priv segments: Vec<SegmentGroup> = []
     priv menu_layers: Vec<MenuLayer> = []
     priv drawers: Vec<DrawerZone> = []
     priv fields: Vec<FieldHit> = []
@@ -26,6 +26,7 @@ priv struct Publication {
 @derive(Copy)
 priv struct PaintState {
     priv input: PaintInput
+    priv retry: bool
     priv playing: bool
     priv waiting: Option<u64>
     priv composing: u64
@@ -92,7 +93,7 @@ priv fn clear_targets(mut f: Frame) {
 priv fn stage_paint(mut f: Frame) {
     // Hover and measurement retries belong to the original transaction.
     if f.before_paint.is_some() { return }
-    f.before_paint = .Some(PaintState { input: saved_input(f), playing: f.animation.playing,
+    f.before_paint = .Some(PaintState { input: saved_input(f), retry: f.failure.is_none(), playing: f.animation.playing,
         waiting: f.animation.waiting, composing: f.composing_field, bounds: f.bounds,
         scale: f.scale, time_ns: f.time_ns, background: f.background })
     if !f.mounted { return }
@@ -119,6 +120,7 @@ priv fn reject_paint(mut f: Frame) {
     if f.saved_keys.take() is .Some(keys) { f.ids.keys = move keys }
     f.ids.live = Map.new()
     if f.before_paint is .Some(state) {
+        let attempted = f.time_ns
         restore_input(mut f,state.input)
         f.composing_field = state.composing
         f.bounds = state.bounds
@@ -127,6 +129,13 @@ priv fn reject_paint(mut f: Frame) {
         f.background = state.background
         f.animation.playing = state.playing
         f.animation.waiting = state.waiting
+        // A consumed host wake cannot be restored at its original time.
+        // Retry once. A persistently invalid view waits for external input.
+        if f.animation.served.take().is_some() && f.animating() {
+            let retry = attempted.saturating_add(f.animation.interval)
+            if state.retry && retry > attempted { f.animation.due = .Some(retry) }
+            else { f.animation.playing = false; f.animation.waiting = .None }
+        }
     } else {
         begin_animation(mut f.animation)
         f.popup = .None

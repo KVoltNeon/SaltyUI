@@ -2,6 +2,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <imm.h>
+#include <ole2.h>
+#include <oleacc.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -32,6 +34,56 @@ HWND probe_window(uint64_t id) {
         lstrcmpW(cls, L"SaltyUI.Window") != 0) return nullptr;
     return h;
 }
+}
+
+extern "C" uint32_t sui_probe_passive_roles(uint64_t id, uint32_t phase) {
+    HWND h = probe_window(id);
+    IAccessible *client = nullptr;
+    if (!h || AccessibleObjectFromWindow(h, OBJID_CLIENT, IID_IAccessible,
+            reinterpret_cast<void **>(&client)) != S_OK || !client) return 0;
+    const long roles[] = {ROLE_SYSTEM_TOOLBAR, ROLE_SYSTEM_PROGRESSBAR, ROLE_SYSTEM_LIST,
+                          ROLE_SYSTEM_STATICTEXT, ROLE_SYSTEM_STATICTEXT};
+    const wchar_t *names[] = {L"Actions", L"Transfer", L"Details", L"Folder", L"Shared"};
+    const wchar_t *value = phase == 0 ? L"63%" : phase == 1 ? L"Indexing" : nullptr;
+    long count = 0;
+    bool ok = client->get_accChildCount(&count) == S_OK && count == (phase == 3 ? 0 : 5);
+    if (ok && phase == 3) {
+        VARIANT stale = {}, state = {};
+        stale.vt = VT_I4;
+        stale.lVal = 1;
+        ok = client->get_accState(stale, &state) == E_INVALIDARG;
+        VariantClear(&state);
+    }
+    for (long i = 0; ok && i < count; ++i) {
+        VARIANT child = {}, role = {}, state = {}, hit = {};
+        long x = 0, y = 0, width = 0, height = 0;
+        child.vt = VT_I4;
+        child.lVal = i + 1;
+        BSTR name = nullptr, text = nullptr, action = nullptr;
+        ok = client->get_accRole(child, &role) == S_OK && role.vt == VT_I4 && role.lVal == roles[i] &&
+             client->get_accName(child, &name) == S_OK && name && !lstrcmpW(name, names[i]) &&
+             client->get_accState(child, &state) == S_OK && state.vt == VT_I4 &&
+             !(state.lVal & (STATE_SYSTEM_FOCUSABLE | STATE_SYSTEM_MIXED)) &&
+             !!(state.lVal & STATE_SYSTEM_UNAVAILABLE) == (i == 0 || (phase == 2 && i == 1)) &&
+             client->accLocation(&x, &y, &width, &height, child) == S_OK && width > 0 && height > 0 &&
+             client->accHitTest(x + width / 2, y + height / 2, &hit) == S_OK &&
+             hit.vt == VT_I4 && hit.lVal == child.lVal &&
+             client->get_accDefaultAction(child, &action) == S_FALSE && !action &&
+             client->accDoDefaultAction(child) != S_OK && client->accSelect(SELFLAG_TAKEFOCUS, child) != S_OK;
+        if (ok && i == 1) {
+            HRESULT result = client->get_accValue(child, &text);
+            ok = value ? result == S_OK && text && !lstrcmpW(text, value) : result == S_FALSE && !text;
+        }
+        if (!ok) fprintf(stderr, "MSAA phase %u failed at child %ld\n", phase, i + 1);
+        SysFreeString(name);
+        SysFreeString(text);
+        SysFreeString(action);
+        VariantClear(&role);
+        VariantClear(&state);
+        VariantClear(&hit);
+    }
+    client->Release();
+    return ok;
 }
 
 extern "C" uint32_t sui_probe_send(uint64_t id, uint32_t message, uint32_t word, uint32_t param) {

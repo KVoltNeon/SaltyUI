@@ -59,13 +59,27 @@ pub fn Navigation.pop(mut nav: Navigation) -> bool {
     false
 }
 
+@derive(Copy)
+priv struct NavPage {
+    priv host: u64
+    priv first: u64
+    priv end: u64
+}
+
+priv struct NavFocus {
+    priv host: u64
+    priv target: str
+    priv active: bool = false
+    priv pointer: bool = false
+}
+
 /// Call before showing the tree. Resolve the logical focus ID only on route
 /// changes, so a later repaint respects Tab and pointer focus.
 pub fn Navigation.page(nav: Navigation, mut f: Frame, host: u64, move body: El) -> El {
     let token = "?nav/$host"
     let last = if f.saved_keys is .Some(keys) { keys.lookup(token) } else { f.ids.keys.lookup(token) }
     if nav.version != 0 && last != .Some(nav.version) && !nav.target.is_empty() {
-        f.ids.live.insert("?focus/${nav.target}",host)
+        f.nav_focus.push(NavFocus { host, target: nav.target.clone() })
     }
     f.ids.live.insert(move token,nav.version)
     let screen = page(host,nav.version,move body)
@@ -73,6 +87,66 @@ pub fn Navigation.page(nav: Navigation, mut f: Frame, host: u64, move body: El) 
     // A button shared by two pages cannot inherit an earlier pointer-down.
     screen.cancel_held = last.is_some() && last != .Some(nav.version)
     move screen
+}
+
+priv fn clear_nav_panels(mut f: Frame) {
+    let i = f.panels.len()
+    while i > 0 {
+        i -= 1
+        if f.panels[i].key == 0 { let _ = f.panels.try_remove(i) }
+    }
+}
+
+priv fn page_owned_focus(f: Frame, host: u64, focus: u64) -> bool {
+    if focus == 0 { return true }
+    if !f.staging || f.saved.is_empty() { return false }
+    let count = f.saved[0].order.len()
+    for page in f.pages {
+        if page.host != host { continue }
+        let end = std.num.min(page.end,count)
+        if page.first < end && f.saved[0].order[page.first..end].any({ id => id == focus }) { return true }
+    }
+    false
+}
+
+// Resolve focus before painting when this page owned the previous focus.
+// If an external owner is not yet painted, defer recovery to commit so
+// restore_panel_focus preserves live external focus or paints one ring.
+priv fn begin_page_focus(mut f: Frame, host: u64) {
+    if f.focus_scope != 0 || f.paint_only || f.popup.is_some() { return }
+    let .Some(i) = f.nav_focus.find_index({ item => item.host == host }) else { return }
+    if page_owned_focus(f,host,f.focus) {
+        f.nav_focus[i].pointer = f.focus != 0 && f.pointer_focus == f.focus
+        f.nav_focus[i].active = true
+        f.focus = 0
+        return
+    }
+    f.nav_focus[i].host = 0
+    if f.order.contains(f.focus) { return }
+    let restore = "@${f.nav_focus[i].target}"
+    let empty = Rect.new(0.0,0.0,0.0,0.0)
+    f.panels.push(Panel { key: 0, target: empty, bounds: empty, members: [f.focus], restore: move restore })
+}
+
+priv fn page_focus(mut f: Frame, key: u64, logical: str) {
+    if logical.is_empty() || key == 0 || f.focus_scope != 0 || f.paint_only || f.popup.is_some() { return }
+    let .Some(i) = f.nav_focus.find_index({ item => item.active && item.target == logical }) else { return }
+    if f.nav_focus[i].pointer { f.pointer_focus = key }
+    f.focus = key
+    f.nav_focus[i].active = false
+    f.nav_focus[i].host = 0
+}
+
+priv fn end_page_focus(mut f: Frame, host: u64, first_target: u64) {
+    for i in 0..f.nav_focus.len() {
+        if f.nav_focus[i].host == host {
+            f.nav_focus[i].active = false
+            f.nav_focus[i].host = 0
+        }
+    }
+    if !f.paint_only && first_target < f.order.len() && f.ids.live.contains("?nav/$host") {
+        f.pending_pages.push(NavPage { host, first: first_target, end: f.order.len() })
+    }
 }
 
 /// Header with a permanently visible row and a scroll-driven collapsible region.

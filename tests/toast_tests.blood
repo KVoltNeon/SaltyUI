@@ -163,6 +163,228 @@ test "Alt T moves focus to close and Escape restores the page without running an
     assert !f.animating() && f.tab_order().len() == 1
 }
 
+test "keyboard focus holds toast expiry across pointer leave with no saved return target" {
+    for shortcut in [false,true] {
+        let app = StackApp { stack:ToastStack.new<u64>(7) }
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,280.0))
+        let out = Commands.new()
+        f.focused = true
+        f.set_reduced_motion(true)
+        let _ = app.stack.show("edit","Saved",0,mut out,.{ timeout_ms:1000 },.Some(("Undo",3)))
+        paint_stack(app,mut f)
+        let other = f.path(["other"])
+        let undo = toast_button(f,7,app.stack.items[0].card,"action")
+        if shortcut {
+            let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,time_ns:200000000,data:.{ key:84,modifiers:4 } },mut out)
+        } else {
+            assert f.request_focus(other)
+            let _ = dispatch(mut app,mut f,toast_event(.KeyDown,200,9),mut out)
+        }
+        let _ = dispatch(mut app,mut f,toast_event(.KeyDown,250,9),mut out)
+        let _ = dispatch(mut app,mut f,toast_event(.Move,280,0,10.0,10.0),mut out)
+        let _ = dispatch(mut app,mut f,toast_event(.Leave,300),mut out)
+        assert f.has_focus(undo) && app.stack.expanded && app.stack.paused
+        let _ = dispatch(mut app,mut f,toast_event(.Timeout,1200,7),mut out)
+        let _ = dispatch(mut app,mut f,toast_event(.KeyDown,1250,13),mut out)
+        assert app.ran == 3 && app.stack.items.is_empty() && f.has_focus(other)
+    }
+}
+
+test "a close that transfers keyboard focus to the previous toast keeps its timeout paused" {
+    let app = StackApp { stack:ToastStack.new<u64>(7) }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,440.0,270.0))
+    let out = Commands.new()
+    f.focused = true
+    f.set_reduced_motion(true)
+    let _ = app.stack.show("prior","Prior",0,mut out,.{ timeout_ms:1000 })
+    let edit = app.stack.show("edit","Saved",0,mut out,.{ timeout_ms:1000 },.Some(("Undo",3)))
+    paint_stack(app,mut f)
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,time_ns:100000000,data:.{ key:84,modifiers:4 } },mut out)
+    paint_stack(app,mut f,100)
+    let close = toast_button(f,7,app.stack.items[0].card,"close")
+    assert close != 0 && app.stack.paused
+    let _ = dispatch(mut app,mut f,toast_event(.KeyDown,550,13),mut out)
+    paint_stack(app,mut f,550)
+    assert app.closed == edit && f.has_focus(close)
+    assert app.stack.paused && app.stack.items[0].card.time == 900000000
+    let _ = dispatch(mut app,mut f,toast_event(.Timeout,1500,7),mut out)
+    let _ = dispatch(mut app,mut f,toast_event(.KeyDown,1600,9),mut out)
+    assert !app.stack.paused && app.stack.items[0].card.time == 2500000000
+}
+
+test "Alt T can enter a hovered toast and repeated Tab resumes its remaining timeout" {
+    let app = StackApp { stack:ToastStack.new<u64>(7) }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,280.0))
+    let out = Commands.new()
+    f.focused = true
+    let _ = app.stack.show("edit","Saved",0,mut out,.{ timeout_ms:1000 })
+    paint_stack(app,mut f)
+    let close = toast_button(f,7,app.stack.items[0].card,"close")
+    let _ = dispatch(mut app,mut f,toast_event(.Move,100,0,100.0,200.0),mut out)
+    assert app.stack.expanded && app.stack.paused
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,time_ns:200000000,data:.{ key:84,modifiers:4 } },mut out)
+    assert f.has_focus(close)
+    let _ = dispatch(mut app,mut f,toast_event(.Leave,300),mut out)
+    assert app.stack.paused
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,time_ns:500000000,data:.{ key:9,delta:1.0 } },mut out)
+    assert f.has_focus(f.path(["other"])) && !app.stack.paused && app.stack.items[0].card.time == 1400000000
+}
+
+test "pointer close to one resumes exact remaining timeout while hovered Tab-out waits for Leave" {
+    let app = StackApp { stack:ToastStack.new<u64>(7) }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,440.0,270.0))
+    let out = Commands.new()
+    f.focused = true
+    f.set_reduced_motion(true)
+    let prior = app.stack.show("prior","Prior",0,mut out,.{ timeout_ms:1000 })
+    let edit = app.stack.show("edit","Saved",0,mut out,.{ timeout_ms:1000 })
+    paint_stack(app,mut f)
+    let _ = dispatch(mut app,mut f,toast_event(.Move,100,0,200.0,200.0),mut out)
+    paint_stack(app,mut f,100)
+    let close = toast_button(f,7,app.stack.items[1].card,"close")
+    let cx = 0.0f32
+    let cy = 0.0f32
+    if f.access.entry(close) is .Some(box) { cx = box.x+box.width*0.5; cy = box.y+box.height*0.5 }
+    assert close != 0 && f.hit(cx,cy) == close && app.stack.paused
+    let _ = dispatch(mut app,mut f,toast_event(.Down,200,1,cx,cy),mut out)
+    let _ = dispatch(mut app,mut f,toast_event(.Up,250,1,cx,cy),mut out)
+    paint_stack(app,mut f,250)
+    assert app.closed == edit && !app.stack.expanded && !app.stack.paused
+    assert app.stack.items.len() == 1 && app.stack.items[0].card.id == prior
+    assert app.stack.items[0].card.time == 1150000000
+    let _ = dispatch(mut app,mut f,toast_event(.Move,400,0,200.0,200.0),mut out)
+    assert app.stack.paused && app.stack.items[0].card.time == 750000000
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,time_ns:450000000,data:.{ key:84,modifiers:4 } },mut out)
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,time_ns:500000000,data:.{ key:9,delta:1.0 } },mut out)
+    assert f.has_focus(f.path(["other"])) && app.stack.expanded && app.stack.paused
+    let _ = dispatch(mut app,mut f,toast_event(.Leave,600),mut out)
+    assert !app.stack.paused && app.stack.items[0].card.time == 1350000000
+    let _ = dispatch(mut app,mut f,.{ kind:.Timeout,time_ns:1348999999,data:.{ key:7 } },mut out)
+    assert app.stack.items.len() == 1
+    let _ = dispatch(mut app,mut f,.{ kind:.Timeout,time_ns:1349000000,data:.{ key:7 } },mut out)
+    assert app.stack.items.is_empty()
+}
+
+test "evicting a focused toast resumes expiry while dismissing another keeps focus paused" {
+    let app = StackApp { stack:ToastStack.new<u64>(7) }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,440.0,270.0))
+    let out = Commands.new()
+    f.focused = true
+    f.set_reduced_motion(true)
+    let prior = app.stack.show("prior","Prior",0,mut out,.{ timeout_ms:1000 })
+    let edit = app.stack.show("edit","Saved",0,mut out,.{ timeout_ms:1000 })
+    paint_stack(app,mut f)
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,time_ns:100000000,data:.{ key:84,modifiers:4 } },mut out)
+    paint_stack(app,mut f,100)
+    let close_prior = toast_button(f,7,app.stack.items[0].card,"close")
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,time_ns:150000000,data:.{ key:9,modifiers:1 } },mut out)
+    assert f.has_focus(close_prior) && app.stack.paused
+    assert app.stack.dismiss(edit,200000000,mut out)
+    paint_stack(app,mut f,200)
+    assert f.has_focus(close_prior) && app.stack.expanded && app.stack.paused && app.stack.items[0].card.time == 900000000
+    let _ = dispatch(mut app,mut f,toast_event(.Timeout,1200,7),mut out)
+    assert app.stack.items.len() == 1
+    assert app.stack.show("prior","Updated",1300000000,mut out,.{ timeout_ms:1000 }) == prior
+    paint_stack(app,mut f,1300)
+    assert !app.stack.expanded && !app.stack.paused && app.stack.items[0].card.time == 2300000000
+    let _ = dispatch(mut app,mut f,.{ kind:.Timeout,time_ns:2298999999,data:.{ key:7 } },mut out)
+    assert app.stack.items.len() == 1
+    let _ = dispatch(mut app,mut f,.{ kind:.Timeout,time_ns:2299000000,data:.{ key:7 } },mut out)
+    assert app.stack.items.is_empty()
+}
+
+test "pushing a keyboard-focused toast out of the visible three resumes expiry without input" {
+    for reorder in [false,true] {
+        let app = StackApp { stack:ToastStack.new<u64>(7) }
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,440.0,320.0))
+        let out = Commands.new()
+        f.focused = true
+        f.set_reduced_motion(true)
+        let buried = if reorder { app.stack.show("zero","Zero",0,mut out,.{ timeout_ms:1000 }) } else { 0u64 }
+        let oldest = app.stack.show("one","One",0,mut out,.{ timeout_ms:1000 })
+        let next = app.stack.show("two","Two",0,mut out,.{ timeout_ms:1200 })
+        let _ = app.stack.show("three","Three",0,mut out,.{ timeout_ms:1400 })
+        paint_stack(app,mut f)
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,time_ns:100000000,data:.{ key:84,modifiers:4 } },mut out)
+        paint_stack(app,mut f,100)
+        let idx = if reorder { 1u64 } else { 0u64 }
+        let close_oldest = toast_button(f,7,app.stack.items[idx].card,"close")
+        assert close_oldest != 0
+        if reorder { assert toast_button(f,7,app.stack.items[0].card,"close") == 0 }
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,time_ns:150000000,data:.{ key:9,modifiers:1 } },mut out)
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,time_ns:200000000,data:.{ key:9,modifiers:1 } },mut out)
+        let _ = dispatch(mut app,mut f,toast_event(.Leave,250),mut out)
+        assert f.has_focus(close_oldest) && app.stack.expanded && app.stack.paused
+        let wake = out.items.len()
+        let added = if reorder {
+            app.stack.show("zero","Zero again",300000000,mut out,.{ timeout_ms:1000 })
+        } else {
+            app.stack.show("four","Four",300000000,mut out,.{ timeout_ms:1000 })
+        }
+        paint_stack(app,mut f,300)
+        assert added != 0 && added != buried && f.focus == 0 && !app.stack.expanded && !app.stack.paused
+        assert app.stack.items.len() == 4 && app.stack.items[0].card.id == oldest
+        assert app.stack.items[0].card.time == 1200000000 && app.stack.items[3].card.time == 1300000000
+        assert out.items.len() > wake && out.items[wake] is .After { token,ms } && token == 7 && ms == 900
+        let _ = dispatch(mut app,mut f,.{ kind:.Timeout,time_ns:1198999999,data:.{ key:7 } },mut out)
+        assert app.stack.items.len() == 4
+        let _ = dispatch(mut app,mut f,.{ kind:.Timeout,time_ns:1199000000,data:.{ key:7 } },mut out)
+        assert app.stack.items.len() == 3 && app.stack.items[0].card.id == next
+    }
+}
+
+test "a vertical region keeps keyboard focus paused on a fourth card when another arrives" {
+    let stack = ToastStack.new<u64>(7)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,640.0,400.0))
+    let out = Commands.new()
+    f.focused = true
+    f.set_reduced_motion(true)
+    for i in 0..4u64 { assert stack.show("row-$i","Saved $i",0,mut out,.{ timeout_ms:1000 }) == i+1 }
+    f.begin_at(.{ width:640.0,height:400.0 },0)
+    assert f.toasts(stack,.{},false)
+    f.commit()
+    let first = toast_button(f,7,stack.items[0].card,"close")
+    assert first != 0 && f.request_focus(first)
+    assert stack.handle(toast_event(.Focus,100),f,mut out) is .Changed
+    assert stack.expanded && stack.paused && stack.items[0].card.time == 900000000
+    assert stack.show("row-4","Saved 4",200000000,mut out,.{ timeout_ms:1000 }) == 5
+    assert stack.expanded && stack.paused && stack.items[0].card.time == 900000000
+}
+
+test "window focus regain and pointer-held release preserve keyboard pause with exact expiry" {
+    let app = StackApp { stack:ToastStack.new<u64>(7) }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,280.0))
+    let out = Commands.new()
+    f.focused = true
+    f.set_reduced_motion(true)
+    let _ = app.stack.show("edit","Saved",0,mut out,.{ timeout_ms:1000 })
+    paint_stack(app,mut f)
+    let other = f.path(["other"])
+    let close = toast_button(f,7,app.stack.items[0].card,"close")
+    assert f.request_focus(other) && close != 0
+    let _ = dispatch(mut app,mut f,toast_event(.KeyDown,200,9),mut out)
+    assert f.has_focus(close) && app.stack.paused && app.stack.items[0].card.time == 800000000
+    let _ = dispatch(mut app,mut f,toast_event(.Blur,300),mut out)
+    assert !app.stack.paused && app.stack.items[0].card.time == 1100000000
+    let _ = dispatch(mut app,mut f,toast_event(.Focus,500),mut out)
+    assert f.has_focus(close) && app.stack.expanded && app.stack.paused && app.stack.items[0].card.time == 600000000
+    let _ = dispatch(mut app,mut f,toast_event(.Timeout,1200,7),mut out)
+    let _ = dispatch(mut app,mut f,toast_event(.Cancel,1250),mut out)
+    assert app.stack.items.len() == 1 && app.stack.expanded && app.stack.paused
+    let _ = dispatch(mut app,mut f,toast_event(.Down,1300,1,100.0,200.0),mut out)
+    assert app.stack.held && app.stack.paused
+    let _ = dispatch(mut app,mut f,toast_event(.KeyDown,1350,9),mut out)
+    let _ = dispatch(mut app,mut f,toast_event(.KeyDown,1360,9),mut out)
+    let _ = dispatch(mut app,mut f,toast_event(.Up,1400,1,10.0,10.0),mut out)
+    assert !app.stack.held && f.has_focus(close) && app.stack.expanded && app.stack.paused
+    let _ = dispatch(mut app,mut f,toast_event(.KeyDown,1500,9),mut out)
+    assert f.has_focus(other) && !app.stack.paused && app.stack.items[0].card.time == 2100000000
+    let _ = dispatch(mut app,mut f,.{ kind:.Timeout,time_ns:2098999999,data:.{ key:7 } },mut out)
+    assert app.stack.items.len() == 1
+    let _ = dispatch(mut app,mut f,.{ kind:.Timeout,time_ns:2099000000,data:.{ key:7 } },mut out)
+    assert app.stack.items.is_empty()
+}
+
 test "a modal hides the stack and duplicate keys roll back the committed controls" {
     let s = ToastStack.new<u64>(7)
     let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,280.0))

@@ -21,6 +21,26 @@ Windows runs each desktop command alone after headless work finishes. To split t
 
 ## Local 0.5.0 checks
 
+### Windows follow-up and Linux handoff
+
+The follow-up to `933bc0f` used Windows 11 x64, a 2560 × 1440 desktop at 96 DPI, BLOOD 0.0.26 and Clang 22.1.8. See the [regression index](engineering/gemini-0.5.0/README.md#windows-follow-up-on-933bc0f) and [control comparisons](engineering/authoring-0.5.0.md#windows-comparison-of-existing-controls). The Windows evidence directory is local to that machine. The regression tests run from this checkout.
+
+- Candidate 7 passed all 11 focused checks with `python -B tools/check_changed.py --run --jobs 2 --keep-going`. The run included 1,116 native tests, 115 Python tests, 34 packaged tests, all 14 affected demo and probe builds, and the web and Windows x64 mobile bridge checks. Each bridge ran 10,000 activations. Web and mobile report unavailable native caret geometry and retain the existing fallback. Physical mobile devices were outside this run.
+- The previous candidate passed 15 of 16 headless integration checks, including Studio review, the offscreen scene, the inventory check and the v0.1.0 client. Its failed package check led to the two focus cases below. The corrected package passed pinned and local builds, bad archive and edited-file checks, upgrade and rollback. Keep the snapshot results separate.
+- [Windows IME and accessibility](../tests/services/ime.ps1) checked candidate position, character handling, cancellation, capture, focus and MSAA progress objects, including location, hit testing and removal. The en-US input context supplied neither a nonempty live preedit nor a nonempty `GCS_RESULTSTR`. Both paths were skipped. No screen reader was driven.
+- [GTK input](../tests/services/ime_linux.c) and [ATK](../tests/services/picker_atk.c) ran in an isolated Alpine 3.23.8 x86-64 guest on Xvfb at 96 DPI with GCC 15.2, GTK 3.24.51 and ATK 2.58.3. The probes failed on repeated-key transport and initial state notifications with the old Linux implementation. Both passed after the changes. GTK checked preedit, commit, candidate position and repeat at scales 1 and 2. The ATK probe called the object interface directly. This guest run covered the two native probes only.
+- The packaged navigation recipe initially kept focus on the resize grip while opening a row. It now explicitly focuses the invoking row. A second case keeps focus on the grip and checks continued keyboard resizing through navigation and Back. Both paths are in the [packaged tests](../tests/consumer/recipes.blood.in).
+
+On Linux, use the repository toolchain and run the checks below. The service script includes font and image checks. Its headless option skips ATK, so use a display for the full set. Keep live input-method and assistive technology checks separate.
+
+~~~sh
+python -B tools/check_changed.py --all --plan
+python -B tools/check_changed.py --all --run
+xvfb-run -a -s "-screen 0 1024x768x24 -dpi 96" dbus-run-session -- bash tests/services/picker.sh
+~~~
+
+### Earlier Linux integration
+
 The 2026-12-29 integration run used Arch Linux x86-64, Clang, GTK 3, the LLVM WebAssembly linker and BLOOD 0.0.26. The source manifest in `../SaltyUI-references/parity-050/series/v02/` starts with SHA-256 `9140c987`. It includes the first menu bar, composite roles and civil values. Later [interaction measurements](engineering/authoring-0.5.0.md#measured-control-follow-up) use separate source snapshots.
 
 - The focused plan passed 24 checks, including the 12 regular demos and two probes. All 11 Linux integration checks passed. BLOOD ran 622 tests. Python ran 106 with two Windows-only skips. The offline starter passed 15 tests and the pinned 0.1.0 application passed one.

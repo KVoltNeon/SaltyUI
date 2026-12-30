@@ -60,7 +60,7 @@ enum SuiRole {
     SUI_NOTE, SUI_DESCRIPTION_LIST, SUI_TERM, SUI_DEFINITION
 };
 
-enum { SUI_OFFSCREEN = 1024 };
+enum { SUI_OFFSCREEN = 1024, SUI_INDETERMINATE = 2048 };
 
 static inline int sui_live(const SemanticEntry *item) {
     return item->role == SUI_STATUS || item->role == SUI_ALERT;

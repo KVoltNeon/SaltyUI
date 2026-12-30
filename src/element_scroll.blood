@@ -30,14 +30,15 @@ priv struct RowCursor {
     priv version: u64
     priv height: f32
     priv header: f32 = 0.0
+    priv page: u64 = 1
     priv highlight: u64 = 0
     priv keep_top: bool = false
 }
 
-priv fn cursor_offset(cursor: RowCursor, y: f64, viewport: f32) -> f64 {
+priv fn cursor_offset(cursor: RowCursor, y: f64, viewport: f32, hidden: f32 = 0.0) -> f64 {
     let top = cursor.index.to_f64()*cursor.height.to_f64()
     if cursor.keep_top { return top + y%cursor.height.to_f64() }
-    std.num.min(top,std.num.max(y,top+cursor.height.to_f64()-viewport.to_f64()))
+    std.num.min(top-hidden.to_f64(),std.num.max(y,top+cursor.height.to_f64()-viewport.to_f64()))
 }
 
 /// Use col().named("Notes").grow().scroll() or give the list a fixed height.
@@ -57,7 +58,8 @@ pub fn Frame.virtual_rows(mut f: Frame, name: str, count: u64, height: f32, buil
     virtual_column(mut f,name,count,height,.None,build)
 }
 
-priv fn virtual_column(mut f: Frame, name: str, count: u64, height: f32, cursor: Option<RowCursor>, build: u64 -> El) -> El {
+priv fn virtual_column(mut f: Frame, name: str, count: u64, height: f32, requested: Option<RowCursor>, build: u64 -> El) -> El {
+    let cursor = requested
     let list = col().named(name).identified(name).scroll(.{ anchor: false })
     // The scrolling children already clip their content. Keep the owner's
     // focus cue and the sticky header outside that clip.
@@ -70,10 +72,14 @@ priv fn virtual_column(mut f: Frame, name: str, count: u64, height: f32, cursor:
     // even on the first frame or when a sibling collapses.
     let key = f.identified(name)
     let y = 0.0f64
+    let hidden = 0.0f32
     let version = 0u64
     for p in f.scrolls {
         if p.key != key { continue }
-        if p.cursor is .Some(c) { version = c.version }
+        if p.cursor is .Some(c) {
+            version = c.version
+            if !p.visible.is_empty() { hidden = std.num.max(0.0,p.visible.y-p.info.viewport.y) }
+        }
         y = p.input.goal + pane_motion(f,key,p.input,p.origin).value().to_f64()
         if cursor is .Some(c) && c.version != version { y = p.origin }
         if p.input.intent == .Focus {
@@ -88,8 +94,12 @@ priv fn virtual_column(mut f: Frame, name: str, count: u64, height: f32, cursor:
     }
     let extent = f.bounds.h
     if cursor is .Some(c) {
-        extent = std.num.max(0.0,extent-c.header)
-        if c.version != version && c.index < count { y = cursor_offset(c,y,extent) }
+        // A count change can invalidate a pending reveal between key and
+        // paint. Build and position the same surviving row in both passes.
+        let target = RowCursor { index:std.num.min(c.index,count.saturating_sub(1)),..c }
+        cursor = .Some(target)
+        if c.version != version && count != 0 { y = cursor_offset(target,y,extent+hidden,hidden) }
+        y = std.num.max(0.0,y)+hidden.to_f64()
     }
     let range = visible_rows_at(count,height,y,extent,1)
     let above = range.first.to_f64()*height.to_f64()
@@ -112,10 +122,15 @@ pub struct ScrollInfo {
     pub content: f32
     pub offset: f32 = 0.0
     pub thumb: Rect = .{ x: 0.0,y: 0.0,w: 0.0,h: 0.0 }
+    priv reach: f32 = -1.0
+}
+
+priv fn info_reach(info: ScrollInfo) -> f32 {
+    if info.reach >= 0.0 { info.reach } else { info.viewport.h }
 }
 
 /// Maximum scroll offset in DIPs. Zero means all the content fits.
-pub fn ScrollInfo.limit(info: ScrollInfo) -> f32 { std.num.max(0.0,info.content-info.viewport.h) }
+pub fn ScrollInfo.limit(info: ScrollInfo) -> f32 { std.num.max(0.0,info.content-info_reach(info)) }
 
 /// Read by the list's committed key, for example f.scroll_info(f.path(["notes"])).
 pub fn Frame.scroll_info(f: Frame, key: u64) -> Option<ScrollInfo> {
@@ -188,8 +203,14 @@ priv struct ScrollPane {
     priv fades: Vec<TreeFade> = []
 }
 
+priv fn pane_reach(viewport: Rect, visible: Rect, composite: bool) -> f32 {
+    if composite && !visible.is_empty() && visible.bottom() < viewport.bottom() {
+        std.num.max(0.0,visible.bottom()-viewport.y)
+    } else { viewport.h }
+}
+
 priv fn pane_limit(p: ScrollPane) -> f64 {
-    std.num.max(0.0,p.rows.total()-p.info.viewport.h.to_f64())
+    std.num.max(0.0,p.rows.total()-info_reach(p.info).to_f64())
 }
 
 priv fn scroll_owns(p: ScrollPane, key: u64) -> bool {
@@ -311,6 +332,13 @@ priv fn scroll_goal(mut p: ScrollPane, old: ScrollPane, options: Scroll, staged_
     .None
 }
 
+priv fn scroll_row_box(e: El, p: ScrollPane, row: u64, width: f32, position: f64) -> Rect {
+    let child = e.children[row/2]
+    let w = el_width(child,false,e.stretch,width,.{})
+    let x = align_origin(p.info.viewport.x,width-w,e.horizontal)
+    Rect.new(x,p.info.viewport.y+(p.rows.top(row)-position).to_f32(),w,child.natural_h)
+}
+
 priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: WidgetTheme,
     decorative: bool, origin: Point, offset: Point, mut masks: Vec<ElMask>, parent_fade: f32) {
     let .Some(options) = e.viewport else { return }
@@ -332,7 +360,10 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
                 heights[row_slot(i)] = positive_size(child.natural_h*child.progress).to_f64()
             }
             keys.push(0)
-            keys.push(child.id)
+            // An accordion item is an anonymous column by default. Its
+            // header supplies the row identity across reorder and removal.
+            keys.push(if child.id == 0 && !child.children.is_empty() &&
+                child.children[0].accordion_part is .Header { .. } { child.children[0].id } else { child.id })
         }
         // Spacer elements use ordinary layout units. The height index must
         // retain the exact skipped distances for reveal, identity and hits.
@@ -344,15 +375,22 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
     let viewport = Rect.new(area.x+offset.x,area.y+offset.y,area.w,area.h)
     let previous = f.bounds
     let visible = previous.intersect(viewport)
+    if data is .Some(c) {
+        // Rune pages by the allocated body height. Clip only the reveal
+        // and the scroll limit so the last row can reach the visible edge.
+        let page = std.num.max(1,(viewport.h/c.height).floor().to_u64().saturating_sub(1))
+        data = .Some(RowCursor { page,..c })
+    }
     let composite = data.is_some()
     let width = if composite { area.w } else { std.num.max(0.0,area.w-SCROLL_GUTTER) }
     let clip = Rect.new(viewport.x,viewport.y,width,viewport.h)
-    let info = ScrollInfo { viewport,content: rows.total().to_f32() }
+    let reach = pane_reach(viewport,visible,composite)
+    let info = ScrollInfo { viewport,content: rows.total().to_f32(),reach }
     if !info.content.is_finite() || !finite_rect(viewport) {
         f.failure = bad_view(e.local_name,"scroll","Use finite content and viewport dimensions")
         return
     }
-    let limit = std.num.max(0.0,rows.total()-viewport.h.to_f64())
+    let limit = std.num.max(0.0,rows.total()-reach.to_f64())
     // The fixed header can still own sorting and focus with an empty body.
     let owner = visible
     if data is .Some(c) {
@@ -366,7 +404,7 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
     let position = 0.0f64
     let resized = false
     let reveal = !p.reveal.is_empty()
-    let focus: Option<ScrollStop> = .None
+    let focus: Option<Rect> = .None
     if options.follow_end { p.input.goal = limit }
     for old in f.scrolls {
         if old.key != e.id { continue }
@@ -376,18 +414,32 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
         if old.cursor is .Some(c) { version = c.version }
         position = old.origin
         resized = viewport.w != old.info.viewport.w || viewport.h != old.info.viewport.h
-        focus = scroll_goal(mut p,old,options,staged,fixed)
+        if scroll_goal(mut p,old,options,staged,fixed) is .Some(stop) {
+            let box = scroll_row_box(e,p,stop.row,width,position)
+            let target = scroll_focus_box(mut f,e.children[stop.row/2],box,p.focus,theme)
+            focus = .Some(target ?? Rect.new(box.x,box.y+stop.inset,box.w,stop.height))
+        }
+        if f.pending_focus is .Some(key) && scroll_owns(old,p.focus) {
+            f.pending_focus = .None
+            // Only an enabled return target in the current pane may take focus.
+            for i in 0..e.children.len() {
+                if !p.active || old.input.grip.is_some() { break }
+                let box = scroll_row_box(e,p,row_slot(i),width,position)
+                let .Some(target) = scroll_focus_box(mut f,e.children[i],box,key,theme) else { continue }
+                p.focus = key
+                f.focus = key
+                p.input = ScrollInput { goal:position,direct:true,intent:.Focus }
+                focus = .Some(target)
+                break
+            }
+        }
         reveal = reveal && p.reveal != old.reveal && p.input.intent == .Auto && p.input.grip.is_none()
         break
     }
-    if data is .Some(c) && c.version != version && c.index.to_f64()*c.height.to_f64() < p.rows.total() {
-        p.input = ScrollInput { goal: cursor_offset(c,position,viewport.h) }
-    } else if focus is .Some(stop) {
-        let child = e.children[stop.row/2]
-        let w = el_width(child,false,e.stretch,width,.{})
-        let x = align_origin(viewport.x,width-w,e.horizontal)
-        let box = Rect.new(x,viewport.y+(p.rows.top(stop.row)-position).to_f32(),w,child.natural_h)
-        let target = scroll_focus_box(mut f,child,box,p.focus,theme) ?? Rect.new(x,box.y+stop.inset,w,stop.height)
+    if data is .Some(c) && c.version != version && p.rows.total() > 0.0 {
+        let hidden = if !visible.is_empty() { std.num.max(0.0,visible.y-viewport.y) } else { 0.0 }
+        p.input = ScrollInput { goal: cursor_offset(c,position,reach,hidden) }
+    } else if focus is .Some(target) {
         let low = target.bottom()-p.visible.bottom()
         let high = target.y-p.visible.y
         p.input.goal = std.num.clamp(p.input.goal,position+std.num.min(low,high).to_f64(),position+high.to_f64())
@@ -422,7 +474,8 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
     p.input.goal = goal
     p.input.intent = .Auto
     if !p.active || limit <= 0.0 { p.input.grip = .None }
-    if p.active && !register_control(mut f,e.id,owner,e.role ?? .List,e.local_name,e.value,
+    let label = if e.name.is_empty() { e.local_name } else { e.name }
+    if p.active && !register_control(mut f,e.id,owner,e.role ?? .List,label,e.value,
         e.group_state) {
         f.failure = bad_view(e.local_name,"scroll","Choose a unique name for this list")
         return
@@ -456,7 +509,7 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
                     f.scene.fade_from(before,alpha)
                 }
                 f.paint_only = live
-                if !live { block_pointer(mut f,Rect.new(rect.x,rect.y,rect.w,branch.height),.None,masks) }
+                if !live { block_pointer(mut f,Rect.new(rect.x,rect.y,rect.w,branch.height),.None,masks,false,0,e.id) }
                 gap += branch.height
                 f.animation.playing = true
             } else {
@@ -466,7 +519,7 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
             if !c.open { continue }
         }
         render_el(mut f,c,r,parent,theme,decorative,origin,offset,mut masks,.Down,true,parent_fade)
-        if gap > 0.5 { block_pointer(mut f,rect,.None,masks) }
+        if gap > 0.5 { block_pointer(mut f,rect,.None,masks,false,0,e.id) }
         if data is .Some(cursor) && cursor.highlight != 0 && c.local_name == "${cursor.highlight}" {
             f.scene.stroke(inset(rect,0.5),theme.focus,std.num.max(0.0,c.rounding-0.5),1.0)
         }
@@ -624,12 +677,12 @@ priv fn scroll_event(mut f: Frame, e: Event) -> bool {
         (e.shift() && (e.kind != .KeyDown || e.data.key != 32)) { return false }
     let wheel = e.kind == .Wheel
     if !wheel && (field_hit(f,f.focus).is_some() || pending_editor(f,f.focus) || f.sliders.any({ s => s.key == f.focus }) ||
-        f.segments.any({ group => group.contains(f.focus) })) { return false }
-    let key = if wheel { f.hit(e.data.x,e.data.y) } else { f.focus }
+        f.segments.any({ group => group.enabled.contains(f.focus) })) { return false }
+    let key = if wheel { pointer_hit(f,e.data.x,e.data.y,true) ?? 0 } else { f.focus }
     for p in mut f.scrolls {
         if !p.active || !scroll_owns(p,key) || p.input.grip.is_some() { continue }
         if !wheel && e.data.key == 32 && key != p.key { continue }
-        let h = p.info.viewport.h
+        let h = if p.cursor.is_some() && !p.visible.is_empty() { p.visible.h } else { p.info.viewport.h }
         let precise = wheel && (e.data.key == 1 || e.data.delta.abs() < 1.0)
         let start = if precise && p.input.intent != .Manual { p.origin } else { p.input.goal }
         let delta = if wheel { -e.data.delta*80.0 } else { match e.data.key {

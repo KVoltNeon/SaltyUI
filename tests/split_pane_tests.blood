@@ -93,6 +93,49 @@ test "split capture samples release outside, cancels and never transfers to the 
     assert app.inner == 0.775
 }
 
+test "a new primary press after a lost release cancels the previous split drag" {
+    let app = SplitProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+    draw(app,mut f,.{ width:601.0,height:401.0 })
+    split_event(mut app,mut f,.Down,1,240.5,20.0)
+    split_event(mut app,mut f,.Move,0,300.5,20.0)
+    assert app.outer == 0.5
+    split_event(mut app,mut f,.Down,1,40.0,40.0)
+    assert app.outer == 0.4 && f.pressed == 0 && f.slider_grab.key == 0
+    split_event(mut app,mut f,.Up,1,440.5,20.0)
+    assert app.outer == 0.4
+}
+
+test "a split drag shields its scrolling content without ending on a secondary press" {
+    let app = SplitProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+    let out = Commands.new()
+    for i in 0..3 {
+        f.begin(.{ width:601.0,height:401.0 })
+        let list = col().named("Notes").scroll().child(el().h(800.0))
+        let root = SplitPane { ratio:app.outer }.element("outer","Columns",601.0,move list,el(),ResizePane.Columns)
+        assert f.show_actions<ResizePane>(move root)
+        f.commit()
+        let pane = f.path(["outer","Notes"])
+        let grip = f.path(["outer","grip"])
+        assert f.scroll_info(pane) is .Some(info) && info.limit() == 399.0 && info.offset == 0.0
+        if i == 0 {
+            assert f.hit(34.0,40.0) == pane
+            let _ = dispatch(mut app,mut f,.{kind:.Down,data:.{key:1,x:240.5,y:20.0}},mut out)
+            let _ = dispatch(mut app,mut f,.{kind:.Move,data:.{x:300.5,y:20.0}},mut out)
+            assert app.outer == 0.5 && f.pressed == grip
+        } else if i == 1 {
+            let _ = dispatch(mut app,mut f,.{kind:.Wheel,data:.{x:34.0,y:40.0,delta:-0.5}},mut out)
+            let _ = dispatch(mut app,mut f,.{kind:.Down,data:.{key:2,x:34.0,y:40.0}},mut out)
+            let _ = dispatch(mut app,mut f,.{kind:.Up,data:.{key:2,x:34.0,y:40.0}},mut out)
+            assert f.pressed == grip && f.focus == grip
+        } else {
+            let _ = dispatch(mut app,mut f,.{kind:.Up,data:.{key:1,x:360.5,y:40.0}},mut out)
+            assert (app.outer-0.6).abs() < 0.00001 && f.pressed == 0
+        }
+    }
+}
+
 test "infeasible minima share proportionally without persisting temporary constraints" {
     let app = SplitProbe { outer:0.1 }
     let f = Frame.new(0,0,Rect.new(0.0,0.0,241.0,161.0))
@@ -172,6 +215,79 @@ test "a collapsed split clips the grip on either edge and never edits without av
     assert key != 0 && f.request_focus(key)
     split_event(mut app,mut f,.KeyDown,39)
     assert app.outer == 0.4
+}
+
+test "grow shares and fractional or explicit sizes set the split travel and both pane widths" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,200.0))
+    for mode in 0..3u64 {
+        let wide = mode == 0
+        f.begin(.{ width:if wide { 601.0 } else { 600.0 },height:200.0 })
+        let model = if wide { SplitPane { min_first:120.0,min_second:150.0 } } else { SplitPane {} }
+        let split = model.element("split","Columns",601.0,el().on_press(31,"A"),el().on_press(32,"B"),ResizePane.Columns)
+        let left = if wide { 200.0f32 } else { 0.0 }
+        let size = if wide { 200.0f32 } else { 119.5 }
+        let child = if wide { split.grow() } else if mode == 1 { split.w_fraction(0.4,100.0,240.0) } else { split.w(240.0) }
+        assert f.show(row().child(el().w(left)).child(child.h(200.0)))
+        f.commit()
+        let a = f.target_bounds(31) ?? f.bounds
+        let b = f.target_bounds(32) ?? f.bounds
+        assert a.x == left && a.y == 0.0 && a.w == size && a.h == 200.0
+        assert b.x == left+size+1.0 && b.y == 0.0 && b.w == size && b.h == 200.0
+        let grip = f.path(["split","grip"])
+        assert f.target_bounds(grip) == .Some(Rect.new(left+size-2.5,0.0,6.0,200.0))
+        assert f.request_focus(grip) || f.focus == grip
+        let next = f.slider_change(grip,.{ kind:.KeyDown,data:.{ key:35 } },0.5)
+        assert next == .Some(if wide { 0.625f32 } else { 1.0 })
+    }
+}
+
+test "a vertical divider uses the height set on its composed root" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,301.0,200.0))
+    let model = SplitPane { vertical:true }
+    let split = model.element("split","Rows",401.0,el(),el(),ResizePane.Rows)
+    assert f.show(col().child(split.h(100.0)))
+    f.commit()
+    assert f.target_bounds(f.path(["split","grip"])) == .Some(Rect.new(0.0,47.0,301.0,6.0))
+}
+
+test "a reversed split drag commits the drawn minimum while cancellation restores the preference" {
+    for cancel in [true,false] {
+        let app = SplitProbe { outer:0.1 }
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+        draw(app,mut f,.{ width:601.0,height:401.0 })
+        split_event(mut app,mut f,.Down,1,120.0,25.0)
+        split_event(mut app,mut f,.Move,0,180.0,25.0)
+        split_event(mut app,mut f,.Move,0,60.0,25.0)
+        split_event(mut app,mut f,if cancel { Kind.Cancel } else { Kind.Up },1,60.0,25.0)
+        assert app.outer == if cancel { 0.1 } else { 0.2 }
+    }
+}
+
+test "zero space during a captured split prevents further travel" {
+    let app = SplitProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+    draw(app,mut f,.{ width:601.0,height:401.0 })
+    split_event(mut app,mut f,.Down,1,240.0,25.0)
+    split_event(mut app,mut f,.Move,0,300.0,25.0)
+    draw(app,mut f,.{ width:1.0,height:401.0 })
+    split_event(mut app,mut f,.Move,0,360.0,25.0)
+    split_event(mut app,mut f,.Up,1,420.0,25.0)
+    assert app.outer == 0.5 && f.pressed == 0
+}
+
+test "unrelated keys before a paint keep a split drag aligned with its pointer" {
+    let app = SplitProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+    let out = Commands.new()
+    f.focused = true
+    draw_at(app,mut f,.{ width:601.0,height:401.0 },1000000000)
+    split_event(mut app,mut f,.Down,1,240.0,25.0)
+    let _ = dispatch(mut app,mut f,.{kind:.Move,data:.{ x:360.0,y:25.0 }},mut out)
+    split_event(mut app,mut f,.KeyDown,65)
+    assert app.outer == 0.6 && f.hit(360.0,25.0) == f.pressed && f.pressed != 0
+    let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:27}},mut out)
+    split_event(mut app,mut f,.Blur,0)
+    assert app.outer == 0.4 && f.hit(240.0,25.0) == f.path(["outer","grip"])
 }
 
 test "locking a held divider drops capture and keeps the nested grip interactive" {
@@ -331,5 +447,143 @@ test "a same-axis split uses its clipped allocation for drag and keeps a smaller
             let edge = if small { 120.5f32 } else { 480.5f32 }
             assert f.hit(if vertical { 20.0 } else { edge },if vertical { edge } else { 20.0 }) == parent
         }
+    }
+}
+
+test "explicit pane sizes keep unconstrained axes and snap constraint or collapsed changes" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,400.0))
+    f.set_reduced_motion(false)
+    for step in 0..3u64 {
+        let tight = step == 1
+        let min_first = if tight { 375.0f32 } else { 150.0 }
+        let grip_x = if tight { 372.5f32 } else { 297.5 }
+        let second_x = if tight { 376.0f32 } else { 301.0 }
+        f.begin_at(.{ width:601.0,height:400.0 },1000000000+step*50000000)
+        let split = SplitPane { ratio:0.5,min_first,min_second:150.0 }.element("split","Columns",601.0,
+            el().size(180.0,120.0).on_press(41,"First"),
+            el().size(220.0,160.0).on_press(42,"Second"),
+            ResizePane.Columns)
+        assert f.show(col().child(move split))
+        f.commit()
+        let grip = f.path(["split","grip"])
+        assert f.target_bounds(41) == .Some(Rect.new(0.0,0.0,180.0,120.0))
+        assert f.target_bounds(42) == .Some(Rect.new(second_x,0.0,220.0,160.0))
+        assert f.target_bounds(grip) == .Some(Rect.new(grip_x,0.0,6.0,160.0))
+        assert !f.animating()
+    }
+    f.begin_at(.{ width:601.0,height:400.0 },1150000000)
+    let collapsed = SplitPane { ratio:0.5,min_first:150.0,min_second:150.0 }.element("split","Columns",601.0,
+        el().size(180.0,120.0).on_press(41,"First"),
+        el().size(220.0,160.0).on_press(42,"Second"),
+        ResizePane.Columns).w(0.0)
+    assert f.show(col().child(move collapsed))
+    f.commit()
+    assert f.target_bounds(f.path(["split","grip"])).is_none()
+    f.begin_at(.{ width:601.0,height:400.0 },1200000000)
+    let expanded = SplitPane { ratio:0.75,min_first:150.0,min_second:150.0 }.element("split","Columns",601.0,
+        el().size(180.0,120.0).on_press(41,"First"),
+        el().size(220.0,160.0).on_press(42,"Second"),
+        ResizePane.Columns)
+    assert f.show(col().child(move expanded))
+    f.commit()
+    assert f.target_bounds(42) == .Some(Rect.new(451.0,0.0,150.0,160.0))
+    assert f.target_bounds(f.path(["split","grip"])) == .Some(Rect.new(447.5,0.0,6.0,160.0))
+    assert !f.animating()
+    let vf = Frame.new(0,0,Rect.new(0.0,0.0,600.0,401.0))
+    vf.begin(.{ width:600.0,height:401.0 })
+    let vsplit = SplitPane { vertical:true,ratio:0.5 }.element("vsplit","Rows",401.0,
+        el().size(180.0,250.0).on_press(43,"Top"),
+        el().size(260.0,120.0).on_press(44,"Bottom"),
+        ResizePane.Rows)
+    assert vf.show(row().child(move vsplit))
+    vf.commit()
+    assert vf.target_bounds(43) == .Some(Rect.new(0.0,0.0,180.0,200.0))
+    assert vf.target_bounds(44) == .Some(Rect.new(0.0,201.0,260.0,120.0))
+    assert vf.target_bounds(vf.path(["vsplit","grip"])) == .Some(Rect.new(0.0,197.5,260.0,6.0))
+}
+
+priv fn draw_nested_scroll(app: SplitProbe, mut f: Frame) {
+    f.begin(.{ width:601.0,height:401.0 })
+    let list = col().named("Notes").h(401.0).scroll().child(el().w(200.0).h(800.0))
+    let inner = SplitPane { vertical:true,ratio:app.inner,min_first:80.0,min_second:90.0,disabled:app.locked }
+        .element("inner","Rows",401.0,el().size(300.0,150.0),el().size(300.0,150.0),ResizePane.Rows)
+    let root = SplitPane { ratio:app.outer,min_first:120.0,min_second:150.0 }
+        .element("outer","Columns",601.0,move list,move inner,ResizePane.Columns)
+    assert f.show_actions<ResizePane>(move root)
+    f.commit()
+}
+
+test "nested split press shields sibling scroll and outer grip and clears on lock" {
+    let app = SplitProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+    let out = Commands.new()
+    draw_nested_scroll(app,mut f)
+    let pane = f.path(["outer","Notes"])
+    let outer = f.path(["outer","grip"])
+    let inner = f.path(["outer","inner","grip"])
+    assert f.hit(34.0,40.0) == pane && f.hit(420.0,200.5) == inner
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:.{ key:1,x:420.0,y:200.5 } },mut out)
+    draw_nested_scroll(app,mut f)
+    assert f.hit(34.0,40.0) == 0 && f.hit(240.5,200.5) == 0 && f.hit(420.0,200.5) == inner
+    let _ = dispatch(mut app,mut f,.{ kind:.Wheel,data:.{ x:34.0,y:40.0,delta:-0.5 } },mut out)
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:.{ key:2,x:34.0,y:40.0 } },mut out)
+    let _ = dispatch(mut app,mut f,.{ kind:.Up,data:.{ key:2,x:34.0,y:40.0 } },mut out)
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:.{ key:2,x:240.5,y:200.5 } },mut out)
+    let _ = dispatch(mut app,mut f,.{ kind:.Up,data:.{ key:2,x:240.5,y:200.5 } },mut out)
+    assert f.pressed == inner && f.focus == inner
+    draw_nested_scroll(app,mut f)
+    assert f.scroll_info(pane) is .Some(still) && still.offset == 0.0
+    let _ = dispatch(mut app,mut f,.{ kind:.Move,data:.{ x:420.0,y:240.5 } },mut out)
+    assert (app.inner-0.6).abs() < 0.00001
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:9 } },mut out)
+    assert f.focus == outer
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:39 } },mut out)
+    assert app.outer == 0.4
+    draw_nested_scroll(app,mut f)
+    app.locked = true
+    draw_nested_scroll(app,mut f)
+    assert f.pressed == 0 && f.hit(34.0,40.0) == pane && f.hit(240.5,200.5) == outer
+    let _ = dispatch(mut app,mut f,.{ kind:.Wheel,data:.{ x:34.0,y:40.0,delta:-0.5 } },mut out)
+    draw_nested_scroll(app,mut f)
+    assert f.scroll_info(pane) is .Some(scrolled) && scrolled.offset > 0.0
+    app.locked = false
+    draw_nested_scroll(app,mut f)
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:.{ key:1,x:420.0,y:240.5 } },mut out)
+    let _ = dispatch(mut app,mut f,.{ kind:.Move,data:.{ x:420.0,y:280.5 } },mut out)
+    assert (app.inner-0.7).abs() < 0.00001
+    draw_nested_scroll(app,mut f)
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:.{ key:1,x:34.0,y:40.0 } },mut out)
+    assert (app.inner-0.6).abs() < 0.00001 && f.pressed == 0 && f.slider_grab.key == 0
+}
+
+test "lost capture reversal and repeated grip press preserve the pre-drag preference" {
+    let app = SplitProbe { outer:0.1 }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+    draw(app,mut f,.{ width:601.0,height:401.0 })
+    split_event(mut app,mut f,.Down,1,120.0,25.0)
+    split_event(mut app,mut f,.Move,0,180.0,25.0)
+    assert app.outer == 0.3
+    split_event(mut app,mut f,.Move,0,60.0,25.0)
+    assert app.outer == 0.2
+    split_event(mut app,mut f,.Down,1,120.0,25.0)
+    assert app.outer == 0.1
+    split_event(mut app,mut f,.Move,0,60.0,25.0)
+    assert app.outer == 0.1
+    split_event(mut app,mut f,.Move,0,180.0,25.0)
+    assert app.outer == 0.3
+    split_event(mut app,mut f,.KeyDown,27)
+    assert app.outer == 0.1 && f.pressed == 0
+    for cancel in [false,true] {
+        let high = SplitProbe { outer:0.9 }
+        let hf = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+        draw(high,mut hf,.{ width:601.0,height:401.0 })
+        split_event(mut high,mut hf,.Down,1,450.0,25.0)
+        split_event(mut high,mut hf,.Move,0,390.0,25.0)
+        assert (high.outer-0.65).abs() < 0.00001
+        split_event(mut high,mut hf,.Move,0,510.0,25.0)
+        assert (high.outer-0.75).abs() < 0.00001
+        split_event(mut high,mut hf,if cancel { Kind.Blur } else { Kind.Up },1,510.0,25.0)
+        let expected = if cancel { 0.9f32 } else { 0.75f32 }
+        assert (high.outer-expected).abs() < 0.00001 && hf.pressed == 0
     }
 }

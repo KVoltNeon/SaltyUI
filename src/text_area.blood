@@ -8,6 +8,8 @@ priv struct AreaRow {
     priv last: u64
     priv shift: f32 = 0.0
     priv rtl: bool = false
+    priv base: Option<bool> = .None
+    priv visual: bool = false
 }
 
 priv struct AreaHit {
@@ -23,7 +25,7 @@ priv fn area_leading(size: f32) -> f32 { std.num.max(size,(size*2.7).round()*0.5
 priv fn area_rows(mut f: Frame, text: str, width: f32, size: f32) -> Vec<AreaRow> {
     let bounds = Rect.new(0.0,0.0,width,std.f32.MAX)
     let fit = TextFit { bounds }
-    let lines = break_lines(mut f,text,bounds,.{ size, weight: 400, overflow: .Wrap },mut fit)
+    let lines = break_lines(mut f,text,bounds,.{ size, weight: 400, overflow: .Wrap },mut fit,true)
     let rows: Vec<AreaRow> = []
     for line in lines {
         rows.push(AreaRow { first: line.first, last: line.first+line.text.len() })
@@ -62,13 +64,38 @@ priv fn area_index(rows: [AreaRow], caret: u64, upstream: Option<u64>) -> u64 {
 
 // The committed layout can predate a queued edit. Never slice a newer value
 // at a previous layout's UTF-8 offsets. Fall back to Document in that case.
-priv fn navigate_area(mut field: Field, area: AreaHit, e: Event) -> bool {
+priv fn navigate_area(mut field: Field, area: AreaHit, cursors: [CursorLine], e: Event) -> bool {
     let key = e.data.key
     if e.control() || e.alt() || !((key >= 33 && key <= 36) || key == 38 || key == 40) ||
         area.text != field.document.text() { return false }
     let index = area_index(area.rows,field.document.caret(),field.upstream)
     let step = if key <= 34 { std.num.max(1,(area.bounds.h/area.height).to_u64()) } else { 1u64 }
+    let from = area.rows[index]
+    let at = field.document.caret()-from.first
+    // Keep the same horizontal goal through short or reversed rows. The
+    // document's grapheme column remains the fallback for unmeasured text.
+    if field.document.column.is_none() {
+        field.goal_x = .None
+        for line in cursors {
+            if line.owner == field.key && line.first == from.first &&
+                line.offsets.find_index({ edge => edge == at }) is .Some(stop) {
+                field.goal_x = .Some(from.shift+line.positions[stop])
+            }
+        }
+    }
     field.upstream = navigate_rows(mut field.document,area.rows,index,key,step,e.shift())
+    if field.document.column is .Some(column) && field.goal_x is .Some(x) {
+        let to = area.rows[area_index(area.rows,field.document.caret(),field.upstream)]
+        for line in cursors {
+            if line.owner == field.key && line.first == to.first && !line.positions.is_empty() &&
+                (from.visual || to.visual) {
+                let stop = nearest_cursor(line,x-to.shift,field.document.caret()-to.first)
+                field.document.select(to.first+stop,e.shift())
+                field.document.column = .Some(column)
+                break
+            }
+        }
+    }
     true
 }
 
@@ -123,8 +150,11 @@ priv fn hit_area(mut field: Field, area: AreaHit, e: Event, x: f32, size: f32, m
     }
     let y = std.num.max(0.0,e.data.y-area.bounds.y+area.offset)
     let row = area.rows[std.num.min(area.rows.len()-1,(y/area.height).to_u64())]
-    field.upstream = .Some(document_offset(field,row.last))
-    out.send(.Hit { value: area.text[row.first..row.last].clone(), x: e.data.x-x-row.shift, size, weight: 400, start: row.first })
+    // Hit replies use displayed offsets until Field.handle maps the result.
+    field.upstream = .Some(row.last)
+    let value = area.text[row.first..row.last].clone()
+    if row.base is .Some(rtl) { value = "${direction_mark(rtl)}$value" }
+    out.send(.Hit { value: move value, x: e.data.x-x-row.shift, size, weight: 400, start: row.first })
 }
 
 priv fn draw_area(mut f: Frame, field: Field, area: Rect, label: str, style: WidgetStyle, live: bool, focused: bool) {
@@ -134,11 +164,23 @@ priv fn draw_area(mut f: Frame, field: Field, area: Rect, label: str, style: Wid
     let text = field_display(field,composing)
     let rows = area_rows(mut f,text,area.w,t.size)
     let (first,last,caret) = field_marks(field,text,composing)
-    let active = area_index(rows,caret,field.upstream)
+    // Preedit can join a neighboring grapheme and change its byte offsets.
+    // Transfer the committed side to the displayed cursor, preserving the
+    // original affinity for cancellation. A leading cursor starts its row.
+    let side = field.upstream
+    if composing {
+        side = if caret > first && side == .Some(field.document.caret()) { .Some(caret) } else { .None }
+    }
+    let active = area_index(rows,caret,side)
     let height = area_leading(t.size)
     let top = active.to_f32()*height
-    let offset = if focused && !field.detached { caret_scroll(f,field,top,height,area.h) } else { field.offset }
+    let restore = !focused && live && !field.read_only && panel_restore_candidate(f,field.key,style)
+    let offset = if (focused || restore) && !field.detached { caret_scroll(f,field,top,height,area.h) } else { field.offset }
     let range = visible_rows(rows.len(),height,offset,area.h,0)
+    // One page in either direction covers queued PageUp/PageDown followed
+    // by an arrow. Only visible lines contribute paint and hit regions.
+    let page = if focused && !composing { std.num.max(1,(area.h/height).to_u64()) } else { 0u64 }
+    let shaped = visible_rows(rows.len(),height,offset,area.h,page)
     let selection = (t.focus & 0xffffff00) | 77
     // The bar starts after the final glyph. Let it occupy the padding
     // without changing the wrap width or pointer origin.
@@ -150,22 +192,45 @@ priv fn draw_area(mut f: Frame, field: Field, area: Rect, label: str, style: Wid
             color: (t.muted & 0xffffff00) | ((t.muted & 255)*4/5), overflow: .Wrap, vertical: .Start },true)
     }
     let active_rtl = false
-    for i in range.first..range.end {
+    let paragraph_end = 0u64
+    let rtl = false
+    let visual = false
+    let mixed = false
+    for i in shaped.first..shaped.end {
         let row = rows[i]
         let value = text[row.first..row.last].clone()
-        if focused && !composing && i == active {
-            request_cursor_line(mut f.metrics,field.key,row.first,value,t.size)
-        }
         let width = if value.is_empty() { 0.0 } else { f.label_width(value,t.size,400) }
-        let rtl = editor_rtl(mut f,value,width,t.size)
+        let local_rtl = editor_rtl(mut f,value,width,t.size)
+        if i >= paragraph_end {
+            // A scrolled viewport can begin midway through a paragraph.
+            let begin = i
+            while begin > 0 && rows[begin-1].last == rows[begin].first { begin -= 1 }
+            paragraph_end = i+1
+            while paragraph_end < rows.len() && rows[paragraph_end-1].last == rows[paragraph_end].first {
+                paragraph_end += 1
+            }
+            rtl = local_rtl
+            if paragraph_end > begin+1 {
+                let paragraph = text[rows[begin].first..rows[paragraph_end-1].last].clone()
+                let full = f.label_width(paragraph,t.size,400)
+                rtl = editor_rtl(mut f,paragraph,full,t.size)
+                visual = mixed_line(paragraph)
+            } else { visual = mixed_line(value) }
+            mixed = mixed || visual
+        }
+        rows[i].visual = visual
+        if rtl != local_rtl && !value.is_empty() { rows[i].base = .Some(rtl) }
         if i == active { active_rtl = rtl }
-        let shift = if rtl { std.num.max(0.0,area.w-width) } else { 0.0 }
+        let shift = if rtl { area.w-width } else { 0.0 }
         rows[i].shift = shift
         rows[i].rtl = rtl
+        if i < range.first || i >= range.end { continue }
+        if rows[i].base is .Some(base) { value = "${direction_mark(base)}$value" }
+        let prefix = value.len()-(row.last-row.first)
         let r = Rect.new(area.x+shift,area.y+i.to_f32()*height-range.offset,area.w-shift,height)
         let start = f.scene.bytes.len()
-        let a = std.num.clamp(first,row.first,row.last)-row.first
-        let b = std.num.clamp(last,row.first,row.last)-row.first
+        let a = std.num.clamp(first,row.first,row.last)-row.first+prefix
+        let b = std.num.clamp(last,row.first,row.last)-row.first+prefix
         if focused && a < b {
             f.scene.selection(r,value,a,b,t.size,selection,400)
             if composing {
@@ -177,12 +242,29 @@ priv fn draw_area(mut f: Frame, field: Field, area: Rect, label: str, style: Wid
             f.scene.fill(Rect.new(x,r.y,t.size*0.3,height),selection,1.0)
         }
         scene_text(mut f.scene,r,value,t.size,if style.disabled { t.disabled } else { t.text },400,start)
-        if focused && !field.read_only && i == active {
+        if (focused || restore) && !field.read_only && i == active {
             let line = Rect.new(r.x,r.y,r.w+bar,r.h)
-            editor_caret(mut f.scene,line,value,caret-row.first,t.size,t.text,400,!composing && first != last,.Some(start),f.scale)
+            let stop = if caret == row.first { 0u64 } else { caret-row.first+prefix }
+            if width > area.w {
+                // Keep hanging trailing-space carets and IME anchors inside the field clip.
+                let at = cursor_x(mut f,value,stop,t.size)
+                let clamped = std.num.clamp(r.x+at,area.x,area.right())
+                line = Rect.new(clamped-at,r.y,std.num.max(r.w,std.num.max(width,at)+1.0)+bar,r.h)
+            }
+            if focused {
+                editor_caret(mut f.scene,line,value,stop,t.size,t.text,400,!composing && first != last,.Some(start),f.scale)
+            } else {
+                defer_editor_caret(mut f,field.key,area,clip,style,line,value,stop,t.size,t.text,!composing && first != last)
+            }
         }
     }
     f.scene.unclip()
+    if (focused || restore) && !composing && mixed {
+        for i in shaped.first..shaped.end {
+            let row = rows[i]
+            request_cursor_line(mut f.metrics,field.key,row.first,text[row.first..row.last].clone(),t.size,row.base,true)
+        }
+    }
     if live && !style.disabled {
         let hit = AreaHit { rows: move rows, text: text.clone(), bounds: area, height, offset: range.offset }
         f.fields.push(FieldHit { key: field.key, x: area.x, rtl:active_rtl, size: t.size, area: .Some(move hit) })

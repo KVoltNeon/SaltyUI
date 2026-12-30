@@ -236,6 +236,69 @@ test "repeated chord-prefix stroke suppresses its paired Text while held" {
     assert !map.suppress_text(Event { kind: .Text, data: Packet {}, text: "x", time_ns: 61 })
 }
 
+test "a held chord stroke leaves the prefix and deadline intact" {
+    let tree = keymap_tree(10)
+    let map = Keymap.new(200)
+    assert map.bind(KeyBinding.new(20,75,2,7),[Keystroke.new(67,2)],0)
+    let k = Packet { key:75,modifiers:2 }
+    assert map.handle_event(tree,20,.{ kind:.KeyDown,data:k,time_ns:10 }).is_empty()
+    assert map.handle_event(tree,20,.{ kind:.KeyDown,data:.{ delta:1.0,..k },time_ns:20 }).is_empty()
+    assert map.pending_len() == 1 && map.pending_deadline() == .Some(210)
+    let hit = map.handle_event(tree,20,.{ kind:.KeyDown,data:.{ key:67,modifiers:2 },time_ns:40 })
+    assert hit.len() == 1 && hit[0] == .Action(7)
+}
+
+test "modifiers leave pending strokes intact until the focus route changes" {
+    let tree = keymap_tree(10)
+    let map = Keymap.new(200)
+    assert map.bind(KeyBinding.new(20,75,2,7),[Keystroke.new(67,2)],0)
+    let k = Packet { key:75,modifiers:2 }
+    assert map.handle_event(tree,20,.{ kind:.KeyDown,data:k,time_ns:10 }).is_empty()
+    for key in [0u64,16,17,18,91,92,160,161,162,163,164,165] {
+        let event = Event { kind:.KeyDown,data:.{ key,modifiers:2 },time_ns:30 }
+        assert !map.suppress_text(event) && map.handle_event(tree,20,event).is_empty()
+        assert map.pending_len() == 1 && map.pending_deadline() == .Some(210)
+    }
+    assert map.suppress_text(.{ kind:.Text,data:.{},text:"k" })
+    assert map.handle_event(tree,10,.{ kind:.Focus,data:.{},time_ns:40 }).is_empty() && map.pending_len() == 0
+    let result = map.handle_event(tree,20,.{ kind:.KeyDown,data:.{ key:67,modifiers:2 },time_ns:45 })
+    assert result.len() == 1 && result[0] == .Replay(Keystroke.new(67,2))
+}
+
+test "idle repeats replay printable prefixes or dispatch a complete shortcut without buffering" {
+    let tree = InputTree.new()
+    let map = Keymap.new(100)
+    let repeat = Event { kind:.KeyDown,data:.{ key:71,delta:1.0 },time_ns:20 }
+    let g = Keystroke.new(71,0)
+    assert map.bind(KeyBinding.new(0,71,0,8),[g],0)
+    let plain = map.handle_event(tree,0,repeat)
+    assert plain.len() == 1 && plain[0] == .Replay(g) && map.pending_len() == 0
+    assert !map.suppress_text(.{ kind:.Text,data:.{},text:"g" })
+    assert map.bind(KeyBinding.new(0,71,0,9),[],0)
+    let hit = map.handle_event(tree,0,repeat)
+    assert hit.len() == 1 && hit[0] == .Action(9) && map.pending_len() == 0
+    assert map.suppress_text(.{ kind:.Text,data:.{},text:"g" })
+    assert map.handle_event(tree,0,.{ kind:.KeyDown,data:.{ key:71 },time_ns:21 }).is_empty()
+    assert map.handle_event(tree,0,repeat).is_empty() && map.pending_len() == 1
+    assert map.handle_event(tree,0,.{ kind:.KeyDown,data:.{ key:71 },time_ns:23 })[0] == .Action(8)
+}
+
+test "committed text releases the IME even without a closing composition event" {
+    let tree = InputTree.new()
+    let map = Keymap.new(100)
+    assert map.bind(KeyBinding.new(0,75,2,7),[],0)
+    for suppress in [false,true] {
+        assert map.handle_event(tree,0,.{ kind:.Composition,data:.{},text:"ka" }).is_empty()
+        assert map.is_composing()
+        let commit = Event { kind:.Text,data:.{},text:"か" }
+        if suppress { assert !map.suppress_text(commit) }
+        else { assert map.handle_event(tree,0,commit).is_empty() }
+        assert !map.is_composing()
+        let hit = map.handle_event(tree,0,.{ kind:.KeyDown,data:.{ key:75,modifiers:2 } })
+        assert hit.len() == 1 && hit[0] == .Action(7)
+    }
+}
+
 test "handle_event expires before escape" {
     let t = InputTree.new()
     let m = Keymap.new(10)
@@ -253,4 +316,186 @@ test "queued keyup before translated WM_CHAR" {
     let _ = m.handle_event(t,0,Event { kind: .KeyUp, data: Packet { key: 71 }, time_ns: 2 })
     assert m.pending_len() == 1
     assert m.suppress_text(Event { kind: .Text, data: Packet {}, text: "g", time_ns: 3 })
+}
+
+test "focus change, focus-moving pointer down and cancel clear stale IME composition" {
+    let tree = keymap_tree(10)
+    let moved = keymap_tree(11)
+    let map = Keymap.new(200)
+    assert map.bind(KeyBinding.new(0,75,2,7), [], 0)
+    let ctrl_k = Event { kind: .KeyDown, data: Packet { key: 75, modifiers: 2 }, time_ns: 30 }
+    assert map.handle_event(tree,20,.{ kind:.Composition,data:.{},text:"ni",time_ns:10 }).is_empty()
+    assert map.is_composing()
+    assert map.handle_event(tree,20,ctrl_k).is_empty()
+    let switched = map.handle_event(tree,10,ctrl_k)
+    assert switched.len() == 1 && switched[0] == .Action(7) && !map.is_composing()
+    assert map.handle_event(tree,20,.{ kind:.Composition,data:.{},text:"ni",time_ns:40 }).is_empty()
+    assert map.handle_event(moved,20,.{ kind:.Focus,data:.{},time_ns:50 }).is_empty() && !map.is_composing()
+    let after_move = map.handle_event(moved,20,ctrl_k)
+    assert after_move.len() == 1 && after_move[0] == .Action(7)
+    assert map.handle_event(tree,20,.{ kind:.Composition,data:.{},text:"ni",time_ns:55 }).is_empty()
+    assert map.handle_event(tree,10,.{ kind:.Down,data:.{ key:1 },time_ns:60 }).is_empty() && !map.is_composing()
+    let after_down = map.handle_event(tree,10,ctrl_k)
+    assert after_down.len() == 1 && after_down[0] == .Action(7)
+    assert map.handle_event(tree,20,.{ kind:.Composition,data:.{},text:"ni",time_ns:65 }).is_empty()
+    assert map.handle_event(tree,20,.{ kind:.Cancel,data:.{},time_ns:70 }).is_empty() && !map.is_composing()
+    let after_cancel = map.handle_event(tree,20,ctrl_k)
+    assert after_cancel.len() == 1 && after_cancel[0] == .Action(7)
+}
+
+test "timeout, modifier expiry and focus change clear stale text suppression" {
+    let tree = keymap_tree(10)
+    let map = Keymap.new(200)
+    let k = Keystroke.new(75,2)
+    assert map.bind(KeyBinding.new(20,75,2,7), [Keystroke.new(67,2)], 0)
+    assert map.handle_event(tree,20,.{ kind:.KeyDown,data:.{ key:75,modifiers:2 },time_ns:10 }).is_empty()
+    let timed = map.handle_event(tree,20,.{ kind:.Timeout,data:.{},time_ns:210 })
+    assert timed.len() == 1 && timed[0] == .Replay(k) && map.pending_len() == 0
+    assert !map.suppress_text(.{ kind:.Text,data:.{},text:"x",time_ns:211 })
+    assert map.handle_event(tree,20,.{ kind:.KeyDown,data:.{ key:75,modifiers:2 },time_ns:300 }).is_empty()
+    let by_mod = map.handle_event(tree,20,.{ kind:.KeyDown,data:.{ key:17,modifiers:2 },time_ns:500 })
+    assert by_mod.len() == 1 && by_mod[0] == .Replay(k) && map.pending_len() == 0
+    assert !map.suppress_text(.{ kind:.Text,data:.{},text:"y",time_ns:501 })
+    assert map.bind(KeyBinding.new(20,74,2,8), [], 0)
+    let hit = map.handle_event(tree,20,.{ kind:.KeyDown,data:.{ key:74,modifiers:2 },time_ns:600 })
+    assert hit.len() == 1 && hit[0] == .Action(8)
+    assert map.handle_event(tree,10,.{ kind:.Focus,data:.{},time_ns:610 }).is_empty()
+    assert !map.suppress_text(.{ kind:.Text,data:.{},text:"z",time_ns:611 })
+}
+
+test "same-scope pointer presses preserve IME composition and cancel pending chords" {
+    let tree = keymap_tree(10)
+    let map = Keymap.new(200)
+    assert map.bind(KeyBinding.new(0,75,2,7), [], 0)
+    let ctrl_k = Event { kind: .KeyDown, data: Packet { key: 75, modifiers: 2 }, time_ns: 30 }
+    for down in [
+        Event { kind:.Down,data:Packet { key: 1 },time_ns:20 },
+        Event { kind:.Down,data:Packet { key: 2,modifiers:8 },time_ns:25 },
+    ] {
+        assert map.handle_event(tree,20,.{ kind:.Composition,data:.{},text:"ni",time_ns:10 }).is_empty()
+        assert map.is_composing()
+        assert map.handle_event(tree,20,down).is_empty()
+        assert map.is_composing()
+        assert map.handle_event(tree,20,ctrl_k).is_empty()
+    }
+    assert map.handle_event(tree,10,.{ kind:.Down,data:.{ key:2 },time_ns:40 }).is_empty()
+    assert !map.is_composing()
+    let hit = map.handle_event(tree,10,ctrl_k)
+    assert hit.len() == 1 && hit[0] == .Action(7)
+    assert map.bind(KeyBinding.new(20,75,2,9), [Keystroke.new(67,2)], 0)
+    for down in [
+        Event { kind:.Down,data:Packet { key: 1 },time_ns:60 },
+        Event { kind:.Down,data:Packet { key: 2 },time_ns:70 },
+    ] {
+        assert map.handle_event(tree,20,.{ kind:.KeyDown,data:.{ key:75,modifiers:2 },time_ns:50 }).is_empty()
+        assert map.pending_len() == 1
+        assert map.handle_event(tree,20,down).is_empty()
+        assert map.pending_len() == 0
+    }
+}
+
+priv struct KeymapEditorApp {
+    priv editor: Field
+    priv tree: InputTree
+    priv map: Keymap
+    priv shortcuts: u64 = 0
+}
+
+impl Application for KeymapEditorApp {
+    fn view(app: KeymapEditorApp, mut f: Frame) {
+        let _ = f.show(row()
+            .child(field("draft",app.editor,"Draft").size(160.0,32.0))
+            .child(button("quote","Quote",1u64).size(96.0,32.0).keep_selection()))
+    }
+
+    fn event(mut app: KeymapEditorApp, e: Event, f: Frame, mut out: Commands) -> Update {
+        if app.map.suppress_text(e) { return .Quiet }
+        let results = app.map.handle_frame_event(app.tree, f, e)
+        for item in results {
+            if item == .Action(7) {
+                app.shortcuts += 1
+                return .Redraw
+            }
+        }
+        if app.editor.handle(e, f, mut out) { return .Redraw }
+        .Quiet
+    }
+}
+
+priv fn keymap_editor_app() -> KeymapEditorApp {
+    let tree = InputTree.new()
+    assert tree.add(40, 0, Rect.new(0.0, 0.0, 160.0, 32.0), .Focusable)
+    let map = Keymap.new(200)
+    assert map.bind(KeyBinding.new(0, 75, 2, 7), [], 0)
+    KeymapEditorApp { editor: Field.new(40), tree: move tree, map: move map }
+}
+
+priv fn keymap_editor_frame(app: KeymapEditorApp) -> Frame {
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 320.0, 120.0))
+    f.focused = true
+    f.set_reduced_motion(true)
+    f.begin(.{ width: 320.0, height: 120.0 })
+    app.view(mut f)
+    f.commit()
+    assert f.request_focus(40)
+    move f
+}
+
+test "handle_frame_event preserves IME ownership on keep_selection primary press" {
+    let app = keymap_editor_app()
+    let f = keymap_editor_frame(app)
+    let out = Commands.new()
+    let ctrl_k = Event { kind: .KeyDown, data: Packet { key: 75, modifiers: 2 }, time_ns: 30 }
+    let _ = dispatch(mut app, mut f, .{ kind: .Composition, data: .{}, text: "ni", time_ns: 10 }, mut out)
+    assert f.focus == 40 && app.editor.composing() && app.map.is_composing()
+    let .Some(quote) = f.target_bounds(f.path(["quote"])) else { assert false; return }
+    let press = Packet { key: 1, x: quote.center().x, y: quote.center().y }
+    let _ = dispatch(mut app, mut f, .{ kind: .Down, data: press, time_ns: 20 }, mut out)
+    assert f.focus == 40 && app.editor.composing()
+    let _ = dispatch(mut app, mut f, ctrl_k, mut out)
+    assert app.shortcuts == 0 && app.map.is_composing() && app.editor.composing()
+    let _ = dispatch(mut app, mut f, .{ kind: .Text, data: .{}, text: "\u{4f60}", time_ns: 40 }, mut out)
+    assert app.editor.document.text() == "\u{4f60}" && !app.map.is_composing()
+    let _ = dispatch(mut app, mut f, .{ kind: .KeyDown, data: .{ key: 75, modifiers: 2 }, time_ns: 50 }, mut out)
+    assert app.shortcuts == 1
+}
+
+test "handle_frame_event clears composition on primary editor hit, outside press and secondary press" {
+    let app = keymap_editor_app()
+    let f = keymap_editor_frame(app)
+    let out = Commands.new()
+    let ctrl_k = Event { kind: .KeyDown, data: Packet { key: 75, modifiers: 2 }, time_ns: 30 }
+    let .Some(draft) = f.target_bounds(40) else { assert false; return }
+    let left = Packet { key: 1, x: draft.center().x, y: draft.center().y }
+    let _ = dispatch(mut app, mut f, .{ kind: .Composition, data: .{}, text: "ni", time_ns: 10 }, mut out)
+    assert f.focus == 40 && app.editor.composing() && app.map.is_composing()
+    let _ = dispatch(mut app, mut f, .{ kind: .Down, data: left, time_ns: 20 }, mut out)
+    assert f.focus == 40 && !out.items.is_empty()
+    let _ = dispatch(mut app, mut f, ctrl_k, mut out)
+    assert app.shortcuts == 0 && app.map.is_composing()
+    let _ = dispatch(mut app, mut f, .{ kind: .Hit, data: .{ key: 0 }, time_ns: 35 }, mut out)
+    assert f.focus == 40 && !app.editor.composing()
+    let _ = dispatch(mut app, mut f, .{ kind: .KeyDown, data: .{ key: 75, modifiers: 2 }, time_ns: 40 }, mut out)
+    assert app.shortcuts == 1 && !app.map.is_composing()
+    let _ = dispatch(mut app, mut f, .{ kind: .Composition, data: .{}, text: "ni", time_ns: 45 }, mut out)
+    assert app.editor.composing() && app.map.is_composing()
+    let outside = Packet { key: 1, x: 300.0, y: 80.0 }
+    let _ = dispatch(mut app, mut f, .{ kind: .Down, data: outside, time_ns: 50 }, mut out)
+    assert f.focus == 0 && !app.map.is_composing()
+    let _ = dispatch(mut app, mut f, .{ kind: .KeyDown, data: .{ key: 75, modifiers: 2 }, time_ns: 55 }, mut out)
+    assert app.shortcuts == 2
+    assert f.request_focus(40)
+    out.items.clear()
+    let _ = dispatch(mut app, mut f, .{ kind: .Composition, data: .{}, text: "ni", time_ns: 60 }, mut out)
+    assert f.focus == 40 && app.editor.composing() && app.map.is_composing()
+    let right = Packet { key: 2, modifiers: 8, x: draft.center().x, y: draft.center().y }
+    let _ = dispatch(mut app, mut f, .{ kind: .Down, data: right, time_ns: 65 }, mut out)
+    assert f.focus == 40 && out.items.is_empty()
+    let _ = dispatch(mut app, mut f, .{ kind: .KeyDown, data: .{ key: 75, modifiers: 2 }, time_ns: 70 }, mut out)
+    assert app.shortcuts == 3 && !app.map.is_composing()
+    assert app.map.bind(KeyBinding.new(40, 75, 2, 9), [Keystroke.new(67, 2)], 0)
+    let _ = dispatch(mut app, mut f, .{ kind: .KeyDown, data: .{ key: 75, modifiers: 2 }, time_ns: 75 }, mut out)
+    assert app.map.pending_len() == 1
+    let _ = dispatch(mut app, mut f, .{ kind: .Down, data: right, time_ns: 80 }, mut out)
+    assert app.map.pending_len() == 0
 }

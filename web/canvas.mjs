@@ -170,6 +170,8 @@ export async function createHost(bytes, context, publish) {
     const env = {
         sui_render_install_font() { return 0; },
         sui_render_backdrop() { return 0; },
+        // Canvas has no native text shaper; return 0 so BLOOD keeps the no-metrics fallback.
+        sui_render_caret(_w, _h, _ptr, _len, _byte, _size, _weight, _out) { return 0; },
         sui_render_begin(_window, bg) {
             context.setTransform(scale, 0, 0, scale, 0, 0);
             context.clearRect(0, 0, width, height);

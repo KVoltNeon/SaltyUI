@@ -30,32 +30,29 @@ priv struct LabelWidth {
 priv struct LabelMetrics {
     priv scale: f32 = 1.0
     priv labels: Vec<LabelWidth>
-    priv cursor: CursorLine = .{}
-    priv prior_cursor: Option<CursorLine> = .None
+    priv cursors: Vec<CursorLine> = []
 }
 
 priv fn new_label_metrics() -> LabelMetrics { LabelMetrics { labels: [] } }
 
-// Keep the last published stops if a speculative paint changes the line.
-// Repeated measurement and hover passes belong to the same transaction.
-priv fn discard_cursor(mut m: LabelMetrics) {
-    let old = std.mem.replace(mut m.cursor,CursorLine {})
-    if m.prior_cursor.is_none() { m.prior_cursor = .Some(move old) }
-}
-
+// Retain the published rows across speculative layout and hover retries.
 priv fn finish_cursor(mut m: LabelMetrics, accept: bool) {
-    if accept {
-        m.prior_cursor = .None
-        if !m.cursor.used { m.cursor = .{} }
-    } else {
-        if m.prior_cursor.take() is .Some(line) { m.cursor = move line }
-        m.cursor.used = !m.cursor.text.is_empty()
+    let i = 0u64
+    while i < m.cursors.len() {
+        let keep = if accept { m.cursors[i].used } else { m.cursors[i].published }
+        if keep {
+            m.cursors[i].used = true
+            m.cursors[i].published = true
+            i += 1
+        } else {
+            m.cursors.swap(i,m.cursors.len()-1)
+            let _ = m.cursors.try_pop()
+        }
     }
 }
 
 priv fn begin_label_metrics(mut m: LabelMetrics, scale: f32) {
-    if scale != m.scale { discard_cursor(mut m) }
-    m.cursor.used = false
+    for line in mut m.cursors { line.used = false }
     if scale != m.scale { m.labels.clear(); m.scale = scale }
     let i: u64 = 0
     while i < m.labels.len() {
@@ -106,9 +103,9 @@ priv fn request_label(mut f: Frame, label: str, size: f32, weight: u32, tracking
 // In pure replay the caller can still supply deterministic prefix widths.
 priv fn cursor_x(mut f: Frame, text: str, at: u64, size: f32) -> f32 {
     if text.is_empty() { return 0.0 }
-    if f.metrics.cursor.used && f.metrics.cursor.size == size && f.metrics.cursor.text == text &&
-        f.metrics.cursor.offsets.find_index({ byte => byte == at }) is .Some(stop) {
-        return f.metrics.cursor.positions[stop]
+    for line in f.metrics.cursors {
+        if line.used && line.base.is_none() && line.size == size && line.text == text &&
+            line.offsets.find_index({ byte => byte == at }) is .Some(stop) { return line.positions[stop] }
     }
     let i = f.metrics.request(text,size,400,0.0,at)
     if !f.metrics.labels[i].estimated { return f.metrics.labels[i].width }
@@ -159,7 +156,10 @@ pub fn Frame.set_label_metrics(mut f: Frame, label: str, size: f32, weight: u32,
 
 priv fn resolve_labels(mut f: Frame) -> bool needs { Graphics } {
     if !f.hints.is_empty() { prepare_hint(mut f) }
-    let changed = resolve_cursor_line(mut f.metrics.cursor)
+    let changed = false
+    for line in mut f.metrics.cursors {
+        if resolve_cursor_line(mut line) { changed = true }
+    }
     for label in mut f.metrics.labels {
         if !label.pending || !label.used { continue }
         label.pending = false

@@ -74,6 +74,10 @@ The view box fits uniformly into a centered square. Stroke width and optional si
 
 ## Choosing controls
 
+Use `salty.radio("week","Week",app.week,RangeChoice.Week)` for a standalone radio. Each enabled radio has its own Tab stop. Space, Enter or a click sends a press even when the radio is already checked. Update the app's selection in the handler. With `.{ hide_label:true }`, keep a meaningful label for accessibility. The optional description can still wrap beside the circle.
+
+Use `salty.radio_group` for one Tab stop and arrow navigation among enabled choices. If a focused option disappears, the group tries the next surviving enabled sibling, then the previous one. Moving focus this way leaves the selection with the app. See the [choice regressions](../tests/segmented_tests.blood).
+
 Use [a picker or command menu](pickers.md) for a popup. For a small set of mutually exclusive choices, `salty.segmented` draws a shared selection background and skips disabled choices. Fully rounded secondary buttons use a single selection outline when the border is visible. If the theme removes the border, the selected button keeps a short lower mark. Keyboard focus remains separate.
 
 Use `salty.checkbox("all","All tracks",false,Intent.All,.{ mixed: partial })` when some items are checked. Mixed takes precedence over the boolean value. `f.change<Intent>(e)` proposes `.Checked(true)` for a mixed box. Clear the mixed flag when committing the change.
@@ -90,7 +94,7 @@ For an optional value hint use `salty.slider("gain","Gain",gain,Intent.Gain,0.0,
 
 ## Resizing panes
 
-Keep a preferred ratio in app state. Pass the allocated width to a horizontal split or the allocated height to a vertical one. Allow one DIP for the divider. Nest a second split as either child, with its own name and action. The [starter recipe](../tests/consumer/recipes.blood.in) combines a split with a [navigation stack](motion.md#page-changes) and a keyboard reorder handle.
+Keep a preferred ratio in app state. Pass the width to a horizontal split or the allocated height to a vertical one. Horizontal splits use the final row allocation after `.grow()` or `.w_fraction(...)`. Set the cross-axis height when the row has no intrinsic height. Allow one DIP for the divider. Nest a second split as either child, with its own name and action. The [starter recipe](../tests/consumer/recipes.blood.in) combines a split with a [navigation stack](motion.md#page-changes) and a keyboard reorder handle.
 
 ~~~blood
 let split = salty.SplitPane { ratio:app.ratio,min_first:120.0,min_second:150.0 }
@@ -109,6 +113,8 @@ Give each handle an [identified](authoring.md) button and keep one `salty.Sortab
 Call `sort.handle(e,f,groups)` before normal activation. On `.Ignored`, continue routing. On `.Changed`, redraw. On `.Move(m)`, remove `m.handle` from its old list, insert it at `m.index` in `m.group`, then redraw. The index already accounts for removal. Draw `sort.indicator(groups)` over the rows, clipped to the viewport. For app-controlled scrolling, call `sort.auto_scroll(viewport,y,offset,limit,dt)` with elapsed seconds on drag frames. Apply the proposed offset, update the row bounds and resend `.Move` at the current pointer position. This keeps the destination current even when the pointer stays still at the edge.
 
 For a moving preview, call `sort.displacement(mut f,group,index)` once per row. Apply the returned vertical offset to the original bounds with `.motion(.Still)`. Draw the lifted row last. For keyboard moves, the [test fixture](../tests/sortable_tests.blood) uses `animate_rect_since` to ease the insertion line toward the new gap. Keep the handle in view while dragging so clipping cannot end capture.
+
+Between groups or beyond their edges, a drag targets the nearest available group. A locked group under the pointer blocks the drop and pauses scrolling. An empty group with zero height still accepts a keyboard move. After changing the rows externally, resend the current pointer move with fresh bounds before computing the next scroll step.
 
 Space or Enter lifts and drops. Up and Down step across available groups in reading order. Home and End select the first and last available positions. Left and Right jump between groups while retaining the index where it fits. Locked groups are skipped. Escape cancels. Alt with Up or Down moves a row directly. See [group and input tests](../tests/sortable_tests.blood).
 

@@ -29,6 +29,7 @@ pub struct Field {
     priv detached: bool = false
     // A soft break has one byte offset but two possible caret positions.
     priv upstream: Option<u64> = .None
+    priv goal_x: Option<f32> = .None
 }
 
 priv fn single_line(text: str) -> str {
@@ -146,14 +147,22 @@ pub fn Field.handle(mut field: Field, e: Event, f: Frame, mut out: Commands) -> 
     if e.kind is .Composition | .Text | .Paste | .Copied | .KeyDown | .Down | .Hit | .Focus {
         field.detached = false
     }
-    if e.kind == .Hit && field.composing() {
-        let at = document_offset(field,e.data.key)
+    if field.composing() && !live_preedit(field,f) { field.preedit = "" }
+    if e.kind == .Hit {
+        let byte = e.data.key
+        if target is .Some(i) && f.fields[i].area is .Some(area) {
+            let row = area.rows[area_index(area.rows,field.upstream ?? byte,field.upstream)]
+            if row.base is .Some(rtl) {
+                byte = std.num.max(row.first,byte.saturating_sub(direction_mark(rtl).len()))
+            }
+            field.upstream = .Some(document_offset(field,row.last))
+        }
+        let at = document_offset(field,byte)
         field.preedit = ""
         field.document.select(at,e.shift() || e.data.kind == 5)
         return true
     }
     if field_input(mut field,e,f) { return true }
-    if field.composing() && !live_preedit(field,f) { field.preedit = "" }
     if e.kind == .KeyDown {
         if e.data.key == 13 {
             if field.rows == 0 { return true }
@@ -166,7 +175,7 @@ pub fn Field.handle(mut field: Field, e: Event, f: Frame, mut out: Commands) -> 
             return true
         }
         if e.data.key == 32 { return true }
-        if target is .Some(i) && f.fields[i].area is .Some(area) && navigate_area(mut field,area,e) { return true }
+        if target is .Some(i) && f.fields[i].area is .Some(area) && navigate_area(mut field,area,f.metrics.cursors,e) { return true }
         let side = field.upstream
         field.upstream = .None
         if !e.alt() && (e.data.key == 37 || e.data.key == 39) && target is .Some(i) {
@@ -174,16 +183,18 @@ pub fn Field.handle(mut field: Field, e: Event, f: Frame, mut out: Commands) -> 
             // row can have a different direction, even at the same byte.
             let hit = f.fields[i]
             let rtl = hit.rtl
-            let active = true
+            let first = 0u64
             if hit.area is .Some(area) {
                 if area.text != field.document.text() { return field.document.edit(e,mut out) }
                 let row = area.rows[area_index(area.rows,field.document.caret(),side)]
                 rtl = row.rtl
-                active = row.first == f.metrics.cursor.first
+                first = if row.visual { row.first } else { std.u64.MAX }
             } else if rtl && hit.source != field.document.text() {
                 return field.document.edit(e,mut out)
             }
-            if active && visual_arrow(mut field,f.metrics.cursor,e,rtl) { return true }
+            for line in f.metrics.cursors {
+                if line.first == first && visual_arrow(mut field,line,e,rtl) { return true }
+            }
             if rtl {
                 let data = e.data
                 data.key = if e.data.key == 37 { 39 } else { 37 }
@@ -344,12 +355,13 @@ priv fn draw_field(mut f: Frame, field: Field, rect: Rect, label: str, style: Wi
     let composing = !style.disabled && live_preedit(field,f)
     let text = field_display(field,composing).clone()
     let (first,last,caret) = field_marks(field,text,composing)
-    if focused && !composing { request_cursor_line(mut f.metrics,key,0,text,t.size) }
+    let restore = !focused && live && !field.read_only && panel_restore_candidate(f,key,style)
+    if (focused || restore) && !composing { request_cursor_line(mut f.metrics,key,0,text,t.size) }
     let width = if text.is_empty() { 0.0 } else { f.label_width(text,t.size,400) }
     let rtl = editor_rtl(mut f,text,width,t.size)
     let bar = editor_width(f.scale)
     let shift = 0.0f32
-    if focused {
+    if focused || restore {
         let at = cursor_x(mut f,text,caret,t.size)
         let distance = if rtl { width-at } else { at }
         let margin = if search { bar } else { 3.0 }
@@ -359,7 +371,8 @@ priv fn draw_field(mut f: Frame, field: Field, rect: Rect, label: str, style: Wi
     }
     let x = if rtl { area.right()-width+shift } else { area.x-shift }
     let line = Rect.new(x,area.y,std.num.max(area.w,width+bar+1.0),area.h)
-    f.scene.clip(Rect.new(area.x,area.y,area.w+if rtl { bar } else { 0.0 },area.h))
+    let clip = Rect.new(area.x,area.y,area.w+if rtl { bar } else { 0.0 },area.h)
+    f.scene.clip(clip)
     let start = f.scene.bytes.len()
     let boxed_search = search && !plain
     if focused && !(boxed_search && composing) {
@@ -377,6 +390,9 @@ priv fn draw_field(mut f: Frame, field: Field, rect: Rect, label: str, style: Wi
         editor_caret(mut f.scene,line,text,caret,t.size,if search { t.text } else { t.accent },400,
             !composing && first != last,
             if text.is_empty() { .None } else { .Some(start) },f.scale)
+    } else if restore {
+        defer_editor_caret(mut f,key,rect,clip,style,line,text,caret,t.size,
+            if search { t.text } else { t.accent },!composing && first != last)
     }
     f.scene.unclip()
     if live && !style.disabled {

@@ -105,6 +105,33 @@ The neutral button and menu in `parity-050/context/` use the same Inter Regular 
 
 - The joint `series/context6` replay kept all 1,536 focus and command results. The standard set had 4,338 common bounds with zero error and foreground error 1.53. The interrupted set had 1,254 common bounds, up to 0.0521 DIP error and foreground error 1.40. The supplied menu name remains different in 564 and 162 frames respectively. The later native BLOOD tests reproduce three independent hazards on the earlier code, including a fully clipped tab opening with Shift+F10, a stale press after a disabled paint and Enter reaching the invoking button before the first menu paint. Synthetic Windows repost packets exercise 12 combinations of same-frame and cross-frame dismissal. Live Windows and macOS input still need verification.
 
+### Windows comparison of existing controls
+
+The Windows study uses [Rune at 4db55851](rune-parity.md), Windows 11 x64 at 96 DPI, BLOOD 0.0.26 and LLVM 22.1.8. The external workspace is `../SaltyUI-references/parity-050-windows/`. Candidate 3 applies `candidate-3.patch` (SHA-256 `272347c01d8938445d0cda00bbcb51473903d658e402ad45a773336dd99ca7b2`) to `933bc0f`. The tests and comparisons below use this intermediate snapshot. Newer changes need their own runs.
+
+The focused run in `evidence-3/snapshot-3.txt` passed 450 of 453 native cases. Escape on a pressed button, a standalone radio with a hidden label and a toolbar painted after its page failed. The target list is in `evidence-3/snapshot-3-targets.txt`. In a separate Rune Kit integration run with Studio enabled, 59 selected tests passed and two benchmarks were ignored. These checks cover the implementations separately.
+
+**Editor replay.** In `text-replay/`, `compare.py` drives the two implementations with the same events at widths of 42, 140 and 390 DIPs. Both load Segoe UI Regular at 13 DIPs. At each step compare committed text, displayed text, both UTF-8 selection endpoints, row starts, the active row and caret x within 0.5 DIP. All 693 committed and displayed strings agreed. All checked fields agreed on 659 steps. Eighteen steps differed on vertical movement across hard lines with different directions. The other 16 were at width 42, with nine word and space breaks, five steps on a long token and two combining-mark preedit steps. See `evidence-3/comparison.tsv` (SHA-256 `0e420fbf362ca1b909599290140ef822fa79425de71f6940dc5b8dda7da20eae`). This probe does not exercise an installed input method.
+
+**Activity indicators.** In `loading/`, `meters.rs` renders Rune's CPU scene and `salty.ps1` renders [the offscreen scene](../../tools/premium/offscreen.py) from `meters.blood.in`. The fixtures use the same colors and sizes at 200, 440 and 780 DIPs wide by 144 high. Both mount at a clock reading of one second. Advance to each event before changing progress from 20% to 85% at 100 ms, then to 35% at 200 ms. Each size has 24 sample times through 1,800 ms. `measure.py` checks sample identity and computes mean absolute RGB channel differences on a 0 to 255 scale. The frame column includes the background. The other columns use fixed control rectangles. Each row averages 72 frame pairs.
+
+| Theme and motion | Frame | Progress | Sweep | Spinner | Loader | Circle | Skeleton |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Dark | 0.130 | 0.164 | 0.115 | 0.883 | 1.375 | 2.583 | 0.246 |
+| Light | 0.142 | 0.210 | 0.144 | 1.032 | 1.646 | 3.064 | 0.116 |
+| Dark, reduced | 0.094 | 0.153 | 0.119 | 0.409 | 0.748 | 2.583 | 0.058 |
+| Light, reduced | 0.111 | 0.194 | 0.145 | 0.469 | 0.894 | 3.064 | 0.067 |
+
+All 288 pairs have differing pixels. The circle's error persists with reduced motion. The animated spinner and loader need closer inspection over time. The matched palette leaves default colors untested. See `evidence-3/frames.csv` (SHA-256 `be6d9b6aa9f66af8e8867f4385801858de2088335a5b788628d87caf924815ca`). Earlier trials in `loading/update-before-delta.zip` and `loading/different-wall-origins.zip` used unequal event times and clock origins respectively. Both were excluded. Keep the event boundary and the clock origin explicit when adding a control.
+
+### Windows retest for the Linux handoff
+
+Candidate 7 uses the same checkout and host. Its patch digest is `22423f3f44d652b5640b9f1c6c050641c6c368eedbc99046a822aca4d58a385a`. Reusing the same 693 editor events after the text-area wrap change gave 668 matches. All nine space-break differences closed. The 18 hard-line moves, five long-token steps and two preedit steps remain. Committed and displayed strings still agree throughout. See `text-replay/comparison.tsv` (SHA-256 `b74b05495b3fc01875c0e42195a3acbbce2a86c8c0f5b69764c2291bc3886e04`).
+
+The menu and toast replay in `menu-check/` used 72 cases and 1,050 samples. The candidate 6 run differed at 996 samples with either Rune's defaults or the shared sizing profile. The comparator includes element membership, geometry, keyboard focus, cue visibility, command delivery and timer state. The probes use different host accessibility representations. Check the raw and modal-blocked keys before interpreting an absent element. Investigate activation and pause independently from geometry. Never infer complete control coverage from matching one column.
+
+The full pinned reference also has Windows failures. From the external Rune checkout, `cargo test --locked -p rune-kit --test integration -- --test-threads=1` with Rust 1.99.1 passed 590 tests, failed nine and ignored four. The failing cases cover combobox focus, diff labels, hover, right-to-left shortcuts, popup list motion, virtual columns, table fades and word selection. The Studio-only run without default features passed 590, failed eight and ignored four. Keep these logs (`logs/rune-default.txt` and `logs/rune-kit-serial.txt`) separate from the SaltyUI checks. An upstream assertion failure alone cannot establish expected behavior.
+
 ### Framework size and authoring cost
 
 Using the physical-line counts above, `v04` contains 17,506 framework lines, 4,918 native lines and 827 consumer template lines. The package-only snapshot `sdk7` contains 20,157, 5,128 and 1,029 respectively. Examples still total 9,615. The additions cover calendar and date fields, data grids and trees, typed selection, segmented and grouped tabs, menu gestures, overlays and host text metrics. The growth is material. The [table](../../src/table.blood) and [tree](../../src/tree.blood) share the variable-height index and one scroll path. Context commands and the menu bar share picker rows. The hover card reuses popover layout and keeps its timers out of the public style literal. Static labels and editor selection reuse shaped text metrics. Check these shared paths before adding more variants.
@@ -113,4 +140,4 @@ Concurrent reference builds exhausted host memory during a later check. The repl
 
 ## Verification
 
-See [Linux results and reproduction commands](../validation.md#local-050-checks). Windows and macOS validation and visual comparisons remain open. This is a local development build.
+See the [host checks and reproduction commands](../validation.md#local-050-checks). Full visual comparison, live assistive technology and macOS validation remain open. This is a development build.

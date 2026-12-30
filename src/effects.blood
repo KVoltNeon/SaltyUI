@@ -32,9 +32,30 @@ pub fn Commands.send(mut out: Commands, move command: Command) {
     out.items.push(move command)
 }
 
-priv fn clipboard_shortcut(e: Event, command: Command) -> bool {
-    e.kind == .KeyDown && e.control() &&
-        (e.data.key == 86 && command is .Paste || e.data.key == 88 && command is .Cut(_))
+@derive(Copy)
+priv struct ClipboardRequest {
+    priv focus: u64
+    priv trigger: u64
+    priv depth: u64
+    priv key: u64
+    priv reply: Kind
+    priv retired: bool = false
+}
+
+// A legacy untagged Copied can be an app notification. Once a routed cut
+// has been retired, that same packet must never revive the old selection.
+priv fn retire_clipboard(mut f: Frame) {
+    if f.clipboard_request is .Some(owner) && !owner.retired {
+        f.clipboard_request = .Some(ClipboardRequest { retired:true,..owner })
+    }
+}
+
+priv fn clipboard_reply_kind(command: Command) -> Option<Kind> {
+    match command {
+        .Cut(_) => .Some(.Copied)
+        .Paste => .Some(.Paste)
+        _ => .None
+    }
 }
 
 // Native and headless dispatch use the same frame effects. In the host
@@ -202,12 +223,18 @@ priv fn handle<A: Application>(mut app: A, mut windows: WindowSet, i: u64, e: Ev
         update = frame_command(mut windows.frames[i],out.items[cursor],update,e.kind)
         // A queued focus transfer can invalidate a request before even the
         // clipboard write. Dropping just the acknowledgement would be too late.
-        if clipboard_shortcut(e,out.items[cursor]) &&
-            windows.frames[i].clipboard_request != .Some((windows.frames[i].focus,e.data.key)) {
-            cursor += 1
-            continue
+        let data = e.data
+        if clipboard_reply_kind(out.items[cursor]) is .Some(kind) {
+            if windows.frames[i].clipboard_request is .Some(request) && !request.retired && request.reply == kind &&
+                request.focus == windows.frames[i].focus {
+                // A nested menu command belongs to the menu reply.
+                data.key = request.key
+            } else if kind == .Copied || data.key != 0 {
+                cursor += 1
+                continue
+            }
         }
-        let reply = perform(mut timers, mut windows, e.data, out.items[cursor])
+        let reply = perform(mut timers, mut windows, data, out.items[cursor])
         cursor += 1
         if move reply is .Some(result) {
             let next = route_input(mut app, mut windows.frames[i], result, mut out)

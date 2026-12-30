@@ -46,7 +46,9 @@ For a table, keep `Table.new(name,move columns)` and pass the available width an
 
 For a tree, add parents before their children with `tree.add(id,label,parent)`. Omit the parent at the root. Use `tree.reveal(id)` to expand ancestors and bring a node into view. Mount `f.tree(tree,action,theme)`. Route events through `tree.handle(e,f,mut out)`. The owner is a single keyboard stop. Both models expose `selection.cursor` and `selection.selected`. Treat `.Open(id)` as a request to open the item.
 
-The cursor and accessible selection update immediately. With reduced motion, row colors and newly expanded children can fade for up to 180 ms. Closing children lose their actions at once. After a wheel scroll, a stationary pointer waits 100 ms before lighting a different row. Moving the pointer or clicking uses the current row immediately. See the [row interaction tests](../tests/row_paint_tests.blood).
+Page Up and Page Down use the allocated body height, leaving one row of context. A clipped table or tree scrolls the cursor into the visible body. If the last row disappears before a queued End paints, the reveal stops at the new tail. Painting does not edit the app's selection. Home and End skip a lookup of the old cursor. Extending a selection or navigating from a missing ID can still scan all rows.
+
+The cursor and accessible selection update immediately. With reduced motion, row colors and newly expanded children can fade for up to 180 ms. Closing children lose their actions at once. The [tree](../tests/tree_tests.blood) still accepts wheel input over closing and displaced rows. After a wheel scroll, a stationary pointer waits 100 ms before lighting a different row. Moving the pointer or clicking uses the current row immediately. See the [row interaction tests](../tests/row_paint_tests.blood).
 
 ## Reading position
 
@@ -57,6 +59,7 @@ The cursor and accessible selection update immediately. With reduced motion, row
 - To focus a control in a clipped row, send `out.send(.Focus(f.path(["Notes","note-4","open"])))` in `event` or call `f.request_focus(key)` before drawing the list. Requesting an already focused live control returns false.
 - A wheel, navigation key, pointer press or focus change can supersede an earlier jump in the same list before paint. Commands run in order. Sending `Focus` after `RevealRow` shows the focused control. In the reverse order, the list takes focus if the jump hides that control.
 - After commit, `f.scroll_info(f.path(["Notes"]))` returns optional `ScrollInfo`. Read `viewport`, `content`, `offset`, the thumb hit rectangle `thumb` and the maximum `limit()` in DIPs. The viewport excludes padding and includes a reserved 12 DIP scrollbar gutter. A rejected paint preserves the previous committed geometry.
+- For a table or tree clipped at the bottom, `viewport` keeps the allocated geometry. Use `limit()` to get the reachable offset. For example, eight 28 DIP rows in a 300 DIP body with only its top 100 DIPs visible have 224 DIPs of content and a 124 DIP limit. A remounted row can have a new input key. Resolve it again from its data ID before checking hits or focus.
 
 ## Input and limits
 

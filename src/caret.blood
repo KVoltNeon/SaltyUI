@@ -26,16 +26,19 @@ pub fn text_caret(rect: Rect, value: str, byte: u64, size: f32, weight: u32) -> 
     shaped_caret(rect, value, byte, size, weight)
 }
 
-// Only the focused mixed line needs visual order. Its shaping survives
-// cursor and selection changes, including repeated arrows between paints.
+// A queued vertical move can target any visible row of the focused editor.
+// Retain stops for the visible rows when moving through mixed text.
 priv struct CursorLine {
     priv owner: u64 = 0
     priv first: u64 = 0
     priv text: str = ""
     priv size: f32 = 0.0
+    priv scale: f32 = 1.0
+    priv base: Option<bool> = .None
     priv offsets: Vec<u64> = []
     priv positions: Vec<f32> = []
     priv used: bool = false
+    priv published: bool = false
     priv pending: bool = false
 }
 
@@ -61,13 +64,23 @@ priv fn mixed_line(text: str) -> bool {
     false
 }
 
-priv fn request_cursor_line(mut m: LabelMetrics, owner: u64, first: u64, text: str, size: f32) {
-    if m.cursor.owner != owner || m.cursor.first != first || m.cursor.size != size || m.cursor.text != text {
-        if !mixed_line(text) { return }
-        discard_cursor(mut m)
-        m.cursor = CursorLine { owner,first,text:text.clone(),size,pending:true }
+// The native shaper sees a single line. A zero-width mark carries paragraph
+// direction across an opposite-direction wrap, including trailing spaces.
+// It belongs only to the shaped slice, never to the document or selection.
+priv fn direction_mark(rtl: bool) -> str { if rtl { "\u{200f}" } else { "\u{200e}" } }
+
+priv fn request_cursor_line(mut m: LabelMetrics, owner: u64, first: u64, text: str, size: f32,
+    base: Option<bool> = .None, vertical: bool = false) {
+    let scale = m.scale
+    for line in mut m.cursors {
+        if line.owner == owner && line.first == first && line.size == size && line.scale == scale &&
+            line.base == base && line.text == text {
+            line.used = true
+            return
+        }
     }
-    m.cursor.used = true
+    if !vertical && !mixed_line(text) { return }
+    m.cursors.push(CursorLine { owner,first,text:text.clone(),size,scale,base,used:true,pending:true })
 }
 
 priv fn resolve_cursor_line(mut line: CursorLine, weight: u32 = 400) -> bool needs { Graphics } {
@@ -83,7 +96,13 @@ priv fn resolve_cursor_line(mut line: CursorLine, weight: u32 = 400) -> bool nee
         stops.push(at)
     }
     let positions = Vec.filled<f32>(stops.len(),0.0)
-    if Graphics.cursor_stops(line.text,line.size,weight,stops,mut positions) == 0 { return false }
+    if line.base is .Some(rtl) {
+        let prefix = direction_mark(rtl)
+        let shaped = "$prefix${line.text}"
+        for i in 1..stops.len() { stops[i] += prefix.len() }
+        if Graphics.cursor_stops(shaped,line.size,weight,stops,mut positions) == 0 { return false }
+        for i in 1..stops.len() { stops[i] -= prefix.len() }
+    } else if Graphics.cursor_stops(line.text,line.size,weight,stops,mut positions) == 0 { return false }
     for x in positions { if !x.is_finite() { return false } }
     line.offsets = move stops
     line.positions = move positions
@@ -96,13 +115,17 @@ priv fn mixed_hit(text: str, size: f32, weight: u32, x: f32, raw: u64) -> Option
     if !mixed_line(text) { return .None }
     let line = CursorLine { text:text.clone(),size,used:true,pending:true }
     if !resolve_cursor_line(mut line,weight) { return .None }
+    .Some(nearest_cursor(line,x,raw))
+}
+
+priv fn nearest_cursor(line: CursorLine, x: f32, raw: u64) -> u64 {
     let nearest = 0u64
     for i in 1..line.offsets.len() {
         let d = (line.positions[i]-x).abs()
         let best = (line.positions[nearest]-x).abs()
         if d < best || d == best && line.offsets[i] == raw { nearest = i }
     }
-    .Some(line.offsets[nearest])
+    line.offsets[nearest]
 }
 
 // Keep a stable order at coincident stops. A directional seam can put
@@ -149,7 +172,8 @@ priv fn visual_arrow(mut field: Field, line: CursorLine, e: Event, rtl: bool) ->
     let .Some(at) = line.offsets.find_index({ edge => edge == byte }) else { return false }
     let right = e.data.key == 39
     let next = at
-    if !e.control() && !e.shift() && doc.first() != doc.last() {
+    let collapse = !e.control() && !e.shift() && doc.first() != doc.last()
+    if collapse {
         if doc.first() < line.first || doc.last() > last { return false }
         let anchor = if doc.first() == doc.caret() { doc.last() } else { doc.first() }
         let .Some(other) = line.offsets.find_index({ edge => edge+line.first == anchor }) else { return false }
@@ -163,7 +187,7 @@ priv fn visual_arrow(mut field: Field, line: CursorLine, e: Event, rtl: bool) ->
     }
     let goal = line.first+line.offsets[next]
     field.document.select(goal,e.shift())
-    if field.rows > 0 && goal == last { field.upstream = .Some(last) }
+    if field.rows > 0 && !collapse && goal == last { field.upstream = .Some(last) }
     true
 }
 

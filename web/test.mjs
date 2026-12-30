@@ -95,10 +95,13 @@ const paint = {
 };
 
 // The release compiler can omit commands Lights never constructs. Require the
-// premium import in a real BLOOD scene and check the calls it makes on Canvas.
+// premium and caret imports in a real BLOOD scene and check Canvas replay.
 const probeBytes = readFileSync(new URL("./out/paint_probe.wasm", import.meta.url));
-assert.ok(WebAssembly.Module.imports(new WebAssembly.Module(probeBytes)).some(
-    item => item.module === "env" && item.name === "sui_render_premium" && item.kind === "function"));
+const probeImports = WebAssembly.Module.imports(new WebAssembly.Module(probeBytes));
+for (const name of ["sui_render_premium", "sui_render_caret"]) {
+    assert.ok(probeImports.some(
+        item => item.module === "env" && item.name === name && item.kind === "function"), name);
+}
 const probe = await createHost(probeBytes, {
     ...canvas, ...paint,
     rect(...coords) { trace.push(["rect", ...coords]); },

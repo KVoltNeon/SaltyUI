@@ -42,6 +42,13 @@ priv fn overlay_progress(mut f: Frame, key: u64, open: bool, timed: bool = false
     motion.value()
 }
 
+// Rune runtime/anchor/fit.rs leaves half a point before rounding down
+// only when neither side can fit the requested length.
+priv fn panel_length(length: f32, before: f32, after: f32, gap: f32) -> f32 {
+    let room = std.num.max(before,after)-gap
+    if length <= room { length } else { std.num.max(0.0,(room-0.5).floor()) }
+}
+
 priv fn attach_panel(area: Rect, anchor: Rect, width: f32, height: f32, style: PopoverStyle) -> (Rect,Point) {
     let horizontal = style.side is .Left | .Right
     let near = style.side is .Above | .Left
@@ -169,16 +176,23 @@ priv fn present_popover<T: std.Json>(mut f: Frame, trigger: [str], open: bool, l
     // it the focus from this layer while leaving page editors alone.
     if !f.paint_only && f.last_popup is .Some(old) && old.modeless && old.trigger == key && f.focus == old.restore {
         f.focus = f.last_popup_focus
+        if old.restore != 0 && f.pointer_focus == old.restore { f.pointer_focus = f.focus }
     }
     prepare_root(mut f,mut root,width,theme,key)
     if f.failure.is_none() {
         if style.width == 0.0 { width = std.num.min(width,std.num.max(200.0,root.natural_w)) }
+        let horizontal = style.side is .Left | .Right
+        if horizontal {
+            width = panel_length(width,anchor.x-area.x,area.right()-anchor.right(),style.gap)
+        }
         measure_el_height(mut f,mut root,width,theme)
-        let (box,pivot) = attach_panel(area,anchor,width,std.num.min(area.h,root.natural_h),style)
+        let height = if horizontal { std.num.min(area.h,root.natural_h) }
+            else { panel_length(root.natural_h,anchor.y-area.y,area.bottom()-anchor.bottom(),style.gap) }
+        let (box,pivot) = attach_panel(area,anchor,width,height,style)
         let zoom = if progress < 1.0 && zoomable(root) { 0.96+0.04*progress } else { 1.0f32 }
         let moved = around(box,pivot,zoom)
         if !f.paint_only { begin_modeless(mut f,key,moved,style.pass_through,hover_card) }
-        if overlay_role(mut f,key,.Dialog,label,moved) {
+        if !box.is_empty() && overlay_role(mut f,key,.Dialog,label,moved) {
             let first = f.scene.len()
             overlay_face(mut f,box,theme)
             zoom_popover(mut f,root,box,pivot,zoom,theme,key)
@@ -304,7 +318,7 @@ priv fn present_modal<T: std.Json>(mut f: Frame, trigger: [str], open: bool, tit
         box = bounds
         scrim *= opacity
     }
-    if box.is_empty() && sheet.is_none() { return true }
+    if box.is_empty() && sheet.is_none() && !open { return true }
     let root = if sheet is .Some(panel) { sheet_content<T>(panel,title,move body,close,theme,style) }
         else { modal_content<T>(title,move body,close,theme,style) }
     f.failure = check_el_bindings<T>(root,0)
@@ -340,7 +354,7 @@ priv fn present_modal<T: std.Json>(mut f: Frame, trigger: [str], open: bool, tit
         if overlay_role(mut f,key,if style.alert { .AlertDialog } else { .Dialog },title,box) {
             let viewport = f.bounds
             f.scene.fill(viewport,control_color(0,0x0000004d,scrim))
-            // A software keyboard can consume all sheet space. Preserve the
+            // A tiny viewport or software keyboard can consume all space. Preserve the
             // modal shield and Escape route without publishing hidden controls.
             if box.is_empty() { f.paint_only = quiet; return true }
             let first = f.scene.len()

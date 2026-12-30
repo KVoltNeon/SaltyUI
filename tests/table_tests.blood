@@ -7,6 +7,7 @@ priv struct Batches {
     priv table: Table
     priv count: u64 = 10000
     priv height: f32 = 142.0
+    priv y: f32 = 0.0
     priv disabled: bool = false
     priv opened: u64 = 0
     priv sorts: u64 = 0
@@ -31,6 +32,7 @@ impl Application for Batches {
             "$column/$id"
         }
         assert built <= (f.bounds.h/28.0).ceil().to_u64()+3
+        if a.y != 0.0 { table = table.absolute(0.0,a.y) }
         let _ = f.show_actions<BatchAction>(col().child(table.h(a.height).disabled(a.disabled)))
     }
 
@@ -475,6 +477,214 @@ test "huge table tails retain whole row identity and a fractional viewport under
         let _ = batch_paint(a,mut f,850000000)
         assert a.table.selection.cursor == 1 && f.hit(12.0,31.0) == (f.find_key(owner,"1") ?? 0)
     }
+}
+
+test "a clipped table keeps its allocated page step and reveals the cursor at fractional scale" {
+    for count in [100000007u64,4294967291] {
+        let a = batches()
+        a.count = count
+        a.height = 300.0
+        let f = batch_frame()
+        let p = Packet { width:304.0,height:200.0/1.5,scale:1.5 }
+        draw_at(a,mut f,p,1)
+        let owner = f.identified("Batches")
+        assert f.request_focus(owner)
+        batch_event(mut a,mut f,.KeyDown,40)
+        batch_event(mut a,mut f,.KeyDown,34)
+        draw_at(a,mut f,p,20000000)
+        // Rune's list_nav.page_size uses the allocated body, including
+        // clipped rows. The reveal still needs to put the cursor on screen.
+        assert a.table.selection.cursor == 9
+        let cursor = f.find_key(owner,"9") ?? 0
+        assert cursor != 0 && f.hit(12.0,p.height-1.0) == cursor
+        batch_event(mut a,mut f,.KeyDown,35)
+        draw_at(a,mut f,p,40000000)
+        let last = f.find_key(owner,"$count") ?? 0
+        assert f.target_bounds(last) is .Some(r) && (r.bottom()-p.height).abs() < 0.0001
+        assert f.hit(12.0,p.height-1.0) == last
+        batch_event(mut a,mut f,.Wheel,1,0,12.0,80.0,50000000,0.025)
+        draw_at(a,mut f,p,60000000)
+        assert f.target_bounds(last) is .Some(r) && (r.h-26.0).abs() < 0.0001
+    }
+}
+
+test "clipping the table from both edges keeps the tail aligned with the window" {
+    let a = batches()
+    a.height = 300.0
+    a.y = -80.0
+    let p = Packet { width:304.0,height:200.0/1.5,scale:1.5 }
+    let f = batch_frame()
+    draw(a,mut f,p)
+    let owner = f.identified("Batches")
+    assert f.request_focus(owner)
+    batch_event(mut a,mut f,.KeyDown,35)
+    draw(a,mut f,p)
+    let last = f.find_key(owner,"10000") ?? 0
+    assert last != 0 && f.hit(12.0,p.height-1.0) == last
+    assert f.target_bounds(last) is .Some(r) && (r.bottom()-p.height).abs() < 0.0001
+}
+
+test "a queued End reveal survives a shrinking table and a later empty body" {
+    let a = batches()
+    a.count = 100000007
+    let f = batch_frame()
+    let owner = batch_paint(a,mut f)
+    assert f.request_focus(owner)
+    batch_event(mut a,mut f,.KeyDown,35)
+    a.count -= 1
+    let _ = batch_paint(a,mut f,20000000)
+    let last = f.find_key(owner,"100000006") ?? 0
+    assert last != 0 && f.hit(12.0,141.0) == last
+    batch_event(mut a,mut f,.KeyDown,36)
+    a.count = 0
+    let _ = batch_paint(a,mut f,40000000)
+    assert f.scroll_info(owner) is .Some(p) && p.offset == 0.0 && p.content == 0.0
+}
+
+test "Home and End do not search all rows for a removed cursor" {
+    for key in [35u64,36] {
+        let a = batches()
+        let f = batch_frame()
+        assert f.request_focus(batch_paint(a,mut f))
+        batch_event(mut a,mut f,.KeyDown,35)
+        a.count -= 1
+        let reads = 0u64
+        let out = Commands.new()
+        let reply = a.table.handle(.{ kind:.KeyDown,data:.{ key } },f,mut out,a.count) { i => reads += 1; i+1 }
+        assert reply == .Changed && reads <= 2
+        assert a.table.selection.cursor == if key == 35 { a.count } else { 1 }
+    }
+}
+
+test "table header focus and a stale row focus return navigation to the table" {
+    let a = batches()
+    let f = batch_frame()
+    let owner = batch_paint(a,mut f)
+    let header = f.find_key(f.identified("Batches/header"),"1") ?? 0
+    let row = f.find_key(owner,"1") ?? 0
+    assert header != 0 && row != 0
+    a.table.descending = true
+    for key in [row,header] {
+        batch_event(mut a,mut f,.Focus,key)
+        assert f.has_focus(owner) && a.table.selection.cursor == 0 && a.sorts == 0
+    }
+    batch_event(mut a,mut f,.Down,2,0,12.0,15.0)
+    assert f.has_focus(owner) && a.sorts == 0
+    batch_event(mut a,mut f,.KeyDown,40)
+    assert a.table.selection.cursor == a.count
+}
+
+test "clipped PageUp, Home, Space and shrink-wheel preserve effective extents, focus and hits" {
+    let p = Packet { width:304.0,height:200.0/1.5,scale:1.5 }
+    // Partially clipped header (-29 DIP) must still build the top visible row.
+    let partial = batches()
+    partial.height = 300.0
+    partial.y = -29.0
+    let pf = batch_frame()
+    let pp = Packet { width:304.0,height:142.0,scale:1.0 }
+    draw_at(partial,mut pf,pp,1)
+    let powner = pf.identified("Batches")
+    assert pf.request_focus(powner)
+    batch_event(mut partial,mut pf,.KeyDown,40)
+    batch_event(mut partial,mut pf,.KeyDown,34)
+    draw_at(partial,mut pf,pp,20000000)
+    assert partial.table.selection.cursor == 9
+    assert pf.hit(12.0,1.5) == (pf.find_key(powner,"4") ?? 0) && pf.hit(12.0,1.5) != 0
+
+    // Nested/offset clipped body keeps Rune allocated page size while aligning End and PageUp.
+    let shifted = batches()
+    shifted.height = 300.0
+    shifted.y = 60.0
+    let sf = batch_frame()
+    draw_at(shifted,mut sf,p,1)
+    let sowner = sf.identified("Batches")
+    assert sf.request_focus(sowner)
+    assert sf.scroll_info(sowner) is .Some(info) && info.viewport.h == 270.0
+    batch_event(mut shifted,mut sf,.KeyDown,35)
+    draw_at(shifted,mut sf,p,20000000)
+    assert sf.hit(12.0,p.height-1.0) == (sf.find_key(sowner,"10000") ?? 0)
+    batch_event(mut shifted,mut sf,.KeyDown,33)
+    draw_at(shifted,mut sf,p,40000000)
+    assert shifted.table.selection.cursor == 9992
+    assert sf.hit(12.0,91.0) == (sf.find_key(sowner,"9992") ?? 0)
+
+    // Both-edges clipped 100M table keeps allocated page size, Home/PageUp/Space
+    // coverage, and exact focus/hit match after shrink and precise wheel without scanning.
+    let a = batches()
+    a.count = 100000007
+    a.height = 400.0
+    a.y = -200.0
+    let f = batch_frame()
+    draw_at(a,mut f,p,1)
+    let owner = f.identified("Batches")
+    assert f.request_focus(owner)
+    assert f.scroll_info(owner) is .Some(info) && info.viewport.h == 370.0
+    batch_event(mut a,mut f,.KeyDown,35)
+    draw_at(a,mut f,p,20000000)
+    let last = f.find_key(owner,"100000007") ?? 0
+    assert last != 0 && f.hit(12.0,p.height-1.0) == last
+    batch_event(mut a,mut f,.KeyDown,33)
+    draw_at(a,mut f,p,40000000)
+    assert a.table.selection.cursor == 99999995
+    let up = f.find_key(owner,"99999995") ?? 0
+    assert up != 0 && f.hit(12.0,1.0) == up && f.target_bounds(up) is .Some(r) && r.y == 0.0
+    batch_event(mut a,mut f,.KeyDown,36)
+    draw_at(a,mut f,p,60000000)
+    let top_row = f.find_key(owner,"7") ?? 0
+    let bot_row = f.find_key(owner,"11") ?? 0
+    assert top_row != 0 && bot_row != 0 && f.hit(12.0,1.0) == top_row && f.hit(12.0,p.height-1.0) == bot_row
+    batch_event(mut a,mut f,.KeyDown,32)
+    draw_at(a,mut f,p,80000000)
+    assert f.hit(12.0,1.0) == (f.find_key(owner,"11") ?? 0)
+    batch_event(mut a,mut f,.KeyDown,35)
+    a.count = 100000006
+    draw_at(a,mut f,p,100000000)
+    let tail = f.find_key(owner,"100000006") ?? 0
+    assert tail != 0 && f.focus == owner && f.hit(12.0,p.height-1.0) == tail
+    assert f.target_bounds(tail) is .Some(r) && (r.bottom()-p.height).abs() < 0.0001
+    batch_event(mut a,mut f,.Wheel,1,0,12.0,80.0,110000000,0.025)
+    draw_at(a,mut f,p,120000000)
+    assert f.hit(12.0,p.height-1.0) == tail && f.focus == owner
+    assert f.target_bounds(tail) is .Some(r) && (r.h-26.0).abs() < 0.0001
+    let reads = 0u64
+    let out = Commands.new()
+    let reply = a.table.handle(.{ kind:.Activate,data:.{ key:tail } },f,mut out,a.count) { i => reads += 1; i+1 }
+    assert reply == .Changed && reads <= 2 && a.table.selection.cursor == 100000006 && f.focus == owner
+}
+
+test "bottom-clipped table shorter than allocated body reports effective scroll_info offset and limit" {
+    let a = batches()
+    a.count = 8
+    a.height = 330.0
+    let f = batch_frame()
+    let p = Packet { width:304.0,height:130.0,scale:1.0 }
+    draw_at(a,mut f,p,1)
+    let owner = f.identified("Batches")
+    assert f.request_focus(owner)
+    assert f.scroll_info(owner) is .Some(info) && info.viewport.h == 300.0 &&
+        info.content == 224.0 && info.limit() == 124.0 && info.offset == 0.0
+    batch_event(mut a,mut f,.KeyDown,35)
+    draw_at(a,mut f,p,20000000)
+    let last = f.find_key(owner,"8") ?? 0
+    assert last != 0 && f.hit(12.0,129.0) == last
+    assert f.target_bounds(last) is .Some(r) && r.y == 102.0 && r.h == 28.0
+    assert f.scroll_info(owner) is .Some(info) && info.viewport.h == 300.0 &&
+        info.content == 224.0 && info.limit() == 124.0 && info.offset == 124.0
+    batch_event(mut a,mut f,.Wheel,1,0,12.0,80.0,30000000,0.025)
+    draw_at(a,mut f,p,40000000)
+    assert f.scroll_info(owner) is .Some(info) && info.offset == 122.0 && info.limit() == 124.0
+    assert f.target_bounds(last) is .Some(r) && r.h == 26.0
+    batch_event(mut a,mut f,.KeyDown,36)
+    draw_at(a,mut f,p,60000000)
+    assert f.scroll_info(owner) is .Some(info) && info.offset == 0.0
+    batch_event(mut a,mut f,.KeyDown,34)
+    draw_at(a,mut f,p,80000000)
+    // Allocated 300 DIP body retains Rune page step 9, clamping to row 8.
+    // Home retired row 8. Resolve the new target after PageDown remounts it.
+    let current = f.find_key(owner,"8") ?? 0
+    assert current != 0 && current != last && f.target_bounds(last).is_none()
+    assert a.table.selection.cursor == 8 && f.hit(12.0,129.0) == current
+    assert f.scroll_info(owner) is .Some(info) && info.offset == 124.0 && info.limit() == 124.0
 }
 
 test "changing column constraints during a divider drag cancels both captured widths" {

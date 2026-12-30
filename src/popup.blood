@@ -42,6 +42,13 @@ pub fn Frame.popup_trigger(f: Frame) -> u64 {
     0
 }
 
+// Background controls rebuild before a surviving modeless surface redeclares
+// itself, while modal_depth still separates covered layers beneath a modal.
+priv fn active_popup_trigger(f: Frame, trigger: u64) -> bool {
+    trigger == f.popup_trigger() ||
+        (f.last_popup is .Some(old) && old.modeless && trigger == old.trigger)
+}
+
 /// Only the top layer should paint a focus cue, even while the background
 /// controls are being rebuilt before their popup is declared.
 pub fn Frame.has_focus(f: Frame, key: u64) -> bool {
@@ -61,15 +68,27 @@ priv fn reset_popup(mut f: Frame) {
             // Restore the trigger's original focus cue even if the menu
             // itself was navigated with a different input device.
             if layer.context_pointer { f.pointer_focus = layer.context_target }
-            // A typed modal hands the current focus cue back to its owner.
+            // A typed overlay hands the current focus cue back to its owner.
             // A press on the scrim or a draggable header has no control ID.
-            else if layer.auto_focus && layer.restore != 0 && f.pointer_focus != 0 &&
+            else if (layer.auto_focus || inside) && layer.restore != 0 && f.pointer_focus != 0 &&
                 (f.pointer_focus == f.last_popup_focus || f.pointer_focus == layer.trigger) {
                 f.pointer_focus = layer.restore
             }
         }
     }
     f.popup = .None
+}
+
+// A changed action gets a fresh input identity. Only the surface's focus
+// return follows its named trigger, before the trigger paints its ring.
+priv fn restore_overlay_key(mut f: Frame, path: str, key: u64) {
+    let .Some(old) = f.last_popup else { return }
+    if !(old.modeless || old.auto_focus) || old.restore != old.trigger || f.focus != old.trigger ||
+        f.focus == key || f.paint_only || f.access.focused { return }
+    let original = if f.saved_keys is .Some(keys) { keys.get(path) ?? 0 } else { f.ids.keys.get(path) ?? 0 }
+    if original != old.trigger { return }
+    if f.pointer_focus == f.focus { f.pointer_focus = key }
+    f.focus = key
 }
 
 /// Begin after painting the background. For nested layers call this once per
@@ -99,7 +118,52 @@ pub fn Frame.begin_popup(mut f: Frame, trigger: u64, bounds: Rect, initial: u64,
     }
 }
 
-priv fn commit_popup(mut f: Frame) {
+priv fn same_popup_scope(old: PopupScope, next: PopupScope) -> bool {
+    old.trigger == next.trigger && old.parent == next.parent &&
+        old.modal == next.modal && old.modeless == next.modeless &&
+        old.alert == next.alert && old.pass_through == next.pass_through &&
+        old.context_target == next.context_target
+}
+
+priv fn menu_preview_transfer(f: Frame, old: PopupScope, next: PopupScope, prev_depth: u64, staged: bool) -> bool {
+    if old.modal || old.modeless || old.alert || old.pass_through ||
+        next.modal || next.modeless || next.alert || next.pass_through ||
+        old.context_target != next.context_target ||
+        old.trigger == next.trigger || old.restore == 0 || next.restore != old.restore {
+        return false
+    }
+    if f.modal_depth != prev_depth && f.modal_depth != prev_depth + 1 { return false }
+    if f.pressed != f.focus || f.menu_layers.is_empty() { return false }
+    if f.menu_layers[0].trigger != next.restore ||
+        !f.menu_layers.any({ menu => menu.trigger == next.trigger }) { return false }
+    !staged || f.saved.is_empty() || f.saved[0].menu_layers.any({ menu => menu.trigger == next.trigger })
+}
+
+priv fn capture_survives_overlay(f: Frame, prev_popup: Option<PopupScope>, prev_depth: u64, staged: bool) -> bool {
+    if f.pressed == 0 { return true }
+    if prev_popup.is_none() && f.popup.is_none() { return prev_depth == f.modal_depth }
+    if prev_popup is .Some(old) && f.popup is .Some(next) {
+        if prev_depth == f.modal_depth && same_popup_scope(old,next) { return true }
+        // Entering an already visible preview can transfer keyboard
+        // ownership while the same command still holds the pointer.
+        if menu_preview_transfer(f,old,next,prev_depth,staged) { return true }
+    }
+    if prev_depth != f.modal_depth { return false }
+    if prev_popup is .Some(old) {
+        if !old.modeless || !old.pass_through { return false }
+        if staged && !f.saved.is_empty() &&
+            f.saved[0].order.find_index({ id => id == f.pressed }) is .Some(i) && i >= old.first {
+            return false
+        }
+    }
+    if f.popup is .Some(next) {
+        if !next.modeless || !next.pass_through { return false }
+        return f.order.find_index({ id => id == f.pressed }) is .Some(i) && i < next.first
+    }
+    true
+}
+
+priv fn commit_popup(mut f: Frame, prev_popup: Option<PopupScope>, prev_depth: u64, staged: bool) {
     if f.last_popup is .Some(old) && old.grip is .Some(g) && g.press.is_some() &&
         !(f.popup is .Some(active) && active.grip is .Some(next) && next.press.is_some()) &&
         !f.swallowed.contains(1) { f.swallowed.push(1) }
@@ -107,11 +171,18 @@ priv fn commit_popup(mut f: Frame) {
     let after = 0u64
     if f.last_popup is .Some(old) && old.trigger != f.popup_trigger() {
         if (!old.modeless && old.restore != 0 || f.focus != 0) && !f.order.contains(f.focus) {
-            fallback = true
-            after = old.after
+            if (old.auto_focus || old.modeless) && old.restore == old.trigger && f.popup_trigger() == old.parent {
+                // A missing or disabled return must not arm an unrelated action.
+                if f.pointer_focus == f.focus { f.pointer_focus = 0 }
+                f.focus = 0
+                fallback = false
+            } else {
+                fallback = true
+                after = old.after
+            }
         }
-        if !old.pass_through { f.pressed = 0 }
     }
+    if !capture_survives_overlay(f,prev_popup,prev_depth,staged) { f.pressed = 0 }
     if !fallback { return }
     f.focus = if f.order.contains(after) { after } else { next_tab(f,0,false) }
     if f.focused {

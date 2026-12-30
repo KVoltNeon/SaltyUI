@@ -133,6 +133,21 @@ test "sidebar stacks below the exact fit threshold and retains focus across resi
     assert f.hit(257.0,1.0) == 2
 }
 
+test "a tall master can reserve space for a focused detail when stacked" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,596.0,240.0))
+    f.focused = true
+    for w in [596.0f32,595.0,780.0] {
+        f.begin(.{width:w,height:240.0})
+        let list = col().child(el().h(250.0).on_press(1,"List"))
+        // Rune's stacked_master_max_height is opt-in. Cap only the stacked layout.
+        if w < 596.0 { list = list.h(112.0).clip() }
+        assert f.show(master_detail(w,move list,el().grow().on_press(2,"Detail")))
+        f.commit()
+        if w == 596.0 { assert f.request_focus(2) }
+        assert f.focus == 2 && f.access.actionable(2)
+    }
+}
+
 test "app bar hysteresis reverses at four DIP, settles away from the top and respects focus" {
     let bar = AppBar.new(56.0,20.0)
     let heights = [76.0f32,76.0,76.0,69.0,20.0,20.0,23.0,48.0,76.0,20.0,26.0,56.0,76.0]
@@ -250,6 +265,92 @@ test "navigation respects keyboard focus already painted in a separate toolbar" 
     }
 }
 
+test "a page inside a composed root leaves a focused toolbar alone" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+    f.focused = true
+    let nav = Navigation.new(1)
+    for ms in [0u64,100,150,2000] {
+        if ms == 100 { nav.push(2,"item","return") }
+        if ms == 150 { assert nav.pop() }
+        f.begin_at(.{ width:320.0,height:240.0 },ms*1000000)
+        let body = if nav.top() == 1 { el().named("list").press("Open",NavAction.Open).identified("item") }
+            else { el().named("back").press("Back",NavAction.Back).identified("return").disabled(true) }
+        let root = col().child(button("toolbar","Other",NavAction.Other)).child(nav.page(mut f,88,move body).grow())
+        assert f.show_actions<NavAction>(move root)
+        f.commit()
+        let key = f.path(["toolbar"])
+        if ms == 0 { assert f.request_focus(key); continue }
+        assert f.focus == key && f.access.find(key,.Button,.{ focused:true }).is_some()
+    }
+}
+
+test "a toolbar painted after a changing page also keeps live focus" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+    f.focused = true
+    let nav = Navigation.new(1)
+    for ms in [0u64,100,150] {
+        if ms == 100 { nav.push(2,"item","return") }
+        if ms == 150 { assert nav.pop() }
+        f.begin_at(.{width:320.0,height:240.0},ms*1000000)
+        let body = if nav.top() == 1 { button("list","Open",NavAction.Open).identified("item") }
+            else { button("back","Back",NavAction.Back).identified("return") }
+        let root = col().child(nav.page(mut f,88,move body).grow()).child(button("toolbar","Other",NavAction.Other))
+        assert f.show_actions<NavAction>(move root)
+        f.commit()
+        let key = f.path(["toolbar"])
+        if ms == 0 { assert f.request_focus(key); continue }
+        assert f.focus == key && f.access.find(key,.Button,.{focused:true}).is_some()
+    }
+}
+
+test "a trailing toolbar keeps focus through guarded settle and yields when disabled" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+    f.focused = true
+    let nav = Navigation.new(1)
+    let off = false
+    for ms in [0u64,100,2000,2100,4000] {
+        if ms == 100 { nav.push(2,"item","return") }
+        if ms == 2100 { off = true; assert nav.pop() }
+        f.begin_at(.{width:320.0,height:240.0},ms*1000000)
+        let body = if nav.top() == 1 { el().named("list").press("Open",NavAction.Open).identified("item") }
+            else { button("back","Back",NavAction.Back).identified("return") }
+        let root = col().child(nav.page(mut f,88,move body).guarded().grow())
+            .child(button("toolbar","Other",NavAction.Other).disabled(off))
+        assert f.show_actions<NavAction>(move root)
+        f.commit()
+        let key = f.path(["toolbar"])
+        if ms == 0 { assert f.request_focus(key); continue }
+        if ms == 100 || ms == 2000 {
+            assert f.focus == key && f.access.find(key,.Button,.{focused:true}).is_some()
+        } else if ms == 2100 {
+            assert f.focus == 0
+        } else {
+            let item = f.identified("item")
+            assert item != 0 && f.focus == item && f.access.find(item,.Button,.{focused:true}).is_some()
+        }
+    }
+}
+
+test "an interrupted guarded page restores focus once the incoming page is interactive" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+    f.focused = true
+    let nav = Navigation.new(1)
+    for ms in [0u64,100,150,2000] {
+        if ms == 100 { nav.push(2,"item","return") }
+        if ms == 150 { assert nav.pop() }
+        f.begin_at(.{ width:320.0,height:240.0 },ms*1000000)
+        let body = if nav.top() == 1 { button("list","Open",NavAction.Open).identified("item") }
+            else { button("back","Back",NavAction.Back).identified("return") }
+        let root = nav.page(mut f,88,move body).guarded()
+        assert f.show_actions<NavAction>(move root)
+        f.commit()
+        if ms == 0 { assert f.request_focus(f.identified("item")) }
+        if ms == 100 || ms == 150 { assert f.focus == 0 && f.hit(40.0,12.0) == 0 }
+    }
+    assert f.focus != 0 && f.focus == f.identified("item")
+    assert f.access.find(f.focus,.Button,.{ focused:true }).is_some()
+}
+
 test "a held pointer cannot activate a reused button on another route" {
     for reduced in [false,true] {
         let app = NavProbe { nav: Navigation.new(1) }
@@ -267,5 +368,414 @@ test "a held pointer cannot activate a reused button on another route" {
         draw_at(app,mut f,size,100000000)
         assert f.path(["other"]) == other && f.pressed == 0
         assert f.focus == f.identified("return") && f.access.actionable(other)
+    }
+}
+
+priv fn focus_ring_count(f: Frame) -> u64 {
+    let color = WidgetTheme {}.focus
+    let count = 0u64
+    for cmd in f.scene.commands {
+        if cmd is .Box { color: ink, stroke, .. } && ink == color && stroke == 2.0 { count += 1 }
+    }
+    count
+}
+
+priv fn focused_node_count(f: Frame) -> u64 {
+    let count = 0u64
+    for entry in f.access.entries {
+        if (entry.state & 1) != 0 { count += 1 }
+    }
+    count
+}
+
+test "page navigation to an editor preserves IME anchor, caret and focus on its first active frame" {
+    for guarded in [false,true] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+        f.focused = true
+        let nav = Navigation.new(1)
+        let search = Field.new(7,"abc")
+        for ms in [0u64,100,2000] {
+            if ms == 100 { nav.push(2,"item","editor") }
+            f.begin_at(.{ width:320.0,height:240.0 },ms*1000000)
+            let body = if nav.top() == 1 {
+                col().child(button("other","Other",NavAction.Other))
+                    .child(button("list","Open",NavAction.Open).identified("item"))
+            } else {
+                col().child(button("other","Other",NavAction.Other))
+                    .child(field("search",search,"Search").identified("editor"))
+            }
+            let root = nav.page(mut f,88,move body)
+            if guarded { root = root.guarded() }
+            assert f.show_actions<NavAction>(move root)
+            f.commit()
+            let other = f.path(["other"])
+            if ms == 0 {
+                assert other != 0 && f.request_focus(other)
+                continue
+            }
+            if guarded && ms == 100 {
+                assert f.focus == 0 && f.scene.ime_target == 0
+                continue
+            }
+            assert f.focus == search.key && f.focus == f.identified("editor")
+            assert f.access.find(search.key,.Editor,.{ focused:true }).is_some()
+            assert f.access.find(other,.Button,.{ focused:true }).is_none()
+            assert focused_node_count(f) == 1
+            assert f.scene.ime_target > 0 && f.scene.ime_target <= f.scene.len()
+            assert f.scene.commands[f.scene.ime_target-1] is .Mark { first,last,color,.. } &&
+                first == last && color != 0
+            if ms == 2000 { assert focus_ring_count(f) == 0 }
+        }
+    }
+}
+
+test "separate place_actions page before toolbar keeps live external focus without duplicate rings and recovers when removed" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+    f.focused = true
+    let nav = Navigation.new(1)
+    let tool_key = 0u64
+    for ms in [0u64,100,150] {
+        if ms == 100 { nav.push(2,"item","return") }
+        if ms == 150 { assert nav.pop() }
+        f.begin_at(.{ width:320.0,height:240.0 },ms*1000000)
+        let body = if nav.top() == 1 {
+            button("list","Open",NavAction.Open).identified("item")
+        } else {
+            button("back","Back",NavAction.Back).identified("return")
+        }
+        let root = nav.page(mut f,88,move body)
+        assert f.place_actions<NavAction>(Rect.new(0.0,0.0,320.0,48.0),move root)
+        if ms < 150 {
+            let tool = button("toolbar","Other",NavAction.Other)
+            assert f.place_actions<NavAction>(Rect.new(0.0,56.0,320.0,36.0),move tool)
+        }
+        f.commit()
+        assert f.issue().is_none()
+        if ms == 0 {
+            tool_key = f.path(["toolbar"])
+            assert tool_key != 0 && f.request_focus(tool_key)
+            continue
+        }
+        if ms == 100 {
+            assert f.focus == tool_key && f.access.find(tool_key,.Button,.{ focused:true }).is_some()
+            assert focused_node_count(f) == 1 && focus_ring_count(f) == 1
+        } else {
+            let item = f.identified("item")
+            assert item != 0 && f.focus == item && f.access.find(item,.Button,.{ focused:true }).is_some()
+            assert focused_node_count(f) == 1 && focus_ring_count(f) == 1
+        }
+    }
+}
+
+test "disappearing trailing toolbar recovers clipped page focus once via restore_panel_focus" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+    f.focused = true
+    f.set_reduced_motion(true)
+    let nav = Navigation.new(1)
+    let tool_key = 0u64
+    for ms in [0u64,100,150] {
+        if ms == 100 { nav.push(2,"item","return") }
+        if ms == 150 { assert nav.pop() }
+        f.begin_at(.{ width:320.0,height:240.0 },ms*1000000)
+        let body = if nav.top() == 1 {
+            button("list","Open",NavAction.Open).identified("item")
+        } else {
+            button("back","Back",NavAction.Back).identified("return")
+        }
+        let clipped = el().clip().radius(8.0).child(nav.page(mut f,88,move body)).grow()
+        let root = col().child(move clipped).child(button("toolbar","Other",NavAction.Other).disabled(ms == 150))
+        assert f.show_actions<NavAction>(move root)
+        f.commit()
+        if ms == 0 {
+            tool_key = f.path(["toolbar"])
+            assert tool_key != 0 && f.request_focus(tool_key)
+            continue
+        }
+        if ms == 100 {
+            assert f.focus == tool_key && f.access.find(tool_key,.Button,.{ focused:true }).is_some()
+            assert focused_node_count(f) == 1 && focus_ring_count(f) == 1
+        } else {
+            let item = f.identified("item")
+            assert item != 0 && f.focus == item && f.access.find(item,.Button,.{ focused:true }).is_some()
+            assert focused_node_count(f) == 1 && focus_ring_count(f) == 1 && f.scene.is_balanced()
+            let n = f.scene.len()
+            assert n >= 4
+            assert f.scene.commands[n-4] is .Premium { kind:12,radius,.. } && radius == 8.0
+            assert f.scene.commands[n-3] is .Box { color,stroke,.. } && color == WidgetTheme {}.surface && stroke == 3.5
+            assert f.scene.commands[n-2] is .Box { color,stroke,.. } && color == WidgetTheme {}.focus && stroke == 2.0
+            assert f.scene.commands[n-1] is .Premium { kind:13,.. }
+            assert f.panels.is_empty() && f.nav_focus.is_empty() && f.pending_pages.is_empty()
+        }
+    }
+}
+
+priv struct NavEditorApp {
+    priv nav: Navigation
+    priv search: Field
+    priv toolbar: bool = true
+    priv broken: bool = false
+}
+
+impl Application for NavEditorApp {
+    fn view(app: NavEditorApp, mut f: Frame) {
+        let body = if app.nav.top() == 1 {
+            button("list","Open",NavAction.Open).identified("item")
+        } else if app.broken {
+            col().child(field("search",app.search,"Search").identified("editor"))
+                .child(button("dup","A",NavAction.Other)).child(button("dup","B",NavAction.Other))
+        } else {
+            field("search",app.search,"Search").identified("editor")
+        }
+        let root = app.nav.page(mut f,88,move body)
+        let _ = f.place_actions<NavAction>(Rect.new(0.0,0.0,320.0,48.0),move root)
+        if app.toolbar {
+            let tool = button("toolbar","Other",NavAction.Other)
+            let _ = f.place_actions<NavAction>(Rect.new(0.0,56.0,320.0,36.0),move tool)
+        }
+    }
+    fn event(mut _app: NavEditorApp, _e: Event, _f: Frame, mut _out: Commands) -> Update { .Quiet }
+}
+
+test "draw_at recovers editor caret and IME when a focused place_actions toolbar is omitted" {
+    for reduced in [true,false] {
+        let app = NavEditorApp { nav: Navigation.new(1), search: Field.new(7,"abc") }
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+        f.focused = true
+        f.set_reduced_motion(reduced)
+        let size = Packet { width:320.0,height:240.0 }
+        draw_at(app,mut f,size,0)
+        let tool = f.path(["toolbar"])
+        let rev0 = f.revision()
+        assert tool != 0 && f.request_focus(tool)
+        app.nav.push(2,"item","editor")
+        app.toolbar = false
+        app.broken = true
+        draw_at(app,mut f,size,100000000)
+        assert f.issue().is_some() && f.revision() == rev0 && f.focus == tool
+        assert f.panels.is_empty() && f.nav_focus.is_empty() && f.pending_pages.is_empty()
+        app.broken = false
+        draw_at(app,mut f,size,100000000)
+        assert f.issue().is_none() && f.revision() == rev0+1
+        assert f.focus == app.search.key && f.focus == f.identified("editor")
+        assert f.access.find(app.search.key,.Editor,.{ focused:true }).is_some()
+        assert focused_node_count(f) == 1 && focus_ring_count(f) == 0
+        assert f.scene.ime_target > 0 && f.scene.ime_target <= f.scene.len()
+        assert f.scene.commands[f.scene.ime_target-1] is .Mark { first,last,color,.. } &&
+            first == last && color != 0
+        assert f.panels.is_empty() && f.nav_focus.is_empty() && f.pending_pages.is_empty()
+        app.toolbar = true
+        draw_at(app,mut f,size,120000000)
+        let tool2 = f.path(["toolbar"])
+        assert tool2 != 0 && f.request_focus(tool2)
+        assert app.nav.pop()
+        draw_at(app,mut f,size,150000000)
+        assert f.revision() == rev0+3 && f.focus == tool2
+        assert f.access.find(tool2,.Button,.{ focused:true }).is_some()
+        assert focused_node_count(f) == 1 && focus_ring_count(f) == 1 && f.scene.ime_target == 0
+    }
+}
+
+test "manual Frame.begin_at and commit recovers clipped editor caret and IME safely when an external toolbar is omitted" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+    f.focused = true
+    f.set_reduced_motion(true)
+    let nav = Navigation.new(1)
+    let search = Field.new(7,"abc")
+    let search2 = Field.new(8,"xyz")
+    let tool_key = 0u64
+    for ms in [0u64,100,150] {
+        if ms == 100 { nav.push(2,"item","editor") }
+        if ms == 150 { nav.push(3,"editor","editor2") }
+        f.begin_at(.{ width:320.0,height:240.0 },ms*1000000)
+        let body = if nav.top() == 1 {
+            button("list","Open",NavAction.Open).identified("item")
+        } else if nav.top() == 2 {
+            field("search",search,"Search").identified("editor")
+        } else {
+            field("search2",search2,"Search").identified("editor2")
+        }
+        let clipped = el().clip().radius(8.0).child(nav.page(mut f,88,move body))
+        assert f.place_actions<NavAction>(Rect.new(0.0,0.0,320.0,48.0),move clipped)
+        if ms < 150 {
+            let tool = button("toolbar","Other",NavAction.Other)
+            assert f.place_actions<NavAction>(Rect.new(0.0,56.0,320.0,36.0),move tool)
+        }
+        f.commit()
+        if ms == 0 {
+            tool_key = f.path(["toolbar"])
+            assert tool_key != 0 && f.request_focus(tool_key)
+            continue
+        }
+        if ms == 100 {
+            assert f.focus == tool_key && f.access.find(tool_key,.Button,.{ focused:true }).is_some()
+            assert focused_node_count(f) == 1 && focus_ring_count(f) == 1 && f.scene.ime_target == 0
+        } else {
+            assert f.focus == search2.key && f.focus == f.identified("editor2")
+            assert f.access.find(search2.key,.Editor,.{ focused:true }).is_some()
+            assert focused_node_count(f) == 1 && focus_ring_count(f) == 0 && f.scene.is_balanced()
+            let n = f.scene.len()
+            assert n >= 5 && f.scene.ime_target == n-2
+            assert f.scene.commands[n-5] is .Premium { kind:12,radius,.. } && radius == 8.0
+            assert f.scene.commands[n-4] is .Clip(_)
+            assert f.scene.commands[n-3] is .Mark { first,last,color,.. } && first == 3 && last == 3 && color != 0
+            assert f.scene.commands[n-2] is .Unclip
+            assert f.scene.commands[n-1] is .Premium { kind:13,.. }
+        }
+    }
+    for read_only in [true,false] {
+        let f2 = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+        f2.focused = true
+        f2.set_reduced_motion(true)
+        let nav2 = Navigation.new(1)
+        let editor = Field.new(if read_only { 9 } else { 10 },"abc")
+        if read_only { editor.read_only = true }
+        else { editor.document.select(0,false); editor.document.select(3,true) }
+        for ms in [0u64,100] {
+            if ms == 100 { nav2.push(2,"item","editor") }
+            f2.begin_at(.{ width:320.0,height:240.0 },ms*1000000)
+            let body = if nav2.top() == 1 {
+                button("list","Open",NavAction.Open).identified("item")
+            } else {
+                field("search",editor,"Search").identified("editor")
+            }
+            assert f2.place_actions<NavAction>(Rect.new(0.0,0.0,320.0,48.0),nav2.page(mut f2,88,move body))
+            if ms == 0 {
+                assert f2.place_actions<NavAction>(Rect.new(0.0,56.0,320.0,36.0),button("toolbar","Other",NavAction.Other))
+            }
+            f2.commit()
+            if ms == 0 {
+                let tool = f2.path(["toolbar"])
+                assert tool != 0 && f2.request_focus(tool)
+            } else {
+                assert f2.focus == editor.key && f2.access.find(editor.key,.Editor,.{ focused:true,read_only }).is_some()
+                assert focused_node_count(f2) == 1 && focus_ring_count(f2) == 0 && f2.scene.is_balanced()
+                if read_only {
+                    assert f2.scene.ime_target == 0
+                } else {
+                    assert f2.scene.ime_target > 0 && f2.scene.ime_target <= f2.scene.len()
+                    assert f2.scene.commands[f2.scene.ime_target-1] is .Mark { first,last,color,.. } &&
+                        first == last && color == 0
+                }
+            }
+        }
+    }
+}
+
+priv fn scene_slice(s: Scene, first: u64, last: u64) -> str {
+    std.text.from_utf8_slice(s.bytes[first..last]) ?? ""
+}
+
+priv fn place_nav_editor(mut f: Frame, nav: Navigation, move body: El, bounds: Rect, ms: u64,
+    with_toolbar: bool, theme: WidgetTheme = .{}) needs { Graphics } {
+    let input = saved_input(f)
+    for _pass in 0..4 {
+        f.begin_at(.{ width:320.0,height:240.0 },ms*1000000)
+        let screen = nav.page(mut f,88,body.clone())
+        assert f.place_actions<NavAction>(bounds,move screen,theme)
+        if with_toolbar {
+            assert f.place_actions<NavAction>(Rect.new(0.0,160.0,320.0,36.0),
+                button("toolbar","Other",NavAction.Other),theme)
+        }
+        if !resolve_labels(mut f) { break }
+        retry_ids(mut f)
+        restore_input(mut f,input)
+    }
+    f.commit()
+}
+
+test "manual commit reveals narrow long, scrolled multiline and hanging-space deferred editor carets without shifting siblings" {
+    provide { Graphics } {
+        // Single-line narrow long text: restore candidate reveals caret inside clip while unfocused sibling stays unshifted.
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+        f.focused = true
+        f.set_reduced_motion(true)
+        let nav = Navigation.new(1)
+        let long = "WWWWWWWWWWWWWWWWWWWW"
+        let side = Field.new(11,long)
+        let search = Field.new(12,long)
+        place_nav_editor(mut f,nav,button("list","Open",NavAction.Open).identified("item"),
+            Rect.new(0.0,0.0,120.0,96.0),0,true)
+        let tool = f.path(["toolbar"])
+        assert tool != 0 && f.request_focus(tool)
+        nav.push(2,"item","editor")
+        let pane = col().child(field("side",side,"Side")).child(field("search",search,"Search").identified("editor"))
+        place_nav_editor(mut f,nav,move pane,Rect.new(0.0,0.0,120.0,96.0),100,false)
+        assert f.focus == search.key && f.access.find(search.key,.Editor,.{ focused:true }).is_some()
+        assert f.access.find(side.key,.Editor,.{ focused:true }).is_none()
+        assert focused_node_count(f) == 1 && focus_ring_count(f) == 0 && f.scene.is_balanced()
+        let .Some(sbox) = f.target_bounds(side.key) else { assert false; return }
+        let .Some(box) = f.target_bounds(search.key) else { assert false; return }
+        let .Some(bar) = f.scene.ime_bounds() else { assert false; return }
+        assert bar.w >= 0.99 && bar.x >= box.x+8.0 && bar.right() <= box.right()-8.0 &&
+            bar.y >= box.y && bar.bottom() <= box.bottom()
+        let side_ok = false
+        let search_shifted = false
+        for cmd in f.scene.commands {
+            if cmd is .Text { rect,first,last,.. } && scene_slice(f.scene,first,last) == long {
+                if rect.y == sbox.y { assert rect.x >= sbox.x+8.0; side_ok = true }
+                if rect.y == box.y { assert rect.x < box.x; search_shifted = true }
+            }
+        }
+        assert side_ok && search_shifted
+
+        // Multiline caret below visible rows: restore candidate scrolls to reveal active row while sibling stays at top.
+        let fm = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+        fm.focused = true
+        fm.set_reduced_motion(true)
+        let navm = Navigation.new(1)
+        let lines = "one\ntwo\nthree\nfour\nfive\nsix"
+        let side_m = Field.multiline(13,lines,2,2)
+        let notes = Field.multiline(14,lines,2,2)
+        let dark = WidgetTheme.dark()
+        place_nav_editor(mut fm,navm,button("list","Open",NavAction.Open).identified("item"),
+            Rect.new(0.0,0.0,160.0,140.0),0,true,dark)
+        let toolm = fm.path(["toolbar"])
+        assert toolm != 0 && fm.request_focus(toolm)
+        navm.push(2,"item","editor")
+        let panem = col().child(field("side",side_m,"Side")).child(field("notes",notes,"Notes").identified("editor"))
+        place_nav_editor(mut fm,navm,move panem,Rect.new(0.0,0.0,160.0,140.0),100,false,dark)
+        assert fm.focus == notes.key && fm.access.find(notes.key,.Editor,.{ focused:true,multiline:true }).is_some()
+        assert focused_node_count(fm) == 1 && focus_ring_count(fm) == 0 && fm.scene.is_balanced()
+        let .Some(smbox) = fm.target_bounds(side_m.key) else { assert false; return }
+        let .Some(nbox) = fm.target_bounds(notes.key) else { assert false; return }
+        let .Some(mbar) = fm.scene.ime_bounds() else { assert false; return }
+        assert mbar.w >= 0.99 && mbar.x > nbox.x+8.0 && mbar.right() <= nbox.right() &&
+            mbar.y >= nbox.y+8.0 && mbar.bottom() <= nbox.bottom()-8.0
+        assert fm.scene.ime_target > 0 && fm.scene.commands[fm.scene.ime_target-1] is .Mark { start,end,first,last,.. } &&
+            scene_slice(fm.scene,start,end) == "six" && first == 3 && last == 3
+        let sibling_top = false
+        let sibling_scrolled = false
+        for cmd in fm.scene.commands {
+            if cmd is .Text { rect,first,last,.. } && rect.y >= smbox.y && rect.bottom() <= smbox.bottom() {
+                let text = scene_slice(fm.scene,first,last)
+                if text == "one" { sibling_top = true }
+                if text == "six" { sibling_scrolled = true }
+            }
+        }
+        assert sibling_top && !sibling_scrolled
+
+        // Narrow multiline End on overhanging trailing spaces clamps deferred caret and IME anchor inside the field clip.
+        let size = dark.size
+        let .Some(pair) = measure_text("abcd ef",size,400) else { assert false; return }
+        let .Some(spaced) = measure_text("abcd ef ",size,400) else { assert false; return }
+        assert pair.width < spaced.width
+        let mid = (pair.width+spaced.width)*0.5
+        let fh = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+        fh.focused = true
+        fh.set_reduced_motion(true)
+        let navh = Navigation.new(1)
+        let hanging = Field.multiline(15,"abcd ef   ",2,2)
+        place_nav_editor(mut fh,navh,button("list","Open",NavAction.Open).identified("item"),
+            Rect.new(0.0,0.0,mid+16.0,60.0),0,true,dark)
+        let toolh = fh.path(["toolbar"])
+        assert toolh != 0 && fh.request_focus(toolh)
+        navh.push(2,"item","editor")
+        place_nav_editor(mut fh,navh,field("notes",hanging,"Notes").identified("editor"),
+            Rect.new(0.0,0.0,mid+16.0,60.0),100,false,dark)
+        assert fh.focus == hanging.key && fh.access.find(hanging.key,.Editor,.{ focused:true,multiline:true }).is_some()
+        assert focused_node_count(fh) == 1 && focus_ring_count(fh) == 0 && fh.scene.is_balanced()
+        let .Some(hbar) = fh.scene.ime_bounds() else { assert false; return }
+        assert (hbar.x-8.0-mid).abs() <= 0.1 && hbar.w >= 0.99 &&
+            hbar.right() <= 8.0+mid+editor_width(fh.scale)+0.01 && hbar.y >= 8.0 && hbar.bottom() <= 25.5
     }
 }

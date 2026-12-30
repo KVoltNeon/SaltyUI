@@ -47,6 +47,7 @@ priv struct PanelStudy {
     priv open: bool = true
     priv pass_through: bool = false
     priv disabled: bool = false
+    priv binding: u64 = 1
     priv presses: u64 = 0
     priv modal: bool = false
     priv placement: DialogPlacement = .Center
@@ -58,7 +59,7 @@ priv struct PanelStudy {
 impl Application for PanelStudy {
     fn view(app: PanelStudy, mut f: Frame) {
         let actions = row().gap(8.0).h(28.0)
-            .child(button("open","Open",1u64,.{ disabled:app.disabled }).size(80.0,28.0))
+            .child(button("open","Open",app.binding,.{ disabled:app.disabled }).size(80.0,28.0))
             .child(button("other","Other",2u64).size(80.0,28.0))
         assert f.show_actions<u64>(col().pad(16.0).child(move actions))
         let body = row().gap(8.0).h(28.0)
@@ -142,6 +143,22 @@ test "an initially open popover shares Tab and only restores focus from inside" 
     }
 }
 
+test "a fitted popover uses the larger side when neither side can hold the requested panel" {
+    for side in [PopoverSide.Below,.Above,.Left,.Right] {
+        let f = panel_frame()
+        f.begin(panel_packet())
+        assert f.show_actions<u64>(col().pad(16.0).child(button("open","Open",1u64).size(80.0,28.0)))
+        assert f.popover_actions<u64>(["open"],true,"Tools",el().h(200.0),.{},.{ width:240.0,side })
+        f.commit()
+        let .Some(layer) = f.popup else { assert false; return }
+        let .Some(anchor) = f.target_bounds(layer.trigger) else { assert false; return }
+        assert !layer.bounds.intersects(anchor)
+        if side is .Left | .Right {
+            assert layer.bounds == Rect.new(100.0,8.0,151.0,164.0)
+        } else { assert layer.bounds == Rect.new(8.0,48.0,240.0,123.0) }
+    }
+}
+
 test "Escape keeps the cue of a modeless trigger opened by pointer or keyboard" {
     for keyboard in [false,true] {
         let app = PanelStudy { open:false }
@@ -161,8 +178,294 @@ test "Escape keeps the cue of a modeless trigger opened by pointer or keyboard" 
         let _ = dispatch(mut app,mut f,preview_event(.KeyDown,150,27),mut out)
         draw_at(app,mut f,panel_packet(),150000000)
         assert !app.open && f.focus == open && (f.pointer_focus == open) != keyboard
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 } },mut out)
+        assert f.focus == open && (f.pointer_focus == open) != keyboard
         let _ = dispatch(mut app,mut f,preview_event(.KeyDown,200,9),mut out)
         assert f.focus == f.path(["other"]) && f.pointer_focus == 0
+    }
+}
+
+test "held Escape repeats preserve pointer focus only after a dismissal while unrelated Escape resets it" {
+    let app = PanelStudy { open:false }
+    let f = panel_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,panel_packet(),0)
+    let open = f.path(["open"])
+    let other = f.path(["other"])
+    // Open by pointer, dismiss with Escape, then verify a held repeat preserves the cue
+    // while a fresh unrelated Escape after dismissal switches to keyboard focus.
+    let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,40.0,25.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,100,1,40.0,25.0),mut out)
+    draw_at(app,mut f,panel_packet(),100000000)
+    assert app.open && f.focus == open && f.pointer_focus == open && f.popup_trigger() == open
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,150,27),mut out)
+    draw_at(app,mut f,panel_packet(),150000000)
+    assert !app.open && f.focus == open && f.pointer_focus == open && f.popup_trigger() == 0
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 } },mut out)
+    assert f.focus == open && f.pointer_focus == open
+    assert dispatch(mut app,mut f,preview_event(.KeyDown,180,27),mut out) == .Redraw
+    assert f.focus == open && f.pointer_focus == 0
+
+    // Releasing Escape ends the dismissal hold so a stray repeat without a layer clears the cue.
+    let _ = dispatch(mut app,mut f,preview_event(.Down,200,1,40.0,25.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,220,1,40.0,25.0),mut out)
+    draw_at(app,mut f,panel_packet(),220000000)
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,250,27),mut out)
+    draw_at(app,mut f,panel_packet(),250000000)
+    assert !app.open && f.pointer_focus == open
+    let _ = dispatch(mut app,mut f,preview_event(.KeyUp,270,27),mut out)
+    assert f.pointer_focus == open
+    assert dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 } },mut out) == .Redraw
+    assert f.focus == open && f.pointer_focus == 0
+
+    // Unrelated Escape on a plain button (unpressed, pressed, or repeat without dismissal) resets the cue.
+    let _ = dispatch(mut app,mut f,preview_event(.Down,300,1,135.0,30.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,320,1,135.0,30.0),mut out)
+    assert !app.open && f.focus == other && f.pointer_focus == other
+    assert dispatch(mut app,mut f,preview_event(.KeyDown,340,27),mut out) == .Redraw
+    assert f.focus == other && f.pointer_focus == 0
+
+    let _ = dispatch(mut app,mut f,preview_event(.Down,360,1,135.0,30.0),mut out)
+    assert f.pressed == other && f.pointer_focus == other
+    assert dispatch(mut app,mut f,preview_event(.KeyDown,380,27),mut out) == .Redraw
+    assert f.focus == other && f.pointer_focus == 0
+    let _ = dispatch(mut app,mut f,preview_event(.Cancel,390),mut out)
+
+    let _ = dispatch(mut app,mut f,preview_event(.Down,400,1,135.0,30.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,420,1,135.0,30.0),mut out)
+    assert f.focus == other && f.pointer_focus == other
+    assert dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 } },mut out) == .Redraw
+    assert f.focus == other && f.pointer_focus == 0
+}
+
+@derive(Copy)
+priv struct EscapeStatus { priv count: u64 = 0 }
+
+impl Application for EscapeStatus {
+    fn view(_app: EscapeStatus, mut f: Frame) {
+        assert f.show_actions<u64>(col().pad(16.0).child(button("plain","Plain",1u64).size(80.0,28.0)))
+    }
+    fn event(mut app: EscapeStatus, e: Event, _f: Frame, mut _out: Commands) -> Update {
+        if e.kind == .KeyDown && e.data.key == 27 {
+            app.count += 1
+            return .Redraw
+        }
+        .Quiet
+    }
+}
+
+test "a plain button returning Redraw on Escape does not mark a dismissal or keep pointer focus" {
+    let app = EscapeStatus {}
+    let f = panel_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,panel_packet(),0)
+    let plain = f.path(["plain"])
+    assert plain != 0 && f.popup_trigger() == 0
+    let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,40.0,25.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,80,1,40.0,25.0),mut out)
+    assert f.focus == plain && f.pointer_focus == plain
+    assert dispatch(mut app,mut f,preview_event(.KeyDown,100,27),mut out) == .Redraw
+    assert app.count == 1 && f.focus == plain && f.pointer_focus == 0
+    // Verify the status redraw did not arm repeat suppression either.
+    f.pointer_focus = plain
+    assert dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 } },mut out) == .Redraw
+    assert app.count == 2 && f.focus == plain && f.pointer_focus == 0
+    // Same when pressed with no transient active.
+    let _ = dispatch(mut app,mut f,preview_event(.Down,140,1,40.0,25.0),mut out)
+    assert f.pressed == plain && f.pointer_focus == plain
+    assert dispatch(mut app,mut f,preview_event(.KeyDown,160,27),mut out) == .Redraw
+    assert app.count == 3 && f.focus == plain && f.pointer_focus == 0
+}
+
+@derive(Copy)
+priv struct IgnoredPopover {
+    priv open: bool = false
+    priv redraw_escape: bool = false
+    priv count: u64 = 0
+}
+
+impl Application for IgnoredPopover {
+    fn view(app: IgnoredPopover, mut f: Frame) {
+        assert f.show_actions<u64>(col().pad(16.0).child(button("open","Open",1u64).size(80.0,28.0)))
+        assert f.popover_actions<u64>(["open"],app.open,"Tools",
+            button("done","Done",2u64).size(72.0,28.0),.{},.{ width:176.0 })
+    }
+    fn event(mut app: IgnoredPopover, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if e.kind == .KeyDown && e.data.key == 27 {
+            if app.redraw_escape {
+                app.count += 1
+                return .Redraw
+            }
+            return .Quiet
+        }
+        let .Some(action) = f.action<u64>(e) else { return .Quiet }
+        if action == 1 { app.open = true }
+        .Redraw
+    }
+}
+
+test "ignored Escape on an open modeless popover switches to keyboard focus and does not arm repeats" {
+    let app = IgnoredPopover {}
+    let f = panel_frame()
+    let out = Commands.new()
+    f.set_reduced_motion(true)
+    draw_at(app,mut f,panel_packet(),0)
+    let open = f.path(["open"])
+    let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,40.0,25.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,80,1,40.0,25.0),mut out)
+    draw_at(app,mut f,panel_packet(),100000000)
+    let done = f.path(["open","done"])
+    assert app.open && done != 0 && f.popup_trigger() == open && f.focus == open && f.pointer_focus == open
+
+    // Ignored Escape (.Quiet) while focus is on the trigger below the open popover.
+    assert dispatch(mut app,mut f,preview_event(.KeyDown,150,27),mut out) == .Redraw
+    assert app.open && f.popup_trigger() == open && f.focus == open && f.pointer_focus == 0
+    f.pointer_focus = open
+    assert dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 } },mut out) == .Redraw
+    assert app.open && f.popup_trigger() == open && f.focus == open && f.pointer_focus == 0
+
+    // Ignored Escape (.Quiet) while focus is inside the open popover.
+    let _ = dispatch(mut app,mut f,preview_event(.Down,200,1,41.0,73.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,220,1,41.0,73.0),mut out)
+    assert f.focus == done && f.pointer_focus == done && f.popup_trigger() == open
+    assert dispatch(mut app,mut f,preview_event(.KeyDown,250,27),mut out) == .Redraw
+    assert app.open && f.popup_trigger() == open && f.focus == done && f.pointer_focus == 0
+    f.pointer_focus = done
+    assert dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 } },mut out) == .Redraw
+    assert app.open && f.popup_trigger() == open && f.focus == done && f.pointer_focus == 0
+
+    // Status-only .Redraw without closing the modeless popover also disarms on commit
+    // and paints the keyboard ring on the first redraw, including across KeyUp or repeats.
+    app.redraw_escape = true
+    for between in [0u64,1,2] {
+        let _ = dispatch(mut app,mut f,preview_event(.Down,300+between*100,1,41.0,73.0),mut out)
+        let _ = dispatch(mut app,mut f,preview_event(.Up,310+between*100,1,41.0,73.0),mut out)
+        draw_at(app,mut f,panel_packet(),(310+between*100)*1000000)
+        let .Some(box) = f.target_bounds(done) else { assert false; return }
+        let ring = Rect.new(box.x-3.0,box.y-3.0,box.w+6.0,box.h+6.0)
+        assert f.focus == done && f.pointer_focus == done
+        assert !f.scene.commands.any({ cmd => cmd is .Box { rect,stroke,.. } && stroke == 2.0 && rect == ring })
+        let before = app.count
+        assert dispatch(mut app,mut f,preview_event(.KeyDown,330+between*100,27),mut out) == .Redraw
+        if between == 1 {
+            let _ = dispatch(mut app,mut f,preview_event(.KeyUp,340+between*100,27),mut out)
+        } else if between == 2 {
+            let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 } },mut out)
+        }
+        draw_at(app,mut f,panel_packet(),(350+between*100)*1000000)
+        assert app.count == before+(if between == 2 { 2 } else { 1 })
+        assert app.open && f.popup_trigger() == open && f.focus == done && f.pointer_focus == 0
+        assert f.scene.commands.any({ cmd => cmd is .Box { rect,stroke,.. } && stroke == 2.0 && rect == ring })
+        f.pointer_focus = done
+        assert dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 } },mut out) == .Redraw
+        assert app.open && f.popup_trigger() == open && f.focus == done && f.pointer_focus == 0
+    }
+
+    // Modified Escape (Ctrl+Escape) on an open modeless popover resets pointer focus immediately.
+    app.redraw_escape = false
+    let _ = dispatch(mut app,mut f,preview_event(.Down,620,1,41.0,73.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,630,1,41.0,73.0),mut out)
+    assert f.focus == done && f.pointer_focus == done
+    assert dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,modifiers:2 } },mut out) == .Redraw
+    assert app.open && f.popup_trigger() == open && f.focus == done && f.pointer_focus == 0
+
+    // True dismissal followed by KeyUp before paint still preserves pointer modality on redraw.
+    let dismiss = PanelStudy { open:false }
+    let df = panel_frame()
+    let dout = Commands.new()
+    df.set_reduced_motion(true)
+    draw_at(dismiss,mut df,panel_packet(),0)
+    let trigger = df.path(["open"])
+    let _ = dispatch(mut dismiss,mut df,preview_event(.Down,50,1,40.0,25.0),mut dout)
+    let _ = dispatch(mut dismiss,mut df,preview_event(.Up,80,1,40.0,25.0),mut dout)
+    draw_at(dismiss,mut df,panel_packet(),100000000)
+    assert dismiss.open && df.popup_trigger() == trigger && df.focus == trigger && df.pointer_focus == trigger
+    assert dispatch(mut dismiss,mut df,preview_event(.KeyDown,150,27),mut dout) == .Redraw
+    let _ = dispatch(mut dismiss,mut df,preview_event(.KeyUp,160,27),mut dout)
+    draw_at(dismiss,mut df,panel_packet(),170000000)
+    let .Some(tbox) = df.target_bounds(trigger) else { assert false; return }
+    let tring = Rect.new(tbox.x-3.0,tbox.y-3.0,tbox.w+6.0,tbox.h+6.0)
+    assert !dismiss.open && df.popup_trigger() == 0 && df.focus == trigger && df.pointer_focus == trigger
+    assert !df.scene.commands.any({ cmd => cmd is .Box { rect,stroke,.. } && stroke == 2.0 && rect == tring })
+    assert dispatch(mut dismiss,mut df,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 } },mut dout) == .Redraw
+    assert df.focus == trigger && df.pointer_focus == 0
+}
+
+test "an Escape from a pressed popover child returns a pointer cue to its trigger" {
+    let app = PanelStudy {}
+    let f = panel_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,panel_packet(),0)
+    let open = f.path(["open"])
+    let apply = f.path(["open","apply"])
+    let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,41.0,73.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,100,1,41.0,73.0),mut out)
+    draw_at(app,mut f,panel_packet(),100000000)
+    assert app.open && app.presses == 3 && f.focus == apply && f.pointer_focus == apply
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,150,27),mut out)
+    draw_at(app,mut f,panel_packet(),150000000)
+    assert !app.open && f.focus == open && f.pointer_focus == open
+}
+
+test "an open dialog keeps the modal shield when the viewport leaves no room for content" {
+    let app = PanelStudy { modal:true }
+    let f = panel_frame()
+    let out = Commands.new()
+    let packet = Packet { width:30.0,height:180.0 }
+    draw_at(app,mut f,packet,0)
+    let trigger = f.path(["open"])
+    assert trigger != 0 && f.popup_trigger() == trigger && !f.access.actionable(trigger)
+    assert f.hit(20.0,28.0) == 0 && f.tab_order().is_empty()
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,150,27),mut out)
+    assert !app.open && app.presses == 0
+}
+
+test "a named overlay returns focus and its cue to a rebound trigger without transferring activation" {
+    for modal in [true,false] {
+        for keyboard in [true,false] {
+            let app = PanelStudy { open:false,modal }
+            let f = panel_frame()
+            let out = Commands.new()
+            f.set_reduced_motion(true)
+            draw_at(app,mut f,panel_packet(),0)
+            let original = f.path(["open"])
+            if keyboard {
+                let _ = dispatch(mut app,mut f,preview_event(.KeyDown,50,9),mut out)
+                let _ = dispatch(mut app,mut f,preview_event(.KeyDown,100,13),mut out)
+            } else {
+                let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,40.0,25.0),mut out)
+                let _ = dispatch(mut app,mut f,preview_event(.Up,100,1,40.0,25.0),mut out)
+            }
+            draw_at(app,mut f,panel_packet(),100000000)
+            assert app.open && f.popup_trigger() == original
+            if keyboard { assert f.request_focus(f.path(["open","apply"])) }
+            let _ = dispatch(mut app,mut f,preview_event(.KeyDown,150,27),mut out)
+            app.binding = 7
+            draw_at(app,mut f,panel_packet(),150000000)
+            let replacement = f.path(["open"])
+            assert !app.open && replacement != original && f.focus == replacement
+            assert f.access.find(replacement,.Button,.{ focused:true,collapsed:!modal }).is_some()
+            assert (f.pointer_focus == replacement) != keyboard
+            assert restored_ring(f).is_empty() != keyboard
+            let _ = dispatch(mut app,mut f,.{ kind:.Activate,data:.{ key:original } },mut out)
+            assert !app.open && app.presses == 0
+        }
+    }
+}
+
+test "a disabled overlay return drops focus instead of selecting a neighboring action" {
+    for modal in [true,false] {
+        let app = PanelStudy { modal }
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,panel_packet(),0)
+        assert f.request_focus(f.path(["open","apply"]))
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,50,27),mut out)
+        app.disabled = true
+        draw_at(app,mut f,panel_packet(),50000000)
+        assert f.focus == 0 && f.pointer_focus == 0 && !f.access.focused
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,100,13),mut out)
+        assert app.presses == 0
     }
 }
 
@@ -260,6 +563,8 @@ test "nested popover Escape returns focus inside the parent before dismissing th
     let _ = dispatch(mut app,mut f,esc,mut out)
     draw_at(app,mut f,panel_packet(),50000000)
     assert app.open && !app.nested && f.popup_trigger() == open && f.focus == apply && !f.access.contains(save)
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 } },mut out)
+    assert app.open && f.focus == apply
     let _ = dispatch(mut app,mut f,esc,mut out)
     draw_at(app,mut f,panel_packet(),100000000)
     assert !app.open && f.popup_trigger() == 0 && f.focus == open && f.access.actionable(open)
@@ -395,6 +700,22 @@ test "drawer edge capture preserves ordinary clicks, previews the exact drag and
     drawer_event(mut app,mut f,.Down,20.0,100,30.0)
     drawer_event(mut app,mut f,.Up,20.0,150,30.0)
     assert app.open && f.popup_trigger() == f.path(["open"])
+}
+
+test "a held Escape cannot cancel a fresh drawer drag" {
+    let app = PanelStudy { modal:true,open:false,placement:.Left }
+    let f = panel_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,panel_packet(),0)
+    drawer_event(mut app,mut f,.Down,20.0,100,30.0)
+    drawer_event(mut app,mut f,.Move,184.0,150,30.0)
+    assert f.drawer_grab.active
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 } },mut out)
+    assert f.drawer_grab.active && f.pointer_focus == f.path(["open"])
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27 } },mut out)
+    assert !f.drawer_grab.active
+    drawer_event(mut app,mut f,.Up,144.0,250,30.0)
+    assert !app.open && app.presses == 0
 }
 
 test "an edge drag cancels on blur, lost capture, vertical intent and trigger removal" {
@@ -882,6 +1203,20 @@ test "sheet differentiates a click, a slow pull, a flick and an interrupted dism
     assert f.focus == f.path(["inspect"]) && f.pointer_focus == f.focus
 }
 
+test "a focus interruption during a sheet drag consumes the release over its grabber" {
+    let f = panel_frame()
+    let out = Commands.new()
+    let app = SheetStudy { panel:Sheet.new(true) }
+    f.set_reduced_motion(true)
+    draw_at(app,mut f,sheet_packet(),0)
+    let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,180.0,222.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,100,0,180.0,262.0),mut out)
+    assert app.panel.drag is .Some(drag) && drag.active
+    let _ = dispatch(mut app,mut f,preview_event(.Focus,120),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,150,1,180.0,222.0),mut out)
+    assert app.panel.open && !app.panel.large && app.panel.drag.is_none()
+}
+
 test "sheet header drag uses resistance and blur cancels before release" {
     let f = panel_frame()
     let out = Commands.new()
@@ -905,7 +1240,10 @@ test "sheet desktop breakpoint chooses a fitted dialog, anchored popover or reta
     f.set_reduced_motion(true)
     draw_at(app,mut f,sheet_packet(639.0),0)
     assert f.popup is .Some(layer) && layer.bounds.w == 639.0 && layer.bounds.y == 210.0
+    let apply = f.path(["inspect","body","apply"])
+    assert f.request_focus(apply)
     draw_at(app,mut f,sheet_packet(640.0),100000000)
+    assert f.focus == apply && f.path(["inspect","body","apply"]) == apply
     assert f.popup is .Some(layer) && layer.modal && layer.bounds.w == 480.0 && layer.bounds.h < 200.0
     assert f.path(["inspect","grabber"]) == 0 && f.access.actionable(f.path(["inspect","header","close"]))
     app.panel.desktop = .Popover
@@ -916,6 +1254,18 @@ test "sheet desktop breakpoint chooses a fitted dialog, anchored popover or reta
     draw_at(app,mut f,sheet_packet(780.0),300000000)
     assert f.popup is .Some(layer) && layer.modal && layer.bounds.w == 780.0 && layer.bounds.y == 210.0
     assert f.access.actionable(f.path(["inspect","grabber"]))
+}
+
+test "a short desktop sheet reserves the header before shrinking its body" {
+    let app = SheetStudy { panel:Sheet.new(true),long:true }
+    let f = panel_frame()
+    draw_at(app,mut f,.{ width:780.0,height:200.0 },0)
+    let .Some(layer) = f.popup else { assert false; return }
+    assert layer.bounds == Rect.new(150.0,16.0,480.0,168.0)
+    let close = f.path(["inspect","header","close"])
+    let apply = f.path(["inspect","body","apply"])
+    assert f.target_bounds(close) == .Some(Rect.new(596.0,30.0,20.0,20.0))
+    assert f.target_bounds(apply) == .Some(Rect.new(166.0,66.0,72.0,28.0))
 }
 
 test "desktop popover uses a regular header and gap, and supports keyboard dismissal" {
@@ -1024,4 +1374,198 @@ test "a sudden keyboard inset keeps the resize button within safe edges during m
     assert f.popup is .Some(panel) && panel.bounds.y >= 32.0 && panel.bounds.bottom() <= 140.0
     assert f.target_bounds(grip) == .Some(Rect.new(0.0,32.0,360.0,24.0))
     assert f.hit(180.0,44.0) == grip
+}
+
+@derive(Copy)
+priv struct ReusedModalProbe {
+    priv open: bool = false
+    priv raw: bool = false
+    priv popover: bool = false
+    priv page_hits: u64 = 0
+    priv modal_hits: u64 = 0
+}
+
+impl Application for ReusedModalProbe {
+    fn view(app: ReusedModalProbe, mut f: Frame) {
+        if app.popover {
+            assert f.show_actions<u64>(col().pad(16.0).child(button("open","Open",1u64).size(80.0,28.0)))
+        }
+        let area = Rect.new(40.0,64.0,120.0,32.0)
+        assert f.button(10,area,"Page")
+        if app.popover {
+            assert f.popover_actions<u64>(["open"],true,"Tip",button("tip","Tip",2u64).size(64.0,28.0),.{},
+                .{ width:96.0,side:.Right,pass_through:true })
+        }
+        if !app.open { return }
+        if app.raw {
+            f.begin_modal()
+        } else {
+            let _ = f.dialog(20,10,200.0,140.0)
+        }
+        assert f.button(10,area,"Confirm")
+    }
+    fn event(mut app: ReusedModalProbe, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if app.open && !app.raw && f.dismiss_popup(20,e) {
+            app.open = false
+            return .Redraw
+        }
+        if e.kind == .Activate && e.data.key == 10 {
+            if app.open { app.modal_hits += 1 } else { app.page_hits += 1 }
+            return .Redraw
+        }
+        .Quiet
+    }
+}
+
+test "a held press cannot cross into a newly opened modal reusing its target key" {
+    for raw in [false,true] {
+        let app = ReusedModalProbe { raw }
+        let f = panel_frame()
+        let out = Commands.new()
+        f.set_reduced_motion(true)
+        draw_at(app,mut f,panel_packet(),0)
+        assert f.hit(100.0,80.0) == 10 && f.popup_trigger() == 0
+        let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,100.0,80.0),mut out)
+        assert f.pressed == 10 && app.page_hits == 0 && app.modal_hits == 0
+        app.open = true
+        draw_at(app,mut f,panel_packet(),50000000)
+        assert f.pressed == 0 && f.hit(100.0,80.0) == 10
+        let _ = dispatch(mut app,mut f,preview_event(.Up,100,1,100.0,80.0),mut out)
+        assert app.modal_hits == 0 && app.page_hits == 0 && app.open
+        let _ = dispatch(mut app,mut f,preview_event(.Down,150,1,100.0,80.0),mut out)
+        draw_at(app,mut f,panel_packet(),150000000)
+        assert f.pressed == 10
+        let _ = dispatch(mut app,mut f,preview_event(.Up,200,1,100.0,80.0),mut out)
+        assert app.modal_hits == 1 && app.page_hits == 0
+        if raw {
+            let _ = dispatch(mut app,mut f,preview_event(.Down,250,1,100.0,80.0),mut out)
+            assert f.pressed == 10
+            app.open = false
+            draw_at(app,mut f,panel_packet(),250000000)
+            assert f.pressed == 0 && f.hit(100.0,80.0) == 10
+            let _ = dispatch(mut app,mut f,preview_event(.Up,300,1,100.0,80.0),mut out)
+            assert app.page_hits == 0 && app.modal_hits == 1
+        } else {
+            let _ = dispatch(mut app,mut f,preview_event(.Down,250,1,10.0,10.0),mut out)
+            draw_at(app,mut f,panel_packet(),250000000)
+            let _ = dispatch(mut app,mut f,preview_event(.Up,300,1,10.0,10.0),mut out)
+            assert !app.open && f.popup_trigger() == 0 && app.page_hits == 0
+        }
+    }
+}
+
+test "a modal opening over a pass-through popover cancels a held background press" {
+    let app = ReusedModalProbe { popover:true }
+    let f = panel_frame()
+    let out = Commands.new()
+    f.set_reduced_motion(true)
+    draw_at(app,mut f,panel_packet(),0)
+    assert f.popup is .Some(layer) && layer.pass_through && f.hit(100.0,80.0) == 10
+    let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,100.0,80.0),mut out)
+    assert f.pressed == 10
+    app.popover = false
+    app.open = true
+    draw_at(app,mut f,panel_packet(),50000000)
+    assert f.pressed == 0 && f.popup_trigger() == 20 && f.hit(100.0,80.0) == 10
+    let _ = dispatch(mut app,mut f,preview_event(.Up,100,1,100.0,80.0),mut out)
+    assert app.modal_hits == 0 && app.page_hits == 0
+    let _ = dispatch(mut app,mut f,preview_event(.Down,150,1,100.0,80.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,200,1,100.0,80.0),mut out)
+    assert app.modal_hits == 1 && app.page_hits == 0
+}
+
+@derive(Copy)
+priv struct ScopeSwapProbe {
+    priv parent: u64 = 0
+    priv modal: bool = false
+    priv replaced: bool = false
+    priv slider: bool = false
+    priv first_hits: u64 = 0
+    priv second_hits: u64 = 0
+    priv first_value: f32 = 25.0
+    priv second_value: f32 = 25.0
+}
+
+priv fn swap_slider() -> Slider {
+    Slider { key:10,rect:Rect.new(40.0,64.0,120.0,32.0),min:0.0,max:100.0,step:1.0 }
+}
+
+impl Application for ScopeSwapProbe {
+    fn view(app: ScopeSwapProbe, mut f: Frame) {
+        let bounds = Rect.new(30.0,20.0,200.0,140.0)
+        if app.parent != 0 {
+            f.begin_popup(app.parent,f.bounds,0,true)
+        }
+        f.begin_popup(20,bounds,10,app.modal)
+        if app.slider {
+            let label = if app.replaced { "Second" } else { "First" }
+            let value = if app.replaced { app.second_value } else { app.first_value }
+            assert f.slider(swap_slider(),label,value)
+        } else {
+            let area = Rect.new(40.0,64.0,120.0,32.0)
+            assert f.button(10,area,if app.replaced { "Second" } else { "First" })
+        }
+    }
+    fn event(mut app: ScopeSwapProbe, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if app.slider {
+            let current = if app.replaced { app.second_value } else { app.first_value }
+            if swap_slider().change(f,e,current) is .Some(next) {
+                if app.replaced { app.second_value = next } else { app.first_value = next }
+                return .Redraw
+            }
+            return .Quiet
+        }
+        if e.kind == .Activate && e.data.key == 10 {
+            if app.replaced { app.second_hits += 1 } else { app.first_hits += 1 }
+            return .Redraw
+        }
+        .Quiet
+    }
+}
+
+test "same-trigger popup modality or parent replacement cancels held press" {
+    for swap_parent in [false,true] {
+        let app = ScopeSwapProbe { parent:if swap_parent { 100 } else { 0 },modal:swap_parent }
+        let f = panel_frame()
+        let out = Commands.new()
+        f.set_reduced_motion(true)
+        draw_at(app,mut f,panel_packet(),0)
+        assert f.popup_trigger() == 20 && f.hit(100.0,80.0) == 10
+        let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,100.0,80.0),mut out)
+        assert f.pressed == 10
+        app.replaced = true
+        if swap_parent { app.parent = 200 } else { app.modal = true }
+        draw_at(app,mut f,panel_packet(),50000000)
+        assert f.pressed == 0 && f.popup_trigger() == 20 && f.hit(100.0,80.0) == 10
+        let _ = dispatch(mut app,mut f,preview_event(.Up,100,1,100.0,80.0),mut out)
+        assert app.first_hits == 0 && app.second_hits == 0
+        let _ = dispatch(mut app,mut f,preview_event(.Down,150,1,100.0,80.0),mut out)
+        draw_at(app,mut f,panel_packet(),150000000)
+        assert f.pressed == 10
+        let _ = dispatch(mut app,mut f,preview_event(.Up,200,1,100.0,80.0),mut out)
+        assert app.second_hits == 1 && app.first_hits == 0
+    }
+}
+
+test "same-trigger popup modality replacement clears slider grip before drag or release" {
+    let app = ScopeSwapProbe { slider:true }
+    let f = panel_frame()
+    let out = Commands.new()
+    f.set_reduced_motion(true)
+    draw_at(app,mut f,panel_packet(),0)
+    assert f.hit(74.0,80.0) == 10
+    let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,74.0,80.0),mut out)
+    assert f.pressed == 10 && f.slider_grab.key == 10
+    app.replaced = true
+    app.modal = true
+    draw_at(app,mut f,panel_packet(),50000000)
+    assert f.pressed == 0 && f.slider_grab.key == 0
+    let _ = dispatch(mut app,mut f,preview_event(.Move,75,0,140.0,80.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Up,100,1,140.0,80.0),mut out)
+    assert app.second_value == 25.0 && f.slider_grab.key == 0
+    let _ = dispatch(mut app,mut f,preview_event(.Down,150,1,140.0,80.0),mut out)
+    draw_at(app,mut f,panel_packet(),150000000)
+    assert f.pressed == 10 && f.slider_grab.key == 10
+    let _ = dispatch(mut app,mut f,preview_event(.Up,200,1,140.0,80.0),mut out)
+    assert app.second_value > 25.0 && f.slider_grab.key == 0
 }

@@ -222,6 +222,35 @@ const WCHAR *systemFamily(uint32_t weight) {
     }
 }
 
+// DirectWrite defaults to LTR even for paragraphs starting in Hebrew or
+// Arabic. Ask Windows for the first strong direction, skipping neutrals.
+bool rightToLeft(const Wide &value) {
+    for (UINT32 i = 0; i < value.len; ++i) {
+        WCHAR c = value.ptr[i];
+        if ((c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z')) return false;
+        if (c < 128) continue;
+        WORD type[2] = {};
+        int units = IS_HIGH_SURROGATE(c) && i + 1 < value.len ? 2 : 1;
+        if (GetStringTypeW(CT_CTYPE2, value.ptr + i, units, type)) {
+            if (type[0] == C2_RIGHTTOLEFT) return true;
+            if (type[0] == C2_LEFTTORIGHT) return false;
+        }
+        i += units - 1;
+    }
+    return false;
+}
+
+void alignRTL(IDWriteTextLayout *layout) {
+    layout->SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
+    // BLOOD supplies the physical left origin. Trailing alignment excludes
+    // spaces, putting an RTL wrap's last caret outside the clip.
+    DWRITE_TEXT_METRICS line;
+    if (SUCCEEDED(layout->GetMetrics(&line)) && line.lineCount == 1 &&
+        line.widthIncludingTrailingWhitespace > 0 && line.widthIncludingTrailingWhitespace <= layout->GetMaxWidth())
+        layout->SetMaxWidth(line.widthIncludingTrailingWhitespace);
+    else layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+}
+
 void applyFace(IDWriteTextLayout *layout, float size, uint32_t weight) {
     if (!face.collection || systemFamily(weight)) return;
     IDWriteTextLayout4 *variable = nullptr;
@@ -498,6 +527,7 @@ struct Measure {
         if (!font) return;
         if (FAILED(write->CreateTextLayout(value.ptr, value.len, font, w, h, &layout))) return;
         applyFace(layout, size, weight);
+        if (rightToLeft(value)) alignRTL(layout);
         if (!centered && FAILED(layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR))) drop(layout);
     }
     ~Measure() { drop(layout); drop(font); }
@@ -681,11 +711,13 @@ static void drawLabel(uint64_t hwnd, float x, float y, float w, float h,
     Wide value(bytes, n);
     auto font = get_font(s, size, weight);
     if (!font || !value.ptr) { s->error = true; return; }
-    if (cache || face.collection || tracking) {
+    bool rtl = rightToLeft(value);
+    if (cache || face.collection || tracking || rtl) {
         IDWriteTextLayout *layout = nullptr;
         if (SUCCEEDED(s->write->CreateTextLayout(value.ptr, value.len, font, w, h, &layout))) {
             applyFace(layout, size, weight);
             if (tracking) applyTracking(layout,*tracking);
+            if (rtl) alignRTL(layout);
             if (!cache) {
                 s->target->DrawTextLayout(origin, layout, s->brush, flags);
                 drop(layout);
@@ -808,6 +840,7 @@ extern "C" void sui_render_mark(uint64_t hwnd, float x, float y, float w, float 
         return;
     }
     applyFace(layout, size, weight);
+    if (rightToLeft(value)) alignRTL(layout);
     s->brush->SetColor(rgba(color));
     s->target->PushAxisAlignedClip(D2D1::RectF(x, y, x + w, y + h), D2D1_ANTIALIAS_MODE_ALIASED);
     if (a == b) {

@@ -25,15 +25,43 @@ static void probe_context_class_init(ProbeContextClass *c) {
     c->get_preedit_string = probe_get;
     c->set_cursor_location = probe_location;
 }
-static void expect(Window *w, unsigned kind, uint64_t key, const char *text) {
+static void expect_delta(Window *w, unsigned kind, uint64_t key, const char *text, float delta) {
     SuiEvent packet;
     char value[64] = {0};
     assert(strlen(text) < sizeof value);
     assert(sui_next(&packet,0) == strlen(text)+1);
     assert(packet.kind == kind && packet.window == w->id && packet.key == key);
-    assert(packet.scale == w->scale);
+    assert(packet.scale == w->scale && packet.delta == delta);
     sui_take(value,sizeof value);
     assert(!strcmp(value,text) && g_queue_is_empty(&queue));
+}
+static void expect(Window *w, unsigned kind, uint64_t key, const char *text) {
+    expect_delta(w,kind,key,text,0);
+}
+static void check_key_repeat(Window *w) {
+    GdkEvent esc = {.key = {.type = GDK_KEY_PRESS, .keyval = GDK_KEY_Escape, .hardware_keycode = 9}};
+    GdkEvent key = {.key = {.type = GDK_KEY_PRESS, .keyval = GDK_KEY_a, .hardware_keycode = 38}};
+    GdkEvent blur = {.focus_change = {.type = GDK_FOCUS_CHANGE, .in = FALSE}};
+    input(NULL,&esc,w);
+    expect(w,KEY_DOWN,27,"");
+    input(NULL,&key,w);
+    expect(w,KEY_DOWN,'A',"");
+    input(NULL,&esc,w);
+    expect_delta(w,KEY_DOWN,27,"",1);
+    input(NULL,&key,w);
+    expect_delta(w,KEY_DOWN,'A',"",1);
+    esc.type = GDK_KEY_RELEASE;
+    input(NULL,&esc,w);
+    expect(w,KEY_UP,27,"");
+    esc.type = GDK_KEY_PRESS;
+    input(NULL,&esc,w);
+    expect(w,KEY_DOWN,27,"");
+    input(NULL,&blur,w);
+    expect(w,FOCUS_OUT,0,"");
+    input(NULL,&esc,w);
+    expect(w,KEY_DOWN,27,"");
+    input(NULL,&blur,w);
+    expect(w,FOCUS_OUT,0,"");
 }
 int main(void) {
     windows = g_hash_table_new(g_direct_hash,g_direct_equal);
@@ -60,8 +88,9 @@ int main(void) {
         expect(&w,COMPOSING,0,"");
         g_signal_emit_by_name(w.im,"commit","仮名");
         expect(&w,TEXT_INPUT,0,"仮名");
+        check_key_repeat(&w);
     }
     g_object_unref(p);
     g_clear_pointer(&windows,g_hash_table_unref);
-    puts("PASS GTK preedit cursor, event transport and candidate position at 1x and 2x");
+    puts("PASS GTK preedit cursor, event transport, candidate position and key repeat at 1x and 2x");
 }

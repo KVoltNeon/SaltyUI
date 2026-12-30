@@ -5,6 +5,7 @@ priv struct SwipeCase {
     priv rtl: bool = false
     priv dark: bool = true
     priv removed_first: bool = false
+    priv scroll: bool = false
     priv action: u64 = 0
     priv taps: u64 = 0
     priv replies: u64 = 0
@@ -39,6 +40,10 @@ impl Application for SwipeCase {
             let body = el().named("body").identified("swipe-$id").press("Item $id",id)
                 .absolute(x,0.0).motion(.Still).size(width,40.0).fill(if p.dark { 0x444444ff } else { 0xeeeeeeff })
             list.push(slot.child(move body))
+        }
+        if p.scroll {
+            list.push(el().named("tail").h(80.0))
+            list = list.named("items").scroll()
         }
         let _ = f.show_actions<u64>(move list)
     }
@@ -85,6 +90,88 @@ priv fn swipe_event(mut p: SwipeCase, mut f: Frame, kind: Kind, ms: u64, x: f32,
     let out = Commands.new()
     let key = if kind == .KeyDown { 27u64 } else { 1u64 }
     let _ = dispatch(mut p,mut f,.{ kind,data:.{ key,x,y },time_ns:ms*1000000 },mut out)
+}
+
+test "a wheel cannot leave a swipe grab without its captured foreground" {
+    let p = SwipeCase { scroll:true }
+    let f = swipe_frame(p)
+    f.set_reduced_motion(true)
+    let size = Packet { width:360.0,height:80.0 }
+    draw_at(p,mut f,size,0)
+    let first = f.identified("swipe-1")
+    assert f.scroll_info(f.path(["items"])) is .Some(info) && info.content == 160.0
+    swipe_event(mut p,mut f,.Down,10,100.0)
+    swipe_event(mut p,mut f,.Move,30,150.0)
+    draw_at(p,mut f,size,30000000)
+    assert p.state.offset(first) == 50.0 && f.pressed == first
+    let out = Commands.new()
+    let wheel = Event { kind:.Wheel,data:.{ x:150.0,y:15.0,delta:-1.0 },time_ns:40000000 }
+    let _ = dispatch(mut p,mut f,wheel,mut out)
+    draw_at(p,mut f,size,40000000)
+    assert f.pressed == first && p.state.offset(first) == 50.0
+    let _ = dispatch(mut p,mut f,.{kind:.KeyDown,data:.{key:34}},mut out)
+    draw_at(p,mut f,size,45000000)
+    assert f.pressed == first && p.state.offset(first) == 50.0
+    swipe_event(mut p,mut f,.Up,50,150.0)
+    assert p.state.offset(first) == 76.0
+    let _ = dispatch(mut p,mut f,wheel,mut out)
+    draw_at(p,mut f,size,60000000)
+    assert f.scroll_info(f.path(["items"])) is .Some(info) && info.offset == 80.0
+}
+
+test "modified Escape leaves an open tray for an unmodified dismissal" {
+    let p = SwipeCase {}
+    let f = swipe_frame(p)
+    let first = f.identified("swipe-1")
+    let out = Commands.new()
+    swipe_event(mut p,mut f,.Down,10,100.0)
+    swipe_event(mut p,mut f,.Up,50,150.0)
+    assert p.state.offset(first) == 76.0
+    for modifiers in [1u32,2,4] {
+        let _ = dispatch(mut p,mut f,.{kind:.KeyDown,data:.{key:27,modifiers}},mut out)
+        assert p.state.offset(first) == 76.0
+    }
+    let _ = dispatch(mut p,mut f,.{kind:.KeyDown,data:.{key:27}},mut out)
+    assert p.state.offset(first) == 0.0
+}
+
+test "a repeated grab before paint starts from the displayed swipe position" {
+    let p = SwipeCase {}
+    let f = swipe_frame(p)
+    let first = f.identified("swipe-1")
+    let size = Packet { width:360.0,height:120.0 }
+    draw_at(p,mut f,size,10000000)
+    swipe_event(mut p,mut f,.Down,50,100.0)
+    swipe_event(mut p,mut f,.Move,100,150.0)
+    draw_at(p,mut f,size,100000000)
+    swipe_event(mut p,mut f,.Up,150,150.0)
+    assert p.state.offset(first) == 76.0
+    swipe_event(mut p,mut f,.Down,155,150.0)
+    swipe_event(mut p,mut f,.Move,160,140.0)
+    assert p.state.offset(first) == 40.0
+    swipe_event(mut p,mut f,.Cancel,165,140.0)
+    assert p.state.offset(first) == 76.0
+}
+
+test "a cancelled foreground press blocks stale actions until release" {
+    for cancel in [Kind.Move,Kind.KeyDown] {
+        let p = SwipeCase {}
+        let f = swipe_frame(p)
+        let out = Commands.new()
+        f.set_reduced_motion(true)
+        swipe_event(mut p,mut f,.Down,50,100.0)
+        swipe_event(mut p,mut f,.Up,150,150.0)
+        draw_at(p,mut f,.{ width:360.0,height:120.0 },150000000)
+        let pin = f.path(["slot-1","Pin"])
+        let first = f.identified("swipe-1")
+        assert f.access.actionable(pin)
+        swipe_event(mut p,mut f,.Down,210,100.0,55.0)
+        swipe_event(mut p,mut f,cancel,220,100.0,62.0)
+        let _ = dispatch(mut p,mut f,.{ kind:.Activate,data:.{ key:pin },time_ns:230000000 },mut out)
+        assert p.action == 0 && p.state.exposed(first,76.0) == 0.0
+        swipe_event(mut p,mut f,.Up,240,100.0,62.0)
+        assert p.state.exposed(first,76.0) == 76.0 && p.taps == 0
+    }
 }
 
 test "slow reveal tests each tray threshold and only one row stays open" {

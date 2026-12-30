@@ -19,6 +19,13 @@ static void notification(AtkObject *obj, const char *message, int priority, int 
 }
 #endif
 
+static void bounds_changed(AtkComponent *node, AtkRectangle *rect, unsigned *events) {
+    gint x, y, w, h;
+    atk_component_get_extents(node, &x, &y, &w, &h, ATK_XY_WINDOW);
+    CHECK(rect->x == x && rect->y == y && rect->width == w && rect->height == h);
+    ++*events;
+}
+
 static void mixed_changed(AtkObject *obj, const char *name, gboolean on, unsigned *events) {
     CHECK(!strcmp(name, "indeterminate") && has_state(obj, ATK_STATE_INDETERMINATE) == on);
     ++*events;
@@ -28,6 +35,28 @@ static void change_count(AtkObject *obj, const char *name, gboolean on, unsigned
     AtkStateType state = atk_state_type_for_name(name);
     CHECK(state != ATK_STATE_INVALID && has_state(obj, state) == on);
     ++events[state];
+}
+
+static void observe_added(AtkObject *parent, guint index, AtkObject *node, unsigned *events) {
+    g_signal_connect(node, "state-change", G_CALLBACK(change_count), events);
+}
+
+static void check_insertions(uint64_t token, AtkObject *parent) {
+    const PickerEntry rows[] = {
+        {730, SUI_BUTTON, 0, 0, 0, 120, 20}, {731, SUI_PROGRESS_BAR, 2, 0, 20, 100, 12}
+    };
+    const char labels[] = "Start\0\0Transfer\0" "42%\0";
+    unsigned events[ATK_STATE_LAST_DEFINED] = {0};
+    gulong added = g_signal_connect(parent, "children-changed::add", G_CALLBACK(observe_added), events);
+    CHECK(sui_accessibility_publish(token, rows, 2, labels, sizeof labels - 1));
+    g_signal_handler_disconnect(parent, added);
+    for (int i = 0; i < 2; ++i) {
+        AtkObject *child = atk_object_ref_accessible_child(parent, i);
+        CHECK(child && has_state(child, ATK_STATE_ENABLED) == (i == 0));
+        CHECK(g_signal_handlers_disconnect_by_data(child, events) == 1);
+        g_object_unref(child);
+    }
+    for (int i = 0; i < ATK_STATE_LAST_DEFINED; ++i) CHECK(events[i] == 0);
 }
 
 static void check_data_changes(uint64_t token, AtkObject *parent) {
@@ -210,6 +239,7 @@ int main(void) {
     publish_choices(token);
     CHECK(has_state(day, ATK_STATE_DEFUNCT) && !atk_action_do_action(ATK_ACTION(day), 0));
     g_object_unref(day);
+    check_insertions(token,parent);
     check_data_changes(token,parent);
     publish_dialogs(token);
     CHECK(atk_object_get_n_accessible_children(parent) == 2);
@@ -256,6 +286,7 @@ int main(void) {
     for (int i = 0; i < 5; ++i) {
         AtkObject *node = atk_object_ref_accessible_child(parent, i);
         CHECK(node && atk_object_get_role(node) == tab_roles[i]);
+        if (i == 4) CHECK(!strcmp(atk_object_get_name(node), "Document actions"));
         CHECK(has_state(node, ATK_STATE_FOCUSABLE) == (i == 1));
         CHECK(has_state(node, ATK_STATE_SELECTABLE) == (i == 1));
         CHECK(has_state(node, ATK_STATE_SELECTED) == (i == 1));
@@ -282,7 +313,7 @@ int main(void) {
     CHECK(announcements == 3);
 #endif
     // Reuse one node as a determinate indicator, then clear its stale value.
-    const PickerEntry progress = {600, 38, 0, 10, 24, 150, 8};
+    PickerEntry progress = {600, 38, 0, 10, 24, 150, 8};
     const char loading[] = "Transfer\0" "63%\0";
     const char waiting[] = "Transfer\0\0";
     CHECK(sui_accessibility_publish(token, &progress, 1, loading, sizeof loading - 1));
@@ -291,20 +322,42 @@ int main(void) {
     CHECK(!strcmp(atk_object_get_name(bar), "Transfer") && !strcmp(atk_object_get_description(bar), "63%"));
     CHECK(!has_state(bar, ATK_STATE_FOCUSABLE) && !atk_component_grab_focus(ATK_COMPONENT(bar)));
     CHECK(!atk_action_get_n_actions(ATK_ACTION(bar)) && !atk_action_do_action(ATK_ACTION(bar), 0));
+    CHECK(!has_state(bar, ATK_STATE_INDETERMINATE));
+    unsigned range_changes = 0, moved = 0;
+    g_signal_connect(bar, "state-change::indeterminate", G_CALLBACK(mixed_changed), &range_changes);
+    g_signal_connect(bar, "bounds-changed", G_CALLBACK(bounds_changed), &moved);
+    progress.state = SUI_INDETERMINATE | 2;
+    progress.x = 13.75f;
+    const char pending[] = "Transfer\0Indexing\0";
+    CHECK(sui_accessibility_publish(token, &progress, 1, pending, sizeof pending - 1));
+    CHECK(has_state(bar, ATK_STATE_INDETERMINATE) && !has_state(bar, ATK_STATE_ENABLED));
+    CHECK(!strcmp(atk_object_get_description(bar), "Indexing"));
+    gint bx, by, bw, bh;
+    atk_component_get_extents(ATK_COMPONENT(bar), &bx, &by, &bw, &bh, ATK_XY_WINDOW);
+    CHECK(bx == 13 && by == 24 && bw == 150 && bh == 8);
     CHECK(sui_accessibility_publish(token, &progress, 1, waiting, sizeof waiting - 1));
     CHECK(!strcmp(atk_object_get_description(bar), ""));
-    g_object_unref(bar);
+    CHECK(range_changes == 1 && moved == 1);
+    progress.state = 0;
+    CHECK(sui_accessibility_publish(token, &progress, 1, loading, sizeof loading - 1));
+    CHECK(!has_state(bar, ATK_STATE_INDETERMINATE) && range_changes == 2 && moved == 1);
     const PickerEntry details[] = {
         {610, 39, 0, 0, 0, 200, 41}, {611, 40, 0, 0, 41, 200, 41},
         {612, 41, 0, 0, 41, 90, 41}, {613, 42, 0, 90, 41, 110, 41}
     };
     const char detail_labels[] = "Saved\0\0Details\0\0Folder\0\0Shared\0\0";
     CHECK(sui_accessibility_publish(token, details, 4, detail_labels, sizeof detail_labels - 1));
+    CHECK(has_state(bar, ATK_STATE_DEFUNCT));
+    atk_component_get_extents(ATK_COMPONENT(bar), &bx, &by, &bw, &bh, ATK_XY_SCREEN);
+    CHECK(bx == -1 && by == -1 && bw == -1 && bh == -1);
+    g_object_unref(bar);
+    const char *detail_names[] = {"Saved", "Details", "Folder", "Shared"};
     const AtkRole detail_roles[] = {ATK_ROLE_COMMENT, ATK_ROLE_DESCRIPTION_LIST,
         ATK_ROLE_DESCRIPTION_TERM, ATK_ROLE_DESCRIPTION_VALUE};
     for (int i = 0; i < 4; ++i) {
         AtkObject *node = atk_object_ref_accessible_child(parent, i);
         CHECK(node && atk_object_get_role(node) == detail_roles[i]);
+        CHECK(!strcmp(atk_object_get_name(node), detail_names[i]));
         CHECK(!has_state(node, ATK_STATE_FOCUSABLE) && !atk_action_get_n_actions(ATK_ACTION(node)));
         g_object_unref(node);
     }

@@ -55,6 +55,9 @@ pub struct Frame {
     priv panels: Vec<Panel> = []
     priv pending_panels: Vec<Panel> = []
     priv panel_rings: Vec<PanelRing> = []
+    priv pages: Vec<NavPage> = []
+    priv pending_pages: Vec<NavPage> = []
+    priv nav_focus: Vec<NavFocus> = []
     priv saved: Vec<Publication> = []
     priv before_paint: Option<PaintState> = .None
     priv saved_keys: Option<Map<str,u64>> = .None
@@ -76,7 +79,7 @@ pub struct Frame {
     priv strips: Vec<TabLane> = []
     priv slider_grab: SliderGrab = .{}
     priv slider_direct: u64 = 0
-    priv segments: Vec<Vec<u64>> = []
+    priv segments: Vec<SegmentGroup> = []
     priv ready: bool = false
     // Some(0) keeps ownership of a held button key between text echoes.
     priv space_echoes: Option<u64> = .None
@@ -101,6 +104,8 @@ pub struct Frame {
     priv keyboard: bool = false
     // A pointer can focus a large surface without requesting a keyboard halo.
     priv pointer_focus: u64 = 0
+    priv escape_dismissed: bool = false
+    priv escape_popup: u64 = 0
     priv hint: HintState = .{}
     priv hints: Vec<HintRequest> = []
     priv ids: Ids
@@ -115,7 +120,8 @@ pub struct Frame {
     priv selecting: LabelScope = .{}
     priv reading: Option<StaticSelection> = .None
     priv composing_field: u64 = 0
-    priv clipboard_request: Option<(u64,u64)> = .None
+    priv clipboard_request: Option<ClipboardRequest> = .None
+    priv modal_depth: u64 = 0
     // Headless users can assign focus without a native Focus event.
     priv blurred: bool = false
     priv popup: Option<PopupScope> = .None
@@ -148,6 +154,8 @@ pub fn Frame.begin_passive(mut f: Frame) -> Frame {
     layer.scale = f.scale
     layer.time_ns = f.time_ns
     layer.reduced_motion = f.reduced_motion
+    layer.force_reduced = f.force_reduced
+    layer.desktop_reduced = f.desktop_reduced
     std.mem.swap(mut layer.scene,mut f.scene)
     std.mem.swap(mut layer.metrics,mut f.metrics)
     move layer
@@ -241,10 +249,10 @@ priv struct PointerBarrier {
 
 // Keep later overlays interactive without creating a synthetic focus target.
 priv fn block_pointer(mut f: Frame, bounds: Rect, face: Option<ElMask> = .None,
-    clips: [ElMask] = [], moving: bool = false, raw_owner: u64 = 0) {
+    clips: [ElMask] = [], moving: bool = false, raw_owner: u64 = 0, wheel_pane: u64 = 0) {
     let area = f.bounds.intersect(bounds)
     if !area.is_empty() && !f.paint_only {
-        let pane = if f.scrolling && face.is_some() { f.pending_scrolls[f.pending_scrolls.len()-1].key } else { 0 }
+        let pane = if f.scrolling && face.is_some() { f.pending_scrolls[f.pending_scrolls.len()-1].key } else { wheel_pane }
         let clip_start = f.barrier_clips.len()
         for clip in clips { f.barrier_clips.push(clip) }
         f.barriers.push(PointerBarrier { face,pane,raw_owner,clip_start,clip_end: f.barrier_clips.len(),
@@ -254,7 +262,7 @@ priv fn block_pointer(mut f: Frame, bounds: Rect, face: Option<ElMask> = .None,
 }
 
 // None consumes the press. Some(0) leaves empty space available for raw input.
-priv fn Frame.pointer_hit(f: Frame, x: f32, y: f32) -> Option<u64> {
+priv fn pointer_hit(f: Frame, x: f32, y: f32, wheel: bool = false) -> Option<u64> {
     let top = f.order.len()
     while top > 0 && !f.boxes[top-1].rect.contains(x,y) { top -= 1 }
     // Only a panel or popup can consume empty space. Skip later padding.
@@ -272,13 +280,15 @@ priv fn Frame.pointer_hit(f: Frame, x: f32, y: f32) -> Option<u64> {
             if !b.moving && !f.boxes[top-1].moving &&
                 !f.boxes[..b.first].any({ hit => hit.moving && hit.rect.intersects(mask.box) }) { continue }
         }
+        // Retiring rows block presses while their own pane keeps the wheel.
+        if b.face.is_none() && b.pane != 0 && !wheel { return .None }
         return if b.pane == 0 && b.raw_owner == 0 { .None } else { .Some(b.pane) }
     }
     .Some(if top == 0 { 0 } else { f.order[top-1] })
 }
 
 pub fn Frame.hit(f: Frame, x: f32, y: f32) -> u64 {
-    f.pointer_hit(x,y) ?? 0
+    pointer_hit(f,x,y) ?? 0
 }
 
 priv fn raw_surface(f: Frame, x: f32, y: f32) -> u64 {
@@ -307,11 +317,15 @@ pub fn Frame.begin_at(mut f: Frame, data: Packet, time_ns: u64) {
     f.element_count = 0
     f.pending_scrolls.clear()
     f.pending_replacements.clear()
+    f.pending_pages.clear()
+    f.nav_focus.clear()
+    clear_nav_panels(mut f)
     f.time_ns = std.num.max(f.time_ns, time_ns)
     f.reduced_motion = f.prefers_reduced_motion()
     f.failure = .None
     begin_animation(mut f.animation)
     f.focus_scope = 0
+    f.modal_depth = 0
     reset_popup(mut f)
     clear_display(mut f)
     f.bounds = Rect.new(0.0, 0.0, data.width, data.height)
@@ -360,7 +374,7 @@ priv fn focus_input(mut f: Frame, key: u64) -> bool {
     f.pending_focus = if live { .None } else { .Some(key) }
     if target != f.focus {
         f.composing_field = 0
-        if !f.staging { f.clipboard_request = .None }
+        if !f.staging { retire_clipboard(mut f) }
     }
     f.focus = target
     changed
@@ -369,19 +383,29 @@ priv fn focus_input(mut f: Frame, key: u64) -> bool {
 /// A modal layer keeps the painted background but replaces its tab order,
 /// pointer targets and accessibility snapshot for the rest of this frame.
 pub fn Frame.begin_modal(mut f: Frame) {
+    f.modal_depth += 1
     for p in mut f.pending_scrolls { p.active = false; p.input.grip = .None }
     if f.recording { for detail in mut f.details { detail.modal_blocked = true } }
     f.scene.ime_target = 0
     f.popup = .None
+    f.pending_pages.clear()
+    f.nav_focus.clear()
+    clear_nav_panels(mut f)
     clear_targets(mut f)
 }
 
 pub fn Frame.commit(mut f: Frame) {
     if f.failure.is_none() { f.failure = scroll_conflict(f) }
     if f.failure.is_some() {
+        f.pending_pages.clear()
+        f.nav_focus.clear()
+        clear_nav_panels(mut f)
         reject_paint(mut f)
         return
     }
+    let staged = f.staging
+    let prev_popup = if f.before_paint is .Some(state) { state.input.popup } else { f.last_popup }
+    let prev_depth = if f.before_paint is .Some(state) { state.input.modal_depth } else { 0 }
     finish_cursor(mut f.metrics,true)
     f.staging = false
     f.before_paint = .None
@@ -394,15 +418,26 @@ pub fn Frame.commit(mut f: Frame) {
     restore_panel_focus(mut f)
     std.mem.swap(mut f.panels,mut f.pending_panels)
     f.pending_panels.clear()
+    std.mem.swap(mut f.pages,mut f.pending_pages)
+    f.pending_pages.clear()
+    f.nav_focus.clear()
     commit_hint(mut f)
     commit_animation(mut f.animation, f.time_ns)
     f.feedback_key = 0
     f.ids.commit()
-    commit_popup(mut f)
+    commit_popup(mut f,prev_popup,prev_depth,staged)
+    if f.escape_popup != 0 {
+        if f.popup_trigger() == f.escape_popup {
+            f.escape_dismissed = false
+            f.pointer_focus = 0
+        }
+        f.escape_popup = 0
+    }
     if f.repost is .Some(held) && f.popup_trigger() != held.0 { f.repost = .None }
     commit_drawer(mut f)
     if !f.order.contains(f.focus) { f.focus = 0 }
-    if f.clipboard_request is .Some(request) && request.0 != f.focus { f.clipboard_request = .None }
+    if f.clipboard_request is .Some(request) && !request.retired && (request.focus != f.focus ||
+        request.trigger != f.popup_trigger() || request.depth != f.modal_depth) { retire_clipboard(mut f) }
     if !f.order.contains(f.hover) { f.hover = 0 }
     if f.pressed != 0 && (!f.order.contains(f.pressed) || list_owner(f.access,f.pressed) != f.pressed_list) {
         f.pressed = 0
@@ -454,17 +489,46 @@ pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Com
 }
 
 priv fn route_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Commands) -> Update {
+    let first = out.items.len()
+    // A second primary press can follow a lost release. Restore a live
+    // split before the new target or scrollbar replaces that capture.
+    let prior = Update.Quiet
+    if e.kind == .Down && e.data.key == 1 && f.slider_grab.split.is_some() {
+        prior = route_event(mut app,mut f,.{kind:.Cancel,data:.{},time_ns:e.time_ns},mut out)
+        if prior == .Close { return prior }
+    }
+    let update = route_event(mut app,mut f,e,mut out)
+    for i in first..out.items.len() {
+        if clipboard_reply_kind(out.items[i]) is .Some(reply) {
+            f.clipboard_request = .Some(ClipboardRequest { focus:f.focus,trigger:f.popup_trigger(),
+                depth:f.modal_depth,key:e.data.key,reply })
+            break
+        }
+    }
+    if update == .Quiet || prior == .All && update == .Redraw { prior } else { update }
+}
+
+priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Commands) -> Update {
     if e.kind is .Down | .Cancel | .Blur { f.repost = .None }
-    // Desktop replies carry the shortcut packet. Only its original owner
-    // may consume it, once. A direct paste from an app has no shortcut.
+    let escape_repeat = e.kind == .KeyDown && e.data.key == 27 && e.key_repeat()
+    if !escape_repeat && (e.kind is .KeyDown | .Down | .Up | .Blur | .Cancel | .Focus | .Activate | .Text | .Composition ||
+        (e.kind == .KeyUp && e.data.key == 27)) {
+        f.escape_dismissed = false
+    }
+    if !escape_repeat && e.kind is .KeyDown | .Down | .Up | .Blur | .Cancel | .Focus | .Activate | .Text | .Composition {
+        f.escape_popup = 0
+    }
+    // Desktop replies carry the requesting key or action. A direct paste
+    // has no key. An acknowledgment may never revive a cancelled cut.
     if e.kind is .Paste | .Copied {
-        let request = f.clipboard_request.take()
-        if e.control() && (e.data.key == 86 || e.data.key == 88) &&
-            (request != .Some((f.focus,e.data.key)) || (e.kind == .Paste) != (e.data.key == 86)) { return .Quiet }
+        let request = f.clipboard_request
+        retire_clipboard(mut f)
+        if (e.data.key != 0 || e.kind == .Copied && request.is_some()) && !(request is .Some(owner) && !owner.retired &&
+            owner.focus == f.focus && owner.reply == e.kind && (e.data.key == 0 || owner.key == e.data.key)) { return .Quiet }
     } else if e.kind is .KeyDown | .Down | .Blur | .Cancel | .Composition | .Text | .Error {
         let held_cut = e.key_repeat() && e.control() && !e.alt() && e.data.key == 88 &&
-            f.clipboard_request == .Some((f.focus,88))
-        if !held_cut { f.clipboard_request = .None }
+            f.clipboard_request is .Some(owner) && owner.focus == f.focus && owner.key == 88 && owner.reply == .Copied
+        if !held_cut { retire_clipboard(mut f) }
     }
     if f.blurred {
         // A late keystroke cannot submit or leave a retained editor. Media
@@ -475,9 +539,13 @@ priv fn route_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
     }
     let hint_changed = track_pointer(mut f,e)
     if f.popup is .Some(panel) && panel.grip.is_some() &&
-        (e.kind != .Down || f.pointer_hit(e.data.x,e.data.y) == .Some(0)) &&
-        dialog_input(mut app,mut f,e,mut out) is .Some(update) { return update }
+        (e.kind != .Down || pointer_hit(f,e.data.x,e.data.y) == .Some(0)) &&
+        dialog_input(mut app,mut f,e,mut out) is .Some(update) {
+        if popup_key(f,e,27) { f.escape_dismissed = true }
+        return update
+    }
     if (!f.drawers.is_empty() || f.drawer_grab.key != 0) && drawer_input(mut app,mut f,e,mut out) is .Some(update) {
+        if popup_key(f,e,27) { f.escape_dismissed = true }
         return update
     }
     if f.pressed != f.slider_grab.key && f.slider_grab.key != 0 { f.slider_grab = .{} }
@@ -532,7 +600,7 @@ priv fn route_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
     let modal = if f.popup is .Some(layer) && layer.auto_focus { layer.trigger } else { 0 }
     let down_hit = if e.kind == .Down {
         // None blocks the press. Some(0) is empty space and can dismiss a popup.
-        let hit = f.pointer_hit(e.data.x,e.data.y)
+        let hit = pointer_hit(f,e.data.x,e.data.y)
         if f.popup is .Some(layer) && layer.modeless && !layer.pass_through && !popup_contains(f,layer,e.data.x,e.data.y) {
             let held = layer
             held.outside = .Some(e.data.key)
@@ -551,6 +619,7 @@ priv fn route_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
                 f.repost = .Some((top.parent,Point { x:e.data.x,y:e.data.y }))
             }
             f.swallowed.push(e.data.key)
+            if e.data.key != 1 && f.slider_grab.split.is_some() { return .Quiet }
             f.pressed = 0
             f.hover = 0
             if hit.is_some() && modal != 0 && e.data.key == 1 { f.pointer_focus = modal }
@@ -580,14 +649,17 @@ priv fn route_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
     let old_focus = f.focus
     let old_pointer_focus = f.pointer_focus
     // Escape cancels a pointer drag without switching its focus cue to keyboard.
-    let cancel_drag = e.kind == .KeyDown && e.data.key == 27 && f.pressed == f.pointer_focus &&
+    let cancel_drag = e.kind == .KeyDown && e.data.key == 27 && (f.drawer_grab.active ||
+        f.slider_grab.key != 0 || (f.pressed == f.pointer_focus &&
         f.pressed != 0 && f.access.entry(f.pressed) is .Some(n) &&
-        (n.role == semantic_role(.Slider) || n.role == semantic_role(.Tab))
-    // Dismissal preserves the cue from the last focus move. Tab and explicit
-    // focus events still request a visible keyboard ring.
-    let dismiss = e.kind == .KeyDown && e.data.key == 27 && !e.control() && !e.alt() && !composing &&
-        (modal != 0 || f.popup is .Some(layer) && layer.modeless && layer.trigger == f.pointer_focus && f.focus == layer.trigger)
-    if e.kind == .KeyDown && !cancel_drag && !dismiss || e.kind == .Focus && e.data.key != 0 { f.pointer_focus = 0 }
+        (n.role == semantic_role(.Slider) || n.role == semantic_role(.Tab))))
+    // Keep pointer focus only for an actual transient dismissal or repeats outliving it.
+    let bare_escape = e.kind == .KeyDown && e.data.key == 27 && !e.control() && !e.alt() && !composing
+    let hint_escape = bare_escape && !e.key_repeat() && f.hint.visible && hint_changed
+    let popup_escape = bare_escape && !e.key_repeat() && !cancel_drag && !hint_escape && f.popup.is_some()
+    let keep_escape = cancel_drag || hint_escape || popup_escape || (bare_escape && e.key_repeat() && f.escape_dismissed)
+    if (cancel_drag || hint_escape) && !e.key_repeat() { f.escape_dismissed = true }
+    if (e.kind == .KeyDown && !keep_escape) || (e.kind == .Focus && e.data.key != 0) { f.pointer_focus = 0 }
     let old_hover = f.hover
     let old_press = f.pressed
     let activate: u64 = 0
@@ -668,15 +740,19 @@ priv fn route_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
     }
     let first = out.items.len()
     let update = app.event(e, f, mut out)
-    if e.kind == .KeyDown && e.control() && (e.data.key == 86 || e.data.key == 88) {
-        for i in first..out.items.len() {
-            if clipboard_shortcut(e,out.items[i]) { f.clipboard_request = .Some((f.focus,e.data.key)); break }
-        }
-    }
     f.releasing = 0
+    if popup_escape {
+        if update != .Quiet {
+            f.escape_dismissed = true
+            if f.popup is .Some(layer) && layer.modeless { f.escape_popup = layer.trigger }
+        } else { f.pointer_focus = 0 }
+    }
     // Escape belongs to the composing editor. A pointer hit needs the
     // displayed text to map the reply back into the committed document.
-    if e.kind == .Down && !keep_selection || e.kind == .KeyDown && e.data.key == 27 || opening && !(update is .Redraw | .All) {
+    let pending_hit = e.kind == .Down && composing && f.pressed == f.composing_field &&
+        out.items[first..].any({ command => command is .Hit { .. } })
+    if e.kind == .Down && !keep_selection && !pending_hit || e.kind == .Hit ||
+        e.kind == .KeyDown && e.data.key == 27 || opening && !(update is .Redraw | .All) {
         f.composing_field = 0
     }
     if f.pressed == 0 { f.slider_grab = .{} }
@@ -769,12 +845,9 @@ priv fn close_all(mut windows: WindowSet) needs { Desktop } {
 
 priv fn draw_native<A: Application>(app: A, mut f: Frame, packet: Packet, time_ns: u64)
     needs { Graphics, Desktop } {
-    // Forced reduction overrides the host and never needs a motion deadline.
-    // Resume sampling both preferences on the first non-forced paint.
-    if !f.force_reduced {
-        f.desktop_reduced = Desktop.reduced_motion() != 0
-        if !f.desktop_reduced { f.set_refresh_rate(Desktop.refresh_hz(f.handle)) }
-    }
+    // Essential indicators can still request display-rate wakes under reduction.
+    if !f.force_reduced { f.desktop_reduced = Desktop.reduced_motion() != 0 }
+    f.set_refresh_rate(Desktop.refresh_hz(f.handle))
     draw_measured(app,mut f,packet,time_ns)
 }
 

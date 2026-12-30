@@ -65,12 +65,14 @@ buffer is 2,856 bytes and contains a header, one semantic node and up to 16
 ordered drawing operations. Text is bounded to 127 UTF-8 bytes per label and 95
 bytes per semantic string. Calls must be serialized.
 
-The shared renderer references `sui_render_premium` even when the Lights scene
-contains only labels and rounded boxes. The adapter provides that symbol for
-linking. Selection marks, images, gradients and vector paths exceed the packet's
-supported command set. Any such command rejects the entire frame with
-`UINT32_MAX` from `sui_mobile_frame` (`-1` through JNI). Discard the buffer on
-failure. The next call clears the failure flag and starts a fresh frame.
+The shared renderer references `sui_render_premium` and `sui_render_caret` even
+when the Lights scene contains only labels and rounded boxes. The adapter provides
+both symbols for linking: `sui_render_caret` returns `0` (no native text shaper),
+so `Scene.present` falls back to `sui_render_mark`. Selection marks, images,
+gradients and vector paths exceed the packet's supported command set. Any such
+command rejects the entire frame with `UINT32_MAX` from `sui_mobile_frame` (`-1`
+through JNI). Discard the buffer on failure. The next call clears the failure flag
+and starts a fresh frame.
 
 This is a single-control integration. General state storage, multiple views,
 scrolling gestures, IME, system menus, dialogs, asynchronous commands, rich

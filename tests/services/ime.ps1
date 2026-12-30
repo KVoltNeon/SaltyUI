@@ -24,7 +24,7 @@ try {
     if ($LASTEXITCODE) { throw 'Could not build the temporary input probe.' }
     & .\ime_probe.exe
     if ($LASTEXITCODE) { throw "Input probe failed at step $LASTEXITCODE." }
-    Write-Host 'WM_CHAR, WM_IME_CHAR, cancellation, end, capture and focus checks passed.'
+    Write-Host 'WM_CHAR, WM_IME_CHAR, cancellation, end, capture, focus and passive MSAA role checks passed.'
 } finally {
     $env:BLOOD_DB = $previousDb
     Pop-Location

@@ -2,7 +2,7 @@ namespace salty
 
 priv fn el_role(e: El) -> str {
     // A changed axis invalidates a held grip even when the action stays the same.
-    if e.has_press && e.split is .Some(t) { return if t.vertical { "split-y" } else { "split-x" } }
+    if e.has_press && e.split is .Layout(t) { return if t.vertical { "split-y" } else { "split-x" } }
     if e.role is .Some(role) { return role_name(semantic_role(role)) }
     if e.viewport.is_some() { return "list" }
     if e.has_press { return if e.check.is_some() { "checkbox" } else { "button" } }
@@ -16,7 +16,7 @@ priv fn el_resized(f: Frame) -> bool {
 
 // One sample feeds both measurement passes and paint. Retire a closed track
 // at rest. Ordinary omission also retires it, with no retained picture.
-priv fn prepare_presence(mut f: Frame, mut e: El, hidden: bool, theme: WidgetTheme) {
+priv fn prepare_presence(mut f: Frame, mut e: El, hidden: bool, theme: WidgetTheme, interactive: bool, scrolling: bool) {
     let .Some(s) = e.presence else { return }
     if e.local_name.is_empty() {
         f.failure = bad_view("shown","shown","Give the disclosure a stable .named(...) address")
@@ -49,13 +49,17 @@ priv fn prepare_presence(mut f: Frame, mut e: El, hidden: bool, theme: WidgetThe
     e.entering = e.open && motion.active()
     e.reflowing = reflowing
     // The list must know about a clipped return target before placing rows.
-    if !e.open && f.focus != 0 && (!s.restore.is_empty() || !s.restore_id.is_empty()) {
+    if interactive && !e.open && f.focus != 0 && (!s.restore.is_empty() || !s.restore_id.is_empty()) {
         for panel in f.panels {
             if panel.key != e.id || !panel.members.contains(f.focus) { continue }
             let .Some(trigger) = f.ids.keys.lookup(panel.restore) else { continue }
             // A selected label belongs to the panel without being a tab stop.
             // Stage the trigger so a previous wheel gesture cannot hide it.
             if f.scrolls.any({ p => p.active && scroll_owns(p,trigger) }) { let _ = focus_input(mut f,trigger) }
+            else if scrolling && f.scrolls.any({ p => p.active && p.input.grip.is_none() && scroll_owns(p,f.focus) }) {
+                // A previously disabled trigger has no stop in the last paint.
+                f.pending_focus = .Some(trigger)
+            }
         }
     }
 }
@@ -207,7 +211,7 @@ priv fn prepare_el(mut f: Frame, mut e: El, font: TextStyle, available: f32, mut
     if e.face_intent is .Some(.Loading) { e.inactive = true }
     check_element(mut f,e,scrolling)
     if f.failure.is_some() { return }
-    if e.presence.is_some() { prepare_presence(mut f,mut e,hidden,theme) }
+    if e.presence.is_some() { prepare_presence(mut f,mut e,hidden,theme,interactive,scrolling) }
     if f.failure.is_some() { return }
     let closed = hidden || (!e.open && e.progress == 0.0)
     // An exiting subtree still paints and reserves IDs, but yields its popup.
@@ -269,7 +273,6 @@ priv fn prepare_el(mut f: Frame, mut e: El, font: TextStyle, available: f32, mut
         x = if e.axis == .Across { x+gap+width } else { std.num.max(x,width) }
     }
     if closed { return }
-    if !e.has_press && e.split is .Some(t) { prepare_split(mut f,mut e,t,theme,active) }
     e.natural_w = if e.width >= 0.0 { e.width } else { x+2.0*e.px }
     e.natural_h = y
 }
@@ -372,6 +375,10 @@ priv fn measure_el_height(mut f: Frame, mut e: El, width: f32, theme: WidgetThem
         f.failure = bad_view(e.local_name,"aspect_ratio","Use a ratio that gives a finite height at this width")
         return
     }
+    if !e.has_press && e.split is .Layout(split) {
+        let total = if split.vertical { positive_size(height-2.0*e.py) } else { inner }
+        prepare_split(mut f,mut e,split,total,theme)
+    }
     if e.packing is .Some(packing) {
         if el_resized(f) { e.reflowing = true }
         let packed = pack_elements(mut f,mut e,packing,inner,theme)
@@ -428,7 +435,7 @@ priv fn measure_el_height(mut f: Frame, mut e: El, width: f32, theme: WidgetThem
     // accordion_item always places its trigger immediately before its panel.
     if e.children.len() >= 2 && e.children[1].accordion_part is .Panel {
         let phase = e.children[1].progress
-        e.children[0].accordion_part = .Header(phase)
+        e.children[0].accordion_part = .Header { phase,group:e.scope }
     }
 }
 

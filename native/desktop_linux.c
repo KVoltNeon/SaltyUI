@@ -99,6 +99,7 @@ typedef struct {
     GQueue recent_pictures;
     gsize picture_bytes;
     GtkIMContext *im;
+    GHashTable *keys_down;
     gboolean composing;
     cairo_surface_t *surface;
     cairo_t *cr;
@@ -218,17 +219,31 @@ static gboolean input(GtkWidget *widget, GdkEvent *event, Window *w) {
         GdkEventKey *e = &event->key;
         uint64_t key = key_code(e->keyval);
         unsigned kind = event->type == GDK_KEY_PRESS ? KEY_DOWN : KEY_UP;
+        // GDK sends another press for a held key. Track the physical key
+        // before filtering, since the IM can consume either edge.
+        gboolean repeat = FALSE;
+        if (e->hardware_keycode) {
+            gpointer code = GUINT_TO_POINTER(e->hardware_keycode);
+            if (kind == KEY_DOWN) {
+                if (!w->keys_down) w->keys_down = g_hash_table_new(g_direct_hash,g_direct_equal);
+                repeat = !g_hash_table_add(w->keys_down,code);
+            } else if (w->keys_down) g_hash_table_remove(w->keys_down,code);
+        }
         // GTK's simple input context consumes printable keys, including Space.
         // Preserve button activation without sending candidate keys to the app.
         gboolean printable = !w->composing && (key == 32 || (key >= 48 && key <= 90) || key >= 186);
-        if (printable) emit(w, kind, key, 0, 0, 0, mods, NULL);
+        if (printable) emit(w, kind, key, 0, 0, repeat, mods, NULL);
         if (gtk_im_context_filter_keypress(w->im, e)) return TRUE;
-        if (!printable) emit(w, kind, key, 0, 0, 0, mods, NULL);
+        if (!printable) emit(w, kind, key, 0, 0, repeat, mods, NULL);
         break;
     }
     case GDK_FOCUS_CHANGE:
         if (event->focus_change.in) { gtk_im_context_focus_in(w->im); signal_only(w, FOCUS_IN); }
-        else { gtk_im_context_focus_out(w->im); signal_only(w, FOCUS_OUT); }
+        else {
+            g_clear_pointer(&w->keys_down,g_hash_table_unref);
+            gtk_im_context_focus_out(w->im);
+            signal_only(w, FOCUS_OUT);
+        }
         return FALSE;
     case GDK_BUTTON_PRESS: case GDK_BUTTON_RELEASE: {
         if (w->trigger) gdk_event_free(w->trigger);
@@ -365,6 +380,7 @@ void sui_close(uint64_t id) {
     gtk_im_context_set_client_window(w->im, NULL);
     gtk_widget_destroy(w->win);
     g_object_unref(w->im);
+    g_clear_pointer(&w->keys_down,g_hash_table_unref);
     if (w->trigger) gdk_event_free(w->trigger);
     release_surface(w);
     if (w->pictures) g_hash_table_unref(w->pictures);
@@ -872,7 +888,14 @@ static void extents(AtkComponent *component, gint *x, gint *y, gint *width, gint
     SuiNode *node = (SuiNode *)component;
     Window *w = lookup(node->id);
     int ox = 0, oy = 0;
-    if (w && coord == ATK_XY_SCREEN && gtk_widget_get_window(w->area))
+    if (!w) {
+        if (x) *x = -1;
+        if (y) *y = -1;
+        if (width) *width = -1;
+        if (height) *height = -1;
+        return;
+    }
+    if (coord == ATK_XY_SCREEN && gtk_widget_get_window(w->area))
         gdk_window_get_origin(gtk_widget_get_window(w->area), &ox, &oy);
     if (x) *x = ox + node->data.x;
     if (y) *y = oy + node->data.y;
@@ -910,7 +933,8 @@ static void node_states(const SemanticEntry *entry, guint8 *set) {
     set[ATK_STATE_ENABLED] = set[ATK_STATE_SENSITIVE] = !(bits & 2);
     set[ATK_STATE_FOCUSED] = !!(bits & 1);
     set[ATK_STATE_CHECKED] = !!(bits & 4);
-    set[ATK_STATE_INDETERMINATE] = !!(bits & 64);
+    set[ATK_STATE_INDETERMINATE] = !!(bits & 64) ||
+        (entry->role == SUI_PROGRESS_BAR && (bits & SUI_INDETERMINATE));
     set[ATK_STATE_SELECTED] = !!(bits & 8);
     set[ATK_STATE_EXPANDABLE] = !!(bits & 48);
     set[ATK_STATE_EXPANDED] = !!(bits & 16);
@@ -1056,7 +1080,13 @@ uint32_t sui_accessibility_publish(uint64_t id, const SemanticEntry *items, size
         atk_object_set_description(a, p);
         p += strlen(p) + 1;
         if (fresh) g_signal_emit_by_name(root, "children-changed::add", (unsigned)i, a);
-        if (previous.state != items[i].state || previous.role != items[i].role) {
+        if (!fresh && (previous.x != node->data.x || previous.y != node->data.y ||
+                       previous.width != node->data.width || previous.height != node->data.height)) {
+            AtkRectangle bounds;
+            extents(ATK_COMPONENT(a), &bounds.x, &bounds.y, &bounds.width, &bounds.height, ATK_XY_WINDOW);
+            g_signal_emit_by_name(a, "bounds-changed", &bounds);
+        }
+        if (!fresh && (previous.state != items[i].state || previous.role != items[i].role)) {
             guint8 before[ATK_STATE_LAST_DEFINED] = {0}, after[ATK_STATE_LAST_DEFINED] = {0};
             node_states(&previous, before);
             node_states(&items[i], after);

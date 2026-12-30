@@ -55,7 +55,7 @@ priv fn sort_count(g: SortGroup, origin: SortMove) -> u64 {
 }
 
 priv fn sort_ready(g: SortGroup) -> bool {
-    !g.locked && finite_rect(g.bounds) && !g.bounds.is_empty() &&
+    !g.locked && finite_rect(g.bounds) && g.bounds.w > 0.0 && (g.bounds.h > 0.0 || g.bounds.h == 0.0 && g.rows.is_empty()) &&
         !g.rows.any({ r => !finite_rect(r.bounds) || r.bounds.is_empty() })
 }
 
@@ -70,17 +70,33 @@ priv fn sort_origin(groups: [SortGroup], key: u64) -> Option<SortMove> {
 }
 
 priv fn sort_gap(groups: [SortGroup], key: u64, x: f32, y: f32) -> Option<SortMove> {
-    for g in groups {
-        if !g.bounds.contains(x,y) || !sort_ready(g) { continue }
-        let index = 0u64
-        for r in g.rows {
-            if r.handle == key { continue }
-            if y < r.bounds.center().y { break }
-            index += 1
+    // Like Rune, prefer a direct hit. A locked destination blocks fallback.
+    // Keep a destination across gaps so edge scrolling can cross groups.
+    let nearest = groups.len()
+    let distance = std.f32.INFINITY
+    let blocked = false
+    for i in 0..groups.len() {
+        let g = groups[i]
+        let box = g.bounds
+        if !sort_ready(g) {
+            if box.contains(x,y) || !finite_rect(box) { blocked = true }
+            continue
         }
-        return .Some(.{ handle:key,group:g.id,index })
+        if box.contains(x,y) { nearest = i; blocked = false; break }
+        if blocked { continue }
+        let dx = x-std.num.clamp(x,box.x,box.right())
+        let dy = y-std.num.clamp(y,box.y,box.bottom())
+        let d = dx*dx+dy*dy
+        if d < distance { distance = d; nearest = i }
     }
-    .None
+    if blocked || nearest == groups.len() { return .None }
+    let index = 0u64
+    for r in groups[nearest].rows {
+        if r.handle == key { continue }
+        if y < r.bounds.center().y { break }
+        index += 1
+    }
+    .Some(.{ handle:key,group:groups[nearest].id,index })
 }
 
 // The action stays with the item. Its motion belongs to one group and slot.
@@ -219,6 +235,15 @@ pub fn Sortable.handle(mut s: Sortable, e: Event, f: Frame, groups: [SortGroup])
     if up && s.cancelled != 0 && f.releasing == s.cancelled { s.cancelled = 0; return .Changed }
     if pressed_activation(e,f) && (s.cancelled == f.pressed ||
         s.grab is .Some(grab) && grab.origin.handle == f.pressed) { return .Changed }
+    // A stale grab cannot consume the next press or keyboard start on a
+    // live handle; a live keyboard lift still cancels on pointer press.
+    if s.grab is .Some(old) {
+        let gone = !f.access.actionable(old.origin.handle) || sort_origin(groups,old.origin.handle) != .Some(old.origin)
+        let key_start = (direct || (lift && !e.key_repeat())) && f.pressed == 0 && f.has_focus(f.focus)
+        if (down && (gone || !old.keyboard)) || (key_start && (gone || !old.keyboard || !f.has_focus(old.origin.handle))) {
+            let _ = sort_end(mut s,false)
+        }
+    }
     if s.grab is .Some(active) {
         let d = active
         let id = d.origin.handle

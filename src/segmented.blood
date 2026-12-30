@@ -52,6 +52,11 @@ priv fn choice_issue(v: View) -> Option<ViewIssue> {
     .None
 }
 
+priv struct SegmentGroup {
+    priv enabled: Vec<u64>
+    priv members: Vec<u64>
+}
+
 // Keyboard, pointer or explicit focus can be on an unselected cell.
 priv fn segment_anchor(f: Frame) -> u64 {
     let focus = f.pending_focus ?? f.focus
@@ -59,8 +64,8 @@ priv fn segment_anchor(f: Frame) -> u64 {
     let owner = list_owner(f.access,focus)
     if owner != 0 { return owner }
     for group in f.segments {
-        if !group.contains(focus) { continue }
-        for key in group { if !f.tab_exclusions.contains(key) { return key } }
+        if !group.enabled.contains(focus) { continue }
+        for key in group.enabled { if !f.tab_exclusions.contains(key) { return key } }
     }
     focus
 }
@@ -70,9 +75,9 @@ priv fn segment_anchor(f: Frame) -> u64 {
 priv fn segment_step(f: Frame, code: u64) -> Option<u64> {
     if f.focus == 0 || f.pressed != 0 || code < 35 || code > 40 { return .None }
     for group in f.segments {
-        if !group.contains(f.focus) { continue }
-        let next = if code == 36 { group[0] } else if code == 35 { group[group.len()-1] }
-            else { focus_next(group, f.focus, code == 37 || code == 38) }
+        if !group.enabled.contains(f.focus) { continue }
+        let next = if code == 36 { group.enabled[0] } else if code == 35 { group.enabled[group.enabled.len()-1] }
+            else { focus_next(group.enabled, f.focus, code == 37 || code == 38) }
         if next != f.focus { return .Some(next) }
     }
     .None
@@ -143,6 +148,49 @@ priv fn segment_marker(mut f: Frame, v: View, key: u64, area: Rect, t: WidgetThe
     f.scene.fill(marker,t.surface,t.radius)
 }
 
+// Use live children when the focused option stays in place, or the published
+// order when removed, to recover the next then previous live sibling.
+priv fn recover_radio(mut f: Frame, v: View, ids: [u64], cells: [Rect], area: Rect) {
+    if !f.staging || f.paint_only || f.focus_scope != 0 || f.focus == 0 || f.access.focused || f.order.contains(f.focus) { return }
+    let candidate = 0u64
+    if ids.find_index({ key => key == f.focus }) is .Some(at) {
+        if !v.children[at].style.disabled { return }
+        for i in at+1..ids.len() {
+            if !v.children[i].style.disabled && !cells[i].intersect(area).intersect(f.bounds).is_empty() {
+                candidate = ids[i]
+                break
+            }
+        }
+        if candidate == 0 {
+            let i = at
+            while i > 0 {
+                i -= 1
+                if !v.children[i].style.disabled && !cells[i].intersect(area).intersect(f.bounds).is_empty() {
+                    candidate = ids[i]
+                    break
+                }
+            }
+        }
+    } else {
+        for group in f.saved[0].segments {
+            if !group.enabled.contains(f.focus) { continue }
+            let after = false
+            for id in group.members {
+                if id == f.focus { after = true }
+                let .Some(i) = ids.find_index({ key => key == id }) else { continue }
+                if v.children[i].style.disabled { continue }
+                if cells[i].intersect(area).intersect(f.bounds).is_empty() { continue }
+                candidate = id
+                if after { break }
+            }
+            break
+        }
+    }
+    if candidate == 0 { return }
+    if f.pointer_focus == f.focus { f.pointer_focus = 0 }
+    f.focus = candidate
+}
+
 priv fn draw_choices(mut f: Frame, v: View, key: u64, target: Rect, area: Rect, widget: WidgetStyle) -> bool {
     let t = widget.theme
     let width = area.w / v.children.len().to_f32()
@@ -166,9 +214,15 @@ priv fn draw_choices(mut f: Frame, v: View, key: u64, target: Rect, area: Rect, 
     let radio = v.kind is .RadioGroup(_)
     let enabled: Vec<u64> = []
     let stop = 0u64
+    let ids: Vec<u64> = []
+    for item in v.children {
+        let .Some(id) = claim_view(mut f,key,item) else { return false }
+        ids.push(id)
+    }
+    if radio && !widget.disabled { recover_radio(mut f,v,ids,cells,area) }
     for i in 0..v.children.len() {
         let item = v.children[i]
-        let .Some(id) = claim_view(mut f,key,item) else { return false }
+        let id = ids[i]
         let x = i.to_f32()*width
         let cell = if radio { cells[i].intersect(area) } else { Rect.new(area.x+x,area.y,width,area.h) }
         let destination = if radio { Rect.new(cell.x+target.x-area.x,cell.y+target.y-area.y,cell.w,cell.h) }
@@ -184,7 +238,8 @@ priv fn draw_choices(mut f: Frame, v: View, key: u64, target: Rect, area: Rect, 
                 if !register_widget(mut f,id,cell,item.caption,style,.RadioButton,item.hint,style.selected) { return false }
             } else if !register_widget(mut f,id,cell,item.caption,style) { return false }
             if radio {
-                fit = .Some(radio_content(mut f,item,id,cell,style))
+                // Only color_picker creates label-free swatch children in a group.
+                fit = .Some(radio_content(mut f,item,id,cell,style,item.style.hide_label && item.style.fill != 0))
             } else {
                 fit = segment_content(mut f,item,id,cell,style)
             }
@@ -199,7 +254,7 @@ priv fn draw_choices(mut f: Frame, v: View, key: u64, target: Rect, area: Rect, 
     if !enabled.is_empty() {
         if stop == 0 { stop = enabled[0] }
         for id in enabled { if id != stop { f.skip_tab(id) } }
-        f.segments.push(move enabled)
+        f.segments.push(SegmentGroup { enabled: move enabled, members: move ids })
     }
     true
 }

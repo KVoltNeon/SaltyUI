@@ -316,6 +316,51 @@ test "keyboard collapse fades ink without a stale target and closes each gap on 
     }
 }
 
+test "a collapsing tree accepts wheels over blocked rows while a later overlay stays opaque to input" {
+    for y in [36.0f32,102.0] {
+        let a = outline()
+        assert a.tree.set_expanded(1,true)
+        let f = outline_frame()
+        let owner = outline_paint(a,mut f)
+        assert a.tree.set_expanded(1,false)
+        let _ = outline_paint(a,mut f,20000000)
+        assert f.hit(34.0,y) == 0
+        let out = Commands.new()
+        let wheel = Event { kind:.Wheel,time_ns:110000000,data:.{ x:34.0,y,delta:-0.95 } }
+        assert dispatch(mut a,mut f,wheel,mut out) == .Redraw
+        let _ = outline_paint(a,mut f,120000000)
+        assert f.scroll_info(owner) is .Some(p) && p.offset == 76.0
+        let next = Event { kind:.Wheel,time_ns:130000000,data:.{ x:34.0,y:12.0,delta:-0.5 } }
+        assert f.hit(34.0,12.0) == 0 && dispatch(mut a,mut f,next,mut out) == .Redraw
+        let _ = outline_paint(a,mut f,140000000)
+        assert f.scroll_info(owner) is .Some(p) && p.offset == 116.0
+        block_pointer(mut f,f.bounds)
+        assert dispatch(mut a,mut f,next,mut out) == .Quiet
+    }
+}
+
+test "stale child focus and secondary presses leave keyboard navigation on the tree" {
+    for open in [true,false] {
+        let a = outline()
+        if open { assert a.tree.set_expanded(1,true) }
+        let f = outline_frame()
+        let owner = outline_paint(a,mut f)
+        assert f.request_focus(owner)
+        let reports = f.find_key(owner,"7") ?? 0
+        assert reports != 0 && a.tree.set_expanded(1,!open)
+        outline_event(mut a,mut f,.Focus,reports)
+        assert f.has_focus(owner) && a.tree.selection.cursor == 0
+        let out = Commands.new()
+        let point = f.target_bounds(reports) ?? f.bounds
+        let _ = dispatch(mut a,mut f,.{ kind:.Down,data:.{ key:2,x:34.0,y:point.center().y } },mut out)
+        assert f.has_focus(owner) && a.tree.selection.cursor == 0
+        outline_event(mut a,mut f,.KeyDown,40)
+        assert a.tree.selection.cursor == 1
+        let _ = outline_paint(a,mut f,30000000)
+        for node in f.access.entries { if (node.state & 1) != 0 { assert node.key == owner } }
+    }
+}
+
 test "a moving tree row cannot receive a press even if the pointer remains over it until release" {
     let a = outline()
     assert a.tree.set_expanded(1,true)
@@ -355,6 +400,90 @@ test "a press that began on a removed item cannot land on its replacement" {
     assert f.hit(34.0,60.0) == reports
     outline_pointer(mut a,mut f,.Up,60.0)
     assert a.tree.selection.cursor == 0 && !a.tree.expanded(7)
+}
+
+test "collapsing and reopening a disabled ancestor preserves owner focus, accessibility and navigation" {
+    let a = outline(false)
+    assert a.tree.set_disabled(2,true)
+    assert a.tree.reveal(3)
+    let f = outline_frame()
+    let owner = outline_paint(a,mut f)
+    assert f.request_focus(owner)
+    let drafts = f.find_key(owner,"2") ?? 0
+    let alpha = f.find_key(owner,"3") ?? 0
+    let notes = f.find_key(owner,"5") ?? 0
+    assert drafts != 0 && alpha != 0 && notes != 0
+    assert f.access.find(drafts,.TreeItem,.{disabled:true,expanded:true}).is_some()
+    assert !f.access.actionable(drafts) && f.target_bounds(drafts).is_none()
+    assert a.tree.set_expanded(2,false)
+    assert a.tree.selection.cursor == 2 && a.tree.selection.selected.is_empty()
+    outline_event(mut a,mut f,.Focus,drafts)
+    outline_event(mut a,mut f,.Focus,notes)
+    assert f.has_focus(owner) && a.tree.selection.cursor == 2
+    let _ = outline_paint(a,mut f,20000000)
+    assert f.has_focus(owner) && !f.access.actionable(alpha) && f.target_bounds(alpha).is_none()
+    assert f.access.find(drafts,.TreeItem,.{disabled:true,collapsed:true}).is_some()
+    assert f.hit(34.0,60.0) == 0 && f.hit(34.0,108.0) == 0
+    for key in [32u64,13,39] {
+        outline_event(mut a,mut f,.KeyDown,key)
+        assert !a.tree.expanded(2) && a.tree.selection.cursor == 2 && a.opened == 0
+    }
+    let _ = outline_paint(a,mut f,40000000)
+    assert f.scroll_info(owner) is .Some(p) && p.offset == 0.0
+    assert a.tree.set_expanded(2,true)
+    let _ = outline_paint(a,mut f,100000000)
+    let fresh = f.find_key(owner,"3") ?? 0
+    assert fresh != 0 && fresh != alpha && !f.access.actionable(alpha) && f.access.actionable(fresh)
+    outline_event(mut a,mut f,.KeyDown,37)
+    assert a.tree.expanded(2) && a.tree.selection.cursor == 2
+    outline_event(mut a,mut f,.KeyDown,39)
+    assert a.tree.selection.cursor == 3 && a.tree.selection.selected.contains(3)
+    assert a.tree.set_expanded(2,false)
+    let _ = outline_paint(a,mut f,120000000)
+    outline_event(mut a,mut f,.KeyDown,37)
+    assert a.tree.selection.cursor == 1 && a.tree.selection.selected.contains(1)
+    assert f.has_focus(owner)
+}
+
+test "a press that began on a shifted child cannot activate after collapse or rapid reopen" {
+    for reduced in [false,true] {
+        let a = outline()
+        assert a.tree.set_expanded(1,true)
+        let f = outline_frame()
+        f.set_reduced_motion(reduced)
+        let owner = outline_paint(a,mut f)
+        let reports = f.find_key(owner,"7") ?? 0
+        assert reports != 0 && f.hit(34.0,108.0) == reports
+        outline_pointer(mut a,mut f,.Down,108.0)
+        assert f.pressed == reports && f.has_focus(owner)
+        assert a.tree.set_expanded(1,false)
+        let _ = outline_paint(a,mut f,20000000)
+        assert f.pressed == 0 && f.has_focus(owner)
+        if !reduced {
+            assert f.hit(34.0,36.0) == 0 && f.hit(34.0,108.0) == 0
+            assert a.tree.set_expanded(1,true)
+            let _ = outline_paint(a,mut f,100000000)
+            assert f.hit(34.0,108.0) == reports
+            outline_pointer(mut a,mut f,.Up,108.0)
+            assert a.tree.selection.cursor == 0 && !a.tree.expanded(7)
+            outline_pointer(mut a,mut f,.Down,108.0)
+            assert f.pressed == reports
+            assert a.tree.set_expanded(1,false)
+            let _ = outline_paint(a,mut f,120000000)
+            let _ = outline_paint(a,mut f,1400000000)
+        }
+        assert f.hit(34.0,60.0) == reports
+        outline_pointer(mut a,mut f,.Up,60.0)
+        assert a.tree.selection.cursor == 0 && !a.tree.expanded(7)
+        let projects = f.find_key(owner,"1") ?? 0
+        assert projects != 0 && f.hit(34.0,12.0) == projects
+        outline_pointer(mut a,mut f,.Down,12.0)
+        assert a.tree.set_expanded(7,true)
+        let _ = outline_paint(a,mut f,1420000000)
+        assert f.pressed == projects
+        outline_pointer(mut a,mut f,.Up,12.0)
+        assert a.tree.selection.cursor == 1 && a.tree.expanded(1)
+    }
 }
 
 test "scrolling the virtual window while children leave does not restart a tree's hold" {

@@ -7,6 +7,85 @@ priv fn loading_test_frame(mut f: Frame, now: u64, move item: El) {
     assert f.scene.is_balanced()
 }
 
+test "progress range presence is independent of its spoken value and animation" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    for waiting in [true,false,true] {
+        let part: Option<f32> = if waiting { .None } else { .Some(0.0) }
+        let meter = progress("task","Transfer",part,.None,.None,"Working")
+        assert meter.value == "Working"
+        loading_test_frame(mut f,1,meter.w(120.0))
+        let key = f.path(["task"])
+        assert f.access.find(key,.ProgressBar,.{ indeterminate: waiting }) is .Some(node) &&
+            node.state == (if waiting { 2048 } else { 0 })
+        assert !f.access.actionable(key)
+    }
+    loading_test_frame(mut f,2,loader("task","Transfer",16.0,.None,.Paused).disabled())
+    assert f.access.find(f.path(["task"]),.ProgressBar,.{ disabled: true,indeterminate: true }).is_some()
+    loading_test_frame(mut f,3,spinner("task"))
+    assert f.access.find(f.path(["task"]),.ProgressBar,.{ indeterminate: true }).is_some()
+}
+
+test "rejecting a due loading paint re-arms one future wake for the last accepted scene" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    loading_test_frame(mut f,0,spinner("wait"))
+    let key = f.path(["wait"])
+    for i in 0..2 {
+        let .Some(due) = f.animation_deadline() else { assert false; return }
+        assert f.take_animation_wake(due)
+        f.begin_at(.{ width:160.0,height:32.0 },due)
+        assert !f.show(spinner(""))
+        f.commit()
+        assert f.issue().is_some() && f.path(["wait"]) == key && f.access.contains(key)
+        if i == 0 { assert f.animating() && f.animation_deadline() is .Some(next) && next > due }
+        else { assert !f.animating() && f.animation_deadline().is_none() }
+        assert f.animation.served.is_none() && !f.take_animation_wake(due)
+    }
+    loading_test_frame(mut f,120000000,el())
+    assert !f.animating() && f.animation_deadline().is_none()
+}
+
+test "rejecting an early loading paint leaves the pending host wake intact" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    loading_test_frame(mut f,0,spinner("wait"))
+    let .Some(due) = f.animation_deadline() else { assert false; return }
+    f.begin_at(.{ width:160.0,height:32.0 },due/2)
+    assert !f.show(spinner(""))
+    f.commit()
+    assert f.animating() && f.animation_deadline() == .Some(due)
+    assert f.take_animation_wake(due)
+    loading_test_frame(mut f,due,spinner("wait"))
+    assert f.animating() && f.animation_deadline() is .Some(next) && next > due
+}
+
+test "fully rounded clips suppress invisible loading wakes and progress semantics" {
+    for radar in [false,true] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,100.0))
+        for x in [0.0f32,45.0,0.0] {
+            f.begin(.{ width:100.0,height:100.0 })
+            let item = if radar { spinner("wait").size(10.0,10.0) } else { skeleton(10.0).w(10.0) }
+            assert f.show(el().size(100.0,100.0).radius(50.0).clip().child(item.absolute(x,0.0)))
+            f.commit()
+            assert f.animating() == (x > 0.0) && f.animation_deadline().is_some() == (x > 0.0)
+            if radar { assert f.access.contains(f.path(["wait"])) == (x > 0.0) }
+        }
+    }
+}
+
+test "nested passive frames inherit the desktop and application motion preferences" {
+    for desktop in [false,true] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+        f.desktop_reduced = desktop
+        f.set_reduced_motion(!desktop)
+        let layer = f.begin_passive()
+        let nested = layer.begin_passive()
+        assert layer.prefers_reduced_motion() && nested.prefers_reduced_motion()
+        nested.set_reduced_motion(false)
+        assert nested.prefers_reduced_motion() == desktop
+        layer.end_passive(mut nested)
+        f.end_passive(mut layer)
+    }
+}
+
 test "read-only fractions clamp, report immediately, and never take focus" {
     let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
     f.enable_inspection(true)
@@ -402,11 +481,67 @@ test "an app timer delays loading across replacement even with reduced motion" {
             let update = dispatch(mut app,mut f,e,mut out)
             assert update == (if current { Update.Redraw } else { Update.Quiet })
             draw_at(app,mut f,packet,due)
-            assert f.access.find(f.path(["task"]),.ProgressBar).is_some() == current
+            assert f.access.find(f.path(["task"]),.ProgressBar,.{ indeterminate: true }).is_some() == current
             assert f.animation_deadline().is_some() == (current && !reduced)
         }
         let _ = dispatch(mut app,mut f,.{ kind: .Opened,data: packet,time_ns: 240000000 },mut out)
         draw_at(app,mut f,packet,240000000)
         assert f.access.len() == 0 && !f.animating() && f.animation_deadline().is_none()
     }
+}
+
+test "radar trail stops and reduced-motion pose match Soft Radar" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    f.set_reduced_motion(true)
+    loading_test_frame(mut f,0,spinner("wait","Loading",18.0,.Some(0x203040ff),false,0.0))
+    assert !f.animating() && f.animation_deadline().is_none() && f.scene.len() == 25
+    assert f.scene.commands[2] is .Box { color,.. } && (color & 255) == 86
+    assert f.scene.commands[12] is .Box { color,.. } && (color & 255) == 163
+    assert f.scene.commands[13] is .Box { color,.. } && (color & 255) == 255
+    assert f.scene.commands[14] is .Box { color,.. } && (color & 255) == 255
+    assert f.scene.commands[22] is .Box { color,.. } && (color & 255) == 51
+    f.set_reduced_motion(false)
+    loading_test_frame(mut f,288000000,spinner("wait","Loading",18.0,.Some(0x203040db)))
+    assert f.scene.commands[2] is .Box { color,.. } && (color & 255) == 101
+    loading_test_frame(mut f,576000000,spinner("wait","Loading",18.0,.Some(0x203040db)))
+    assert f.scene.commands[2] is .Box { color,.. } && (color & 255) == 52
+}
+
+test "zero-cadence and essential indicators handle cadence switches and interruptions" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    f.set_refresh_rate(120)
+    loading_test_frame(mut f,0,skeleton(14.0,.None,0.0).w(40.0))
+    assert f.animating() && f.animation_deadline() == .Some(8333333)
+    assert f.scene.commands[0] is .Box { color,.. } && (color & 255) == 255
+    loading_test_frame(mut f,500000000,skeleton(14.0,.None,0.0).w(40.0))
+    assert f.animating() && f.animation_deadline() == .Some(508333333)
+    assert f.scene.commands[0] is .Box { color,.. } && (color & 255) == 191
+    f.set_reduced_motion(true)
+    loading_test_frame(mut f,500000000,skeleton(14.0,.None,0.0).w(40.0))
+    assert !f.animating() && f.animation_deadline().is_none()
+    assert f.scene.commands[0] is .Box { color,.. } && (color & 255) == 255
+
+    loading_test_frame(mut f,1000000000,progress("job","Sync",.None,.None,.None,"",true).w(160.0))
+    assert f.animating() && f.animation_deadline() == .Some(1033333333)
+    loading_test_frame(mut f,1700000000,progress("job","Sync",.None,.None,.None,"",true).w(160.0))
+    assert f.animating() && f.animation_deadline() == .Some(1733333333)
+    assert f.scene.commands.any({ c => c is .Box { rect,.. } && (rect.x-60.0).abs() < 0.01 })
+    loading_test_frame(mut f,1710000000,progress("job","Sync",.Some(0.5),.None,.None,"",true).w(160.0))
+    assert !f.animating() && f.animation_deadline().is_none() && f.animation.clocks.live.is_empty()
+    assert f.scene.commands[2] is .Box { rect,.. } && rect.w == 80.0
+
+    loading_test_frame(mut f,2000000000,loader("spin","Sync",16.0,.None,.Essential,0.0))
+    let rest = f.scene.bytes.clone()
+    assert f.animating() && f.animation_deadline() == .Some(2008333333)
+    loading_test_frame(mut f,2225000000,loader("spin","Sync",16.0,.None,.Essential,0.0))
+    let quarter = f.scene.bytes.clone()
+    assert quarter != rest && f.animating() && f.animation_deadline() == .Some(2233333333)
+    loading_test_frame(mut f,2225000000,loader("spin","Sync",16.0,.None,.Paused,0.0))
+    assert f.scene.bytes == rest && !f.animating() && f.animation_deadline().is_none()
+    loading_test_frame(mut f,2600000000,loader("spin","Sync",16.0,.None,.Essential,0.0))
+    assert f.scene.bytes == quarter && f.animating() && f.animation_deadline() == .Some(2608333333)
+    loading_test_frame(mut f,2604000000,loader("spin","Sync",16.0,.None,.Essential,10.0))
+    assert f.animating() && f.animation_deadline() == .Some(2700000000)
+    loading_test_frame(mut f,2604000000,loader("spin","Sync",16.0,.None,.Normal,0.0))
+    assert f.scene.bytes == rest && !f.animating() && f.animation_deadline().is_none()
 }

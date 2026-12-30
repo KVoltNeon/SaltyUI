@@ -39,6 +39,7 @@ priv fn el_label(mut f: Frame, e: El, rect: Rect, theme: WidgetTheme, parent: u6
 priv struct ElMask {
     priv box: Rect
     priv radius: f32
+    priv guarded: bool = true
 }
 
 // A rounded rectangle is its central inset expanded by a disk. Compare the
@@ -53,16 +54,16 @@ priv fn mask_overlaps(mask: ElMask, rect: Rect) -> bool {
 
 priv fn within_masks(masks: [ElMask], x: f32, y: f32) -> bool {
     let point = Rect.new(x,y,0.0,0.0)
-    masks.all({ mask => mask_overlaps(mask,point) })
+    masks.all({ mask => !mask.guarded || mask_overlaps(mask,point) })
 }
 
-priv fn el_visible(rect: Rect, masks: [ElMask]) -> bool {
-    if rect.is_empty() || !masks.all({ mask => mask_overlaps(mask,rect) }) { return false }
-    masks.len() < 2 || mask_center(rect,masks).is_some()
+priv fn el_visible(rect: Rect, masks: [ElMask], paint: bool = false) -> bool {
+    if rect.is_empty() || !masks.all({ mask => !paint && !mask.guarded || mask_overlaps(mask,rect) }) { return false }
+    masks.len() < 2 || mask_center(rect,masks,paint).is_some()
 }
 
 // Return a visible y for a focused control when an edge alignment misses.
-priv fn mask_center(rect: Rect, masks: [ElMask]) -> Option<f32> {
+priv fn mask_center(rect: Rect, masks: [ElMask], paint: bool = false) -> Option<f32> {
     // Vertical slices of the common clip have a convex top and concave bottom.
     // Find a positive gap even when a narrow lens misses the target's center.
     let left = rect.x.to_f64()
@@ -77,6 +78,7 @@ priv fn mask_center(rect: Rect, masks: [ElMask]) -> Option<f32> {
         let upper = 0.0
         let lower = 0.0
         for mask in masks {
+            if !paint && !mask.guarded { continue }
             let r = mask.radius.to_f64()
             let from_left = x-mask.box.x.to_f64()
             let from_right = mask.box.right().to_f64()-x
@@ -188,7 +190,7 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     if f.failure.is_some() { return }
     let key = e.id
     let interactive = e.has_press
-    let header = e.accordion_part is .Header(_)
+    let header = if e.accordion_part is .Header { group,.. } { group } else { 0 }
     if !finite_rect(target) {
         f.failure = bad_view(e.name,"bounds","Use finite dimensions and paint values")
         return
@@ -238,7 +240,7 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     }
     let style = WidgetStyle { theme, disabled: e.inactive, selected: e.chosen, hover_scale: e.over, press_scale: e.down_scale }
     style.theme.radius = radius
-    let visible = el_visible(f.bounds.intersect(box),masks)
+    let visible = el_visible(f.bounds.intersect(box),masks,e.loading.is_some())
     // A clipped overscan row keeps no selected ink. Reduced motion retains
     // only a transparent starting point for a fresh keyboard selection.
     if moving && data && f.reduced_motion && !snap {
@@ -256,7 +258,10 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
         if e.guard_input && replacement is .Some(next) && next.progress.active() {
             block_pointer(mut f,box,.None,masks)
             f.paint_only = true
+            // Defer this navigation's focus request until it can be used.
+            let _ = f.ids.live.remove("?nav/$key")
         }
+        if !e.inactive && e.alpha > 0.0 && alpha > 0.0 { begin_page_focus(mut f,key) }
     }
     let group = f.group_hover
     if e.fade is .Some(range) { alpha *= range.x+(range.y-range.x)*group }
@@ -266,10 +271,11 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
         !f.bounds.is_empty() && !box.is_empty()
     let live = (visible || arriving) && alpha > 0.0 && e.alpha > 0.0 && !f.paint_only
     let active = interactive && live
+    if active && !e.inactive { page_focus(mut f,key,e.logical) }
     let hover_group = !interactive && key != 0 && (e.hot_bg.is_some() || e.hot_line.is_some())
     if f.scrolling && interactive && !e.inactive && alpha > 0.0 && e.alpha > 0.0 &&
         (visible || scroll_candidate(f,box,masks)) {
-        let _ = scroll_stop(mut f,key,box,false,if header { e.scope } else { 0 })
+        let _ = scroll_stop(mut f,key,box,false,header)
     }
     let over = 0.0f32
     let pressure = 0.0f32
@@ -288,17 +294,17 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     if active {
         let role: AccessibleRole = e.role ?? (if e.check.is_some() { .CheckBox } else { .Button })
         if !register_widget(mut f,key,box,e.name,style,role,e.value,e.check ?? false,e.expanded_state,
-            false,(role is .Slider | .Tab) && e.split.is_none(),e.group_state.read_only) {
+            false,(role is .Slider | .Tab) && e.split is .None,e.group_state.read_only) {
             f.failure = bad_view(e.name,"key","Check the control name and duplicate targets")
             return
         }
         if !e.inactive && !f.paint_only {
-            if header { f.boxes[first_target].accordion = e.scope }
+            if header != 0 { f.boxes[first_target].accordion = header }
             if !e.message.is_empty() {
                 let route = Route { key,message: e.message.clone(),boolean: e.check.is_some() }
-                if e.split is .Some(t) {
+                if e.split is .Grip(t) {
                     route.range = .Some(t.preferred)
-                    f.sliders.push(.{ key,rect:box,min:t.low,max:t.high,step:0.02,value:t.ratio,scrub:false,split:e.split })
+                    f.sliders.push(.{ key,rect:box,min:t.low,max:t.high,step:0.02,value:t.ratio,scrub:false,split:.Some(t) })
                 }
                 f.routes.push(move route)
             }
@@ -321,6 +327,9 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     }
     if e.hot_bg is .Some(hot) { bg = mix_color(bg,hot,over) }
     if e.hot_line is .Some(line) { outline = mix_color(outline,line,over) }
+    // The grip paints above this barrier. Its two panes cannot steal
+    // a wheel or secondary press during the drag.
+    if e.split is .Shield { block_pointer(mut f,box,.None,masks) }
     // Shield hits when either the target or its opaque cover moves.
     let shifted = !same_box(box,target)
     if !interactive && !decorative && visible && first_target > 0 && !e.children.is_empty() &&
@@ -355,9 +364,9 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
         f.linear_gradient(box,.{ x: box.x,y: box.y },end,e.scrim_stops,radius)
     }
     let area = el_content(e,box)
-    if visible && e.accordion_part is .Header(phase) { accordion_arrow(mut f,area,phase,theme.muted) }
+    if visible && e.accordion_part is .Header { phase,.. } { accordion_arrow(mut f,area,phase,theme.muted) }
     if e.loading is .Some(load) {
-        let draw = visible && el_visible(f.bounds.intersect(area),masks)
+        let draw = visible && el_visible(f.bounds.intersect(area),masks,true)
         paint_loading(mut f,load,key,area,theme,live && !e.inactive,radius,draw)
     }
     if f.recording && !e.local_name.is_empty() && (interactive || e.role.is_some() || e.caption.is_empty()) {
@@ -409,12 +418,14 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     else if snap_layout { mark_reflow_hits(mut f,first_target) }
     if !e.children.is_empty() || e.viewport.is_some() {
         let next_origin = if moving { Point { x: target.x, y: target.y } } else { origin }
-        let guarded_mask = e.mask && e.guard_input && radius > 0.0
-        if guarded_mask { masks.push(ElMask { box,radius }) }
+        // Loading wakes follow painted pixels. Ordinary input clipping
+        // still requires the author's explicit guarded() choice.
+        let rounded = e.mask && radius > 0.0
+        if rounded { masks.push(ElMask { box,radius,guarded:e.guard_input }) }
         el_children(mut f,e,target,if key != 0 { key } else { parent },theme,decorative || interactive,
             next_origin,.{ x: box.x-target.x,y: box.y-target.y },mut masks,snap_layout,parent_fade)
         if live && e.role is .Some(.MenuBar) { bar_targets(mut f,e,f.bounds.intersect(box)) }
-        if guarded_mask { let _ = try masks.pop() }
+        if rounded { let _ = try masks.pop() }
     }
     if prior_selection.group != f.selecting.group || prior_selection.control != f.selecting.control {
         f.selecting = prior_selection
@@ -440,10 +451,18 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     if replacement.take() is .Some(next) {
         paint_replacement(mut f,first,move next,(bg & 255) == 255 && alpha >= 1.0)
     }
-    if f.pressed != 0 && e.revision is .Some(revision) &&
-        (e.cancel_held || e.guard_input && f.replacements.any({ old => old.key == key && old.revision != revision })) &&
-        first_target < f.order.len() && f.order[first_target..].any({ id => id == f.pressed }) {
-        f.pressed = 0
+    if e.revision is .Some(revision) {
+        if first_target < f.order.len() {
+            if f.pressed != 0 && (e.cancel_held || e.guard_input &&
+                f.replacements.any({ old => old.key == key && old.revision != revision })) &&
+                f.order[first_target..].any({ id => id == f.pressed }) { f.pressed = 0 }
+            // A rejected page keeps the old selection. Retire it only when the
+            // replacement publishes, even if the new label has identical text.
+            if e.cancel_held && f.reading is .Some(r) && f.order[first_target..].any({ id => id == r.owner }) {
+                f.ids.live.insert("?nav-selection",r.owner)
+            }
+        }
+        end_page_focus(mut f,key,first_target)
     }
     if active { end_button(mut f,key,box,style,e.hint,e.inset_focus) }
 }

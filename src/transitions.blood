@@ -113,6 +113,15 @@ priv struct Panel {
     priv restore: str
 }
 
+priv struct DeferredCaret {
+    priv line: Rect
+    priv text: str
+    priv byte: u64
+    priv size: f32
+    priv color: u32
+    priv hidden: bool
+}
+
 // A trigger can be painted before its closing panel. Remember its real
 // geometry until the final tab order determines whether focus returns.
 priv struct PanelRing {
@@ -122,6 +131,16 @@ priv struct PanelRing {
     priv style: WidgetStyle
     priv inset_focus: bool
     priv masks: Vec<ElMask> = []
+    priv caret: Option<DeferredCaret> = .None
+}
+
+priv fn defer_editor_caret(mut f: Frame, key: u64, bounds: Rect, clip: Rect, style: WidgetStyle,
+    line: Rect, text: str, byte: u64, size: f32, color: u32, hidden: bool) {
+    if !panel_restore_candidate(f,key,style) { return }
+    let clipped = f.bounds.intersect(clip)
+    if clipped.is_empty() { return }
+    f.panel_rings.push(PanelRing { key,bounds,clip: clipped,style,inset_focus: false,
+        caret: .Some(DeferredCaret { line,text: text.clone(),byte,size,color,hidden }) })
 }
 
 @derive(Copy, Eq)
@@ -200,42 +219,55 @@ priv fn closing_panel(f: Frame, key: u64, mut target: Rect, mut rect: Rect) {
     }
 }
 
+priv fn panel_focus_target(f: Frame) -> Option<u64> {
+    if f.focus == 0 || f.order.contains(f.focus) { return .None }
+    for prior in f.panels {
+        if !prior.members.contains(f.focus) { continue }
+        if f.pending_panels.any({ p => p.key == prior.key && !p.members.is_empty() }) { return .None }
+        let .Some(trigger) = f.ids.live.lookup(prior.restore) else { continue }
+        if f.order.contains(trigger) { return .Some(trigger) }
+    }
+    .None
+}
+
 // Input may have moved focus since the previous paint in either direction.
 // Resolve against the complete tab order, including triggers painted later.
 priv fn restore_panel_focus(mut f: Frame) {
-    if f.focus == 0 || f.order.contains(f.focus) { return }
-    for prior in f.panels {
-        if !prior.members.contains(f.focus) { continue }
-        if f.pending_panels.any({ p => p.key == prior.key && !p.members.is_empty() }) { return }
-        let .Some(trigger) = f.ids.live.lookup(prior.restore) else { continue }
-        if !f.order.contains(trigger) { continue }
-        f.focus = trigger
-        if f.focused {
-            for ring in f.panel_rings {
-                if ring.key == trigger {
-                    let clip = f.bounds
-                    f.bounds = ring.clip
-                    // The ancestor clips have closed by the time we know
-                    // whether focus returns. Reapply them around the cue.
-                    let crop = ring.inset_focus && ring.bounds.intersect(ring.clip) != ring.bounds
-                    if crop { f.scene.clip(ring.clip) }
+    let .Some(trigger) = panel_focus_target(f) else { return }
+    f.focus = trigger
+    if f.focused {
+        for ring in f.panel_rings {
+            if ring.key == trigger {
+                if ring.caret is .Some(caret) {
                     let first = f.scene.len()
-                    paint_focus_ring(mut f,ring.bounds,ring.style,ring.inset_focus)
+                    f.scene.clip(ring.clip)
+                    editor_caret(mut f.scene,caret.line,caret.text,caret.byte,caret.size,caret.color,400,
+                        caret.hidden,.None,f.scale)
+                    f.scene.unclip()
                     for mask in ring.masks { f.scene.clip_rounded_from(first,mask.box,mask.radius) }
-                    if crop { f.scene.unclip() }
-                    f.bounds = clip
                     break
                 }
-            }
-            for entry in mut f.access.entries {
-                if entry.key == f.focus {
-                    entry.state |= 1
-                    f.access.focused = true
-                    break
-                }
+                let clip = f.bounds
+                f.bounds = ring.clip
+                // The ancestor clips have closed by the time we know
+                // whether focus returns. Reapply them around the cue.
+                let crop = ring.inset_focus && ring.bounds.intersect(ring.clip) != ring.bounds
+                if crop { f.scene.clip(ring.clip) }
+                let first = f.scene.len()
+                paint_focus_ring(mut f,ring.bounds,ring.style,ring.inset_focus)
+                for mask in ring.masks { f.scene.clip_rounded_from(first,mask.box,mask.radius) }
+                if crop { f.scene.unclip() }
+                f.bounds = clip
+                break
             }
         }
-        return
+        for entry in mut f.access.entries {
+            if entry.key == f.focus {
+                entry.state |= 1
+                f.access.focused = true
+                break
+            }
+        }
     }
 }
 

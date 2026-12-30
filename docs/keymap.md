@@ -39,7 +39,8 @@ Call `cancel()` on blur, Escape, pointer press, IME composition start, or any mo
 
 For window event loops with text input and IME composition, use `Keymap.suppress_text(e)` and `Keymap.handle_event(tree, focus, e)`:
 
-- `handle_event` cancels pending chords on non-empty `.Composition`, `.Blur`, `.Down`, `.Cancel`, or Escape, ignores keys while `is_composing()` is true, routes `.Timeout` to `tick`, and arms paired text suppression whenever a `.KeyDown` stroke is held pending or completes an action.
+- `handle_event` cancels pending chords on non-empty `.Composition`, `.Blur`, `.Down`, `.Cancel`, or Escape, ignores keys while `is_composing()` is true, routes `.Timeout` to `tick`, and arms paired text suppression whenever a `.KeyDown` stroke is held pending or completes an action. On `.Down`, event-only callers preserve composition when focus stays on the same route and clear it when the focus route changes.
+- Inside `Application.event`, prefer `Keymap.handle_frame_event(tree, frame, e)` over `handle_event(tree, frame.focus, e)`. It syncs `Keymap` composition state to `Frame`'s authoritative focused composing owner before routing `.KeyDown` (handling `.keep_selection()` presses and pointer presses that clear composition after the callback) while preserving pending chord cancellation and keeping `handle_event` unchanged for event-only callers.
 - `suppress_text(e)` returns `true` for the single `.Text` event immediately paired with a consumed or pending chord stroke so printable chord keys (such as `Ctrl+K, c` or `g, g`) do not leak into a text document. A queued key release can precede the paired text. The next key press or composition starts a fresh pairing. Expiry is resolved before Escape. Ordinary unbound keys and IME commits pass through untouched.
 
 ## Upstream scope
