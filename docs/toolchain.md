@@ -1,6 +1,14 @@
-# BLOOD on Windows
+# BLOOD toolchain
 
 [blood-lang.org](https://blood-lang.org/) identifies [anomalyco/blood](https://github.com/anomalyco/blood) as its compiler. This build uses [v0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), source revision [5e39bf1df33b6f948a10ad29dc8060682bf0233d](https://github.com/anomalyco/blood/tree/5e39bf1df33b6f948a10ad29dc8060682bf0233d). Keep the compiler outside the project. Its [MIT notice](../tools/toolchain/BLOOD-LICENSE) accompanies the toolchain scripts. Preserve it when redistributing code from the runtime. See also [upstream third-party notices](https://github.com/anomalyco/blood/blob/5e39bf1df33b6f948a10ad29dc8060682bf0233d/THIRD-PARTY-NOTICES.md).
+
+## Shared build cache
+
+On Linux and macOS, run `./blood.sh test` or `./blood.sh build salty.hello.main -o hello` from the checkout root. The launcher uses BLOOD on PATH or the executable named by `SALTY_BLOOD`. The launcher, `build.ps1`, `tools/check_changed.py`, and the web and mobile builds default to `BLOOD_CACHE_MAX_GB=2`. An explicit nonempty setting takes precedence. Desktop CI sets the same limit.
+
+This is a [shared cache threshold](https://github.com/anomalyco/blood/blob/5e39bf1df33b6f948a10ad29dc8060682bf0233d/docs/compiler-workflow.md#the-cache). BLOOD can evict eligible entries from other checkouts and aims for about 1.7 GiB after crossing 2 GiB. A native build can trigger cleanup after linking. Checking code or emitting IR alone can leave the cache above the threshold, as can active or excluded files. Preview manual cleanup with `./blood.sh cache prune --dry-run`.
+
+Bare `blood` commands inherit the shell environment. To cover those and standalone tools, run `. ./.envrc` for the current POSIX shell or `direnv allow` once per checkout if you already use direnv. The launcher needs neither step.
 
 ## Install and verify
 

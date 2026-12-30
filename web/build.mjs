@@ -10,6 +10,7 @@ const work = mkdtempSync(join(tmpdir(), "salty-web-"));
 const output = join(web, "out");
 const source = join(work, "src");
 const env = { ...process.env };
+env.BLOOD_CACHE_MAX_GB ||= "2";
 delete env.BLOOD_DB;
 try {
     mkdirSync(source);

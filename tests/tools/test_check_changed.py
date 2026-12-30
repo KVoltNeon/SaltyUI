@@ -219,7 +219,8 @@ class CheckChangedMappingTests(unittest.TestCase):
         self.assertIn("mobile-bridge", {s.name for s in non_windows.skipped})
 
     def test_shared_core_and_manifest_trigger_broad_checks(self) -> None:
-        for path in ("src/app.blood", "native/window.h", "package.blood", "workspace.blood", "build.ps1"):
+        for path in ("src/app.blood", "native/window.h", "package.blood", "workspace.blood",
+                     "build.ps1", "blood.sh", ".envrc"):
             with self.subTest(path=path):
                 plan = self._plan([path])
                 self.assertEqual(plan.mode, "broad")
@@ -658,6 +659,35 @@ class CheckChangedMappingTests(unittest.TestCase):
 
 
 class CheckChangedGitAndExecutionTests(unittest.TestCase):
+    def test_cache_limit_is_a_child_default_on_both_platforms(self) -> None:
+        for windows in (False, True):
+            for limit, expected in ((None, "2"), ("", "2"), ("1", "1"), ("off", "off")):
+                with self.subTest(windows=windows, limit=limit):
+                    base = {"BLOOD_DB": "private"}
+                    if limit is not None:
+                        base["BLOOD_CACHE_MAX_GB"] = limit
+                    env = cc.child_env(is_windows=windows, base_env=base)
+                    self.assertEqual(env["BLOOD_CACHE_MAX_GB"], expected)
+                    self.assertNotIn("BLOOD_DB", env)
+                    self.assertEqual(base.get("BLOOD_CACHE_MAX_GB"), limit)
+                    self.assertEqual(base["BLOOD_DB"], "private")
+
+    @unittest.skipIf(os.name == "nt", "POSIX checkout and shell")
+    def test_blood_launcher_forwards_arguments_status_and_cache_limit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="salty cache ") as tmp:
+            compiler = Path(tmp) / "fake blood"
+            compiler.write_text('#!/bin/sh\nprintf "%s\\n" "$BLOOD_CACHE_MAX_GB" "$@"\nexit 23\n')
+            compiler.chmod(0o755)
+            env = dict(os.environ, SALTY_BLOOD=str(compiler))
+            env.pop("BLOOD_CACHE_MAX_GB", None)
+            for override, expected in ((None, "2"), ("1", "1")):
+                if override is not None:
+                    env["BLOOD_CACHE_MAX_GB"] = override
+                result = subprocess.run([REPO_ROOT / "blood.sh", "build", "path with spaces", "*"],
+                                        env=env, cwd=tmp, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 23, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), [expected, "build", "path with spaces", "*"])
+
     def _git(self, repo: Path, *args: str) -> None:
         proc = subprocess.run(
             ["git", *args],

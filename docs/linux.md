@@ -4,7 +4,7 @@ The [GTK 3 adapter](../native/desktop_linux.c) implements the same Desktop, Grap
 
 ## Reproduction
 
-Install BLOOD 0.0.26 and place it on PATH. The root package lists the Ubuntu GTK, GLib, Pango, PangoFT2, Fontconfig, HarfBuzz, FreeType, ATK and Cairo headers and libraries. To check a different distribution, compare its pkg-config flags to the manifest.
+Install BLOOD 0.0.26 and place it on PATH. Run the commands below from the checkout root. [`./blood.sh`](toolchain.md#shared-build-cache) supplies the 2 GiB cache default. The root package lists the Ubuntu GTK, GLib, Pango, PangoFT2, Fontconfig, HarfBuzz, FreeType, ATK and Cairo headers and libraries. To check a different distribution, compare its pkg-config flags to the manifest.
 
 ```sh
 sudo apt-get install clang lld libgtk-3-dev libpango1.0-dev libharfbuzz-dev libfreetype-dev libcairo2-dev xvfb xauth weston at-spi2-core dbus-x11
@@ -12,15 +12,15 @@ clang -Wall -Wextra -Wno-unused-parameter -Werror $(pkg-config --cflags gtk+-3.0
 mkdir -p build
 clang tests/services/font_linux.c -o build/font-linux $(pkg-config --cflags --libs gtk+-3.0 pangocairo pangoft2 fontconfig harfbuzz freetype2) -lm
 ./build/font-linux
-blood check
-blood build salty.probe.main -o build/probe
+./blood.sh check
+./blood.sh build salty.probe.main -o build/probe
 GDK_BACKEND=x11 xvfb-run -a dbus-run-session -- ./build/probe
-blood build salty.scale2.main -o build/scale2
-blood build salty.fairness.main -o build/fairness
+./blood.sh build salty.scale2.main -o build/scale2
+./blood.sh build salty.fairness.main -o build/fairness
 GDK_SCALE=2 xvfb-run -a dbus-run-session -- timeout 20s ./build/scale2
 xvfb-run -a -s "-screen 0 2048x1280x24" dbus-run-session -- bash tools/wayland.sh
-xvfb-run -a blood test
-blood build salty.hello.main -o build/hello
+xvfb-run -a ./blood.sh test
+./blood.sh build salty.hello.main -o build/hello
 GDK_BACKEND=wayland ./build/hello
 ```
 

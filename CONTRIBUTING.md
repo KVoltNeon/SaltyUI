@@ -7,9 +7,9 @@ Try a [desktop example](README.md#try-it), then start with a small reproducible 
 Read [AGENTS.md](AGENTS.md). Check Git status and recent commits before branching. Follow the [build instructions](README.md#build-from-source) for your platform. Preserve the [native boundary](docs/api.md) and keep consumer-specific code outside the library.
 
 ~~~sh
-blood check
-blood lint
-blood test
+./blood.sh check
+./blood.sh lint
+./blood.sh test
 ~~~
 
 Build the affected examples. On Windows, use `./build.ps1 -Verify -Smoke` on an unobstructed desktop. See [validation](docs/validation.md) for other platforms. For changes to release packaging, run the [isolated consumer tests](tools/release/README.md).

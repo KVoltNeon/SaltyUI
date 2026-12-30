@@ -68,6 +68,7 @@ OTHER_PLATFORM_NATIVE = {
 }
 BUILD_AND_MANIFEST = {
     "package.blood", "workspace.blood", "blood-lint.json", "build.ps1", "tools/windows_gui.ps1",
+    ".envrc", "blood.sh",
 }
 RELEASE_PACKAGED_LICENSES = {
     "LICENSE", "NOTICE.md", "inventory/rune/LICENSE",
@@ -254,6 +255,7 @@ def resolve_blood(root: Path, explicit: str | None = None, is_windows: bool | No
 
 def child_env(is_windows: bool | None = None, base_env: Mapping[str, str] | None = None) -> dict[str, str]:
     env = dict(os.environ if base_env is None else base_env)
+    env["BLOOD_CACHE_MAX_GB"] = env.get("BLOOD_CACHE_MAX_GB") or "2"
     # A database inherited from another workspace can select unrelated tests.
     env.pop("BLOOD_DB", None)
     win = (os.name == "nt") if is_windows is None else is_windows
@@ -552,7 +554,7 @@ def build_plan(
             if path in ("build.ps1", "tools/windows_gui.ps1"):
                 for g in ("windows-smoke", "windows-gui-smoke", *GUI_COPY_CHECKS):
                     _add(gui, g, [path])
-            if path == ".github/workflows/desktop.yml":
+            if path in (".github/workflows/desktop.yml", ".envrc", "blood.sh"):
                 _add(special, "tools-unittest", [path])
         elif path == "examples/studio/shared.blood":
             blood_triggers.add(path)

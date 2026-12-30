@@ -16,12 +16,12 @@ cover `.m` input, ARC and Apple frameworks. The host must run on the main thread
 
 ```sh
 xcrun clang -fobjc-arc -Wall -Wextra -fsyntax-only native/desktop_mac.m
-blood check
-blood lint
-blood test
+./blood.sh check
+./blood.sh lint
+./blood.sh test
 bash tests/services/picker.sh
 mkdir -p build
-blood build salty.hello.main --release -o build/lights
+./blood.sh build salty.hello.main --release -o build/lights
 ./build/lights
 ```
 

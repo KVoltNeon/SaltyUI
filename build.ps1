@@ -11,7 +11,9 @@ param(
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath $PSScriptRoot
 $previousPath = $env:Path
+$previousCacheLimit = $env:BLOOD_CACHE_MAX_GB
 try {
+    if (!$previousCacheLimit) { $env:BLOOD_CACHE_MAX_GB = '2' }
     if (!$Blood) { $Blood = & .\tools\toolchain\install.ps1 }
     $compiler = (Get-Command $Blood -CommandType Application).Source
     $version = & $compiler --version
@@ -96,6 +98,7 @@ try {
         if ($LASTEXITCODE) { throw 'Windows smoke tests failed' }
     }
 } finally {
+    $env:BLOOD_CACHE_MAX_GB = $previousCacheLimit
     $env:Path = $previousPath
     Pop-Location
 }

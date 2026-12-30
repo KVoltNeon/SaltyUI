@@ -125,11 +125,13 @@ Open `Framework` in the ZIP or use a Git checkout. Use BLOOD 0.0.26 and the nati
 **[macOS](docs/macos.md) and [Linux](docs/linux.md)** · Install BLOOD, Clang and the platform development files. From the repository root run
 
 ~~~sh
-blood check
-blood test
-blood build salty.motion.main -o motion
+./blood.sh check
+./blood.sh test
+./blood.sh build salty.motion.main -o motion
 ./motion
 ~~~
+
+The repository build scripts and validation runner default to a [2 GiB BLOOD cache threshold](docs/toolchain.md#shared-build-cache). On Linux and macOS, `./blood.sh` applies it without changing your shell profile.
 
 ## Documentation
 
