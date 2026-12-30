@@ -131,7 +131,7 @@ Open `Framework` in the ZIP or use a Git checkout. Use BLOOD 0.0.26 and the nati
 ./motion
 ~~~
 
-The repository build scripts and validation runner default to a [2 GiB BLOOD cache threshold](docs/toolchain.md#shared-build-cache). On Linux and macOS, `./blood.sh` applies it without changing your shell profile.
+The repository build scripts and validation runner default to a [2 GiB BLOOD cache threshold](docs/toolchain.md#shared-build-cache). On Linux and macOS, `./blood.sh` applies it without changing your shell profile. For [bare `blood` commands on Linux](docs/toolchain.md#bare-commands-on-linux), run `./tools/toolchain/setup-cache.sh` once and open a new terminal.
 
 ## Documentation
 

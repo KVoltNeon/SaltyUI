@@ -6,6 +6,8 @@ The [GTK 3 adapter](../native/desktop_linux.c) implements the same Desktop, Grap
 
 Install BLOOD 0.0.26 and place it on PATH. Run the commands below from the checkout root. [`./blood.sh`](toolchain.md#shared-build-cache) supplies the 2 GiB cache default. The root package lists the Ubuntu GTK, GLib, Pango, PangoFT2, Fontconfig, HarfBuzz, FreeType, ATK and Cairo headers and libraries. To check a different distribution, compare its pkg-config flags to the manifest.
 
+For [bare `blood` commands](toolchain.md#bare-commands-on-linux) across projects, run `./tools/toolchain/setup-cache.sh` once as your regular user and open a new terminal.
+
 ```sh
 sudo apt-get install clang lld libgtk-3-dev libpango1.0-dev libharfbuzz-dev libfreetype-dev libcairo2-dev xvfb xauth weston at-spi2-core dbus-x11
 clang -Wall -Wextra -Wno-unused-parameter -Werror $(pkg-config --cflags gtk+-3.0 pangocairo pangoft2 fontconfig harfbuzz freetype2) -c native/desktop_linux.c -o /tmp/salty-linux.o

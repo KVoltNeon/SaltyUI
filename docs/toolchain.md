@@ -8,7 +8,19 @@ On Linux and macOS, run `./blood.sh test` or `./blood.sh build salty.hello.main 
 
 This is a [shared cache threshold](https://github.com/anomalyco/blood/blob/5e39bf1df33b6f948a10ad29dc8060682bf0233d/docs/compiler-workflow.md#the-cache). BLOOD can evict eligible entries from other checkouts and aims for about 1.7 GiB after crossing 2 GiB. A native build can trigger cleanup after linking. Checking code or emitting IR alone can leave the cache above the threshold, as can active or excluded files. Preview manual cleanup with `./blood.sh cache prune --dry-run`.
 
-Bare `blood` commands inherit the shell environment. To cover those and standalone tools, run `. ./.envrc` for the current POSIX shell or `direnv allow` once per checkout if you already use direnv. The launcher needs neither step.
+### Bare commands on Linux
+
+To apply the same default to bare `blood` commands across projects, run this once as your Linux user from the checkout root, then open a new terminal.
+
+~~~sh
+./tools/toolchain/setup-cache.sh
+~~~
+
+Check with `printenv BLOOD_CACHE_MAX_GB` and `blood cache prune --dry-run`. The default is `2`. An existing nonempty value wins. The script detects `$SHELL` or accepts `bash`, `zsh` or `fish` as an argument. Repeat for each shell you use.
+
+The script prints each affected file. It adds one line marked `# SaltyUI` to [Bash](https://man7.org/linux/man-pages/man1/bash.1.html#INVOCATION)'s `.bashrc` and selected login profile, [Zsh](https://zsh.sourceforge.io/Doc/Release/Files.html)'s `.zshenv` or a [fish](https://fishshell.com/docs/current/language.html#configuration-files) snippet in `conf.d`. It never loads checkout code at startup. To undo, remove the marked lines and restart the shell with the variable unset.
+
+For this checkout only, [hook direnv into your shell](https://direnv.net/docs/hook.html), review [`.envrc`](../.envrc) and run `direnv allow` once. For a single POSIX session, use `. ./.envrc`. The launcher needs no setup.
 
 ## Install and verify
 

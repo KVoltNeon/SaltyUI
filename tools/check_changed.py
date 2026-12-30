@@ -554,7 +554,7 @@ def build_plan(
             if path in ("build.ps1", "tools/windows_gui.ps1"):
                 for g in ("windows-smoke", "windows-gui-smoke", *GUI_COPY_CHECKS):
                     _add(gui, g, [path])
-            if path in (".github/workflows/desktop.yml", ".envrc", "blood.sh"):
+            if path in (".github/workflows/desktop.yml", ".envrc", "blood.sh", "tools/toolchain/setup-cache.sh"):
                 _add(special, "tools-unittest", [path])
         elif path == "examples/studio/shared.blood":
             blood_triggers.add(path)
