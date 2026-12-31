@@ -1,0 +1,56 @@
+namespace salty
+
+test "WebVTT strips same-line markup, decodes entities once and skips metadata" {
+    let source = "\u{feff}WEBVTT captions\r\nLanguage: en\r\n\r\nNOTE ignored\r\ntext\r\n\r\nSTYLE\nstyles\n\nREGION\nregion\n\nintro\n00:01.000 --> 00:03.125 align:start\n<v Ada>Hi &amp; &#x1f600;</v>\nNext\n\n00:00.000 --> 00:02.000\n&lt;x&gt; &#65; &#xD800;\n00:01.000 --> 00:02.000\n<b>Same</b>\n"
+    let .Some(track) = SubtitleTrack.parse(source) else { assert false; return }
+    assert track.len() == 3
+    let at = track.active(1.0)
+    assert at.len() == 3 && at[0].text == "<x> A &#xD800;"
+    assert at[1].text == "Hi & 😀\nNext" && at[2].text == "Same"
+    assert at[1].order == 0 && at[2].order == 2
+    assert track.next_boundary(1.0) == .Some(2.0)
+    assert track.active(2.0).len() == 1 && track.next_boundary(2.0) == .Some(3.125)
+    assert track.active(3.125).is_empty() && track.next_boundary(3.125).is_none()
+    assert track.active(-1.0)[0].text == at[0].text
+    let plain = at[0].layout(1.0,Rect.new(10.0,20.0,400.0,300.0),22.0)
+    assert plain.anchor.x == 210.0 && plain.anchor.y == 280.0 && plain.max_width == 360.0
+    assert plain.size == 15.0 && !plain.positioned
+}
+
+test "subtitle headers and malformed timestamps cannot create phantom cues" {
+    for src in ["","WEBVTTx","[Metadata]","00:01.000 --> 00:02.000\nNo header"] {
+        assert SubtitleTrack.parse(src).is_none()
+    }
+    for bad in ["0:01.000","00:01.00","00:60.000","00:00.001 --> 00:00.500","99999999999999999:00:00.000","00:03.000"] {
+        let .Some(t) = SubtitleTrack.parse("WEBVTT\n\n$bad --> 00:03.000\nwrong\n\n00:01.000 --> 00:02.000\n<only>\n") else { assert false; return }
+        assert t.len() == 0
+    }
+    let .Some(t) = SubtitleTrack.parse("WEBVTT\r\r00:00.000 --> 00:01.000\r< literal\rnext <tag>line\u{0}\r") else { assert false; return }
+    assert t.active(0.5)[0].text == "< literal\nnext line\u{fffd}"
+}
+
+test "ASS overlap ordering, movement, fades and script margins survive seeks" {
+    let source = "[Script Info]\nPlayResX: 640\nPlayResY: 360\nWrapStyle: 2\n[V4+ Styles]\nFormat: Name, Fontsize, Alignment, MarginL, MarginR, MarginV, PrimaryColour\nStyle: Default,24,8,30,35,40,&H80112233\n[Events]\nDialogue: 2,0:00:01.00,0:00:04.00,Default,A,0,0,13,,{\\an7\\an1\\move(0,30,300,90,500,2000)\\fad(500,500)}A\\N☃, X\nDialogue: 0,0:00:00,0:00:03,*Default,B,0,0,0,,B\\nB2\\h!\nDialogue: -2,0:00:01.25,0:00:02.5,Missing,C,0,0,0,,{\\p1}m 0 1{\\p0}C"
+    let .Some(t) = SubtitleTrack.parse(source) else { assert false; return }
+    assert t.len() == 3 && t.active(4.0).is_empty()
+    let cues = t.active(1.25)
+    assert cues.len() == 3 && cues[0].text == "C" && cues[1].text == "B\nB2\u{a0}!" && cues[2].text == "A\n☃, X"
+    assert cues[2].alignment == 7 && cues[2].vertical == 13.0 && cues[2].actor == "A"
+    assert cues[0].color == 0x3322117f && cues[1].style == "Default"
+    let view = Rect.new(0.0,0.0,1280.0,720.0)
+    let placed = cues[1].layout(1.25,view)
+    assert placed.size == 48.0 && placed.max_width == 1150.0 && placed.anchor.y == 80.0
+    let moving = cues[2].layout(2.25,view)
+    assert moving.positioned && moving.anchor.x == 300.0 && moving.anchor.y == 120.0
+    assert cues[2].layout(1.25,view).opacity == 0.5 && cues[2].layout(3.75,view).opacity == 0.5
+    assert t.next_boundary(1.25) == .Some(2.5) && t.active(2.5).len() == 2
+    assert t.active(0.0).len() == 1 && t.next_boundary(0.0) == .Some(1.0)
+}
+
+test "SSA converts legacy alignment and resolves the missing 1280 dimension" {
+    let src = "; SSA\n[Script Info]\nPlayResX: 1280\n[V4 Styles]\nFormat: Name, Alignment, MarginV\nStyle: Default,6,40\n[Events]\nFormat: Marked, Start, End, Text\nDialogue: Marked=0,0:0:0.125,0:00:02,Mixed\\ntext\nDialogue: Marked=0,0:0:1,0:00:03.00,{\\a10}Middle"
+    let .Some(t) = SubtitleTrack.parse(src) else { assert false; return }
+    let a = t.active(1.0)
+    assert a.len() == 2 && a[0].play_height == 1024 && a[0].text == "Mixed text"
+    assert a[0].alignment == 8 && a[1].alignment == 5 && a[1].vertical == 40.0
+}

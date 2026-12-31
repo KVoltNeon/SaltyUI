@@ -65,9 +65,21 @@ For a tree, add parents before their children with `tree.add(id,label,parent)`. 
 
 Page Up and Page Down use the allocated body height, leaving one row of context. A clipped table or tree scrolls the cursor into the visible body. If the last row disappears before a queued End paints, the reveal stops at the new tail. Painting does not edit the app's selection. Home and End skip a lookup of the old cursor. Extending a selection or navigating from a missing ID can still scan all rows.
 
-The cursor and accessible selection update immediately. With reduced motion, row colors and newly expanded children can fade for up to 180 ms. Closing children lose their actions at once. A [tree](../tests/tree_tests.blood) holds each closing gap for 150 ms after a keyboard collapse. The first paint at or beyond that deadline advances the spring by the full frame interval. With reduced motion the gap closes at that paint. To compare intermediate positions, replay the same frame times as well as the same events.
+The cursor and accessible selection update immediately. With reduced motion, row colors and newly expanded children can fade for up to 180 ms. A [tree](../tests/tree_tests.blood) repainted at the same timestamp as its previous paint starts a new fade at zero elapsed time. A quick reversal keeps the unfinished fades. Closing children lose their actions at once.
 
-A [table](../tests/table_tests.blood) or tree cancels a held press if its row disappears or changes logical position, even if it moves back before release. Stationary rows keep their presses. After a pointer click, navigating rows keeps the focus on the pane and moves the row cursor. Tab restores the outer keyboard outline. A tree still accepts wheel input over closing and displaced rows. After a wheel scroll, a stationary pointer waits 100 ms before lighting a different row. Moving the pointer or clicking uses the current row immediately. See the [row interaction tests](../tests/row_paint_tests.blood).
+After a keyboard collapse, the tree holds each closing gap for 150 ms. The first paint at or beyond that deadline advances the spring by the full frame interval. With reduced motion the gap closes at that paint. To compare intermediate positions, replay the same frame times as well as the same events, including any paint immediately before dispatch.
+
+A [tree](../tests/tree_tests.blood) remembers the pressed child's ID while the branch is closed. The departing child keeps its hover wash under the pointer during the fade, with no hit target. Reopening the branch and releasing over the same live child selects it. Releasing over a replacement or while the child is absent does nothing. Explicit cancellation ends the press. A [table](../tests/table_tests.blood) cancels a press when the row disappears. Both controls cancel a press when a mounted row changes logical position.
+
+Two clicks on a row or column divider must start within 500 ms and four DIPs on each axis. A drag outside that distance or a press lasting over 500 ms breaks the pair.
+
+During tree collapse, `Frame.hit` and hover follow live rows at their displayed positions. A row displaced by more than half a DIP still blocks new presses. Inspection reports `blocked` and a scripted click returns `Occluded`. Closing rows have no target. With normal motion, reopening a row mid-fade preserves its opacity and velocity. Wheel input still reaches the tree over closing and displaced rows.
+
+When a moving sibling crosses a stationary pointer, the [tree highlight](../tests/tree_tests.blood) stays on the previous live row for that paint. The next paint shows the transition from the crossing time. Hit testing already uses the new position. A [table header](../tests/table_tests.blood) can fade when a divider hits its resize limit, including with reduced motion. Reentering the header interrupts the fade.
+
+After a pointer click, navigating rows keeps the focus on the pane and moves the row cursor. Tab restores the outer keyboard outline. Wheel coordinates route the scroll without moving the last observed pointer or starting hover. After a wheel scroll, a stationary pointer waits 100 ms before lighting a different row. Moving the pointer or clicking uses the current row immediately. See the [row interaction tests](../tests/row_paint_tests.blood).
+
+At a fractional scroll offset the accessible bounds of a partially visible row or cell can be slightly smaller than its painted area. The [accessibility clip](../tests/table_tests.blood) rounds the viewport in content coordinates to 1/32 DIP. Painting and hit testing keep their displayed positions.
 
 ## Reading position
 
@@ -83,6 +95,8 @@ A [table](../tests/table_tests.blood) or tree cancels a held press if its row di
 ## Input and limits
 
 A wheel notch moves 80 DIPs. Tables and trees ease a notch over 200 ms at scale 1. Longer moves shorten the duration down to 100 ms at 480 device pixels. A second notch starts from the current position and velocity, even when the direction changes. Ordinary scrolling columns keep their existing easing.
+
+Table and tree captions align their baseline within each line before the row moves. During fast notched scrolling, captions and the cursor outline align to whole device pixels. Alignment starts at 320 pixels per second and returns to fractional positions below 200 pixels per second. Row boundaries, pointer hits and accessible bounds retain their original positions.
 
 Precise input, fractional deltas below one notch and thumb drags move directly. Before a paint, successive precise events accumulate from the last direct position. A precise event cancels a pending glide without jumping to its destination. Reduced motion settles immediately.
 

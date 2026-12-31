@@ -1,0 +1,129 @@
+namespace salty
+
+// Extension and shadow contracts informed by Rune 4db55851, rune-kit-core
+// tokens/ext and tokens/css (MIT, copyright 2026 Anomaly, see NOTICE.md).
+
+/// Derive with std.Json on a concrete component token struct or enum.
+/// The qualified type name distinguishes components with identical fields.
+@deriver(derive_theme_token)
+pub trait ThemeToken {
+    fn token_name(_type: Option<Self>) -> str
+}
+
+/// Compile a component's nominal key once, without inspecting token values.
+pub fn derive_theme_token(s: std.meta.Schema) -> std.meta.DerivePlan {
+    let target = s.defs[s.target.id]
+    if !target.type_args.is_empty() {
+        return .Refuse { field:"",reason:"Derive ThemeToken on a concrete wrapper for each generic token type" }
+    }
+    let b = std.meta.builder(s)
+    let body = std.meta.push_expr(mut b,.Lit { lit:.Str { value:target.path.clone() } })
+    std.meta.emit(b,[std.meta.ImplFn { name:"token_name",overflow:.Default,body }])
+}
+
+priv fn theme_key<T: ThemeToken>() -> str {
+    let witness: Option<T> = .None
+    ThemeToken.token_name(witness)
+}
+
+/// Local theme and component overrides. Clone before changing a child scope.
+pub struct ThemeTokens {
+    pub theme: WidgetTheme
+    priv values: Map<str,str>
+}
+
+pub fn ThemeTokens.new(theme: WidgetTheme) -> ThemeTokens {
+    ThemeTokens { theme,values:Map.new() }
+}
+
+/// Count explicit overrides. Derived values are never cached.
+pub fn ThemeTokens.len(t: ThemeTokens) -> u64 { t.values.len() }
+
+/// Reject values that cannot be read back, preserving any previous override.
+pub fn ThemeTokens.set<T: ThemeToken + std.Json>(mut t: ThemeTokens, value: T) -> bool {
+    let encoded = std.json.encode(value)
+    let decoded: Option<T> = try std.json.decode<T>(encoded)
+    if decoded.is_none() { return false }
+    t.values.insert(theme_key<T>(),move encoded)
+    true
+}
+
+/// Read only an explicit override.
+pub fn ThemeTokens.get<T: ThemeToken + std.Json>(t: ThemeTokens) -> Option<T> {
+    let .Some(encoded) = t.values.get_view(theme_key<T>()) else { return .None }
+    try std.json.decode<T>(encoded)
+}
+
+/// Derive from the current palette only if this type has no override.
+pub fn ThemeTokens.resolve<T: ThemeToken + std.Json>(t: ThemeTokens, derive: WidgetTheme -> T) -> T {
+    if t.get<T>() is .Some(value) { return move value }
+    derive(t.theme)
+}
+
+/// Apply the incoming explicit entries over the local ones. Keep the local palette.
+pub fn ThemeTokens.merge(mut t: ThemeTokens, overrides: ThemeTokens) {
+    let keys = overrides.values.keys_view()
+    let values = overrides.values.values_view()
+    for i in 0..keys.len() { t.values.insert(keys[i].clone(),values[i].clone()) }
+}
+
+pub fn ThemeTokens.remove<T: ThemeToken>(mut t: ThemeTokens) -> bool {
+    t.values.remove(theme_key<T>()).is_some()
+}
+
+pub fn ThemeTokens.clear(mut t: ThemeTokens) { t.values.clear() }
+
+/// One computed CSS box-shadow layer, in DIPs and straight 0xRRGGBBAA.
+@derive(Copy,Eq,std.Json)
+pub struct BoxShadow {
+    pub color: u32
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub blur: f32 = 0.0
+    pub spread: f32 = 0.0
+    pub inset: bool = false
+}
+
+priv fn shadow_layer(layer: str) -> Option<BoxShadow> {
+    let shadow = BoxShadow { color:0 }
+    let n = 0u32
+    for part in std.text.split_whitespace(layer) {
+        if part == "inset" { shadow.inset = true }
+        else if part.starts_with("#") {
+            // Rune's computed colors allow rgb, rrggbb and rrggbbaa.
+            shadow.color = if part.len() == 5 { 0 } else { parse_color(part,true) ?? 0 }
+        } else if n < 4 {
+            let end = part.len()
+            while end >= 2 && part.byte(end-2) == 112 && part.byte(end-1) == 120 { end -= 2 }
+            let number: Option<f32> = try std.num.parse_f32(part[0..end])
+            if number is .Some(v) && v.is_finite() {
+                match n {
+                    0 => { shadow.x = v }
+                    1 => { shadow.y = v }
+                    2 => { shadow.blur = v }
+                    _ => { shadow.spread = v }
+                }
+                n += 1
+            }
+        }
+    }
+    if (shadow.color & 255) == 0 { .None } else { .Some(shadow) }
+}
+
+/// Read a computed shadow list in source order. Remap each visible source
+/// color once, after omitting transparent and unrecognized layers.
+pub fn box_shadows(css: str, color: u32 -> u32) -> Vec<BoxShadow> {
+    let layers: Vec<BoxShadow> = []
+    let first = 0u64
+    let depth = 0i64
+    for i in 0..css.len()+1 {
+        if i == css.len() || (depth == 0 && css.byte(i) == 44) {
+            if shadow_layer(css[first..i]) is .Some(layer) {
+                layers.push(BoxShadow { color:color(layer.color),..layer })
+            }
+            first = i+1
+        } else if css.byte(i) == 40 { depth += 1 }
+        else if css.byte(i) == 41 { depth -= 1 }
+    }
+    move layers
+}

@@ -39,6 +39,10 @@ def run(compiler, folder, mode):
                 probe(folder / "paint_probe.exe", Path(assets), target)
             with TemporaryDirectory(prefix="salty-cache-") as assets:
                 probe_cache(folder / "cache_probe.exe", Path(assets), target)
+        for font in ("sona/InterVariable.ttf", "Inter.ttc"):
+            with TemporaryDirectory(prefix="salty-font-") as assets:
+                shutil.copy2(ROOT / "assets" / font, assets)
+                probe(folder / "paint_probe.exe", Path(assets), "software")
     if mode == "pixels":
         return
     blood("build", "salty.path_profile.main", "-o", "digits.exe")

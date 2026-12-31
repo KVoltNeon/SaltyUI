@@ -89,6 +89,59 @@ test "fixed header and cells share bounded tracks, focus, and clipped semantic b
     }
 }
 
+test "wheel clipping rounds the published row and cells in content space without shifting pointer hits" {
+    let a = batches()
+    let f = batch_frame()
+    let owner = batch_paint(a,mut f)
+    // Rune 4db55851 table-wheel at 192 ms presents an offset of 76 + 15/64.
+    batch_event(mut a,mut f,.Wheel,1,0,24.0,72.0,192000000,-76.234375/80.0)
+    let _ = batch_paint(a,mut f,192000000)
+    let row = f.find_key(owner,"3") ?? 0
+    let cell = f.find_key(row,"1") ?? 0
+    assert row != 0 && cell != 0 && f.hit(24.0,30.0) == row && f.access.actionable(row)
+    assert f.target_bounds(row) is .Some(r) && r.y == 30.0 && r.h == 7.765625
+    let native = clipped_entries(f.access)
+    for key in [row,cell] {
+        assert native.any({ n => n.key == key && n.y == 30.015625 && n.height == 7.75 })
+    }
+    batch_event(mut a,mut f,.Wheel,1,0,24.0,72.0,208000000,0.015625/80.0)
+    let _ = batch_paint(a,mut f,208000000)
+    assert clipped_entries(f.access).any({ n => n.key == row && n.y == 30.0 && n.height == 7.78125 })
+}
+
+test "opening a row requires two nearby clicks even when the same ID moves" {
+    let a = batches()
+    a.count = 3
+    let f = batch_frame()
+    f.set_reduced_motion(true)
+    let owner = batch_paint(a,mut f)
+    let first = f.find_key(owner,"1") ?? 0
+    for (x,y,ms) in [(30.0f32,42.0f32,10u64),(160.0,42.0,60),(160.0,98.0,110),(164.0,102.0,160)] {
+        if ms == 110 { a.table.descending = true }
+        let time = ms*1000000
+        let _ = batch_paint(a,mut f,time)
+        assert first != 0 && f.hit(x,y) == first
+        batch_event(mut a,mut f,.Down,1,0,x,y,time)
+        batch_event(mut a,mut f,.Up,1,0,x,y,time+1000000)
+        assert a.table.selection.cursor == 1 && a.opened == (if ms == 160 { 1 } else { 0 })
+    }
+}
+
+test "row double clicks pair the downs and exclude a held press or a drag that returns" {
+    for (start,finish,drag,opened) in [(510u64,700u64,false,1u64),(511,520,false,0),
+        (300,801,false,0),(300,310,true,0)] {
+        let a = batches()
+        let f = batch_frame()
+        let _ = batch_paint(a,mut f)
+        batch_event(mut a,mut f,.Down,1,0,30.0,42.0,10000000)
+        batch_event(mut a,mut f,.Up,1,0,30.0,42.0,200000000)
+        batch_event(mut a,mut f,.Down,1,0,30.0,42.0,start*1000000)
+        if drag { batch_event(mut a,mut f,.Move,0,0,35.0,42.0,(start+5)*1000000) }
+        batch_event(mut a,mut f,.Up,1,0,30.0,42.0,finish*1000000)
+        assert a.table.selection.cursor == 1 && a.opened == opened
+    }
+}
+
 test "reordering mounted rows cancels a press even when the original order returns before release" {
     for reduced in [false,true] {
         let a = batches()
@@ -225,6 +278,39 @@ test "divider supports bounded keyboard steps, escape and reset in reduced motio
     assert (a.table.widths.get(1) ?? 0.0) == 80.0
     batch_event(mut a,mut f,.KeyDown,13)
     assert !a.table.widths.contains(1) && !a.table.widths.contains(2)
+}
+
+test "drag past a table divider limit fades only the header wash and reentry interrupts the fade" {
+    for reduced in [false,true] {
+        let a = batches()
+        let f = batch_frame()
+        f.set_reduced_motion(reduced)
+        let _ = batch_paint(a,mut f,800000000,264.0)
+        let grip = f.hit(70.0,15.0)
+        batch_event(mut a,mut f,.Down,1,0,70.0,15.0,950000000)
+        let _ = batch_paint(a,mut f,950000000,264.0)
+        assert grip != 0 && f.pressed == grip
+        // Rune 4db55851. Advance the clock before each event. The second
+        // column reaches its minimum with the grip still under capture.
+        let fading = if reduced { 3u32 } else { 2u32 }
+        for (ms,kind,x,alpha) in [(1010u64,Kind.Move,96.0f32,18u32),(1080,.Up,96.0,fading),
+            (1090,.Move,80.0,18),(1100,.Move,96.0,18),(1200,.Move,96.0,0)] {
+            let time = ms*1000000
+            let _ = batch_paint(a,mut f,time,264.0)
+            batch_event(mut a,mut f,kind,if kind == .Up { 1 } else { 0 },0,x,15.0,time)
+            let _ = batch_paint(a,mut f,time,264.0)
+            assert f.hit(80.0,15.0) == grip && f.hit(96.0,15.0) != grip
+            assert (a.table.widths.get(1) ?? 0.0) == 80.0 && a.sorts == 0
+            assert f.pressed == (if ms == 1010 { grip } else { 0 })
+            let wash = 0u32
+            for cmd in f.scene.commands {
+                if cmd is .Box { rect,color,stroke,.. } && stroke == 0.0 && rect == Rect.new(0.0,0.0,80.0,30.0) {
+                    wash = color & 255
+                }
+            }
+            assert wash == alpha
+        }
+    }
 }
 
 test "pointer divider capture restores on cancel, nonfinite move, branch change and blur" {
@@ -614,6 +700,47 @@ test "a queued End reveal survives a shrinking table and a later empty body" {
     assert f.scroll_info(owner) is .Some(p) && p.offset == 0.0 && p.content == 0.0
 }
 
+test "Escape preserves a live table row and clears a removed cursor even after the last row disappears" {
+    for remaining in [0u64,2] {
+        for multiple in [false,true] {
+            let a = batches()
+            a.table.selection.multiple = multiple
+            a.count = 3
+            let f = batch_frame()
+            let owner = batch_paint(a,mut f)
+            assert f.request_focus(owner)
+            batch_event(mut a,mut f,.KeyDown,35)
+            batch_event(mut a,mut f,.KeyDown,27)
+            assert a.table.selection.cursor == 3 && a.table.selection.selected.contains(3)
+            a.count = remaining
+            let _ = batch_paint(a,mut f,16000000)
+            assert f.has_focus(owner) && a.table.selection.cursor == 3
+            batch_event(mut a,mut f,.KeyDown,27)
+            assert a.table.selection.cursor == 0 && a.table.selection.selected.is_empty()
+            a.count = 3
+            let _ = batch_paint(a,mut f,32000000)
+            batch_event(mut a,mut f,.KeyDown,40,1)
+            assert a.table.selection.cursor == 1 && a.table.selection.selected.len() == 1
+        }
+    }
+}
+
+test "Ctrl Shift click starts a fresh range when the anchor leaves the table" {
+    let a = batches()
+    a.count = 3
+    let f = batch_frame()
+    let owner = batch_paint(a,mut f)
+    assert f.request_focus(owner)
+    batch_event(mut a,mut f,.KeyDown,35)
+    batch_event(mut a,mut f,.KeyDown,38,1)
+    assert a.table.selection.selected.len() == 2
+    a.count = 2
+    let _ = batch_paint(a,mut f,16000000)
+    let second = f.find_key(owner,"2") ?? 0
+    batch_event(mut a,mut f,.Activate,second,3)
+    assert a.table.selection.selected.len() == 1 && a.table.selection.selected.contains(2)
+}
+
 test "Home and End do not search all rows for a removed cursor" {
     for key in [35u64,36] {
         let a = batches()
@@ -787,6 +914,10 @@ test "table and tree notched wheels follow Rune's Chromium curve, retarget veloc
     for (ms,expected) in [(0u64,0.0f32),(16,1.0017),(32,4.1292),(48,9.5029),(100,40.0),(200,80.0)] {
         let _ = batch_paint(a,mut f,(1000+ms)*1000000)
         assert (pane_offset(f,owner)-expected).abs() < 0.02
+        if ms == 32 {
+            let second = f.find_key(owner,"2") ?? 0
+            assert f.target_bounds(second) is .Some(r) && r.y == 53.875
+        }
         assert f.animation.playing == (ms < 200)
     }
     assert !f.animating()
@@ -866,6 +997,8 @@ test "notched wheel scales duration by device pixels and yields to precise input
         let p = Packet { width:456.0,height:356.0,scale }
         draw_at(a,mut f,p,1000000000)
         let owner = f.identified("Batches")
+        // The post-scroll hover deadline belongs to a known pointer.
+        batch_event(mut a,mut f,.Move,0,0,24.0,72.0,1000000000)
         batch_event(mut a,mut f,.Wheel,0,0,24.0,72.0,1000000000,-4.0)
         draw_at(a,mut f,p,1050000000)
         let half = pane_offset(f,owner)

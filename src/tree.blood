@@ -156,18 +156,23 @@ pub fn Tree.reveal(mut t: Tree, id: u64) -> bool {
 priv const TREE_HEIGHT: f32 = 24.0
 
 // Retain only the IDs in the virtual window. A closing row has no action,
-// even while its ink is fading. Reopening drops the exit on the same paint.
+// even while its ink is fading. Reopening drops its gap on the same paint.
 @derive(Copy)
 priv struct TreeSlot {
     priv id: u64
+    priv key: u64 = 0
     priv closed: Option<u64> = .None
     priv height: f32 = TREE_HEIGHT
     priv velocity: f32 = 0.0
     priv alpha: f32 = 1.0
-    priv arriving: bool = false
+    priv fade_started: bool = false
+    priv depth: u64 = 0
+    priv guide: u32 = 0
+    priv arrow: u32 = 0
 }
 
-// Rune's reduced presence layers add independently on rapid reversals.
+// Rune 4db55851, rune-motion/src/props.rs and store/lanes.rs. Reduced
+// presence layers add independently on rapid reversals.
 // Keep just unfinished changes on mounted rows, separate from layout and hits.
 @derive(Copy)
 priv struct TreeFade {
@@ -186,29 +191,23 @@ priv fn tree_fade(mut pane: ScrollPane, fade: TreeFade, now: u64) -> f32 {
 priv fn tree_opacity(mut f: Frame, index: u64, slot: TreeSlot) -> f32 {
     if !f.reduced_motion { return slot.alpha }
     let owner = f.pending_scrolls[index].key
-    let step = if f.handle == 0 { f.animation.interval } else { 8333333u64 }
-    let now = f.time_ns.saturating_add(step)
-    let alpha = slot.alpha
+    let open = slot.closed.is_none()
+    let alpha = if open { 1.0f32 } else { 0.0f32 }
     for old in f.scrolls {
         if old.key != owner { continue }
-        if !slot.arriving && old.fades.is_empty() { break }
-        let prior: Option<u64> = .None
-        if slot.closed.is_none() {
-            for b in old.branches {
-                if b.id == slot.id { prior = b.closed; break }
-            }
-            if prior.is_some() && !slot.arriving { break }
+        if !slot.fade_started {
+            if old.fades.is_empty() { break }
+            // A programmatic reopen settles immediately.
+            if open && old.branches.any({ b => b.id == slot.id && b.closed.is_some() }) { break }
         }
         for fade in old.fades {
-            if fade.id == slot.id { alpha += tree_fade(mut f.pending_scrolls[index],fade,now) }
+            if fade.id == slot.id { alpha += tree_fade(mut f.pending_scrolls[index],fade,f.time_ns) }
         }
-        if slot.arriving && prior != .Some(f.time_ns) {
-            // A disappearing row already owns its exit. On reopening,
-            // carry the remainder alongside the new positive transition.
-            if prior is .Some(at) {
-                alpha += tree_fade(mut f.pending_scrolls[index],.{ id:slot.id,at,sign:1.0 },now)
-            }
-            alpha += tree_fade(mut f.pending_scrolls[index],.{ id:slot.id,at:f.time_ns,sign:-1.0 },now)
+        if slot.fade_started {
+            // Rune runtime/frame.rs frame_split charges new layers only the
+            // step after commit. An event repaint at the same time gets zero.
+            let fade = TreeFade { id:slot.id,at:control_start(f),sign:if open { -1.0 } else { 1.0 } }
+            alpha += tree_fade(mut f.pending_scrolls[index],fade,f.time_ns)
         }
         break
     }
@@ -239,52 +238,132 @@ priv fn tree_gap(mut slot: TreeSlot, seconds: f64) {
 priv fn tree_departure(f: Frame, slot: TreeSlot) -> TreeSlot {
     let start = slot.closed ?? f.time_ns
     let age = f.time_ns.saturating_sub(start)
-    let step = if f.handle == 0 { f.animation.interval } else { 8333333u64 }
-    let fade = age.saturating_add(step).to_f64()/1000000000.0
     let next = TreeSlot { id:slot.id,closed:.Some(start),height:slot.height,velocity:slot.velocity }
     if f.reduced_motion {
-        next.alpha = 1.0-Easing.EaseInOut.eval((fade/0.18).to_f32())
+        next.fade_started = slot.closed.is_none()
         if age >= 150000000 { next.height = 0.0 }
-    } else {
-        next.alpha = spring_sample(1.0,0.0,std.f64.TAU/0.24,1.0,fade).x.to_f32()
-        if age >= 150000000 {
-            tree_gap(mut next,f.time_ns.saturating_sub(f.animation.painted_ns).to_f64()/1000000000.0)
-        }
+    } else if age >= 150000000 {
+        tree_gap(mut next,f.time_ns.saturating_sub(f.animation.painted_ns).to_f64()/1000000000.0)
     }
     next
 }
 
-priv fn tree_row<T: std.Json>(node: TreeNode, selection: RowSelection, message: T, theme: WidgetTheme, scale: f32) -> El {
+// Rune 4db55851, rune-kit-core/tokens/glyphs.rs. The tree disclosure and
+// table sort indicator rotate around the center of the same 16-unit box.
+priv fn disclosure_chevron(size: f32 = 16.0) -> Icon {
+    let chevron = Icon.new("M5 6.5 L8 9.5 L11 6.5",.{ view_box:Rect.new(0.0,0.0,16.0,16.0),stroke:size/16.0 })
+    chevron.disclosure = size == 16.0
+    move chevron
+}
+
+// Rune 4db55851 raster/fp16.rs truncates a floating layer before compositing.
+priv fn layer_byte(value: f32, opacity: f32) -> u8 {
+    let v = if value < 0.00006103515625 { (value*16777216.0).floor()/16777216.0 }
+        else { std.f32.from_bits(value.to_bits() & 0xffffe000) }
+    (v*opacity*255.0).round().to_u8()
+}
+
+// Only a disjoint disclosure and label can apply opacity independently.
+// Keep all existing row and icon clips around the original content.
+priv fn fade_tree_ink(mut s: Scene, before: u64, ink: u32, alpha: f32, fractional: bool) {
+    let end = s.len()
+    s.fade_from(before,alpha)
+    if s.len() != end+2 || (ink & 255) != 255 { return }
+    let arrow = 0u64
+    let text = 0u64
+    for i in before+1..end+1 {
+        let cmd = s.commands[i]
+        if cmd is .Clip(_) | .Unclip { continue }
+        if cmd is .Premium { kind,.. } {
+            if kind == 12 || kind == 13 { continue }
+            if kind == 14 && arrow == 0 { arrow = i; continue }
+        }
+        if cmd is .Text { .. } && text == 0 { text = i; continue }
+        return
+    }
+    if text == 0 { return }
+    // A rotated icon or moving row prevents folding even one glyph.
+    if (fractional || arrow != 0) && s.commands[text] is .Text { rect,first,last,size,color,weight,detail } && detail != 0 {
+        s.commands[text] = .Text { rect,first,last,size,color,weight,detail:detail | (1u64 << 49) }
+    }
+    if arrow == 0 { return }
+    let .Premium { rect,first,last,.. } = s.commands[arrow] else { return }
+    let .Text { rect:label,.. } = s.commands[text] else { return }
+    if !rect.intersect(label).is_empty() { return }
+    let detail = row_ink_detail(ink)
+    let r = disclosure_channel(ink >> 24,detail >> 32)
+    let g = disclosure_channel(ink >> 16,detail >> 16)
+    let b = disclosure_channel(ink >> 8,detail)
+    let at = first
+    while at+4 <= last {
+        let a = s.bytes[at+3].to_f32()/255.0
+        s.bytes[at] = layer_byte(b*a,alpha)
+        s.bytes[at+1] = layer_byte(g*a,alpha)
+        s.bytes[at+2] = layer_byte(r*a,alpha)
+        s.bytes[at+3] = layer_byte(a,alpha)
+        at += 4
+    }
+    // The disclosure has its final bytes. Keep the fade on just the label.
+    for i in before..text-1 { s.commands.swap(i,i+1) }
+    let j = end+1
+    while j > text+1 { s.commands.swap(j-1,j); j -= 1 }
+}
+
+// Rune 4db55851 tree/item.rs paints guides above the cursor and wash.
+// Preserve separator opacity until coverage at both fractional endpoints.
+priv fn finish_tree_row(mut f: Frame, row: Rect, branch: TreeSlot, before: u64, alpha: f32) {
+    let grouped = false
+    if alpha < 1.0 {
+        for i in before..f.scene.len() {
+            if f.scene.commands[i] is .Box { detail,.. } && detail != 0 { grouped = true; break }
+        }
+        if !grouped {
+            let y = row.y*f.scale
+            fade_tree_ink(mut f.scene,before,branch.arrow,alpha,y != y.round())
+        }
+    }
+    let opacity = if grouped { 1.0f32 } else { alpha }
+    let guide = separator_ink(branch.guide,opacity)
+    let detail = if branch.guide == WidgetTheme.light().divider {
+        0x80808000u32 | box_fraction(0.13*255.0*opacity)
+    } else if branch.guide == WidgetTheme.dark().divider {
+        box_fraction(0.055*255.0*opacity)*0x01010101
+    } else { 0u32 }
+    for depth in 0..branch.depth {
+        let x = 13.5+14.0*depth.to_f32()
+        if f.scale > 0.0 { x = (x*f.scale).round()/f.scale }
+        if x >= row.w { break }
+        scene_shape(mut f.scene,Rect.new(row.x+x,row.y,std.num.min(1.0,row.w-x),row.h),guide,0.0,0.0,detail)
+    }
+    if grouped { f.scene.fade_from(before,alpha) }
+}
+
+priv fn tree_row<T: std.Json>(node: TreeNode, selection: RowSelection, message: T, theme: WidgetTheme, slot: TreeSlot) -> El {
     let item = data_row(node.id,node.label,selection,.TreeItem,message,theme)
         .radius(4.0).disabled(node.disabled,false).align(.Start,.Center)
-    item.row_layout = .Branch(.{ id:node.id })
+    item.row_layout = .Branch(TreeSlot { depth:node.depth,guide:theme.divider,arrow:theme.muted,..slot })
     item.value = "Level ${node.depth+1}"
     item.push(el().w(6.0+14.0*node.depth.to_f32()))
-    for depth in 0..node.depth {
-        let x = 13.5+14.0*depth.to_f32()
-        if scale > 0.0 { x = (x*scale).round()/scale }
-        item.push(el().absolute(x,0.0).size(1.0,TREE_HEIGHT).fill(control_separator(theme)))
-    }
     if !node.children.is_empty() {
         item.expanded_state = .Some(node.open)
-        let arrow = icon(Icon.chevron_down(),16.0).named("chevron").color(theme.muted)
+        let arrow = icon(disclosure_chevron(),16.0).named("chevron").color(theme.muted)
             .icon_rotation(if node.open { 0.0 } else { -std.f32.TAU*0.25 }).motion(.Snap)
-        arrow.glyph.style.stroke = 1.0
-        arrow.glyph.style.size = 10.0
         item.push(move arrow)
     } else { item.push(el().w(16.0)) }
     item.push(el().w(4.0))
-    item.push(text(node.label).grow().h(20.0).align(.Start,.Center))
+    let label = text(node.label).grow().h(20.0).font(theme.size).line_height(20.0).color(theme.text).align(.Start,.Center)
+    label.grid_baseline = .Some(0.0)
+    item.push(move label)
     item.push(el().w(6.0))
     move item
 }
 
 /// A virtual tree with one keyboard stop and app-owned selection and expansion.
 pub fn Frame.tree<T: std.Json>(mut f: Frame, tree: Tree, message: T, theme: WidgetTheme = .{}) -> El {
-    let scale = f.scale
-    let cursor = row_cursor(tree.selection,TREE_HEIGHT)
+    let cursor = row_cursor(tree.selection,theme,TREE_HEIGHT)
     let rows = virtual_column(mut f,tree.name,tree.visible.len(),TREE_HEIGHT,.Some(cursor)) { i =>
-        tree_row(tree.nodes[tree.visible[i]],tree.selection,message,theme,scale)
+        let node = tree.nodes[tree.visible[i]]
+        tree_row(node,tree.selection,message,theme,.{ id:node.id })
     }
     let owner = f.identified(tree.name)
     for old in f.scrolls {
@@ -295,7 +374,7 @@ pub fn Frame.tree<T: std.Json>(mut f: Frame, tree: Tree, message: T, theme: Widg
         if f.reduced_motion && old.rows.total() < height && tree.user_toggle is .Some(i) && tree.nodes[i].open {
             for item in mut rows.children {
                 if item.row_layout is .Branch(slot) && descendant(tree,slot.id,i) {
-                    item.row_layout = .Branch(TreeSlot { arriving:true,..slot })
+                    item.row_layout = .Branch(TreeSlot { fade_started:true,..slot })
                 }
             }
         }
@@ -316,16 +395,26 @@ pub fn Frame.tree<T: std.Json>(mut f: Frame, tree: Tree, message: T, theme: Widg
             if branch.height <= 0.0 { continue }
             let at = index+after.saturating_sub(first)+added
             if at > rows.children.len() || (range.below > 0.0 && at == rows.children.len()) { break }
-            let item = tree_row(tree.nodes[i],tree.selection,message,theme,scale).h(TREE_HEIGHT)
+            let item = tree_row(tree.nodes[i],tree.selection,message,theme,branch).h(TREE_HEIGHT)
             item.local_name = "closing-${prior.id}"
             item.open = false
-            item.row_layout = .Branch(branch)
             rows.push(move item)
             let j = rows.children.len()-1
             while j > at { rows.children.swap(j,j-1); j -= 1 }
             added += 1
         }
         break
+    }
+    // Rune 4db55851, scene/presence.rs revive and tokens.rs SETTLE.
+    // A returning child keeps its fade velocity but gets a fresh input key.
+    if !f.reduced_motion && f.key(0,"\u{0}tree-${tree.name}") is .Some(clock) {
+        for item in mut rows.children {
+            let .Branch(slot) = item.row_layout else { continue }
+            let open = slot.closed.is_none()
+            let curve = if open { Tempo.Settle.curve() } else { Curve.Spring { seconds:0.24,bounce:0.0 } }
+            let (ink,_) = sample_presence(mut f,clock,slot.id,open,curve,false,0,true)
+            item.row_layout = .Branch(TreeSlot { alpha:ink.value(),..slot })
+        }
     }
     row_pane(move rows,tree.name,.Tree,tree.selection)
 }
@@ -402,7 +491,7 @@ pub fn Tree.handle(mut t: Tree, e: Event, f: Frame, mut out: Commands) -> RowRep
         if e.kind == .Activate && (!t.selection.multiple || !e.shift() && !e.control()) {
             let id = t.selection.cursor
             let open = !t.expanded(id)
-            if !tree_expand(mut t,id,open,true) && double_click(mut t.selection.last,e.data.key,e.time_ns) { return .Open(id) }
+            if !tree_expand(mut t,id,open,true) && double_click(mut t.selection.last,e.data.key,e) { return .Open(id) }
         }
         return reply
     }

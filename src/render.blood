@@ -74,9 +74,9 @@ pub fn text_hit(value: str, size: f32, weight: u32, x: f32) -> Option<u64> needs
 
 @derive(Copy, Eq)
 priv enum PaintCommand {
-    Box { rect: Rect, color: u32, radius: f32, stroke: f32 }
+    Box { rect: Rect, color: u32, radius: f32, stroke: f32, detail: u32 }
     Line { x: f32, y: f32, x2: f32, y2: f32, color: u32, stroke: f32 }
-    Text { rect: Rect, first: u64, last: u64, size: f32, color: u32, weight: u32 }
+    Text { rect: Rect, first: u64, last: u64, size: f32, color: u32, weight: u32, detail: u64 }
     Mark { rect: Rect, start: u64, end: u64, first: u64, last: u64, size: f32, color: u32, weight: u32, transient: bool }
     Premium { rect: Rect, kind: u32, first: u64, last: u64, a: u32, b: u32, radius: f32, width: f32 }
     Clip { rect: Rect }
@@ -191,21 +191,21 @@ priv fn finite_rect(rect: Rect) -> bool {
         rect.right().is_finite() && rect.bottom().is_finite()
 }
 
-priv fn Scene.shape(mut s: Scene, rect: Rect, color: u32, radius: f32, stroke: f32) {
+priv fn scene_shape(mut s: Scene, rect: Rect, color: u32, radius: f32, stroke: f32, detail: u32 = 0) {
     if finite_rect(rect) && radius.is_finite() && stroke.is_finite() &&
         rect.w > 0.0 && rect.h > 0.0 && (color & 255) != 0 {
         let r = std.num.max(0.0, std.num.min(radius, std.num.min(rect.w, rect.h) * 0.5))
-        s.commands.push(.Box { rect, color, radius: r, stroke })
+        s.commands.push(.Box { rect, color, radius: r, stroke, detail })
     }
 }
 
 pub fn Scene.fill(mut s: Scene, rect: Rect, color: u32, radius: f32 = 0.0) {
-    s.shape(rect, color, radius, 0.0)
+    scene_shape(mut s,rect, color, radius, 0.0)
 }
 
 /// Draws a stroke centered on the edge of the given rounded rectangle.
 pub fn Scene.stroke(mut s: Scene, rect: Rect, color: u32, radius: f32, width: f32) {
-    if width.is_finite() && width > 0.0 { s.shape(rect, color, radius, width) }
+    if width.is_finite() && width > 0.0 { scene_shape(mut s,rect, color, radius, width) }
 }
 
 pub fn Scene.line(mut s: Scene, x: f32, y: f32, x2: f32, y2: f32, color: u32, width: f32) {
@@ -221,11 +221,11 @@ pub fn Scene.text(mut s: Scene, rect: Rect, value: str, size: f32, color: u32, w
     scene_text(mut s,rect,value,size,color,weight,first)
 }
 
-priv fn scene_text(mut s: Scene, rect: Rect, value: str, size: f32, color: u32, weight: u32, first: u64) {
+priv fn scene_text(mut s: Scene, rect: Rect, value: str, size: f32, color: u32, weight: u32, first: u64, detail: u64 = 0) {
     if finite_rect(rect) && rect.w > 0.0 && rect.h > 0.0 && value.len() > 0 &&
         size.is_finite() && size > 0.0 && (color & 255) != 0 {
         if first == s.bytes.len() { s.bytes.push_bytes(value) }
-        s.commands.push(.Text { rect, first, last: s.bytes.len(), size, color, weight })
+        s.commands.push(.Text { rect, first, last: s.bytes.len(), size, color, weight, detail })
     }
 }
 
@@ -299,6 +299,43 @@ priv fn same_background(mut prior: Backdrop, s: Scene, bg: u32) -> bool {
     false
 }
 
+// A lone label can fold the layer opacity into its ink. A neutral panel
+// with one inset label can share a floating layer with its guides and ring.
+priv fn isolated_ink(s: Scene, start: u64) -> (bool,Option<Rect>) {
+    let panel: Option<Rect> = .None
+    let mask: Option<Rect> = .None
+    let found = false
+    for i in start..s.len() {
+        let cmd = s.commands[i]
+        if cmd is .Premium { kind,rect,radius,.. } {
+            if kind == 10 { return (found,panel) }
+            if kind == 12 && mask.is_none() {
+                mask = .Some(Rect.new(rect.x+radius,rect.y,rect.w-radius*2.0,rect.h))
+                continue
+            }
+            if kind == 13 { continue }
+        }
+        if cmd is .Box { rect,detail,radius,stroke,.. } && detail != 0 {
+            if radius > 0.0 {
+                let box = Rect.new(rect.x-stroke*0.5,rect.y-stroke*0.5,rect.w+stroke,rect.h+stroke)
+                if panel is .Some(p) && p != box { return (false,.None) }
+                panel = .Some(box)
+            }
+            else if panel.is_none() { return (false,.None) }
+            continue
+        }
+        if !found && cmd is .Text { rect,detail,weight,color,.. } && detail != 0 &&
+            weight < 4096 && (color & 255) == 255 {
+            if mask is .Some(p) && (rect.x < p.x || rect.right() > p.right() ||
+                rect.y < p.y || rect.bottom() > p.bottom()) { return (false,.None) }
+            found = true
+            continue
+        }
+        return (false,.None)
+    }
+    (false,.None)
+}
+
 priv fn replay(s: Scene, hwnd: u64, bg: u32, mut prior: Backdrop, reuse: bool) -> bool needs { Graphics } {
     if !s.is_balanced() { return false }
     for attempt in 0..2 {
@@ -309,12 +346,26 @@ priv fn replay(s: Scene, hwnd: u64, bg: u32, mut prior: Backdrop, reuse: bool) -
         prior.saved = restored
         if restored && s.prefix_clip is .Some(r) { Graphics.clip(hwnd,r.x,r.y,r.w,r.h) }
         let first_command = if restored { s.prefix } else { 0 }
+        let fade = 1.0f32
+        let grouped = false
         for i in first_command..s.len() {
             match s.commands[i] {
-                .Box { rect, color, radius, stroke } => Graphics.box(hwnd, rect.x, rect.y, rect.w, rect.h, color, radius, stroke),
+                .Box { rect, color, radius, stroke, detail } => {
+                    if detail != 0 && std.os.target() is .Windows {
+                        Graphics.premium(hwnd,18,rect.x,rect.y,rect.w,rect.h,[],color,detail,radius,stroke)
+                    } else { Graphics.box(hwnd,rect.x,rect.y,rect.w,rect.h,color,radius,stroke) }
+                },
                 .Line { x, y, x2, y2, color, stroke } => Graphics.line(hwnd, x, y, x2, y2, color, stroke),
-                .Text { rect, first, last, size, color, weight } => {
-                    Graphics.label(hwnd, rect.x, rect.y, rect.w, rect.h, s.bytes[first..last], size, color, weight)
+                .Text { rect, first, last, size, color, weight, detail } => {
+                    if detail != 0 && weight < 4096 && std.os.target() is .Windows {
+                        // Kind 16 packs the weight in bits 8..19. Split the
+                        // 50 ink bits across b, opaque alpha, then kind.
+                        let kind = 16u32 | (weight << 8) | ((detail >> 40).to_u32() << 20)
+                        Graphics.premium(hwnd,kind,rect.x,rect.y,rect.w,rect.h,s.bytes[first..last],
+                            (color & 0xffffff00) | ((detail >> 32) & 255).to_u32(),(detail & 0xffffffff).to_u32(),size,fade)
+                    } else {
+                        Graphics.label(hwnd, rect.x, rect.y, rect.w, rect.h, s.bytes[first..last], size, color, weight)
+                    }
                 },
                 .Mark { rect, start, end, first, last, size, color, weight, .. } => {
                     if color != 0 {
@@ -326,7 +377,25 @@ priv fn replay(s: Scene, hwnd: u64, bg: u32, mut prior: Backdrop, reuse: bool) -
                     }
                 },
                 .Premium { rect, kind, first, last, a, b, radius, width } => {
-                    Graphics.premium(hwnd, kind, rect.x, rect.y, rect.w, rect.h, s.bytes[first..last], a, b, radius, width)
+                    let send = true
+                    if kind == 9 && width < 1.0 && rect.w == 1.0 && std.os.target() is .Windows {
+                        let (ink,panel) = isolated_ink(s,i+1)
+                        if ink {
+                            send = false
+                            if panel is .Some(p) {
+                                Graphics.premium(hwnd,19,p.x,p.y,p.w,p.h,[],0,0,0.0,width)
+                                grouped = true
+                            } else { fade = width }
+                        }
+                    } else if kind == 10 && grouped {
+                        Graphics.premium(hwnd,20,rect.x,rect.y,rect.w,rect.h,[],0,0,0.0,width)
+                        grouped = false
+                        send = false
+                    } else if kind == 10 && fade < 1.0 {
+                        fade = 1.0
+                        send = false
+                    }
+                    if send { Graphics.premium(hwnd, kind, rect.x, rect.y, rect.w, rect.h, s.bytes[first..last], a, b, radius, width) }
                 },
                 .Clip(r) => Graphics.clip(hwnd, r.x, r.y, r.w, r.h),
                 .Unclip => Graphics.unclip(hwnd)

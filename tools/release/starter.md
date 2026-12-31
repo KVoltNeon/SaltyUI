@@ -1,6 +1,6 @@
 # Build a SaltyUI app
 
-Open a terminal in this folder. You need BLOOD 0.0.27 on PATH and the [native tools for your platform](https://github.com/KVoltNeon/SaltyUI#build-from-source). The starter loads `assets/InterVariable.ttf` privately on supported hosts. Keep the included Inter license with the font. The photo counter uses a measured toolbar, an animated appearance switch and a searchable picker. Resize to see wrapping, reverse the switch mid-slide or type "coast" and press Enter. Its headless test uses a controlled clock.
+Open a terminal in this folder. You need BLOOD 0.0.27 on PATH and the [native tools for your platform](https://github.com/KVoltNeon/SaltyUI#build-from-source). The starter privately loads Inter Regular, Medium and SemiBold from `assets/Inter.ttc` on Windows and Linux. macOS uses system fonts. Keep the [Inter license](assets/Inter-LICENSE.txt) with the collection. The photo counter uses a measured toolbar, an animated appearance switch and a searchable picker. Resize to see wrapping, reverse the switch mid-slide or type "coast" and press Enter. Its headless test uses a controlled clock.
 
 ~~~sh
 blood run salty.blood -- offline

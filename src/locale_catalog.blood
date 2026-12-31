@@ -1,0 +1,145 @@
+namespace salty
+
+// Rune 4db55851, rune-i18n/src/{catalog,i18n,template}. MIT, copyright
+// 2026 Anomaly. In-memory equivalent of a catalog of already loaded messages.
+pub struct LocaleInfo {
+    pub id: str
+    pub tag: str
+    pub label: str = ""
+    pub rtl: bool = false
+    pub messages: Vec<(str,str)> = []
+}
+
+pub struct I18n {
+    priv locales: Vec<LocaleInfo>
+    priv parents: Vec<u64>
+    priv current: u64 = 0
+    priv revision: u64 = 0
+}
+
+priv fn catalog_tag(tag: str) -> str {
+    let result = ""
+    for token in std.text.lower(tag.trim()).replace("_","-").split("-") {
+        if !token.is_empty() {
+            if !result.is_empty() { result.push("-") }
+            result.push(token)
+        }
+    }
+    result
+}
+
+// Each link shortens the normalized tag. Skip dangling extension singletons.
+priv fn catalog_parent(tags: [str], index: u64) -> u64 {
+    let tag = tags[index]
+    let end = tag.len()
+    while end > 0 {
+        while end > 0 && tag.byte(end-1) != '-' { end -= 1 }
+        if end == 0 { break }
+        end -= 1
+        if end <= 1 || tag.byte(end-2) == '-' { continue }
+        let prefix = tag[0..end]
+        if tags.find_index({ candidate => candidate == prefix }) is .Some(i) { return i }
+    }
+    0
+}
+
+/// The first entry is the source language. Catalog order breaks negotiation ties.
+pub fn I18n.new(move locales: Vec<LocaleInfo>) -> I18n {
+    let tags: Vec<str> = []
+    for info in locales { tags.push(catalog_tag(info.tag)) }
+    let parents: Vec<u64> = []
+    for i in 0..tags.len() { parents.push(if i == 0 { 0 } else { catalog_parent(tags,i) }) }
+    .{ locales:move locales, parents:move parents }
+}
+
+pub fn I18n.locale(c: I18n) -> u64 { c.current }
+pub fn I18n.locale_revision(c: I18n) -> u64 { c.revision }
+
+pub fn I18n.find_locale(c: I18n, id: str) -> Option<u64> {
+    c.locales.find_index({ info => info.id == id })
+}
+
+pub fn I18n.negotiate(c: I18n, preferred: [str]) -> u64 {
+    let tags: Vec<str> = []
+    for info in c.locales { tags.push(info.tag.clone()) }
+    negotiate(preferred,tags) ?? 0
+}
+
+pub fn I18n.set_locale(mut c: I18n, index: u64) -> bool {
+    if index >= c.locales.len() || c.current == index { return false }
+    c.current = index
+    c.revision += 1
+    true
+}
+
+priv fn I18n.lookup(c: I18n, index: u64, key: str, variant: Option<PluralCategory>) -> str {
+    if c.locales.is_empty() { return key.clone() }
+    let i = if index < c.locales.len() { index } else { 0u64 }
+    let rtl = c.locales[i].rtl
+    let primary = if variant is .Some(cat) { "$key.${cat.suffix()}" } else { key.clone() }
+    let fallback = "$key.other"
+    loop {
+        let items = c.locales[i].messages
+        let found = items.find_index({ row => row.0 == primary })
+        if found.is_none() && variant.is_some() && primary != fallback {
+            found = items.find_index({ row => row.0 == fallback })
+        }
+        if found is .Some(slot) {
+            let text = items[slot].1
+            if rtl && !c.locales[i].rtl { return "\u{2066}$text\u{2069}" }
+            return text.clone()
+        }
+        if i == 0 { break }
+        i = c.parents[i]
+    }
+    key.clone()
+}
+
+pub fn I18n.text_in(c: I18n, index: u64, key: str) -> str { c.lookup(index,key,.None) }
+pub fn I18n.text(c: I18n, key: str) -> str { c.text_in(c.current,key) }
+
+pub fn I18n.plural_form(c: I18n, key: str, category: PluralCategory) -> str {
+    c.lookup(c.current,key,.Some(category))
+}
+
+pub fn I18n.plural_category(c: I18n, count: u64) -> PluralCategory {
+    if c.locales.is_empty() { return .Other }
+    LocaleFormats.new(c.locales[c.current].tag).plural(count)
+}
+
+pub fn I18n.plural(c: I18n, key: str, count: u64) -> str {
+    c.plural_form(key,c.plural_category(count))
+}
+
+priv fn fill_message(text: str, args: [(str,str)], count: Option<u64>) -> str {
+    let out = ""
+    let first = 0u64
+    let i = 0u64
+    while i+1 < text.len() {
+        if text.byte(i) != '{' || text.byte(i+1) != '{' { i += 1; continue }
+        let start = i+2
+        let end = start
+        while end < text.len() && text.byte(end) != '}' { end += 1 }
+        if end+1 >= text.len() { break }
+        if end == start || text.byte(end+1) != '}' { i = end+1; continue }
+        out.push(text[first..i])
+        let name = text[start..end].trim()
+        if args.find_index({ arg => arg.0 == name }) is .Some(slot) {
+            out.push(args[slot].1)
+        } else if name == "count" && count is .Some(n) {
+            out.push("$n")
+        }
+        first = end+2
+        i = first
+    }
+    out.push(text[first..text.len()])
+    out
+}
+
+pub fn I18n.format(c: I18n, key: str, args: [(str,str)]) -> str {
+    fill_message(c.text(key),args,.None)
+}
+
+pub fn I18n.plural_format(c: I18n, key: str, count: u64, args: [(str,str)] = []) -> str {
+    fill_message(c.plural(key,count),args,.Some(count))
+}

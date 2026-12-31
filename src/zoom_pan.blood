@@ -1,0 +1,258 @@
+namespace salty
+
+// Geometry, wheel modes and gesture transitions from Rune 4db55851,
+// rune-headless/src/zoom_pan.rs and zoom_pan/geometry.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+/// Bounded pans to the padded edges. Viewport pans to the outer edges.
+/// Unbounded allows free movement, for example on a graph editor.
+@derive(Copy, Eq)
+pub enum CanvasBounds { Bounded, Viewport, Unbounded }
+@derive(Copy, Eq)
+pub enum WheelMode { Pan, Zoom }
+@derive(Copy, Eq)
+pub enum PanDrag { Always, WhenOverflowing, Never }
+
+@derive(Copy)
+priv struct CanvasView {
+    priv scale: f32
+    priv pan: Point
+}
+
+/// Camera for one pane. Update viewport and content on resize. All screen
+/// coordinates, including pointer positions, are window-relative DIPs.
+pub struct ZoomPan {
+    pub viewport: Rect
+    pub content: Point
+    pub bounds: CanvasBounds = .Bounded
+    pub padding: f32 = 0.0
+    pub min_scale: f32 = 0.25
+    pub max_scale: f32 = 8.0
+    pub grows: bool = false
+    pub fill: bool = false
+    pub wheel_mode: WheelMode = .Pan
+    pub notch_step: f32 = 1.2
+    priv turns: i32 = 0
+    priv drag: PanDrag = .Always
+    priv held: Option<CanvasView> = .None
+    priv before: Option<CanvasView> = .None
+    priv pointer: PointerState
+    priv travel: Point = .{ x:0.0,y:0.0 }
+}
+
+pub fn ZoomPan.new(viewport: Rect, width: f32, height: f32, bounds: CanvasBounds = .Bounded) -> ZoomPan {
+    let z = ZoomPan { viewport,content:.{ x:width,y:height },bounds,pointer:PointerState.new() }
+    if bounds == .Unbounded { z.held = .Some(CanvasView { scale:1.0,pan:.{ x:0.0,y:0.0 } }) }
+    move z
+}
+
+priv fn canvas_finite(v: f32) -> f32 { if v.is_finite() { v } else { 0.0 } }
+priv fn canvas_room(v: f32, pad: f32) -> f32 {
+    std.num.clamp(canvas_finite(v).to_f64()-2.0*canvas_finite(pad).to_f64(),1.0,std.f32.MAX.to_f64()).to_f32()
+}
+priv fn canvas_scale(z: ZoomPan, scale: f32) -> f32 {
+    let lo = if z.min_scale.is_finite() && z.min_scale > 0.0 { z.min_scale } else { 0.25 }
+    let hi = if z.max_scale.is_finite() && z.max_scale > 0.0 { z.max_scale } else { 8.0 }
+    std.num.clamp(if scale.is_nan() { 1.0 } else { scale },lo,std.num.max(lo,hi))
+}
+priv fn canvas_turn(p: Point, n: i32) -> Point {
+    match n {
+        1 => .{ x:-p.y,y:p.x }
+        2 => .{ x:-p.x,y:-p.y }
+        3 => .{ x:p.y,y:-p.x }
+        _ => p
+    }
+}
+priv fn canvas_extent(z: ZoomPan, p: Point) -> Point {
+    if z.turns % 2 == 0 { p } else { .{ x:p.y,y:p.x } }
+}
+priv fn canvas_fit(z: ZoomPan, size: Point, fill: bool) -> f32 {
+    let s = canvas_extent(z,size)
+    let w = canvas_room(z.viewport.w,z.padding)/std.num.max(1.0,canvas_finite(s.x))
+    let h = canvas_room(z.viewport.h,z.padding)/std.num.max(1.0,canvas_finite(s.y))
+    let fit = if fill { std.num.max(w,h) } else { std.num.min(w,h) }
+    canvas_scale(z,if z.grows { fit } else { std.num.min(1.0,fit) })
+}
+priv fn canvas_limit(z: ZoomPan, scale: f32) -> Point {
+    let pad = if z.bounds == .Viewport { 0.0 } else { z.padding }
+    let s = canvas_extent(z,z.content)
+    let x = canvas_finite(s.x*scale)-canvas_room(z.viewport.w,pad)
+    let y = canvas_finite(s.y*scale)-canvas_room(z.viewport.h,pad)
+    .{ x:std.num.max(0.0,x*0.5),y:std.num.max(0.0,y*0.5) }
+}
+priv fn canvas_view(z: ZoomPan, scale: f32, pan: Point) -> CanvasView {
+    let p = Point { x:canvas_finite(pan.x),y:canvas_finite(pan.y) }
+    if z.bounds != .Unbounded {
+        let m = canvas_limit(z,scale)
+        p.x = std.num.clamp(p.x,-m.x,m.x)
+        p.y = std.num.clamp(p.y,-m.y,m.y)
+    }
+    CanvasView { scale,pan:p }
+}
+
+/// Resolved scale and displacement from the viewport center.
+pub fn ZoomPan.resolved(z: ZoomPan) -> (f32,Point) {
+    let .Some(v) = z.held else { return (canvas_fit(z,z.content,z.fill),.{ x:0.0,y:0.0 }) }
+    let current = canvas_view(z,canvas_scale(z,v.scale),v.pan)
+    (current.scale,current.pan)
+}
+pub fn ZoomPan.fitted(z: ZoomPan) -> bool { z.held.is_none() }
+pub fn ZoomPan.overflows(z: ZoomPan) -> bool {
+    if z.bounds == .Unbounded { return true }
+    if z.bounds == .Viewport && (canvas_finite(z.viewport.w) <= 0.0 || canvas_finite(z.viewport.h) <= 0.0) { return false }
+    let limit = canvas_limit(z,z.resolved().0)
+    limit.x > 0.25 || limit.y > 0.25
+}
+pub fn ZoomPan.content_rect(z: ZoomPan) -> Rect {
+    let (scale,pan) = z.resolved()
+    let c = z.viewport.center()
+    let size = canvas_extent(z,z.content)
+    let w = size.x*scale
+    let h = size.y*scale
+    Rect.new(c.x+pan.x-w*0.5,c.y+pan.y-h*0.5,w,h)
+}
+pub fn ZoomPan.world_to_screen(z: ZoomPan, at: Point) -> Point {
+    let (scale,pan) = z.resolved()
+    let c = z.viewport.center()
+    let d = canvas_turn(.{ x:at.x-z.content.x*0.5,y:at.y-z.content.y*0.5 },z.turns)
+    .{ x:c.x+pan.x+d.x*scale,y:c.y+pan.y+d.y*scale }
+}
+pub fn ZoomPan.screen_to_world(z: ZoomPan, at: Point) -> Point {
+    let (scale,pan) = z.resolved()
+    let c = z.viewport.center()
+    let s = std.num.max(0.00000011920928955078125,scale)
+    let d = canvas_turn(.{ x:(at.x-(c.x+pan.x))/s,y:(at.y-(c.y+pan.y))/s },4-z.turns)
+    .{ x:z.content.x*0.5+d.x,y:z.content.y*0.5+d.y }
+}
+
+/// Rotate clockwise by quarter turns. Negative values turn counterclockwise.
+pub fn ZoomPan.rotate(mut z: ZoomPan, quarter_turns: i32) {
+    let delta = (quarter_turns%4+4)%4
+    if delta == 0 { return }
+    let (scale,pan) = z.resolved()
+    z.turns = (z.turns+delta)%4
+    if !z.fitted() { z.held = .Some(canvas_view(z,scale,canvas_turn(pan,delta))) }
+}
+
+/// Follow the whole content on resize or hold a particular world rectangle.
+pub fn ZoomPan.fit(mut z: ZoomPan, area: Option<Rect> = .None) {
+    let .Some(r) = area else { z.held = .None; return }
+    let valid = r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()
+    let scale = canvas_fit(z,if valid { .{ x:r.w,y:r.h } } else { z.content },false)
+    let pan = Point { x:0.0,y:0.0 }
+    if valid {
+        let x = r.x.to_f64()+(r.w.to_f64()-canvas_finite(z.content.x).to_f64())*0.5
+        let y = r.y.to_f64()+(r.h.to_f64()-canvas_finite(z.content.y).to_f64())*0.5
+        pan = canvas_turn(.{ x:-x.to_f32()*scale,y:-y.to_f32()*scale },z.turns)
+    }
+    z.held = .Some(canvas_view(z,scale,pan))
+}
+
+priv fn canvas_hold(mut z: ZoomPan, scale: f32, pan: Point) -> bool {
+    let (old,p) = z.resolved()
+    let next = canvas_view(z,scale,pan)
+    if old == scale && next.pan.x == p.x && next.pan.y == p.y { return false }
+    z.held = .Some(next)
+    true
+}
+pub fn ZoomPan.pan_by(mut z: ZoomPan, delta: Point) -> bool {
+    let (scale,p) = z.resolved()
+    let x = p.x+delta.x
+    let y = p.y+delta.y
+    x.is_finite() && y.is_finite() && canvas_hold(mut z,scale,.{ x,y })
+}
+
+/// Keep the world point under the anchor fixed until a content edge intervenes.
+pub fn ZoomPan.zoom_at(mut z: ZoomPan, scale: f32, anchor: Point) -> bool {
+    if scale.is_nan() || !anchor.x.is_finite() || !anchor.y.is_finite() { return false }
+    let (old,p) = z.resolved()
+    let next = canvas_scale(z,scale)
+    let ratio = next.to_f64()/std.num.max(0.00000011920928955078125,old).to_f64()
+    let x = anchor.x.to_f64()-canvas_finite(z.viewport.x).to_f64()-canvas_finite(z.viewport.w).to_f64()*0.5
+    let y = anchor.y.to_f64()-canvas_finite(z.viewport.y).to_f64()-canvas_finite(z.viewport.h).to_f64()*0.5
+    canvas_hold(mut z,next,.{ x:(x-(x-p.x.to_f64())*ratio).to_f32(),y:(y-(y-p.y.to_f64())*ratio).to_f32() })
+}
+
+/// Consume a two-axis wheel delta in DIPs. Positive y moves the content down.
+/// A bounded pane yields unconsumed mouse pans to its enclosing scroller.
+pub fn ZoomPan.wheel(mut z: ZoomPan, at: Point, delta: Point, modifiers: u32 = 0, touch: bool = false) -> bool {
+    let zoom = if z.wheel_mode == .Pan { modifiers & 6 == 2 } else { modifiers & 7 == 0 }
+    if !touch && zoom {
+        let factor = (std.num.clamp(canvas_finite(delta.y),-30.0,30.0)/100.0).exp()
+        let scale = z.resolved().0*factor
+        let _ = z.zoom_at(scale,at)
+        return true
+    }
+    z.pan_by(delta) || touch
+}
+
+/// A native pinch uses delta. Nonzero ticks select reciprocal notch steps.
+/// A simulated wheel pinch pans when plain wheels already zoom.
+pub fn ZoomPan.magnify(mut z: ZoomPan, at: Point, delta: f32, ticks: f32 = 0.0, wheel: bool = false) -> bool {
+    if wheel && z.wheel_mode == .Zoom { return z.pan_by(.{ x:0.0,y:delta*200.0 }) }
+    let factor = std.num.max(0.01,1.0+canvas_finite(delta))
+    if ticks.is_finite() && ticks != 0.0 {
+        let step = if z.notch_step.is_finite() && z.notch_step > 1.0 { z.notch_step } else { 1.2 }
+        let value = step.pow(ticks)
+        if value.is_finite() && value > 0.0 { factor = value }
+    }
+    let scale = z.resolved().0*factor
+    let _ = z.zoom_at(scale,at)
+    true
+}
+
+pub fn ZoomPan.set_drag(mut z: ZoomPan, policy: PanDrag) {
+    z.drag = policy
+    if policy == .Never { z.pointer.cancel() }
+}
+pub fn ZoomPan.panning(z: ZoomPan) -> bool { z.pointer.dragging }
+
+/// Route background presses and focused key events here. Continue forwarding
+/// captured moves outside the pane and always forward cancellation and blur.
+/// On Up, supply the click count to enable double-click fit.
+pub fn ZoomPan.handle(mut z: ZoomPan, e: Event, clicks: u32 = 1) -> bool {
+    let p = Point { x:e.data.x,y:e.data.y }
+    if e.kind == .Wheel {
+        if !z.viewport.contains(p.x,p.y) { return false }
+        return z.wheel(p,.{ x:0.0,y:e.data.delta*80.0 },e.data.modifiers)
+    }
+    if e.kind == .KeyDown && !e.alt() && !reserved_chord(e) {
+        let scale = z.resolved().0
+        let c = z.viewport.center()
+        match e.data.key {
+            187 | 107 => { let _ = z.zoom_at(scale*1.41421356237,c) }
+            189 | 109 => { let _ = z.zoom_at(scale*0.70710678118,c) }
+            48 | 96 => z.fit()
+            _ => return false
+        }
+        return true
+    }
+    if z.drag == .Never { return false }
+    if e.kind == .Down && e.data.key == 1 {
+        z.pointer.cancel()
+        if !z.viewport.contains(p.x,p.y) { return false }
+        z.pointer.press(1,p.x,p.y)
+        z.before = z.held
+        z.travel = .{ x:0.0,y:0.0 }
+        return true
+    }
+    if z.pointer.captured == 0 { return false }
+    if e.kind is .Cancel | .Blur | .Close {
+        if z.panning() { z.held = z.before }
+        z.pointer.cancel()
+        return true
+    }
+    if e.kind == .Up && e.data.key == 1 {
+        let over = z.viewport.contains(p.x,p.y)
+        if z.pointer.release(if over { 1 } else { 0 }) == 1 && clicks == 2 { z.fit() }
+        return true
+    }
+    if e.kind != .Move || z.drag == .WhenOverflowing && !z.overflows() { return false }
+    let x = p.x-z.pointer.origin_x
+    let y = p.y-z.pointer.origin_y
+    let delta = Point { x:x-z.travel.x,y:y-z.travel.y }
+    if !delta.x.is_finite() || !delta.y.is_finite() || !z.pointer.motion(p.x,p.y,3.0) { return false }
+    z.travel = .{ x,y }
+    let _ = z.pan_by(delta)
+    true
+}

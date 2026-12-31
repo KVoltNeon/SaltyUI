@@ -32,6 +32,8 @@ priv struct RowCursor {
     priv header: f32 = 0.0
     priv page: u64 = 1
     priv highlight: u64 = 0
+    priv ink: u32 = 0
+    priv ring: u32 = 0
     priv keep_top: bool = false
 }
 
@@ -222,6 +224,15 @@ priv struct WheelEase {
     priv y1: f64 = 0.0
     priv duration: f64 = 0.0
     priv start_ns: u64 = 0
+    priv snap_ink: bool = false
+}
+
+// Round only the painted outline and table captions. Hit targets and
+// accessible rectangles keep the same fractional translation.
+priv fn row_ink_y(f: Frame, y: f32) -> f32 {
+    if !f.scrolling || !f.pending_scrolls[f.pending_scrolls.len()-1].wheel.snap_ink { return y }
+    let scale = wheel_scale(f)
+    ((y.to_f64()*scale).round()/scale).to_f32()
 }
 
 priv fn wheel_scale(f: Frame) -> f64 {
@@ -321,11 +332,15 @@ priv fn wheel_step(f: Frame, prior: WheelEase, input: ScrollInput, origin: f64, 
         let old = if input.immediate.is_some() { WheelEase {} } else { wheel_clamp_bounds(prior,hi,start,scale) }
         wheel_retarget(old,std.num.clamp(input.immediate ?? origin,0.0,hi),goal,start,scale)
     } else { wheel_clamp_bounds(prior,hi,f.time_ns,scale) }
-    let (raw,_,active) = wheel_eval(w,f.time_ns)
+    let (raw,speed,active) = wheel_eval(w,f.time_ns)
     if !active {
         let landed = if w.duration > 0.0 { wheel_land(raw,hi,scale) } else { goal }
         return (WheelEase {},landed,false)
     }
+    // Rune 4db55851 scroll_pose/rigid.rs. Separate thresholds in physical
+    // pixels per second keep the outline and table text steady as the wheel slows down.
+    let threshold = if prior.snap_ink && input.immediate.is_none() { 200.0f64 } else { 320.0f64 }
+    w.snap_ink = speed.abs()*scale >= threshold
     (w,std.num.clamp(raw,0.0,hi),true)
 }
 
@@ -341,6 +356,9 @@ priv struct ScrollStop {
     priv height: f32
 }
 
+@derive(Copy, Eq)
+priv enum ScrollInk { Atlas, Retained, PendingFill, Last }
+
 priv struct ScrollPane {
     priv key: u64
     priv info: ScrollInfo
@@ -349,6 +367,8 @@ priv struct ScrollPane {
     priv masks: u64
     priv input: ScrollInput = .{}
     priv wheel: WheelEase = .{}
+    priv ink_origin: f64 = 0.0
+    priv ink: ScrollInk = .Atlas
     priv rows: RowHeights
     priv keys: Vec<u64>
     priv reveal: str
@@ -360,7 +380,11 @@ priv struct ScrollPane {
     priv stops: Vec<ScrollStop> = []
     priv headers: Vec<HeaderOrder> = []
     priv branches: Vec<TreeSlot> = []
+    // Original capture key and stable branch ID while the path is absent.
+    priv held_branch: Option<(u64,u64)> = .None
     priv fades: Vec<TreeFade> = []
+    priv hover_before_reflow: u64 = 0
+    priv fading_hover: u64 = 0
 }
 
 priv fn pane_reach(viewport: Rect, visible: Rect, composite: bool) -> f32 {
@@ -655,20 +679,34 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
     let version = 0u64
     let position = 0.0f64
     let prior = WheelEase {}
+    let retained: ScrollInk = .Atlas
     let resized = false
     let reveal = !p.reveal.is_empty()
     let focus: Option<Rect> = .None
     if options.follow_end { p.input.goal = limit }
     for old in f.scrolls {
         if old.key != e.id { continue }
-        // A reused row key can survive a reorder or a branch collapsing.
-        // Cancel before a later reversal can bring it back under the pointer.
-        // Compare logical positions, since virtual spacers change child indices.
+        // Rune 4db55851 pointer/drag.rs keeps a missing press path until
+        // release. Preserve only the tree identity, never an exiting hit.
         if composite && !f.paint_only && f.pressed != 0 {
+            let tree = p.active && e.role is .Some(.Tree)
+            if tree && old.held_branch is .Some(held) && held.0 == f.pressed {
+                p.held_branch = .Some(held)
+            }
             for stop in old.stops {
                 if stop.key != f.pressed { continue }
                 let at = p.keys.find_index { id => id == stop.key }
-                if at.is_none() || at is .Some(row) && p.rows.top(row) != old.rows.top(stop.row) {
+                if tree && at.is_none() {
+                    for branch in old.branches {
+                        if branch.key == stop.key {
+                            p.held_branch = .Some((stop.key,branch.id))
+                            break
+                        }
+                    }
+                }
+                // Virtual spacers can change indices without moving a row.
+                if at.is_none() && p.held_branch.is_none() ||
+                    at is .Some(row) && p.rows.top(row) != old.rows.top(stop.row) {
                     f.pressed = 0
                 }
                 break
@@ -678,9 +716,22 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
         let staged = f.pending_focus == .Some(p.focus) && scroll_owns(old,p.focus)
         if staged { f.pending_focus = .None }
         if old.cursor is .Some(c) { version = c.version }
+        p.ink_origin = old.ink_origin
+        retained = old.ink
         position = old.origin
         prior = old.wheel
         resized = viewport.w != old.info.viewport.w || viewport.h != old.info.viewport.h
+        // Rune 4db55851 paint/build/finish/frame.rs rechecks a stationary
+        // pointer after painting. Only carry the wash across live siblings.
+        // The current geometry still owns hits, presses and accessibility.
+        p.fading_hover = old.hover_before_reflow
+        if f.pressed == 0 && f.hover != 0 && f.before_paint is .Some(before) &&
+            before.input.hover != 0 && before.input.hover != f.hover &&
+            viewport == old.info.viewport && old.branches.any({ b => b.closed.is_some() }) &&
+            p.keys.contains(before.input.hover) && p.keys.contains(f.hover) {
+            p.hover_before_reflow = before.input.hover
+            f.animation.playing = true
+        }
         if scroll_goal(mut p,old,e,options,staged,fixed) is .Some(stop) {
             let box = scroll_row_box(e,p,stop.row,width,position)
             let target = scroll_focus_box(mut f,e.children[stop.row/2],box,p.focus,theme,viewport.y)
@@ -759,6 +810,39 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
     p.origin = std.num.clamp(y,0.0,limit)
     p.info.offset = if p.origin == limit { info.limit() } else { std.num.min(info.limit(),p.origin.to_f32()) }
     if composite {
+        // Rune 4db55851 virtual_list/window.rs and paint/build/spatial_scope.rs.
+        // Crossing the indexed overscan edge on wheel landing retains the
+        // moving glyphs for that paint. Keep this independent of hit ranges.
+        if !moving && data is .Some(row) {
+            let h = row.height.to_f64()
+            let vp = reach.to_f64()
+            let top = ((p.ink_origin-0.75*vp)/h).floor()*h
+            let end = ((p.ink_origin+1.75*vp)/h).ceil()*h
+            let crossed = top > 0.0 && p.origin < top+h+0.35*vp ||
+                end < p.rows.total() && p.origin+1.35*vp > end
+            if !resized && !f.reduced_motion && row.version == version {
+                if crossed && prior.duration > 0.0 && !p.input.direct {
+                    // Rune virtual_list/mounted.rs budgets new offscreen rows.
+                    // A deferred fill keeps the outline for one more paint.
+                    let down = p.origin > p.ink_origin
+                    let room = if down { end-p.origin-vp } else { p.origin-top-h }
+                    let burst = room < 0.175*vp
+                    let budget = std.num.max(1.0,(0.5*vp/h).floor())*h
+                    let tail = if down {
+                        std.num.min(p.rows.total(),((p.origin+1.75*vp)/h).ceil()*h)-std.num.max(end,((p.origin+vp)/h).ceil()*h)
+                    } else {
+                        std.num.min(top,(p.origin/h).floor()*h)-std.num.max(0.0,((p.origin-0.75*vp)/h).floor()*h)
+                    }
+                    p.ink = if burst && tail > budget { .PendingFill } else { .Retained }
+                } else if p.input.direct && p.origin == position && p.input.intent == .Auto {
+                    if retained == .PendingFill { p.ink = .Last }
+                    else if retained == .Retained { p.ink = .Retained }
+                }
+            }
+            if crossed || resized || row.version != version || p.input.direct && p.origin != position {
+                p.ink_origin = p.origin
+            }
+        }
         p.input.direct = !moving
         p.input.goal = if moving { goal } else { p.origin }
     } else {
@@ -777,19 +861,30 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
     let index = f.pending_scrolls.len()
     let passive = f.paint_only
     f.paint_only = passive || !p.active
+    // Rune 4db55851 runtime/paint/inh.rs presents moving rows on a 1/64 px
+    // grid. Round the common translation once, keeping the exact scroll
+    // position, fractional end stop and spring state for the next frame.
+    let grid = 64.0*wheel_scale(f)
+    let drawn = p.origin
+    if composite && drawn < limit { drawn = (drawn*grid).round()/grid }
+    let first_node = f.access.len()
+    let scroll_y = drawn
     f.pending_scrolls.push(move p)
     f.scrolling = true
     f.bounds = previous.intersect(clip)
     f.scene.clip(clip)
     let gap = 0.0f32
     let header: Option<StickyHeader> = .None
+    let slots: Vec<Rect> = []
     for i in 0..e.children.len() {
         let c = e.children[i]
+        if !e.groups.is_empty() { slots.push(Rect.new(0.0,0.0,0.0,0.0)) }
         if c.progress == 0.0 { continue }
         f.scroll_row = row_slot(i)
         let w = el_width(c,false,e.stretch,width,.{})
         let exact = f.pending_scrolls[index].rows.top(f.scroll_row)
-        let r = Rect.new(align_origin(area.x,width-w,e.horizontal),area.y+(exact-f.pending_scrolls[index].origin).to_f32()+gap,w,c.natural_h)
+        let r = Rect.new(align_origin(area.x,width-w,e.horizontal),area.y+(exact-drawn).to_f32(),w,c.natural_h)
+        if !e.groups.is_empty() { slots[i] = r }
         if c.sticky_inset is .Some(inset) {
             let bottom = area.y+(f.pending_scrolls[index].rows.total()-f.pending_scrolls[index].origin).to_f32()
             header = .Some(sticky_header(f,i,r,bottom,offset.y,inset))
@@ -806,26 +901,60 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
                 f.paint_only = true
                 if alpha > 0.0 {
                     render_el(mut f,c,r,parent,theme,decorative,origin,offset,mut masks,.Down,true,parent_fade)
-                    f.scene.fade_from(before,alpha)
+                    finish_tree_row(mut f,rect,branch,before,alpha)
                 }
                 f.paint_only = live
-                if !live { block_pointer(mut f,Rect.new(rect.x,rect.y,rect.w,branch.height),.None,masks,false,0,e.id) }
                 gap += branch.height
+                let next = ((f.pending_scrolls[index].origin-gap.to_f64())*grid).round()/grid
+                if !live { block_pointer(mut f,Rect.new(rect.x,rect.y,rect.w,(drawn-next).to_f32()),.None,masks,false,0,e.id) }
+                drawn = next
                 f.animation.playing = true
             } else {
+                // The first whole-pixel paint after a closing gap retains
+                // the outline of rows that were moving below it.
+                if gap == 0.0 && !f.reduced_motion && f.animated_value(c.id,653) is .Some(last) &&
+                    last != last.round() {
+                    f.pending_scrolls[index].ink = .Last
+                }
                 let _ = publish_scroll(mut f,c.id,653,Motion.new(exact.to_f32()+gap))
             }
-            f.pending_scrolls[index].branches.push(branch)
+            f.pending_scrolls[index].branches.push(TreeSlot { key:if c.open { c.id } else { 0 },..branch })
             if !c.open { continue }
         }
         render_el(mut f,c,r,parent,theme,decorative,origin,offset,mut masks,.Down,true,parent_fade)
-        if gap > 0.5 { block_pointer(mut f,rect,.None,masks,false,0,e.id) }
-        if data is .Some(cursor) && cursor.highlight != 0 && c.local_name == "${cursor.highlight}" {
-            f.scene.stroke(inset(rect,0.5),theme.focus,std.num.max(0.0,c.rounding-0.5),1.0)
+        if gap > 0.5 {
+            let live = !f.order.is_empty() && f.order[f.order.len()-1] == c.id
+            block_pointer(mut f,rect,.None,masks,live,0,e.id)
         }
-        if alpha < 1.0 { f.scene.fade_from(before,alpha) }
+        if data is .Some(cursor) && cursor.highlight != 0 && c.local_name == "${cursor.highlight}" {
+            let ring = rect
+            ring.y = row_ink_y(f,rect.y)
+            let detail = if c.stock_motion is .Some(.Neutral { dark }) {
+                let v = tint_lanes(cursor.ink,false,.Some(dark))
+                let (_,part) = selection_color(v.r,v.g,v.b,v.a,255.0)
+                part
+            } else { 0u32 }
+            scene_shape(mut f.scene,inset(ring,0.5),cursor.ink,std.num.max(0.0,c.rounding-0.5),1.0,detail)
+        }
+        if c.row_layout is .Branch(branch) { finish_tree_row(mut f,rect,branch,before,alpha) }
     }
+    if !e.groups.is_empty() { record_contents(mut f,e,area,slots,offset,masks,decorative) }
     if header is .Some(h) { paint_sticky(mut f,e,h,parent,theme,decorative,origin,offset,mut masks,parent_fade) }
+    if composite {
+        // Rune 4db55851 a11y/mod.rs rounds the viewport in content space
+        // to 1/32 DIP before undoing its scroll transform. Only narrow
+        // native bounds here. Input and paint keep their own precision.
+        let top = viewport.y+((scroll_y*32.0).round()/32.0-scroll_y).to_f32()
+        let band = Rect.new(viewport.x,top,viewport.w,(viewport.h*32.0).round()/32.0)
+        if top > visible.y || band.bottom() < visible.bottom() {
+            for i in first_node..f.access.len() {
+                let n = f.access.entries[i]
+                if n.y >= top && n.y+n.height <= band.bottom() { continue }
+                let bounds = Rect.new(n.x,n.y,n.width,n.height)
+                clip_entry(mut f.access,bounds.intersect(band),.Some(i))
+            }
+        }
+    }
     f.scene.unclip()
     f.bounds = previous
     f.paint_only = passive
@@ -855,9 +984,9 @@ priv fn scroll_children(mut f: Frame, e: El, area: Rect, parent: u64, theme: Wid
     }
     if f.has_focus(e.id) {
         if !composite { f.focus_ring(e.id,visible,.{ theme }) }
-        else if f.pointer_focus != e.id {
+        else if f.pointer_focus != e.id && data is .Some(cursor) {
             let cue = Rect.new(owner.x-1.5,owner.y-1.5,owner.w+3.0,owner.h+3.0)
-            f.scene.stroke(cue,row_pane_ring(theme),0.0,3.0)
+            f.scene.stroke(cue,cursor.ring,0.0,3.0)
         }
     }
 }
@@ -1093,93 +1222,4 @@ priv fn mark_blocked_row_pointer(mut f: Frame, e: Event) {
     if e.data.key != 1 || f.focus == 0 || f.popup.is_some() || f.modal_depth != 0 { return }
     if f.scrolls.any({ p => p.active && p.key == f.focus && p.cursor.is_some() }) &&
         pointer_hit(f,e.data.x,e.data.y,true) == .Some(f.focus) { f.pointer_focus = f.focus }
-}
-
-// Direct pull lifecycle from Rune 4db55851 rune-headless/pull_to_refresh
-// (MIT copyright 2026 Anomaly, see NOTICE.md). The desktop exposes direct
-// pointer capture, but does not distinguish wheel momentum from a gesture.
-@derive(Copy, Eq)
-pub enum PullReply { Ignored, Changed, Refresh }
-
-/// One refresh operation per list. The app owns the work and any indicator.
-@derive(Copy)
-pub struct PullToRefresh {
-    priv threshold: f32 = 64.0
-    priv disabled: bool = false
-    priv busy: bool = false
-    priv key: u64 = 0
-    priv x: f32 = 0.0
-    priv y: f32 = 0.0
-    priv amount: f32 = 0.0
-}
-
-pub fn PullToRefresh.new(threshold: f32 = 64.0) -> PullToRefresh {
-    PullToRefresh { threshold:if threshold.is_finite() && threshold > 0.0 { threshold } else { 64.0 } }
-}
-
-/// Normalized pull distance. One means armed or already refreshing.
-pub fn PullToRefresh.progress(p: PullToRefresh) -> f32 { if p.busy { 1.0 } else { p.amount } }
-pub fn PullToRefresh.refreshing(p: PullToRefresh) -> bool { p.busy }
-
-pub fn PullToRefresh.set_disabled(mut p: PullToRefresh, disabled: bool) {
-    p.disabled = disabled
-    if disabled { p.key = 0; p.amount = 0.0 }
-}
-
-/// Use the same guard from an accessible Refresh button as from a pull.
-pub fn PullToRefresh.trigger(mut p: PullToRefresh) -> bool {
-    if p.disabled || p.busy { return false }
-    p.key = 0
-    p.amount = 0.0
-    p.busy = true
-    true
-}
-
-/// Mark completion. Another pull requires a fresh primary Down.
-pub fn PullToRefresh.finish(mut p: PullToRefresh) { p.busy = false }
-
-priv fn pull_ready(f: Frame, key: u64) -> bool {
-    key != 0 && f.has_focus(key) && f.pending_focus.is_none() && captured_press(f,key) &&
-        f.scrolls.any({ pane => pane.active && pane.key == key && pane.cursor.is_none() &&
-            pane.origin == 0.0 && pane.input.goal == 0.0 && pane.input.request == 0 && pane.input.grip.is_none() })
-}
-
-/// Pass the committed scroll key on every event. Only a direct downward
-/// drag on the viewport itself can arm. Buttons and the thumb keep capture.
-pub fn PullToRefresh.handle(mut p: PullToRefresh, e: Event, f: Frame, key: u64) -> PullReply {
-    if p.busy || p.disabled { return .Ignored }
-    if e.kind == .Down {
-        p.key = 0
-        p.amount = 0.0
-        if e.data.key == 1 && f.pressed == key && pull_ready(f,key) {
-            p.key = key
-            p.x = e.data.x
-            p.y = e.data.y
-        }
-        return .Ignored
-    }
-    if p.key == 0 { return .Ignored }
-    let up = e.kind == .Up && e.data.key == 1
-    if p.key != key || !pull_ready(f,key) || e.kind is .Wheel | .Blur | .Cancel | .Close | .KeyDown | .Activate {
-        let changed = p.amount > 0.0
-        p.key = 0
-        p.amount = 0.0
-        // Leave ordinary wheel and key navigation to the existing dispatcher.
-        return if changed && (e.kind is .Move | .Cancel | .Blur || e.kind == .KeyDown && e.data.key == 27) {
-            .Changed
-        } else { .Ignored }
-    }
-    if e.kind != .Move && !up { return .Ignored }
-    let dx = (e.data.x-p.x).abs()
-    let dy = e.data.y-p.y
-    let before = p.amount
-    if !dx.is_finite() || !dy.is_finite() || (before == 0.0 && (dy < -4.0 || dx > 4.0 && dx >= dy)) {
-        p.key = 0
-        p.amount = 0.0
-    } else if up {
-        p.key = 0
-        p.amount = 0.0
-        if before == 1.0 && dy >= p.threshold && p.trigger() { return .Refresh }
-    } else { p.amount = std.num.clamp(dy/p.threshold,0.0,1.0) }
-    if p.amount != before { .Changed } else { .Ignored }
 }

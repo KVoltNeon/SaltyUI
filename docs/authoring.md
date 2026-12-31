@@ -178,7 +178,7 @@ python -B tools/premium/offscreen.py --app examples/library.blood --factory 'Lib
 python -B tools/premium/offscreen.py --app tools/premium/reveal.blood.in --scene reveal --width 280 --height 80 --times-ms 0 16 56 96 136 176 216 316 --tap 16 Next --watch 42
 ~~~
 
-Use `--font assets/sona/InterVariable.ttf` when previewing the neutral controls with the same face as the starter. The preview installs this face with default spacing before running the factory. If your factory already installs a font, omit the flag.
+Use `--font assets/Inter.ttc` when previewing neutral controls from this checkout. The packaged starter loads the same Inter Regular, Medium and SemiBold faces with default spacing on Windows and Linux. Its default preview selects the collection automatically. If your factory already installs a font, omit the flag.
 
 Use up to 64 increasing sample times starting at zero. A sample first handles due timers, then coordinate clicks, moves, presses, releases, wheel input, named taps, keys, preedit and committed text in that order. Use separate samples to inspect a held press or a drag. For example, `--move 20 42 30 --down 40 42 30 --move 90 80 30 --up 120 80 30` selects text in a field. The renderer answers the same shaped text hits as the desktop. Use `--key 150 ctrl+35 --key 180 shift+13 --composition 220 に --text 260 日本` to exercise editing. For a held Space, use `--key 50 down+32 --key 300 repeat+32 --key 600 up+32` and include each time in `--times-ms`. The JSON records text event times and kinds only. Captures can show the entered text. File, clipboard and native dialog commands are not executed.
 

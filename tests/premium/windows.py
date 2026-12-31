@@ -110,7 +110,36 @@ def probe(exe, folder, target):
             check(260, 290, (0, 0, 255), 6)
             check(226, 296, (255, 255, 255))
 
+        def check_private_digit(replay=False):
+            if (folder / "InterVariable.ttf").exists() or (folder / "Inter.ttc").exists():
+                # The 13 px digit gains its top row without moving the baseline.
+                assert scale == 1, "The private font pixel probe requires a 96 DPI desktop"
+                rows = [y for y in range(30, 50) if any(rgb(x, y)[0] < 200 for x in range(294, 303))]
+                assert rows == list(range(34, 45)), rows
+                # The same cached layout moves from a quarter to three quarters.
+                # Sample the stem's two edges, including the integer pen above.
+                for y, expected in [(40, (26, 227)), (64, (193, 53) if replay else (75, 171))]:
+                    reds = tuple(rgb(x, y)[0] for x in (297, 298))
+                    assert all(abs(a - b) <= 2 for a, b in zip(reds, expected)), (y, reds)
+                # A clear gap below the dot and ink at both ends of the slash.
+                dot = tuple(rgb(307, y)[0] for y in (34, 35, 37))
+                assert dot[0] < 80 and dot[1] == 255 and dot[2] < 40, dot
+                ends = (rgb(309, 58)[0], rgb(306, 70)[0])
+                assert 120 <= ends[0] <= 140 and 145 <= ends[1] <= 165, ends
+                if (folder / "Inter.ttc").exists():
+                    assert dot == (64, 255, 26) and ends == (129, 158), (dot, ends)
+                # A second run must fall back with the entire layout intact.
+                for top in (122, 142):
+                    assert any(rgb(x, y)[0] < 128 for y in range(top, top + 20) for x in range(294, 303))
+
         wait_for(proc, lambda: rgb(40, 130) == (102, 51, 153))
+        check_private_digit()
+        if scale == 1:
+            # Translucent rounded fill and a one-pixel tree guide at 45/64 px.
+            for x, y in ((302, 90), (296, 186)):
+                check(x, y, (250, 250, 251))
+                check(x, y + 12, (238, 239, 239))
+                check(x, y + 24, (243, 243, 243))
         images()
         ramps()
         check(250, 120, (0, 0, 0))
@@ -127,6 +156,11 @@ def probe(exe, folder, target):
             (folder / name).rename(folder / (name + ".moved"))
         send_key(hwnd, 116)
         wait_for(proc, lambda: rgb(250, 120) == (0, 255, 255))
+        check_private_digit(replay=True)
+        if scale == 1:
+            for x, y in ((302, 90), (296, 186)):
+                check(x, y, (248, 248, 248))
+                check(x, y + 24, (246, 246, 246))
         check(525, 123, (20, 30, 43))
         check(525, 165, (32, 62, 70))
         images()
@@ -268,11 +302,12 @@ def probe_cache(exe, folder, target):
             check(x, y, BIG_COLORS[4 + idx])
 
         # 5. Minimize with queued redraws + restore must not abort with exit code 3.
-        send_key(hwnd, 116)
+        # WM_COMMAND reaches the probe even after minimize takes focus.
+        post(hwnd, 0x0111, 116)
         post(hwnd, 0x0112, 0xF020, 0)
         wait_for(proc, lambda: bool(user.IsIconic(hwnd)), timeout=8)
         for _ in range(3):
-            send_key(hwnd, 116)
+            post(hwnd, 0x0111, 116)
             user.InvalidateRect(hwnd, None, False)
         time.sleep(0.15)
         assert proc.poll() is None, f"Minimized window exited unexpectedly with {proc.returncode}"

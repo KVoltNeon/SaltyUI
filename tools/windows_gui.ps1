@@ -10,8 +10,8 @@ Push-Location -LiteralPath $root
 try {
     $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
     if (Test-Path -LiteralPath $llvm) { $env:Path = "$llvm;$env:Path" }
-    $objcopy = (Get-Command llvm-objcopy.exe -CommandType Application).Source
-    $readobj = (Get-Command llvm-readobj.exe -CommandType Application).Source
+    $objcopy = (Get-Command llvm-objcopy.exe -CommandType Application -TotalCount 1).Source
+    $readobj = (Get-Command llvm-readobj.exe -CommandType Application -TotalCount 1).Source
     New-Item -Path 'build\gui' -ItemType Directory -Force | Out-Null
     foreach ($name in 'hello', 'data', 'workspace', 'editor', 'gallery', 'atlas', 'motion', 'prism', 'console', 'library', 'preferences', 'sona') {
         $source = "build\$name.exe"

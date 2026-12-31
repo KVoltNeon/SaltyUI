@@ -646,7 +646,7 @@ def _extract_validators(fns_by_key: dict[tuple[str | None, str], _FnDef], src_te
     boolean_action_kinds = _extract_kinds(
         _require_match(r"boolean\s*:\s*v\.kind\s+is\s+([^,\n}]+)", bind_fn.body, "boolean_action_kinds").group(1)
     )
-    _require_match(r"v\.field_data is \.Some\(field\) && !field\.read_only\s*\{\s*route\.multiline", bind_fn.body,
+    _require_match(r"v\.field_data is \.Some\(field\) && !field\.read_only && !field\.masked\s*\{\s*route\.multiline", bind_fn.body,
                    "editable field binding")
     editor_action_kinds = _extract_kinds(
         _require_match(r"kind\s*:\s*(\.\w+),\s*field_data:", fns_by_key[("View", "field")].body, "editor_action_kinds").group(1)

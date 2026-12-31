@@ -19,6 +19,9 @@ def point(x, y):
     return (x & 65535) | ((y & 65535) << 16)
 
 
+PICKER_SURFACE = (240, 241, 244)  # WidgetTheme.light().subtle
+
+
 def run():
     env = os.environ.copy()
     env.pop("ATLAS_REDUCED", None)
@@ -83,7 +86,7 @@ def run():
         reference = at(580, 656)
         second_row = at(490, 792)
         press(872, 36)
-        check("photo picker", lambda: at(568, 162) == (255, 255, 255))
+        check("photo picker", lambda: at(568, 162) == PICKER_SURFACE)
         for ch in "morocco":
             post(hwnd, 0x102, ord(ch))
         time.sleep(.22)
@@ -92,18 +95,22 @@ def run():
         send_key(hwnd, 27)
         check("dismiss picked photo", lambda: at(10, 400) == PAPER and at(580, 656) == reference)
         press(1102, 435)
-        check("sort opened for keyboard", lambda: at(989, 484) == (255,255,255))
+        check("sort opened for keyboard", lambda: at(989, 484) == PICKER_SURFACE)
         time.sleep(0.25)
-        resting = at(1141, 525)
+        # Check both rows inside the compact menu, away from the labels.
+        first = at(1141, 480)
+        second = at(1141, 504)
+        if first == second:
+            raise RuntimeError("Missing initial sort highlight")
         send_key(hwnd, 40)
         time.sleep(0.25)
-        moved = at(580, 656) != reference or at(1141, 525) == resting
+        moved = at(580, 656) != reference or (at(1141, 480), at(1141, 504)) != (second, first)
         send_key(hwnd, 27)
         send_key(hwnd, 36)
         check("Home after Escape", lambda: at(580, 656) == reference)
         time.sleep(0.2)
         press(1102, 435)
-        check("sort opened for outside click", lambda: at(989, 484) == (255,255,255))
+        check("sort opened for outside click", lambda: at(989, 484) == PICKER_SURFACE)
         press(367, 509)
         time.sleep(0.25)
         saved = at(354, 509) == LIME
@@ -115,27 +122,27 @@ def run():
         press(367, 509)
         check("restore first heart", lambda: at(354, 509) != LIME)
         press(1102, 435)
-        check("reopen for keyboard commit", lambda: at(989, 484) == (255,255,255))
+        check("reopen for keyboard commit", lambda: at(989, 484) == PICKER_SURFACE)
         send_key(hwnd, 40)
         send_key(hwnd, 13)
         def settled_sort(name, color):
             # A crossing thumbnail can match the destination hue before the
             # outgoing popup has finished painting. Wait one full transition.
             time.sleep(.25)
-            check(name, lambda: color(605, 532) and at(989, 484) != (255, 255, 255))
+            check(name, lambda: color(605, 532) and at(989, 484) != PICKER_SURFACE)
 
         settled_sort("sort Enter commits", warm)
         press(1102, 435)
-        check("reopen for keyboard restore", lambda: at(989, 484) == (255,255,255))
+        check("reopen for keyboard restore", lambda: at(989, 484) == PICKER_SURFACE)
         send_key(hwnd, 38)
         send_key(hwnd, 13)
         settled_sort("restore via keyboard", cool)
         press(1102, 435)
-        check("sort overlay", lambda: at(989, 484) == (255,255,255))
-        press(1055, 524)
+        check("sort overlay", lambda: at(989, 484) == PICKER_SURFACE)
+        press(1055, 504)
         settled_sort("reverse order", warm)
         press(1102, 435)
-        check("reopen sort", lambda: at(989, 484) == (255,255,255))
+        check("reopen sort", lambda: at(989, 484) == PICKER_SURFACE)
         press(1055, 482)
         settled_sort("restore order", cool)
         press(1000, 36)

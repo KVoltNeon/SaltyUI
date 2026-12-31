@@ -186,20 +186,25 @@ def place_workspace_window(hwnd, x, width, height):
         raise c.WinError(c.get_last_error())
 
 
+SELECTED_TAB = 0xebe9e8  # Light theme selection pill in Windows COLORREF order.
+
+
 def workspace(proc, hwnd):
     other = wait_for(proc, lambda: windows(proc.pid).get("SaltyUI Inspector"))
     s = user.GetDpiForWindow(hwnd) / 96
     place_client(proc, other)
     # Wait for the initial paint before resizing both windows. Startup may
     # still be inside ShowWindow on the second HWND.
-    wait_for(proc, lambda: visible_pixel(other, int(35*s), int(260*s)) in (0xbc5826, 0xa44919))
+    def inspector_ready(window):
+        return visible_pixel(window, int(35*s), int(260*s)) in (0x1f1c1a, 0x383331)
+    wait_for(proc, lambda: inspector_ready(other))
     place_workspace_window(hwnd, 130, int(600*s), int(460*s))
     place_workspace_window(other, 130 + int(620*s), int(370*s), int(365*s))
     post(hwnd, 0x2a3)
     def selected(index):
-        # Read the animated underline at the center of the selected label.
+        # Sample the bottom of the moving pill, clear of the label.
         x = 26*s + (rect(hwnd)[0] - 52*s) * (index + .5) / 3
-        return visible_pixel(hwnd, round(x), round(122*s)) == 0xbc5826
+        return visible_pixel(hwnd, round(x), round(122*s)) == SELECTED_TAB
     wait_for(proc, lambda: selected(0))
     click(other, int(60*s), int(265*s))
     wait_for(proc, lambda: selected(1) and not selected(0))
@@ -210,9 +215,9 @@ def workspace(proc, hwnd):
         # A visible HWND may still be inside ShowWindow. Confirm the new
         # client's own first paint before resizing, away from the first inspector.
         place_client(proc, added)
-        wait_for(proc, lambda: visible_pixel(added, int(35*s), int(260*s)) in (0xbc5826, 0xa44919))
+        wait_for(proc, lambda: inspector_ready(added))
         place_workspace_window(added, 130 + int(620*s), int(370*s), int(365*s))
-        wait_for(proc, lambda: visible_pixel(added, int(35*s), int(260*s)) in (0xbc5826, 0xa44919))
+        wait_for(proc, lambda: inspector_ready(added))
         return added
     for index in range(2, 6):
         instance = spawn(index)
@@ -228,9 +233,12 @@ def workspace(proc, hwnd):
     wait_for(proc, lambda: len(windows(proc.pid)) == 1)
     assert added in windows(proc.pid).values()
     # The final dynamic window retains live input after both initial windows close.
-    before = visible_pixel(added, int(39*s), int(130*s))
-    click(added, int(40*s), int(130*s))
-    wait_for(proc, lambda: visible_pixel(added, int(39*s), int(130*s)) != before)
+    # The switch sits at the trailing edge of the labeled row.
+    x = rect(added)[0] - round(39*s)
+    y = round(130*s)
+    before = visible_pixel(added, x, y)
+    click(added, x, y)
+    wait_for(proc, lambda: visible_pixel(added, x, y) != before)
     print("Cross-window update, dynamic creation and independent close passed")
 
 def gallery(proc, hwnd):
@@ -249,7 +257,7 @@ def gallery(proc, hwnd):
         # The startup spring passes through the color tolerance before
         # settling. Require a steady center and highlight before taking
         # the reference. Both endpoint comparisons below stay exact.
-        if at(42, 151) == 0xfbf6f3 and at(600, 353) == 0xf8f0ea:
+        if at(42, 151) == 0xffffff and at(600, 353) == 0xf4f1f0:
             center = at(536, 351)
             highlight = at(531, 345)
             if near(center, 0xea9758) and near(highlight, 0xfef5b1):
@@ -271,16 +279,19 @@ def gallery(proc, hwnd):
         raise RuntimeError(f"Gallery at {rect(hwnd)} expected right orb {left:#x}, "
                            f"saw left {at(536,351):#x}, right {at(854,351):#x}") from err
     press(60, 300)
-    wait_for(proc, lambda: at(42, 151) == 0x241810)
+    wait_for(proc, lambda: at(42, 151) == 0x201d1c)
     press(846, 550)
     # Reset belongs to the spring card. Only the switch restores light mode.
-    wait_for(proc, lambda: at(42, 151) == 0x241810 and at(536, 351) == left)
+    wait_for(proc, lambda: at(42, 151) == 0x201d1c and at(536, 351) == left)
     press(60, 300)
-    wait_for(proc, lambda: at(42, 151) == 0xfbf6f3 and at(536, 351) == left)
+    wait_for(proc, lambda: at(42, 151) == 0xffffff and at(536, 351) == left)
     press(183, 179)
-    wait_for(proc, lambda: at(192, 200) == 0xbc5826)
+    # Leave the tab before comparing its resting tint. A hovered selection
+    # uses a different opacity, including while its position is animating.
+    post(hwnd, 0x2a3)
+    wait_for(proc, lambda: at(192, 195) == SELECTED_TAB)
     send_key(hwnd, 37)
-    wait_for(proc, lambda: at(86, 200) == 0xbc5826)
+    wait_for(proc, lambda: at(86, 195) == SELECTED_TAB and at(192, 195) != SELECTED_TAB)
     print("Keyed controls, spring, theme switch, reset and tab reversal passed")
 
 def exercise(name, title, check):

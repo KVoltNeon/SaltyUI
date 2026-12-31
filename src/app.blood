@@ -266,7 +266,7 @@ priv fn block_pointer(mut f: Frame, bounds: Rect, face: Option<ElMask> = .None,
 }
 
 // None consumes the press. Some(0) leaves empty space available for raw input.
-priv fn pointer_hit(f: Frame, x: f32, y: f32, wheel: bool = false) -> Option<u64> {
+priv fn pointer_hit(f: Frame, x: f32, y: f32, wheel: bool = false, hover: bool = false) -> Option<u64> {
     let top = f.order.len()
     while top > 0 && !f.boxes[top-1].rect.contains(x,y) { top -= 1 }
     // Only a panel or popup can consume empty space. Skip later padding.
@@ -284,15 +284,20 @@ priv fn pointer_hit(f: Frame, x: f32, y: f32, wheel: bool = false) -> Option<u64
             if !b.moving && !f.boxes[top-1].moving &&
                 !f.boxes[..b.first].any({ hit => hit.moving && hit.rect.intersects(mask.box) }) { continue }
         }
-        // Retiring rows block presses while their own pane keeps the wheel.
-        if b.face.is_none() && b.pane != 0 && !wheel { return .None }
+        // A displaced live row keeps its hover target. Neither it nor a
+        // retiring row accepts a press until the gap closes.
+        if b.face.is_none() && b.pane != 0 && !wheel {
+            if hover && b.moving && top == b.first { continue }
+            return .None
+        }
         return if b.pane == 0 && b.raw_owner == 0 { .None } else { .Some(b.pane) }
     }
     .Some(if top == 0 { 0 } else { f.order[top-1] })
 }
 
+/// The visible pointer target. A moving tree row can hover before it accepts a press.
 pub fn Frame.hit(f: Frame, x: f32, y: f32) -> u64 {
-    pointer_hit(f,x,y) ?? 0
+    pointer_hit(f,x,y,false,true) ?? 0
 }
 
 priv fn raw_surface(f: Frame, x: f32, y: f32) -> u64 {
@@ -444,9 +449,22 @@ pub fn Frame.commit(mut f: Frame) {
     if f.clipboard_request is .Some(request) && !request.retired && (request.focus != f.focus ||
         request.trigger != f.popup_trigger() || request.depth != f.modal_depth) { retire_clipboard(mut f) }
     if !f.order.contains(f.hover) { f.hover = 0 }
-    if f.pressed != 0 && (!f.order.contains(f.pressed) || list_owner(f.access,f.pressed) != f.pressed_list) {
-        f.pressed = 0
+    if f.pressed != 0 && !f.order.contains(f.pressed) {
+        // A remounted tree item has a fresh native key. Resolve by path
+        // only after commit, and still require the live hit on release.
+        let key = 0u64
+        for pane in f.scrolls {
+            if pane.held_branch is .Some(held) && held.0 == f.pressed {
+                key = f.pressed
+                if f.find_key(pane.key,"${held.1}") is .Some(live) {
+                    key = if f.order.contains(live) { live } else { 0 }
+                }
+                break
+            }
+        }
+        f.pressed = key
     }
+    if f.pressed != 0 && list_owner(f.access,f.pressed) != f.pressed_list { f.pressed = 0 }
     commit_selection(mut f)
     f.slider_direct = 0
     if f.slider_grab.key != 0 {
@@ -595,9 +613,9 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
             if e.data.key == 2 && f.repost is .Some(held) {
                 // Hit-test on the newly exposed controls. A different menu,
                 // dialog, disabled control or an unmatched release consumes it.
-                let target = f.hit(held.1.x,held.1.y)
+                let target = pointer_hit(f,held.1.x,held.1.y) ?? 0
                 let matched = f.focused && f.pressed == 0 && f.popup_trigger() == held.0 &&
-                    target != 0 && target == f.hit(e.data.x,e.data.y) && f.ids.keys.contains("?secondary/$target")
+                    target != 0 && pointer_hit(f,e.data.x,e.data.y) == .Some(target) && f.ids.keys.contains("?secondary/$target")
                 let update = if matched { app.event(e,f,mut out) } else { Update.Quiet }
                 f.repost = .None
                 return update
@@ -727,7 +745,9 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
             f.hover = f.hit(e.data.x, e.data.y)
             if e.data.key == 1 {
                 f.releasing = f.pressed
-                if f.pressed == f.hover { activate = f.pressed }
+                if f.pressed != 0 && f.pressed == f.hover && pointer_hit(f,e.data.x,e.data.y) == .Some(f.pressed) {
+                    activate = f.pressed
+                }
                 f.pressed = 0
             }
         }

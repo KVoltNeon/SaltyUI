@@ -75,12 +75,15 @@ def check(proc, hwnd, capture=False):
     wait(1100, 362, lime)
     snap("wave")
     click(hwnd, 1137, 625)
-    wait(1145, 624, 0x544948)
+    post(hwnd, 0x200, 0, 860 | (689 << 16))
+    # Let the thumb settle on the left before sampling the unhovered rail.
+    wait(1126, 624, 0xffffff)
+    wait(1149, 624, 0x342d2c)
     click(hwnd, 1137, 668)
     post(hwnd, 0x200, 0, 860 | (689 << 16))
     wait(1123, 668, lime)
     click(hwnd, 1107, 36)  # Step one second while reduced.
-    wait(476, 706, lime)
+    wait(470, 706, lime)
     time.sleep(.65)
     if sample(527, 706) != 0x453c3b:
         raise RuntimeError("Reduced-motion mode kept running")

@@ -145,6 +145,41 @@ priv fn fraction_width(p: RowFraction, width: f32) -> f32 {
     std.num.clamp(width*p.part,p.minimum,p.maximum)
 }
 
+// Rune 4db55851, rune-el/src/el/layout/contents.rs. Resolve the declaration
+// tree first so a layout change cannot reparent a key or drop inherited text
+// styles. Only the layout and paint passes use the promoted children.
+priv struct ContentsGroup {
+    priv first: u64
+    priv last: u64
+    priv key: u64
+    priv parent: u64
+    priv name: str
+    priv role: Option<AccessibleRole>
+    priv label: str
+    priv value: str
+    priv state: AccessibleState
+}
+
+priv fn promote_contents(mut parent: El, move children: Vec<El>, recording: bool) {
+    for c in move children {
+        if !c.boxless { parent.children.push(move c); continue }
+        if !c.open { continue }
+        let index = parent.groups.len()
+        let track = c.role.is_some() || (recording && c.id != 0)
+        if track {
+            let first = parent.children.len()
+            let state = c.group_state
+            state.disabled = state.disabled || c.inactive
+            parent.groups.push(ContentsGroup { first,last:first,key:c.id,parent:c.scope,
+                name:if c.logical.is_empty() { c.local_name.clone() } else { c.logical.clone() },
+                role:c.role,label:c.name.clone(),value:c.value.clone(),state })
+        }
+        let members = std.mem.replace(mut c.children,[])
+        promote_contents(mut parent,move members,recording)
+        if track { parent.groups[index].last = parent.children.len() }
+    }
+}
+
 // Closed descendants use a temporary namespace keyed by declaration order.
 // They never claim persistent paths, measure text or schedule motion.
 priv fn prepare_el(mut f: Frame, mut e: El, font: TextStyle, available: f32, mut names: Set<str>, theme: WidgetTheme,
@@ -152,6 +187,16 @@ priv fn prepare_el(mut f: Frame, mut e: El, font: TextStyle, available: f32, mut
     f.element_count += 1
     e.ordinal = f.element_count
     e.scope = scope
+    let group = e.boxless && slot.is_some()
+    if group {
+        if e.widget.is_some() || e.glyph.present() || !e.picture.is_empty() || !e.caption.is_empty() ||
+            e.viewport.is_some() || e.face_intent.is_some() || e.loading.is_some() {
+            f.failure = bad_view(e.local_name,"contents","Use a grouping container and put the control or content inside it")
+            return
+        }
+        e.fraction = .None
+        e.pin = .None
+    }
     if decorative && (e.has_press || e.viewport.is_some() || (e.widget is .Some(v) && !visual_content(v))) {
         f.failure = bad_view(e.local_name,"children","Keep visual button content decorative and put separate controls beside it")
         return
@@ -218,7 +263,8 @@ priv fn prepare_el(mut f: Frame, mut e: El, font: TextStyle, available: f32, mut
     if e.face_intent is .Some(.Loading) { e.inactive = true }
     check_element(mut f,e,scrolling)
     if f.failure.is_some() { return }
-    if e.presence.is_some() { prepare_presence(mut f,mut e,hidden,theme,interactive,scrolling) }
+    if group && !e.open { e.progress = 0.0 }
+    else if !group && e.presence.is_some() { prepare_presence(mut f,mut e,hidden,theme,interactive,scrolling) }
     if f.failure.is_some() { return }
     let closed = hidden || (!e.open && e.progress == 0.0)
     // An exiting subtree still paints and reserves IDs, but yields its popup.
@@ -240,13 +286,29 @@ priv fn prepare_el(mut f: Frame, mut e: El, font: TextStyle, available: f32, mut
     if e.type_size == 0.0 { e.type_size = font.size }
     let face = e.face ?? .System
     let w = if e.width >= 0.0 { e.width } else { available }
-    let inner = std.num.max(0.0,w-2.0*e.px)
+    let inner = if group { available } else { std.num.max(0.0,w-2.0*e.px) }
     let x = 0.0f32
     let y = 0.0f32
     if !closed && !e.caption.is_empty() {
         let index = request_label(mut f,e.caption,e.type_size,face.weight(e.weight),e.spacing_text)
         x = f.metrics.labels[index].width
         y = std.num.max(e.leading,f.metrics.labels[index].height)
+        if e.grid_baseline.is_some() {
+            // Rune 4db55851, rune-text/engine/spans.rs and breaker/mod.rs.
+            // Round the font metrics before splitting the leading. Keep the
+            // shift local to the line so fractional scrolling remains smooth.
+            let m = f.metrics.labels[index]
+            let scale = f.scale
+            let shift = 0.0f32
+            if !m.estimated && scale > 0.0 {
+                let ascent = (m.baseline*scale).round()
+                let descent = ((m.height-m.baseline)*scale).round()
+                let height = y*scale
+                let above = ascent+((height-ascent-descent)*0.5).floor()
+                shift = (above-height.round()*0.5)/scale-(m.baseline-m.height*0.5)
+            }
+            e.grid_baseline = .Some(shift)
+        }
         // Allow fractional text advances to survive subtraction of the parent's padding.
         x = std.num.max(0.0,x).ceil()
         y = y.ceil()
@@ -256,10 +318,33 @@ priv fn prepare_el(mut f: Frame, mut e: El, font: TextStyle, available: f32, mut
             control_size(mut f,v,.{ theme },400).width
         } else { inner }
     }
+    let promote = false
+    let child_slot = if group { slot ?? e.axis } else if e.packing.is_some() { Direction.Down } else { e.axis }
+    for child in mut e.children {
+        if child.boxless { promote = true }
+        if group {
+            child.promoted = true
+            if child.ink == 0 { child.ink = e.ink }
+            if child.selects.is_none() { child.selects = e.selects }
+            if e.keeps_selection { child.keeps_selection = true }
+            if e.inactive { child.inactive = true }
+            child.alpha *= e.alpha
+        }
+        prepare_el(mut f,mut child,.{ size: e.type_size, weight: e.weight, family: face },inner,
+            mut names,theme,child_scope,.Some(child_slot),closed,scrolling || e.viewport.is_some(),active,decorative || e.face_intent.is_some())
+        if f.failure.take() is .Some(issue) {
+            f.failure = child_issue(e.local_name,move issue)
+            return
+        }
+    }
+    if group { return }
+    if promote {
+        let items = std.mem.replace(mut e.children,[])
+        promote_contents(mut e,move items,f.recording)
+    }
     let prior = 0.0f32
     let has_header = false
-    let child_slot = if e.packing.is_some() { Direction.Down } else { e.axis }
-    for child in mut e.children {
+    for child in e.children {
         if (scrolling || e.viewport.is_some()) && child.sticky_inset.is_some() {
             if has_header || e.axis != .Down || e.packing.is_some() || child.pin.is_some() || e.row_layout is .Fixed(_) {
                 f.failure = bad_view(e.local_name,"sticky_top","Use one flowing header per measured column inside the scroller")
@@ -269,12 +354,6 @@ priv fn prepare_el(mut f: Frame, mut e: El, font: TextStyle, available: f32, mut
         }
         if e.viewport.is_some() && child.pin.is_some() {
             f.failure = bad_view(e.local_name,"scroll","Place absolute layers outside the scrolling column")
-            return
-        }
-        prepare_el(mut f,mut child,.{ size: e.type_size, weight: e.weight, family: face },inner,
-            mut names,theme,child_scope,.Some(child_slot),closed,scrolling || e.viewport.is_some(),active,decorative || e.face_intent.is_some())
-        if f.failure.take() is .Some(issue) {
-            f.failure = child_issue(e.local_name,move issue)
             return
         }
         if closed || child.pin.is_some() { continue }
@@ -504,10 +583,13 @@ priv fn el_children(mut f: Frame, e: El, box: Rect, parent: u64, theme: WidgetTh
     let (tracks,cursor) = el_flow(e,area)
     let prior = 0.0f32
     let header: Option<StickyHeader> = .None
+    let slots: Vec<Rect> = []
     for i in 0..e.children.len() {
         let c = e.children[i]
+        if !e.groups.is_empty() { slots.push(Rect.new(0.0,0.0,0.0,0.0)) }
         if c.progress == 0.0 && (!c.open || (c.pin.is_none() && e.axis != .Overlay)) { continue }
         let r = el_child_box(e,i,area,tracks,mut prior,mut cursor)
+        if !e.groups.is_empty() { slots[i] = r }
         if f.scrolling && c.sticky_inset is .Some(inset) {
             header = .Some(sticky_header(f,i,r,area.bottom(),offset.y,inset))
             continue
@@ -515,6 +597,7 @@ priv fn el_children(mut f: Frame, e: El, box: Rect, parent: u64, theme: WidgetTh
         let slot = if c.pin.is_some() { Direction.Overlay } else if e.packing.is_some() { Direction.Down } else { e.axis }
         render_el(mut f,c,r,parent,theme,decorative,origin,offset,mut masks,slot,snap_layout && c.pin.is_none(),parent_fade)
     }
+    if !e.groups.is_empty() { record_contents(mut f,e,area,slots,offset,masks,decorative) }
     if header is .Some(h) { paint_sticky(mut f,e,h,parent,theme,decorative,origin,offset,mut masks,parent_fade) }
 }
 

@@ -1,5 +1,18 @@
 namespace salty
 
+// Rune 4db55851 rune-core/tok.rs, neutral OKLCH (L, C, 265 degrees).
+// Keep the sRGB remainder for coverage blending. Each 16-bit field encodes
+// 32768 + 65536 * (unrounded channel - channel in the stock theme).
+priv fn row_ink_detail(color: u32) -> u64 {
+    match color {
+        0x1a1c1fff => 0xd3073ae01fcfu64 // 0.225, 0.006
+        0x606369ff => 0xdd10bb94a135u64 // 0.500, 0.010
+        0xeff0f2ff => 0x7f1084179a99u64 // 0.955, 0.003
+        0xa2a5aaff => 0x84ed0b3438c1u64 // 0.720, 0.008
+        _ => 0
+    }
+}
+
 priv fn el_label(mut f: Frame, e: El, rect: Rect, theme: WidgetTheme, parent: u64, decorative: bool, masks: [ElMask], over: f32) {
     let family = e.face ?? .System
     let weight = family.weight(e.weight)
@@ -20,7 +33,16 @@ priv fn el_label(mut f: Frame, e: El, rect: Rect, theme: WidgetTheme, parent: u6
         !(e.role is .Some(.SpinButton) | .Some(.Link)) && !e.caption.contains("\n") {
         f.changing_label(key,rect,e.caption,e.type_size,theme.text,weight,e.spacing_text)
         if f.recording { fit = f.fit_text(rect,e.caption,font) }
-    } else { fit = f.label(rect,e.caption,font) }
+    } else {
+        let line = rect
+        if e.grid_baseline is .Some(shift) {
+            line.y = row_ink_y(f,rect.y)+shift
+            let direct = f.scrolling && f.pending_scrolls[f.pending_scrolls.len()-1].ink != .Atlas
+            let ink = row_ink_detail(theme.text)
+            fit = layout_label(mut f,line,e.caption,font_style(font,theme),true,[],0,0,
+                ink | if direct && ink != 0 { 1u64 << 48 } else { 0u64 })
+        } else { fit = f.label(line,e.caption,font) }
+    }
     if e.role is .Some(.Link) && shown && !f.paint_only {
         if fit.shortened && e.hint.is_empty() { f.tooltip(key,rect,e.caption,theme,TOOLTIP_DELAY_MS) }
         let opacity = if f.has_focus(key) && f.pointer_focus != key { 1.0 } else { over }
@@ -71,6 +93,37 @@ priv fn el_visible(rect: Rect, masks: [ElMask], paint: bool = false) -> bool {
     masks.len() < 2 || mask_center(rect,masks,paint).is_some()
 }
 
+// Read the same slots used for drawing, including wrapped rows and scroll
+// offsets. The union describes the group, but a gap inside it is never a hit.
+priv fn record_contents(mut f: Frame, e: El, area: Rect, slots: [Rect], offset: Point,
+    masks: [ElMask], decorative: bool) {
+    for g in e.groups {
+        let target = Rect.new(area.x-e.px,area.y-e.py,0.0,0.0)
+        let empty = true
+        for i in g.first..g.last {
+            let r = slots[i]
+            if r.w <= 0.0 && r.h <= 0.0 { continue }
+            target = if empty { r } else { target.cover(r) }
+            empty = false
+        }
+        let box = Rect.new(target.x+offset.x,target.y+offset.y,target.w,target.h)
+        let clip = f.bounds.intersect(box)
+        let visible = el_visible(clip,masks)
+        if visible && !decorative && !f.paint_only && g.role is .Some(role) {
+            if !f.access.add(g.key,role,g.label,g.value,clip,g.state) {
+                f.failure = bad_view(g.name,"key","Give the group a unique name and valid state")
+                return
+            }
+        }
+        if f.recording {
+            let role = if g.role is .Some(r) { role_name(semantic_role(r)) } else { "group" }
+            f.details.push(ControlInfo { key:g.key,parent:g.parent,name:g.name.clone(),role:move role,
+                label:g.label.clone(),bounds:box,target,hit:Rect.new(box.x,box.y,0.0,0.0),clip:f.bounds,
+                visible,exiting:f.paint_only,moving:!same_box(target,box) })
+        }
+    }
+}
+
 // Return a visible y for a focused control when an edge alignment misses.
 priv fn mask_center(rect: Rect, masks: [ElMask], paint: bool = false) -> Option<f32> {
     // Vertical slices of the common clip have a convex top and concave bottom.
@@ -109,10 +162,11 @@ priv fn mask_center(rect: Rect, masks: [ElMask], paint: bool = false) -> Option<
     .None
 }
 
-priv fn render_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: WidgetTheme,
+priv fn render_el(mut f: Frame, e: El, target: Rect, layout_parent: u64, inherited: WidgetTheme,
     decorative: bool, origin: Point, offset: Point, mut masks: Vec<ElMask>,
     slot: Direction = .Overlay, snap_layout: bool = false, parent_fade: f32 = 1.0) {
     if f.failure.is_some() || !e.open && e.progress == 0.0 { return }
+    let parent = if e.promoted && e.scope != 0 { e.scope } else { layout_parent }
     // The sampled allocation already moves siblings. Applying a second
     // rectangle spring would separate their edges from the growing clip.
     let resolved = snap_layout || e.reflowing || e.direct_layout || e.viewport.is_some()
@@ -256,11 +310,23 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     let visible = el_visible(f.bounds.intersect(box),masks,e.loading.is_some())
     // A clipped overscan row keeps no selected ink. Reduced motion retains
     // only a transparent starting point for a fresh keyboard selection.
+    let detail = 0u32
+    let neutral: Option<bool> = if e.stock_motion is .Some(.Neutral { dark }) { .Some(dark) } else { .None }
     if moving && data && f.reduced_motion && !snap {
-        if visible { bg = mix_color(0,e.background,reduced_row_progress(mut f,key,641,e.chosen,start)) }
+        if visible {
+            let amount = reduced_row_progress(mut f,key,641,e.chosen,start)
+            if neutral.is_some() && amount > 0.0 {
+                let c = tint_lanes(e.background,false,neutral)
+                let (color,part) = selection_color(c.r*amount,c.g*amount,c.b*amount,c.a*amount)
+                detail = part
+                bg = if amount >= 1.0 { e.background } else { color }
+            } else { bg = mix_color(0,e.background,amount) }
+        }
         else if !e.chosen { let _ = reduced_row_progress(mut f,key,641,false,start,0.0) }
     } else if moving && (!data || visible) {
-        bg = palette_tint(mut f,key,641,bg,curve,0,start,snap,perceptual)
+        let (color,part) = palette_sample(mut f,key,641,bg,curve,0,start,snap,perceptual,neutral)
+        detail = part
+        bg = color
     }
     let prior_passive = f.paint_only
     let first_target = f.order.len()
@@ -328,9 +394,19 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
                 if !e.chosen {
                     let proxy = if role is .ColumnHeader { header_grip(f,e) } else { 0 }
                     let hot = control_hovered(f,key,false,proxy)
-                    over = if data && f.reduced_motion && !snap {
-                        reduced_row_progress(mut f,key,319,hot,start,if hot { 0.0 } else { theme.motion.hover })
-                    } else { control_hover_progress(mut f,key,theme,control_start(f),hot) }
+                    let since = control_start(f)
+                    if role is .TreeItem && f.scrolling {
+                        let pane = f.pending_scrolls[f.pending_scrolls.len()-1]
+                        if pane.hover_before_reflow != 0 { hot = key == pane.hover_before_reflow }
+                        if pane.held_branch is .Some(held) && e.row_layout is .Branch(node) &&
+                            node.id == held.1 && f.pointer is .Some(p) && box.contains(p.x,p.y) { hot = true }
+                        if key == pane.fading_hover { since = f.animation.painted_ns }
+                    }
+                    // A header follows its grip directly. Only the hover color
+                    // fades when the pointer moves past a resize limit.
+                    over = if f.reduced_motion && (!snap || role is .ColumnHeader) {
+                        reduced_row_progress(mut f,key,319,hot,since,if hot { 0.0 } else { theme.motion.hover })
+                    } else { control_hover_progress(mut f,key,theme,since,hot) }
                 }
             } else if e.keyboard is .PadDigit | .PadUtility {
                 let down = f.pressed == key && f.hover == key
@@ -345,6 +421,11 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
                 }
             }
         }
+    } else if f.scrolling && e.row_layout is .Branch(node) && node.closed.is_some() &&
+        f.pending_scrolls[f.pending_scrolls.len()-1].held_branch is .Some(held) &&
+        held.1 == node.id && f.pointer is .Some(p) && box.contains(p.x,p.y) {
+        // A departing row keeps the wash of its captured path without a hit.
+        over = 1.0
     } else if hover_group && live && !e.inactive {
         let hot = f.hover != 0 && (f.pointer.is_none() || f.pointer is .Some(p) && box.contains(p.x,p.y)) && el_owns_hover(f,e)
         over = sample_hover(mut f,key,hot)
@@ -389,7 +470,17 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     } else if e.stop is .Some(end) {
         let stop = if moving { palette_tint(mut f,key,645,end,curve,0,start,snap,perceptual) } else { end }
         f.gradient(box,bg,stop,radius,e.down)
-    } else { f.scene.fill(box,bg,radius) }
+    } else { scene_shape(mut f.scene,box,bg,radius,0.0,detail) }
+    // Rune paints the row or header wash behind its contents.
+    let row_wash = data || e.role is .Some(.ColumnHeader)
+    let wash = if interactive && over > 0.0 && e.wash != 0 { mix_color(0,e.wash,over) } else { 0 }
+    if row_wash && wash != 0 {
+        let part = if e.row_layout is .Branch(_) { tree_hover_detail(e.wash,over) } else { 0 }
+        scene_shape(mut f.scene,box,wash,radius,0.0,part)
+    }
+    // Rows supply their own edge coverage. Clip only the children so ink
+    // blends with the painted surface after the row background.
+    if row_wash { inside = f.scene.len() }
     if !e.picture.is_empty() {
         let crop = e.crop
         crop.radius = radius
@@ -452,7 +543,7 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     }
     if shifted { mark_moving(mut f,first_target) }
     else if snap_layout { mark_reflow_hits(mut f,first_target) }
-    if !e.children.is_empty() || e.viewport.is_some() {
+    if !e.children.is_empty() || !e.groups.is_empty() || e.viewport.is_some() {
         let next_origin = if moving { Point { x: target.x, y: target.y } } else { origin }
         // Loading wakes follow painted pixels. Ordinary input clipping
         // still requires the author's explicit guarded() choice.
@@ -474,13 +565,14 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     f.group_hover = group
     f.scroll_clip = row_clip
     f.bounds = previous
-    if interactive && over > 0.0 && e.wash != 0 { f.scene.fill(box,mix_color(0,e.wash,over),radius) }
-    if e.mask {
+    // The wash already draws the rounded edge. Masking it again squares
+    // partial pixel coverage as the row moves between device pixels.
+    if e.mask && radius > 0.0 {
         f.scene.clip_rounded_from(inside,box,radius)
-        if radius > 0.0 {
-            for i in first_ring..f.panel_rings.len() { f.panel_rings[i].masks.push(ElMask { box,radius }) }
-        }
+        for i in first_ring..f.panel_rings.len() { f.panel_rings[i].masks.push(ElMask { box,radius }) }
     }
+    if !row_wash && wash != 0 { f.scene.fill(box,wash,radius) }
+    if e.mask && radius == 0.0 { f.scene.clip_rounded_from(inside,box,radius) }
     if outline != 0 { f.scene.stroke(box,outline,radius,e.stroke) }
     if active && !f.reduced_motion { apply_button_scale(mut f,first,box,style,over,pressure) }
     if e.inactive && e.dim_disabled && !(e.face_intent is .Some(.Loading)) { alpha *= 0.48 }

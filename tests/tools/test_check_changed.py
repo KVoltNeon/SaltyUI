@@ -612,7 +612,7 @@ class CheckChangedMappingTests(unittest.TestCase):
                 self.assertIn("tests/reflow_tests.blood", argv)
                 self.assertNotIn("tests/form_field_tests.blood", argv)
 
-        for path in ("tests/consumer/recipes.blood.in", "tests/consumer/starter.blood.in"):
+        for path in ("tests/consumer/recipes.blood.in", "tests/consumer/starter.blood.in", "assets/Inter.ttc"):
             for win in (True, False):
                 with self.subTest(template=path, is_windows=win):
                     plan = self._plan([path], is_windows=win)

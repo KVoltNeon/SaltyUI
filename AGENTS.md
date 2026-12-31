@@ -1,5 +1,9 @@
 # SaltyUI
 
+The goal for SaltyUI is a full 1:1 port of [pinned Rune](upstream.lock.json) to BLOOD, published under the SaltyUI name. Use the `rune_study` source as the contract across APIs, runtime, controls, rendering, accessibility, tools and platform behavior. Keep the implementation independent of Rust and preserve upstream attribution. Avoid SaltyUI-only behavior. Preserve existing compatibility obligations.
+
+Work through [missing Rune capabilities](docs/engineering/rune-parity.md) first, then bring partial capabilities to 1:1. Follow an item through implementation, comparison and review. Keep new gaps open and record deferred dependencies. A replay proves only the cases it exercises. On the user's Windows setup run all GUI tests serially on DISPLAY2 at 96 DPI and verify placement.
+
 Read [BOARD.md](BOARD.md) before choosing work, and start code lookups from [docs/agent-map.md](docs/agent-map.md) instead of scanning the full repository. Inspect Git status and recent history. Keep framework changes confined to this repository and preserve unrelated changes. Put external checkouts, reference apps, captures and comparison binaries in a sibling `SaltyUI-references` directory.
 
 ## Keep SaltyUI lean

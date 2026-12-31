@@ -38,6 +38,7 @@ priv fn BoxMotion.rect(m: BoxMotion) -> Rect {
 priv struct TintMotion {
     priv surface: u32
     priv perceptual: bool
+    priv neutral: bool = false
     priv target: LinearColor
     priv r: Motion
     priv g: Motion
@@ -381,37 +382,108 @@ pub fn Frame.animate_color(mut f: Frame, key: u64, property: u64, target: u32, c
 
 // All four spring lanes share their curve. As in control_color, we can
 // interpolate cube roots of LMS directly for perceptual stock transitions.
-priv fn tint_lanes(rgba: u32, perceptual: bool) -> LinearColor {
+// Rune 4db55851 rune-core/tok.rs accent(0) and rune-kit-core/tree/item.rs.
+// Keep the neutral OKLCH hue and opacity intact through the animation.
+priv fn tint_lanes(rgba: u32, perceptual: bool, neutral: Option<bool>) -> LinearColor {
+    if neutral is .Some(dark) {
+        let a = if rgba == 0 { 0.0f32 } else if dark { 0.24*255.0 } else { 0.2*255.0 }
+        let (sin,cos) = (std.f32.TAU*(256.0/360.0)).sin_cos()
+        return LinearColor { rgba,a,r:a*(if dark { 0.66 } else { 0.6 }),g:a*0.17*cos,b:a*0.17*sin }
+    }
     if !perceptual { return linear_color(rgba) }
     let a = (rgba & 255).to_f32()
     let (l,m,s) = root_lms(rgba)
     LinearColor { rgba,a,r:l*a,g:m*a,b:s*a }
 }
 
-// Stock ink and fill must cross a light/dark boundary as a pair. Interpolating
-// both separately can erase all contrast halfway through the palette change.
+// Rune rune-motion props.rs and layer.rs settle OKLab channels independently.
+priv fn finish_tint_lane(mut m: Motion) {
+    let .Some(.Spring { seconds,bounce }) = m.track else { return }
+    let x = m.value()-m.target
+    let v = m.velocity()
+    let eps = 255.0f32/1024.0
+    if bounce != 0.0 || x.abs() > eps || v.abs() > eps*10.0 { return }
+    let b = v+std.f32.TAU/seconds*x
+    if x*b >= 0.0 && v*b <= 0.0 && v.abs() >= b.abs() { m.finish() }
+}
+
+// Preserve the fractional premultiplied bytes for partially covered pixels.
+priv fn box_fraction(value: f32) -> u32 {
+    std.num.clamp(128.0+256.0*(value-value.round()),0.0,255.0).round().to_u32()
+}
+
+// Neutral hover from Rune 4db55851 tok.rs, before modulating by coverage.
+priv fn tree_hover_detail(wash: u32, amount: f32) -> u32 {
+    if wash == control_hover(WidgetTheme.dark()) {
+        let value = box_fraction(0.016f32*255.0*amount)
+        return value*0x01010101
+    }
+    if wash != control_hover(WidgetTheme.light()) { return 0 }
+    let alpha = 0.07f32*255.0*amount
+    if alpha < 0.5 { return 0 }
+    let (sin,cos) = (std.f32.TAU*(265.0/360.0)).sin_cos()
+    let (_,part) = selection_color(0.2,0.01*cos,0.01*sin,1.0,alpha)
+    part
+}
+
+priv fn selection_color(l: f32, a: f32, b: f32, alpha: f32, override_alpha: f32 = 0.0) -> (u32,u32) {
+    if alpha < 0.5 { return (0,0) }
+    let coverage = if override_alpha > 0.0 { override_alpha } else { std.num.min(255.0,alpha) }
+    let (r,g,blue) = lms_rgb((l+0.39633778*a+0.21580376*b)/alpha,(l-0.105561346*a-0.06385417*b)/alpha,
+        (l-0.08948418*a-1.2914855*b)/alpha)
+    let detail = (box_fraction(srgb_unit(r)*coverage) << 24) | (box_fraction(srgb_unit(g)*coverage) << 16) |
+        (box_fraction(srgb_unit(blue)*coverage) << 8) | box_fraction(coverage)
+    let rgba = (encode_srgb(r,coverage) << 24) | (encode_srgb(g,coverage) << 16) |
+        (encode_srgb(blue,coverage) << 8) | coverage.round().to_u32()
+    (rgba,detail)
+}
+
 priv fn palette_tint(mut f: Frame, key: u64, property: u64, target: u32, curve: Curve, surface: u32,
     changed_ns: u64 = 0, snap: bool = false, perceptual: bool = false) -> u32 {
+    let (color,_) = palette_sample(mut f,key,property,target,curve,surface,changed_ns,snap,perceptual,.None)
+    color
+}
+
+// Stock ink and fill must cross a light/dark boundary as a pair. Interpolating
+// both separately can erase all contrast halfway through the palette change.
+priv fn palette_sample(mut f: Frame, key: u64, property: u64, target: u32, curve: Curve, surface: u32,
+    changed_ns: u64 = 0, snap: bool = false, perceptual: bool = false, neutral: Option<bool> = .None) -> (u32,u32) {
     let m = if !snap && f.animation.colors.find(key, property) is .Some(i) &&
-        f.animation.colors.live[i].value.surface == surface && f.animation.colors.live[i].value.perceptual == perceptual {
+        f.animation.colors.live[i].value.surface == surface && f.animation.colors.live[i].value.perceptual == perceptual &&
+        f.animation.colors.live[i].value.neutral == neutral.is_some() {
         let old = f.animation.colors.live[i].value
-        let t = if target == old.target.rgba { old.target } else { tint_lanes(target,perceptual) }
+        let t = if target == old.target.rgba { old.target } else { tint_lanes(target,perceptual,neutral) }
         TintMotion {
-            surface, perceptual, target: t, r: f.sample_motion(old.r, t.r, curve, changed_ns), g: f.sample_motion(old.g, t.g, curve, changed_ns),
-            b: f.sample_motion(old.b, t.b, curve, changed_ns), a: f.sample_motion(old.a, t.a, curve, changed_ns)
+            surface, perceptual, target: t, r: f.motion_at(old.r, t.r, curve, changed_ns), g: f.motion_at(old.g, t.g, curve, changed_ns),
+            b: f.motion_at(old.b, t.b, curve, changed_ns), a: f.motion_at(old.a, t.a, curve, changed_ns)
         }
     } else {
-        let t = tint_lanes(target,perceptual)
+        let t = tint_lanes(target,perceptual,neutral)
         TintMotion { surface, perceptual, target: t, r: Motion.new(t.r), g: Motion.new(t.g), b: Motion.new(t.b), a: Motion.new(t.a) }
     }
+    if neutral.is_some() {
+        m.neutral = true
+        finish_tint_lane(mut m.r)
+        finish_tint_lane(mut m.g)
+        finish_tint_lane(mut m.b)
+        finish_tint_lane(mut m.a)
+    }
     f.animation.colors.next.push(.{ key, id: property, value: m })
-    if !(m.r.active() || m.g.active() || m.b.active() || m.a.active()) { return target }
+    if !(m.r.active() || m.g.active() || m.b.active() || m.a.active()) {
+        if m.neutral && target != 0 {
+            let (_,detail) = selection_color(m.r.value(),m.g.value(),m.b.value(),m.a.value())
+            return (target,detail)
+        }
+        return (target,0)
+    }
+    f.animation.playing = true
+    if m.neutral { return selection_color(m.r.value(),m.g.value(),m.b.value(),m.a.value()) }
     let alpha = m.a.value()
-    if alpha < 0.5 { return 0 }
+    if alpha < 0.5 { return (0,0) }
     let byte = std.num.min(alpha, 255.0).round().to_u32()
-    if perceptual { return encode_lms(m.r.value()/alpha,m.g.value()/alpha,m.b.value()/alpha,byte) }
-    (encode_srgb(m.r.value() / alpha) << 24) | (encode_srgb(m.g.value() / alpha) << 16) |
-        (encode_srgb(m.b.value() / alpha) << 8) | byte
+    if perceptual { return (encode_lms(m.r.value()/alpha,m.g.value()/alpha,m.b.value()/alpha,byte),0) }
+    ((encode_srgb(m.r.value() / alpha) << 24) | (encode_srgb(m.g.value() / alpha) << 16) |
+        (encode_srgb(m.b.value() / alpha) << 8) | byte,0)
 }
 
 priv fn disclosure_curve(open: bool, enter_ms: u32, exit_ms: u32) -> Curve {

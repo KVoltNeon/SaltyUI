@@ -1,0 +1,167 @@
+namespace salty
+
+// Rune 4db55851 rune-headless/pull_to_refresh and rune-el/el/layout_watch
+// (MIT copyright 2026 Anomaly, see NOTICE.md).
+@derive(Copy, Eq)
+pub enum PullReply { Ignored, Changed, Refresh }
+
+@derive(Copy, Eq)
+pub enum PullPhase { Idle, Pulling, Armed, Refreshing, AwaitingReset }
+
+@derive(Copy, Eq)
+pub enum PullSource { None, Direct, Momentum, EdgeReturn, Programmatic }
+
+@derive(Copy)
+pub enum PullEvent {
+    Scroll { offset_y: f32, source: PullSource }
+    Release, Cancel, SetRefreshing(bool), SetDisabled(bool), Trigger
+}
+
+@derive(Copy, Eq)
+pub enum PullEffect { None, ArmedHaptic, Disarmed, Refresh }
+
+/// Deliver the optional progress update after the edge effect.
+@derive(Copy)
+pub struct PullChange {
+    pub effect: PullEffect
+    pub progress: Option<f32>
+}
+
+/// One operation per viewport. The app owns the refresh work and indicator.
+@derive(Copy)
+pub struct PullToRefresh {
+    priv threshold: f32 = 64.0
+    priv disabled: bool = false
+    priv phase: PullPhase = .Idle
+    priv distance: f32 = 0.0
+    priv past_top: bool = false
+    priv key: u64 = 0
+    priv x: f32 = 0.0
+    priv y: f32 = 0.0
+}
+
+pub fn PullToRefresh.new(threshold: f32 = 64.0) -> PullToRefresh {
+    PullToRefresh { threshold: if threshold.is_finite() && threshold > 0.0 { threshold } else { 64.0 } }
+}
+
+pub fn PullToRefresh.phase(p: PullToRefresh) -> PullPhase { p.phase }
+pub fn PullToRefresh.distance(p: PullToRefresh) -> f32 { p.distance }
+pub fn PullToRefresh.refreshing(p: PullToRefresh) -> bool { p.phase == .Refreshing }
+pub fn PullToRefresh.disabled(p: PullToRefresh) -> bool { p.disabled }
+pub fn PullToRefresh.raw_progress(p: PullToRefresh) -> f32 {
+    if p.refreshing() { 1.0 } else { p.distance/p.threshold }
+}
+
+pub fn PullToRefresh.progress(p: PullToRefresh) -> f32 { std.num.min(1.0,p.raw_progress()) }
+
+/// Negative offsets are above the top. Only a direct pull can cross the threshold.
+/// Keep observing offsets during work so completion knows whether to await a reset.
+pub fn PullToRefresh.step(mut p: PullToRefresh, event: PullEvent) -> PullChange {
+    let before = p.progress()
+    let old = p.phase
+    let start = false
+    match event {
+        .Scroll { offset_y, source } => {
+            if offset_y.is_finite() { p.past_top = offset_y < 0.0 }
+            let distance = if offset_y.is_finite() && offset_y < 0.0 { -offset_y } else { 0.0 }
+            if source != .Direct { p.key = 0 }
+            if old == .AwaitingReset {
+                if distance == 0.0 { p.phase = .Idle }
+            } else if old != .Refreshing && !p.disabled {
+                if source == .Direct && distance > 0.0 {
+                    p.distance = distance
+                    p.phase = if distance >= p.threshold { .Armed } else { .Pulling }
+                } else {
+                    // Leaving a direct pull implies a release, except on a
+                    // programmatic restore or a direct reversal to the top.
+                    start = old == .Armed && source != .Direct && source != .Programmatic
+                    p.phase = .Idle
+                }
+            }
+        }
+        .Release => {
+            p.key = 0
+            start = old == .Armed && !p.disabled
+            if old is .Pulling | .Armed { p.phase = .Idle }
+        }
+        .Cancel => {
+            p.key = 0
+            if old == .Armed && p.past_top { p.phase = .AwaitingReset }
+            else if old is .Pulling | .Armed { p.phase = .Idle }
+        }
+        .SetDisabled(value) => {
+            p.disabled = value
+            if value {
+                p.key = 0
+                if old is .Pulling | .Armed { p.phase = .Idle }
+            }
+        }
+        .SetRefreshing(value) => {
+            if value { p.key = 0; p.phase = .Refreshing }
+            else if old == .Refreshing {
+                p.phase = if p.past_top { .AwaitingReset } else { .Idle }
+            }
+        }
+        .Trigger => start = !p.disabled && old != .Refreshing
+    }
+    if start { p.key = 0; p.phase = .Refreshing }
+    if !(p.phase is .Pulling | .Armed) { p.distance = 0.0 }
+    let change = PullChange { effect: .None, progress: .None }
+    if start { change.effect = .Refresh }
+    else if old != .Armed && p.phase == .Armed { change.effect = .ArmedHaptic }
+    else if old == .Armed && p.phase != .Armed && !p.refreshing() { change.effect = .Disarmed }
+    let after = p.progress()
+    if (before-after).abs() > std.f32.EPSILON { change.progress = .Some(after) }
+    change
+}
+
+pub fn PullToRefresh.set_disabled(mut p: PullToRefresh, disabled: bool) {
+    let _ = p.step(.SetDisabled(disabled))
+}
+
+/// Use the same guard from an accessible Refresh button as from a pull.
+pub fn PullToRefresh.trigger(mut p: PullToRefresh) -> bool { p.step(.Trigger).effect == .Refresh }
+
+pub fn PullToRefresh.finish(mut p: PullToRefresh) { let _ = p.step(.SetRefreshing(false)) }
+
+priv fn pull_ready(f: Frame, key: u64) -> bool {
+    key != 0 && f.has_focus(key) && f.pending_focus.is_none() && captured_press(f,key) &&
+        f.scrolls.any({ pane => pane.active && pane.key == key && pane.cursor.is_none() &&
+            pane.origin == 0.0 && pane.input.goal == 0.0 && pane.input.request == 0 && pane.input.grip.is_none() })
+}
+
+/// Pass the committed scroll key on every event. Only a direct downward
+/// drag on the viewport itself can arm. Buttons and the thumb keep capture.
+pub fn PullToRefresh.handle(mut p: PullToRefresh, e: Event, f: Frame, key: u64) -> PullReply {
+    if p.refreshing() || p.disabled { return .Ignored }
+    let before = p.progress()
+    if e.kind == .Down {
+        let _ = p.step(.Cancel)
+        if e.data.key == 1 && f.pressed == key && pull_ready(f,key) {
+            let _ = p.step(.Scroll { offset_y: 0.0, source: .None })
+            p.key = key
+            p.x = e.data.x
+            p.y = e.data.y
+        }
+        return .Ignored
+    }
+    if p.key == 0 { return .Ignored }
+    let up = e.kind == .Up && e.data.key == 1
+    if p.key != key || !pull_ready(f,key) || e.kind is .Wheel | .Blur | .Cancel | .Close | .KeyDown | .Activate {
+        let _ = p.step(.Cancel)
+        // Leave ordinary wheel and key navigation to the existing dispatcher.
+        return if before > 0.0 && (e.kind is .Move | .Cancel | .Blur || e.kind == .KeyDown && e.data.key == 27) {
+            .Changed
+        } else { .Ignored }
+    }
+    if e.kind != .Move && !up { return .Ignored }
+    let dx = (e.data.x-p.x).abs()
+    let dy = e.data.y-p.y
+    if !dx.is_finite() || !dy.is_finite() || (before == 0.0 && (dy < -4.0 || dx > 4.0 && dx >= dy)) {
+        let _ = p.step(.Cancel)
+    } else if up {
+        if dy < p.threshold { let _ = p.step(.Scroll { offset_y: -dy, source: .Direct }) }
+        if p.step(.Release).effect == .Refresh { return .Refresh }
+    } else { let _ = p.step(.Scroll { offset_y: -dy, source: .Direct }) }
+    if p.progress() != before { .Changed } else { .Ignored }
+}

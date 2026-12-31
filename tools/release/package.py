@@ -84,8 +84,8 @@ def app_files(version, data):
     )
     return {
         **{f"assets/atlas/{i}.jpg": (ROOT / f"assets/atlas/{i}.jpg").read_bytes() for i in range(7)},
-        **{f"assets/{name}": (ROOT / "assets/sona" / name).read_bytes()
-           for name in ("InterVariable.ttf", "Inter-LICENSE.txt")},
+        "assets/Inter.ttc": (ROOT / "assets/Inter.ttc").read_bytes(),
+        "assets/Inter-LICENSE.txt": source_bytes(ROOT / "assets/sona/Inter-LICENSE.txt"),
         "assets/atlas/README.md": source_bytes(ROOT / "tools/release/artwork.md"),
         "workspace.blood": workspace,
         "desk/main.blood": main,

@@ -1,0 +1,169 @@
+namespace salty
+
+// Direct manipulation formulas follow Rune 4db55851, rune-motion/src/gesture.rs
+// and curve.rs (MIT, 2026 Anomaly). Use logical units and units per second.
+@derive(Copy)
+priv struct DragSample {
+    priv time_ns: u64 = 0
+    priv at: Point = .{ x: 0.0, y: 0.0 }
+}
+
+/// Recent positions for one pointer. Record down, move and up in event order.
+pub struct VelocityTracker {
+    priv samples: [DragSample; 20]
+    priv next: u64
+    priv count: u64
+}
+
+pub fn VelocityTracker.new() -> VelocityTracker {
+    VelocityTracker { samples: [DragSample {}; 20], next: 0, count: 0 }
+}
+
+pub fn VelocityTracker.reset(mut tracker: VelocityTracker) {
+    tracker.next = 0
+    tracker.count = 0
+}
+
+pub fn VelocityTracker.add(mut tracker: VelocityTracker, time_ns: u64, at: Point) {
+    if !at.x.is_finite() || !at.y.is_finite() { return }
+    tracker.samples[tracker.next] = DragSample { time_ns, at }
+    tracker.next = (tracker.next + 1) % tracker.samples.len()
+    if tracker.count < tracker.samples.len() { tracker.count += 1 }
+}
+
+// Fit a line on each axis, sharing the time variance. Subtract event times
+// before converting to seconds so a long-running clock keeps its precision.
+pub fn VelocityTracker.velocity(tracker: VelocityTracker) -> Point {
+    let stopped = Point { x: 0.0, y: 0.0 }
+    if tracker.count < 2 { return stopped }
+    let size = tracker.samples.len()
+    let newest = tracker.next + size - 1
+    let end = tracker.samples[newest % size].time_ns
+    let later = end
+    let n = 0u64
+    let t = 0.0f64
+    let x = 0.0f64
+    let y = 0.0f64
+    for k in 0..tracker.count {
+        let sample = tracker.samples[(newest-k) % size]
+        let stamp = sample.time_ns
+        if stamp > later || later-stamp > 40000000 || end-stamp > 100000000 { break }
+        t -= (end-stamp).to_f64() / 1000000000.0
+        x += sample.at.x.to_f64()
+        y += sample.at.y.to_f64()
+        later = stamp
+        n += 1
+    }
+    if n < 2 { return stopped }
+    t /= n.to_f64()
+    x /= n.to_f64()
+    y /= n.to_f64()
+    let variance = 0.0f64
+    let dx = 0.0f64
+    let dy = 0.0f64
+    for k in 0..n {
+        let sample = tracker.samples[(newest-k) % size]
+        let dt = -(end-sample.time_ns).to_f64() / 1000000000.0 - t
+        variance += dt*dt
+        dx += dt*(sample.at.x.to_f64() - x)
+        dy += dt*(sample.at.y.to_f64() - y)
+    }
+    if variance <= 0.000000000001 { return stopped }
+    let vx = (dx/variance).to_f32()
+    let vy = (dy/variance).to_f32()
+    Point { x: if vx.is_finite() { vx } else { 0.0 }, y: if vy.is_finite() { vy } else { 0.0 } }
+}
+
+/// Positive travel and velocity point toward the action, such as closing a drawer.
+@derive(Copy)
+pub struct FlingRule {
+    pub min_distance: f32 = 24.0
+    pub velocity_threshold: f32 = 500.0
+    pub fraction: f32 = 0.35
+}
+
+pub fn FlingRule.commits(rule: FlingRule, travel: f32, velocity: f32, span: f32) -> bool {
+    if !travel.is_finite() || !velocity.is_finite() || !span.is_finite() ||
+        !rule.min_distance.is_finite() || !rule.velocity_threshold.is_finite() ||
+        !rule.fraction.is_finite() { return false }
+    if rule.velocity_threshold > 0.0 {
+        if velocity <= -rule.velocity_threshold { return false }
+        if velocity >= rule.velocity_threshold && travel >= std.num.max(rule.min_distance,0.0) { return true }
+    }
+    span > 0.0 && travel > span*std.num.clamp(rule.fraction,0.0,1.0)
+}
+
+/// Project travel with a speed multiplier per millisecond, normally 0.998 or 0.99.
+pub fn project_fling(origin: f32, velocity: f32, rate: f32 = 0.998) -> f32 {
+    if !origin.is_finite() { return 0.0 }
+    if !velocity.is_finite() || !(rate > 0.0 && rate < 1.0) { return origin }
+    let destination = origin + velocity/1000.0*rate/(1.0-rate)
+    if destination.is_finite() { destination } else { origin }
+}
+
+/// Signed displacement beyond an edge. A larger coefficient permits more motion.
+pub fn rubber_band(overshoot: f32, dimension: f32, coefficient: f32 = 0.55) -> f32 {
+    if overshoot.is_nan() || !dimension.is_finite() || dimension <= 0.0 ||
+        !coefficient.is_finite() || coefficient <= 0.0 { return 0.0 }
+    if overshoot == 0.0 { return overshoot }
+    let scaled = overshoot.abs()*coefficient
+    let denominator = scaled/dimension + 1.0
+    let distance = if denominator.is_finite() {
+        (1.0 - 1.0/denominator)*dimension
+    } else {
+        let size = dimension.to_f64()
+        let ratio = overshoot.abs().to_f64()*coefficient.to_f64()/size
+        ((1.0 - 1.0/(ratio+1.0))*size).to_f32()
+    }
+    if overshoot < 0.0 { -distance } else { distance }
+}
+
+/// Leave the raw drag unchanged inside the interval. A nonfinite bound opens that side.
+pub fn rubber_band_clamp(position: f32, low: f32, high: f32, dimension: f32) -> f32 {
+    let a = if low.is_finite() { low } else { -std.f32.INFINITY }
+    let b = if high.is_finite() { high } else { std.f32.INFINITY }
+    let lo = std.num.min(a,b)
+    let hi = std.num.max(a,b)
+    if !position.is_finite() {
+        if position > 0.0 && hi.is_finite() { return hi }
+        if lo.is_finite() { return lo }
+        return if hi.is_finite() { hi } else { 0.0 }
+    }
+    if position < lo { return lo + rubber_band(position-lo,dimension) }
+    if position > hi { return hi + rubber_band(position-hi,dimension) }
+    position
+}
+
+/// Continuous exponential slowdown. The rate constant is in inverse seconds.
+@derive(Copy)
+pub struct Decay {
+    pub rate: f32 = 2.002002
+}
+
+pub fn Decay.fast() -> Decay { Decay { rate: 10.050336 } }
+
+/// Convert a per-millisecond speed multiplier to a continuous rate constant.
+pub fn Decay.per_ms(multiplier: f32) -> Option<Decay> {
+    if !(multiplier > 0.0 && multiplier < 1.0) { return .None }
+    .Some(Decay { rate: -1000.0*multiplier.ln() })
+}
+
+priv fn decay_rate(decay: Decay) -> f64 {
+    let rate = if decay.rate.is_finite() { decay.rate } else { Decay {}.rate }
+    std.num.max(0.001f32,rate).to_f64()
+}
+
+/// Position and velocity at elapsed seconds, sampled from the same release each frame.
+pub fn Decay.sample(decay: Decay, origin: f64, velocity: f64, seconds: f64) -> (f64,f64) {
+    let k = decay_rate(decay)
+    let factor = if seconds > 0.0 { (-k*seconds).exp() } else { 1.0 }
+    (origin + velocity/k*(1.0-factor), velocity*factor)
+}
+
+/// Seconds until the absolute velocity reaches the specified speed, capped by limit.
+pub fn Decay.settling_duration(decay: Decay, velocity: f64, speed: f64, limit: f64) -> f64 {
+    if !velocity.is_finite() || !speed.is_finite() || speed <= 0.0 ||
+        velocity.abs() <= speed || !(limit > 0.0) { return 0.0 }
+    let duration = (velocity.abs()/speed).ln()/decay_rate(decay)
+    if duration.is_finite() { std.num.min(duration,limit) } else { 0.0 }
+}

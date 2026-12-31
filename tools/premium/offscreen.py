@@ -176,7 +176,7 @@ def stage_renderer(tmp, w, h):
         return
     package = (RUNTIME/"package.blood").read_text()
     package = replace_region(package, 'c_sources: ["native/window_win.cpp"', "\n        }",
-        'c_sources: ["native/render_win.cpp"]\n            libs: ["d2d1", "dwrite", "ole32", "uuid", "windowscodecs"]')
+        'c_sources: ["native/render_win.cpp"]\n            libs: ["d2d1", "dwrite", "ole32", "uuid", "windowscodecs", "gdi32"]')
     (tmp/"package.blood").write_text(package, encoding="utf8")
     for unused in ("services_win.cpp", "window_win.cpp"):
         (tmp/"native"/unused).unlink()
@@ -637,8 +637,8 @@ def main():
         if not args.app:
             args.app = ROOT/"desk/main.blood"
             args.assets = args.assets or ROOT/"assets"
-            if not args.font and (args.assets/"InterVariable.ttf").is_file():
-                args.font = args.assets/"InterVariable.ttf"
+            if not args.font and (args.assets/"Inter.ttc").is_file():
+                args.font = args.assets/"Inter.ttc"
             if args.factory == "scene()":
                 args.factory = "library()"
     if os.name != "nt" and not (sys.platform == "linux" and sys.byteorder == "little"):

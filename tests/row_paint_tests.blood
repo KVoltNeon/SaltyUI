@@ -40,13 +40,14 @@ test "reduced selection moves the cursor immediately and crossfades only the row
     assert a.table.selection.selected.remove(1) && a.table.selection.selected.insert(2)
     a.table.selection.cursor = 2
     // Rune 4db55851, 60 Hz. The 180 ms opacity tween includes the input frame.
-    for (ms,alpha) in [(100u64,1u32),(150,17),(200,45),(250,60),(300,61)] {
+    // Each row rounds its own alpha. At 166.67 ms Rune emits 0.655 and 60.545.
+    for (ms,leaving,entering) in [(100u64,60u32,1u32),(150,44,17),(200,16,45),(250,1,61),(300,0,61)] {
         draw_at(a,mut f,p,(1000+ms)*1000000)
         let second = f.find_key(f.identified("Files"),"2") ?? 0
         assert f.access.find(second,.TableRow,.{ selected:true }).is_some() && f.hit(10.0,66.0) == second
         assert f.scene.commands.any({ cmd => cmd is .Box { rect,stroke,.. } &&
             stroke == 1.0 && rect == Rect.new(0.5,58.5,263.0,27.0) })
-        assert row_alpha(f,58.0) == alpha && row_alpha(f,30.0) == 61-alpha
+        assert row_alpha(f,58.0) == entering && row_alpha(f,30.0) == leaving
         assert f.animating() == (ms < 300)
     }
     a.table.selection.selected.clear()
@@ -112,6 +113,66 @@ test "an overscan row mounts its current color on PageDown and never restores st
     }
 }
 
+test "fast wheel movement snaps the caption and cursor outline without moving the row boundary" {
+    let a = row_paint_probe()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,264.0,142.0))
+    let p = Packet { width:264.0,height:142.0 }
+    let out = Commands.new()
+    a.table.selection.cursor = 2
+    assert a.table.selection.selected.insert(2)
+    let metrics = TextMetrics { width:36.0,height:15.75,baseline:12.6 }
+    f.set_label_metrics("2/1",13.0,400,metrics)
+    draw_at(a,mut f,p,1000000000)
+    let owner = f.identified("Files")
+    let row = f.find_key(owner,"2") ?? 0
+    let _ = dispatch(mut a,mut f,.{ kind:.Wheel,time_ns:1048000000,data:.{ x:34.0,y:72.0,delta:-1.0 } },mut out)
+    draw_at(a,mut f,p,1048000000)
+    for (ms,top,ring) in [(80u64,53.875f32,53.875f32),(96,48.5,49.0)] {
+        draw_at(a,mut f,p,(1000+ms)*1000000)
+        assert f.hit(34.0,top) == row && f.hit(34.0,top-0.015625) != row
+        assert f.access.entry(row) is .Some(n) && n.y == top
+        assert f.scene.commands.any({ cmd => cmd is .Text { rect,weight,.. } && weight == 400 &&
+            (rect.y+(rect.h-metrics.height)*0.5+metrics.baseline-(ring+18.0)).abs() < 0.0001 })
+        assert f.scene.commands.any({ cmd => cmd is .Box { rect,stroke,.. } &&
+            stroke == 1.0 && rect == Rect.new(0.5,ring+0.5,263.0,27.0) })
+    }
+}
+
+test "wheel coordinates scroll the table without creating or moving a hovering pointer" {
+    for moved in [false,true] {
+        let a = row_paint_probe()
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,264.0,142.0))
+        let p = Packet { width:264.0,height:142.0 }
+        let out = Commands.new()
+        draw_at(a,mut f,p,1000000000)
+        if moved {
+            let _ = dispatch(mut a,mut f,.{ kind:.Move,time_ns:1010000000,data:.{ x:24.0,y:45.0 } },mut out)
+            draw_at(a,mut f,p,1010000000)
+        }
+        let _ = dispatch(mut a,mut f,.{ kind:.Wheel,time_ns:1020000000,data:.{ x:34.0,y:72.0,delta:-1.0 } },mut out)
+        draw_at(a,mut f,p,1020000000)
+        draw_at(a,mut f,p,1420000000)
+        assert f.scroll_info(f.identified("Files")) is .Some(info) && info.offset == 80.0
+        assert f.hit(24.0,45.0) != 0 && f.hit(34.0,72.0) != f.hit(24.0,45.0)
+        if moved {
+            assert f.pointer is .Some(pt) && pt.x == 24.0 && pt.y == 45.0
+            assert f.hover == f.hit(24.0,45.0)
+        } else { assert f.pointer.is_none() && f.hover == 0 && f.animation_deadline().is_none() }
+        assert row_alpha(f,62.0) == 0
+        if !moved {
+            // Rune keeps the moving outlines until the next overscan
+            // fill commits. The settled hit and offset must stay put.
+            let hit = f.hit(24.0,45.0)
+            assert f.scrolls[0].ink == .PendingFill
+            for (at,ink) in [(1436000000u64,ScrollInk.Last),(1452000000,ScrollInk.Atlas)] {
+                draw_at(a,mut f,p,at)
+                assert f.scrolls[0].ink == ink && f.hit(24.0,45.0) == hit
+                assert f.scroll_info(f.identified("Files")) is .Some(info) && info.offset == 80.0
+            }
+        }
+    }
+}
+
 test "a stationary pointer skips passing rows and recovers hover on a single wheel deadline" {
     let a = row_paint_probe()
     let f = Frame.new(0,0,Rect.new(0.0,0.0,264.0,142.0))
@@ -156,6 +217,7 @@ test "reduced tree arrival reverses across a retained exit without moving the li
     f.set_reduced_motion(true)
     let child = 0u64
     // Rune 4db55851, reduced alpha under open, close and reopen 50 ms apart.
+    // No intervening paint precedes the events, so each gets one 60 Hz step.
     for (ms,key,opacity) in [(0u64,0u64,1.0f32),(100,39,0.017),(150,37,0.269),
         (200,39,0.473),(250,0,0.533),(300,0,0.753),(350,0,0.989),(400,0,1.0)] {
         let now = (1000+ms)*1000000
@@ -196,6 +258,21 @@ test "reduced tree arrival reverses across a retained exit without moving the li
     }
 }
 
+test "tree guides apply presence before rounding neutral separator opacity" {
+    // Rune 4db55851. A departing light separator remains 33/255 at 16 ms.
+    let light = WidgetTheme.light()
+    let opacity = 1.0f32-Easing.EaseInOut.eval(16.0/180.0)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,264.0,142.0))
+    f.begin_at(.{ width:264.0,height:142.0 },1)
+    let branch = TreeSlot { id:2,depth:1,guide:light.divider }
+    let row = Rect.new(0.0,24.0,264.0,24.0)
+    f.scene.fill(row,0x12345678)
+    finish_tree_row(mut f,row,branch,0,opacity)
+    assert f.scene.is_balanced()
+    assert f.scene.commands[f.scene.len()-1] is .Box { rect,color,.. } &&
+        rect == Rect.new(14.0,24.0,1.0,24.0) && color == 0x00000021
+}
+
 // Rune 4db55851, tree/item.rs and containers/table/render.rs. The pane
 // shows keyboard focus separately from the multi-selection cursor.
 test "tree guides use the device grid and disabled labels retain their ink without an action" {
@@ -207,14 +284,18 @@ test "tree guides use the device grid and disabled labels retain their ink witho
     custom.divider = 0x815eb843
     for (t,ring,guide) in [(WidgetTheme.light(),0x007aff7fu32,0x00000021u32),
         (WidgetTheme.dark(),0x0a84ff7f,0xffffff0e),(custom,mix_color(0,custom.focus,0.45),custom.divider)] {
-        for (scale,x) in [(1.0f32,26.0f32),(2.0,25.5)] {
+        // A different page palette must not replace the tree's focus colors.
+        for (scale,x,mixed) in [(1.0f32,26.0f32,false),(2.0,25.5,false),(1.0,26.0,true)] {
             let f = Frame.new(0,0,Rect.new(0.0,0.0,288.0,212.0))
             f.focused = true
             f.set_reduced_motion(true)
+            let metrics = TextMetrics { width:36.0,height:15.75,baseline:12.6 }
             for at in [1u64,2u64] {
                 f.begin_at(.{ width:288.0,height:212.0,scale },at)
+                f.set_label_metrics("Child",t.size,400,metrics)
                 let rows = f.tree(tree,1u64,t)
-                assert f.show_actions<u64>(col().pad(12.0).child(rows.grow()),t)
+                let page = if mixed { WidgetTheme.light() } else { t }
+                assert f.show_actions<u64>(col().pad(12.0).child(rows.grow()),page)
                 f.commit()
                 assert f.scene.is_balanced()
                 if at == 1 { assert f.request_focus(f.identified("Folders")) }
@@ -223,13 +304,27 @@ test "tree guides use the device grid and disabled labels retain their ink witho
             let child = f.find_key(owner,"2") ?? 0
             let archive = f.find_key(owner,"3") ?? 0
             assert f.access.find(child,.TreeItem,.{ selected:true }).is_some()
+            let baseline = if scale == 1.0 { 53.0f32 } else { 52.5f32 }
+            assert f.scene.commands.any({ cmd => cmd is .Text { rect,first,last,.. } &&
+                std.text.from_utf8_lossy(f.scene.bytes[first..last]) == "Child" &&
+                (rect.y+(rect.h-metrics.height)*0.5+metrics.baseline-baseline).abs() < 0.0001 })
             assert f.access.find(archive,.TreeItem,.{ disabled:true }).is_some()
             assert !f.access.actionable(archive) && !f.animating()
             assert !f.scene.commands.any({ cmd => cmd is .Premium { kind,width,.. } && kind == 9 && width < 1.0 })
-            assert f.scene.commands.any({ cmd => cmd is .Box { rect,color,.. } &&
-                color == guide && rect == Rect.new(x,36.0,1.0,24.0) })
-            assert f.scene.commands.any({ cmd => cmd is .Box { rect,color,stroke,radius } &&
-                rect == Rect.new(12.5,36.5,263.0,23.0) && stroke == 1.0 && radius == 3.5 && color == t.focus })
+            let outlined = false
+            let guided = false
+            for cmd in f.scene.commands {
+                if cmd is .Box { rect,color,stroke,radius,.. } {
+                    if rect == Rect.new(12.5,36.5,263.0,23.0) && stroke == 1.0 && radius == 3.5 && color == t.focus {
+                        outlined = true
+                    }
+                    if rect == Rect.new(x,36.0,1.0,24.0) && color == guide {
+                        assert outlined
+                        guided = true
+                    }
+                }
+            }
+            assert guided
             assert f.scene.commands.any({ cmd => cmd is .Box { rect,color,stroke,.. } &&
                 rect == Rect.new(10.5,10.5,267.0,191.0) && stroke == 3.0 && color == ring })
             let fill = mix_color(0,t.focus,if t.focus == WidgetTheme.dark().focus { 0.24 } else { 0.20 })
@@ -239,12 +334,45 @@ test "tree guides use the device grid and disabled labels retain their ink witho
     }
 }
 
+test "a fractional row clips its content without masking the rounded hover edge twice" {
+    for radius in [0.0f32,4.0] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,264.0,142.0))
+        let box = Rect.new(0.0,78.546875,264.0,24.0)
+        let wash = control_hover(.{})
+        f.hover = 71
+        let row = el().absolute(box.x,box.y).size(box.w,box.h).clip().radius(radius)
+            .on_press(71,"Notes").hover(wash).child(el().size(4.0,4.0).fill(0x556677ff))
+        assert f.show(el().child(move row))
+        f.commit()
+        assert f.target_bounds(71) == .Some(box) && f.hit(34.0,90.0) == 71
+        let masked = false
+        let child = false
+        let seen = false
+        for cmd in f.scene.commands {
+            if cmd is .Premium { kind,.. } && (kind == 12 || kind == 13) { masked = kind == 12 }
+            if cmd is .Box { color,.. } && color == 0x556677ff { child = masked }
+            if cmd is .Box { color,rect,radius:r,.. } && color == wash {
+                assert child && rect == box && r == radius && masked == (radius == 0.0)
+                seen = true
+            }
+        }
+        assert seen && !masked && f.scene.is_balanced()
+    }
+}
+
+priv fn row_premultiplied(color: u32) -> u32 {
+    let a = color & 255
+    ((((color >> 24)*a+127)/255) << 24) |
+        (((((color >> 16) & 255)*a+127)/255) << 16) |
+        (((((color >> 8) & 255)*a+127)/255) << 8) | a
+}
+
 test "table wash enters immediately, fades on exit and leaves selected rows alone" {
     let table = Table.new("Files",[TableColumn { id:1,title:"Name",track:Track.minmax(30.0,400.0) }],true)
     assert table.selection.selected.insert(1)
-    for (t,opacity) in [(WidgetTheme.light(),0.115f32),(WidgetTheme.dark(),0.1375)] {
+    // Rune 4db55851, containers/table/render.rs, rounded premultiplied RGBA.
+    for (t,hover) in [(WidgetTheme.light(),0x040b131du32),(WidgetTheme.dark(),0x191c2223)] {
         let f = Frame.new(0,0,Rect.new(0.0,0.0,288.0,212.0))
-        let hover = mix_color(0,mix_color(t.text,t.focus,0.5),opacity)
         let first = 0u64
         let second = 0u64
         for (ms,amount) in [(0u64,0.0f32),(100,1.0),(150,0.74),(250,0.0),(300,1.0),(350,0.0)] {
@@ -260,13 +388,28 @@ test "table wash enters immediately, fades on exit and leaves selected rows alon
             assert first != 0 && second != 0 && f.scene.is_balanced()
             assert f.access.find(first,.TableRow,.{ selected:true }).is_some()
             let seen = 0u32
+            let caption = false
+            let clipped = false
             for cmd in f.scene.commands {
+                if cmd is .Premium { kind,rect,.. } && rect == Rect.new(12.0,70.0,264.0,28.0) {
+                    if kind == 12 { clipped = true }
+                    if kind == 13 { clipped = false }
+                }
+                if cmd is .Text { rect,color,.. } && rect.y >= 70.0 && rect.y < 98.0 {
+                    if amount == 1.0 { assert row_premultiplied(seen) == hover }
+                    assert clipped && color == t.text
+                    caption = true
+                }
                 if cmd is .Box { rect,color,stroke,.. } && stroke == 0.0 && rect.w == 264.0 && rect.h == 28.0 {
-                    if rect.y == 42.0 { assert color != hover }
-                    if rect.y == 70.0 { seen = color }
+                    if rect.y == 42.0 { assert row_premultiplied(color) != hover }
+                    if rect.y == 70.0 {
+                        assert !clipped
+                        seen = color
+                    }
                 }
             }
-            if amount == 1.0 { assert seen == hover }
+            assert caption && !clipped
+            if amount == 1.0 { assert row_premultiplied(seen) == hover }
             assert ((seen & 255).to_f32()-(hover & 255).to_f32()*amount).abs() < 1.0
         }
     }
@@ -282,6 +425,72 @@ test "row selection keeps each control tempo and ordinary disabled targets still
     f.commit()
     assert !f.access.actionable(f.identified("plain"))
     assert f.scene.commands.any({ cmd => cmd is .Premium { kind,width,.. } && kind == 9 && width == 0.48 })
+}
+
+test "table captions split leading on the device grid without shifting row geometry" {
+    let a = row_paint_probe()
+    let t = WidgetTheme.dark()
+    // Ascent and descent round independently. At 1x the spare 3.5 px
+    // leave one above the baseline metrics and the rest below.
+    for (scale,rise) in [(1.0f32,4.0f32),(1.25,4.8),(2.0,4.75)] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,264.0,58.0))
+        f.begin(.{ width:264.0,height:58.0,scale })
+        let metrics = TextMetrics { width:36.0,height:15.75,baseline:12.6 }
+        f.set_label_metrics("Name",t.size,t.button_weight,metrics)
+        f.set_label_metrics("1/1",t.size,400,metrics)
+        a.view(mut f)
+        f.commit()
+        let seen = 0u64
+        for cmd in f.scene.commands {
+            if cmd is .Text { rect,weight,.. } && rect.y < 58.0 {
+                let middle = if weight == 400 { 44.0f32 } else { 15.0f32 }
+                let baseline = rect.y+(rect.h-metrics.height)*0.5+metrics.baseline
+                assert (baseline-middle-rise).abs() < 0.0001
+                seen += 1
+            }
+        }
+        assert seen == 2
+        let row = f.find_key(f.identified("Files"),"1") ?? 0
+        assert row != 0 && f.hit(24.0,30.0) == row && f.hit(24.0,29.5) != row
+        assert f.access.entry(row) is .Some(n) && n.y == 30.0 && n.height == 28.0
+    }
+}
+
+test "sorted table uses its local type and ink and keeps the full value behind an ellipsis" {
+    let columns: Vec<TableColumn> = [
+        .{ id:1,title:"Outstanding balance",track:Track.minmax(40.0,400.0),sortable:true,align:.End }
+    ]
+    let table = Table.new("Ledger",move columns)
+    table.sorted = 1
+    let t = WidgetTheme.dark()
+    for w in [84.0f32,284.0] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,w,86.0))
+        f.enable_inspection(true)
+        table.descending = w > 100.0
+        f.begin(.{ width:w,height:86.0 })
+        let rows = f.table(table,1,w,1u64,t,{ i => i+1 }) { _id,_column => "Provisional 12345" }
+        assert f.show_actions<u64>(col().child(rows.grow()))
+        f.commit()
+        let row = f.find_key(f.identified("Ledger"),"1") ?? 0
+        let cell = f.find_key(row,"1") ?? 0
+        assert f.hit(20.0,42.0) == row && !f.access.actionable(cell)
+        assert std.text.from_utf8_lossy(f.access.strings.view_of()).contains("Outstanding balance\u{0}Provisional 12345\u{0}")
+        assert f.snapshot().nodes.any({ n => n.key == cell && n.available == w-20.0 && n.shortened == (w == 84.0) })
+        let labels = 0u64
+        for cmd in f.scene.commands {
+            if cmd is .Text { first,last,size,weight,color,rect,detail } {
+                assert size == t.size && color == t.text && weight == (if rect.y < 30.0 { t.button_weight } else { 400 })
+                assert detail == 0x7f1084179a99u64
+                assert std.text.from_utf8_lossy(f.scene.bytes[first..last]).contains("…") == (w == 84.0)
+                labels += 1
+            }
+        }
+        assert labels == 2 && f.scene.commands.any({ cmd => cmd is .Premium { kind,b,width,rect,.. } &&
+            kind == 4 && b == t.text && width == 0.875 && rect == Rect.new(w-24.0,8.0,14.0,14.0) })
+        // An explicit RGBA value in app text stays exact, even with the same RGB.
+        f.scene.text(f.bounds,"Provisional 12345",t.size,t.text,400)
+        assert f.scene.commands[f.scene.len()-1] is .Text { detail,.. } && detail == 0
+    }
 }
 
 test "table divider keeps its inset focus and lights only its sortable column" {
@@ -314,7 +523,7 @@ test "table divider keeps its inset focus and lights only its sortable column" {
                 continue
             }
             assert f.access.find(grip,.Slider,.{ focused:true }).is_some()
-            assert f.scene.commands.any({ cmd => cmd is .Box { rect,color,stroke,radius } &&
+            assert f.scene.commands.any({ cmd => cmd is .Box { rect,color,stroke,radius,.. } &&
                 rect == Rect.new(78.0,19.0,7.0,16.0) && radius == 0.0 && stroke == 2.0 && color == t.focus })
             assert f.scene.commands.any({ cmd => cmd is .Box { rect,color,.. } &&
                 rect == Rect.new(12.0,12.0,70.0,30.0) && color == control_hover(t) })
@@ -362,4 +571,36 @@ test "a moving table grip eases its paint correction without moving the pointer 
             rect.w == 1.0 && (rect.x-4.0-painted).abs() < 0.025 })
     }
     assert f.animation.grips.live.is_empty() && !f.animating()
+}
+
+// Premultiplied RGBA from Rune 4db55851, tree/item.rs. At 216 ms the
+// short a channel has settled while lightness and alpha are still moving.
+test "tree selection rounds the animated accent after premultiplication" {
+    for (theme,reduced,first,last) in [(WidgetTheme.light(),false,0x06121f23u32,0x09192c32u32),
+        (WidgetTheme.dark(),false,0x0b18292a,0x0f223a3b),
+        (WidgetTheme.light(),true,0x050e191c,0x09192d33),
+        (WidgetTheme.dark(),true,0x09142122,0x10233b3d)] {
+        let tree = Tree.new("Folders")
+        assert tree.add(1,"Parent") && tree.add(2,"Child",1)
+        assert tree.reveal(2) && tree.reveal(1)
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,264.0,142.0))
+        f.set_reduced_motion(reduced)
+        for ms in [0u64,16,32,96,216] {
+            if ms == 16 { assert tree.reveal(2) }
+            f.begin_at(.{ width:264.0,height:142.0 },(1000+ms)*1000000)
+            let rows = f.tree(tree,1u64,theme)
+            assert f.show_actions<u64>(col().child(rows.grow()),theme)
+            f.commit()
+            if ms == 96 || ms == 216 {
+                let actual = 0u32
+                for cmd in f.scene.commands {
+                    if cmd is .Box { rect,color,stroke,.. } && stroke == 0.0 && rect == Rect.new(0.0,24.0,264.0,24.0) {
+                        actual = row_premultiplied(color)
+                    }
+                }
+                let expected = if ms == 96 { first } else { last }
+                assert actual == expected
+            }
+        }
+    }
 }

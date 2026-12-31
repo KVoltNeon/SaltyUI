@@ -1,0 +1,108 @@
+namespace salty
+
+// Pinned Rune 4db55851 pull_to_refresh_tests.rs (MIT, 2026 Anomaly)
+// plus mixed source sequences and busy-state interruptions.
+test "momentum, elastic return and programmatic jumps cannot arm a refresh" {
+    let pull = PullToRefresh.new()
+    for source in [PullSource.None,.Momentum,.EdgeReturn,.Programmatic] {
+        let change = pull.step(.Scroll { offset_y: -100.0, source })
+        assert pull.phase() == .Idle && pull.distance() == 0.0
+        assert change.effect == .None && change.progress.is_none()
+    }
+    let half = pull.step(.Scroll { offset_y: -32.0, source: .Direct })
+    assert half.effect == .None && half.progress == .Some(0.5)
+    assert pull.phase() == .Pulling && pull.distance() == 32.0
+    let ended = pull.step(.Scroll { offset_y: -96.0, source: .Momentum })
+    assert ended.progress == .Some(0.0) && ended.effect == .None
+    assert pull.phase() == .Idle
+}
+
+test "crossing 64 reports one arm effect and allows unbounded indicator distance" {
+    let pull = PullToRefresh.new()
+    let armed = pull.step(.Scroll { offset_y: -64.0, source: .Direct })
+    assert pull.phase() == .Armed && armed.effect == .ArmedHaptic
+    assert armed.progress == .Some(1.0)
+    let further = pull.step(.Scroll { offset_y: -96.0, source: .Direct })
+    assert pull.raw_progress() == 1.5 && pull.progress() == 1.0
+    assert pull.distance() == 96.0 && further.effect == .None && further.progress.is_none()
+    let back = pull.step(.Scroll { offset_y: -16.0, source: .Direct })
+    assert back.effect == .Disarmed && back.progress == .Some(0.25)
+    assert pull.phase() == .Pulling
+    assert pull.step(.Release).effect == .None && pull.phase() == .Idle
+}
+
+test "only an armed pull can release when a direct scroll ends" {
+    for source in [PullSource.None,.Momentum,.EdgeReturn] {
+        let pull = PullToRefresh.new(60.0)
+        let _ = pull.step(.Scroll { offset_y: -70.0, source: .Direct })
+        let released = pull.step(.Scroll { offset_y: -50.0, source })
+        assert released.effect == .Refresh && released.progress.is_none()
+        assert pull.refreshing() && pull.distance() == 0.0 && pull.progress() == 1.0
+        assert !pull.trigger() && pull.step(.Release).effect == .None
+        let done = pull.step(.SetRefreshing(false))
+        assert done.progress == .Some(0.0) && pull.phase() == .AwaitingReset
+        assert pull.step(.Scroll { offset_y: -80.0, source: .Direct }).effect == .None
+        assert pull.phase() == .AwaitingReset
+        let _ = pull.step(.Scroll { offset_y: 0.0, source: .EdgeReturn })
+        assert pull.phase() == .Idle
+        assert pull.step(.Scroll { offset_y: -60.0, source: .Direct }).effect == .ArmedHaptic
+        assert pull.step(.Release).effect == .Refresh
+    }
+}
+
+test "programmatic changes disarm while takeover waits for an edge reset" {
+    let pull = PullToRefresh.new(50.0)
+    let _ = pull.step(.Scroll { offset_y: -60.0, source: .Direct })
+    let jumped = pull.step(.Scroll { offset_y: -50.0, source: .Programmatic })
+    assert jumped.effect == .Disarmed && jumped.progress == .Some(0.0)
+    assert pull.phase() == .Idle
+    let _ = pull.step(.Scroll { offset_y: -50.0, source: .Direct })
+    assert pull.step(.Cancel).effect == .Disarmed
+    assert pull.phase() == .AwaitingReset && pull.step(.Release).effect == .None
+    assert pull.step(.Scroll { offset_y: -80.0, source: .Direct }).effect == .None
+    let _ = pull.step(.Scroll { offset_y: 1.0, source: .Direct })
+    assert pull.phase() == .Idle
+    let _ = pull.step(.Scroll { offset_y: -20.0, source: .Direct })
+    assert pull.step(.Cancel).effect == .None && pull.phase() == .Idle
+}
+
+test "accessible trigger shares the busy guard and disabled preserves existing work" {
+    let pull = PullToRefresh.new()
+    let _ = pull.step(.Scroll { offset_y: -64.0, source: .Direct })
+    let off = pull.step(.SetDisabled(true))
+    assert pull.disabled() && off.effect == .Disarmed && off.progress == .Some(0.0)
+    assert !pull.trigger() && pull.step(.Trigger).effect == .None
+    let _ = pull.step(.Scroll { offset_y: -128.0, source: .Direct })
+    assert pull.phase() == .Idle
+    pull.set_disabled(false)
+    let request = pull.step(.Trigger)
+    assert request.effect == .Refresh && request.progress == .Some(1.0)
+    pull.set_disabled(true)
+    assert pull.refreshing() && pull.disabled()
+    let _ = pull.step(.Scroll { offset_y: 0.0, source: .EdgeReturn })
+    pull.finish()
+    assert pull.phase() == .Idle && !pull.trigger()
+    pull.set_disabled(false)
+    let external = pull.step(.SetRefreshing(true))
+    assert external.effect == .None && external.progress == .Some(1.0)
+    assert !pull.trigger()
+    pull.finish()
+    assert pull.trigger()
+}
+
+test "bad thresholds use 64 and invalid offsets do not replace the last finite position" {
+    for threshold in [-10.0f32,0.0,std.f32.NAN,std.f32.INFINITY] {
+        let pull = PullToRefresh.new(threshold)
+        assert pull.step(.Scroll { offset_y: -63.999996, source: .Direct }).effect == .None
+        let next = pull.step(.Scroll { offset_y: -64.0, source: .Direct })
+        assert next.effect == .ArmedHaptic && next.progress.is_none()
+        assert pull.step(.Release).effect == .Refresh
+        let _ = pull.step(.Scroll { offset_y: std.f32.NAN, source: .Momentum })
+        pull.finish()
+        assert pull.phase() == .AwaitingReset
+        assert pull.trigger()
+        let _ = pull.step(.Scroll { offset_y: 0.0, source: .Programmatic })
+        pull.finish()
+        assert pull.phase() == .Idle
+    }
+}

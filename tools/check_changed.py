@@ -603,7 +603,7 @@ def build_plan(
                 _add(special, "release-verify", [path])
         elif path in ("tools/bench/inspection.py", "tools/bench/inspection.blood.in"):
             _add(special, "inspection-cost", [path])
-        elif path in ("tests/consumer/starter.blood.in", "tests/consumer/recipes.blood.in"):
+        elif path in ("tests/consumer/starter.blood.in", "tests/consumer/recipes.blood.in", "assets/Inter.ttc"):
             _add(special, "tools-unittest", [path])
             _add(special, "release-verify", [path])
         elif path == "docs/api.md" or path.startswith("tests/consumer/"):

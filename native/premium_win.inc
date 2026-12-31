@@ -547,7 +547,37 @@ extern "C" void sui_render_premium(uint64_t hwnd, uint32_t kind, float x, float 
     Surface *s = surface(hwnd);
     if (!s || !s->drawing || !(w > 0 && h > 0)) return;
     const auto r = D2D1::RoundedRect(D2D1::RectF(x, y, x + w, y + h), radius, radius);
-    if (kind == 11) {
+    // A device-aligned rectangular clip has no partial pixels. Blending a
+    // whole layer first would round the row wash and glyph together. The
+    // scene pairs each opener with the same geometry and transform.
+    if ((kind == 12 || kind == 13) && !radius && width == 1 && !s->scaledLayers && !s->skippedLayers) {
+        float dx, dy;
+        s->target->GetDpi(&dx,&dy);
+        D2D1::Matrix3x2F transform;
+        s->target->GetTransform(&transform);
+        auto aligned = [](float v) { return v == floorf(v); };
+        if (transform.IsIdentity() && aligned(x*dx/96) && aligned((x+w)*dx/96) &&
+            aligned(y*dy/96) && aligned((y+h)*dy/96)) {
+            if (kind == 12) sui_render_clip(hwnd,x,y,w,h);
+            else sui_render_unclip(hwnd);
+            return;
+        }
+    }
+    // Keep the usual layer as a fallback on unsupported surfaces or runs.
+    const bool finishInk=kind==20;
+    if (kind==19) {
+        beginInkLayer(s,x,y,w,h);
+        kind=9;
+        w=1;
+    } else if (finishInk) kind=10;
+    if (kind == 18) {
+        drawBox(hwnd,x,y,w,h,a,radius,width,b);
+    } else if ((kind & 255) == 16) {
+        if (width > 0 && width <= 1 && (kind >> 30) == 0) {
+            uint64_t detail = (uint64_t(kind >> 20) << 40) | (uint64_t(a & 255) << 32) | b;
+            drawLabel(hwnd,x,y,w,h,bytes,n,radius,a | 255u,(kind >> 8) & 4095,nullptr,detail,width);
+        }
+    } else if (kind == 11) {
         drawLabel(hwnd,x,y,w,h,bytes,n,radius,a,b,&width);
     } else if (kind == 9 || kind == 12) {
         auto params = D2D1::LayerParameters();
@@ -595,6 +625,7 @@ extern "C" void sui_render_premium(uint64_t hwnd, uint32_t kind, float x, float 
             s->target->PopLayer();
             --s->layerDepth;
         }
+        if (finishInk) finishInkLayer(s,width);
     } else if (kind == 14) {
         if (!valid_pixels(bytes,n,a,b)) return;
         ID2D1Bitmap *bitmap = nullptr;

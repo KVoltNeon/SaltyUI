@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tarfile
@@ -518,8 +519,29 @@ pub fn View.three() -> View { View { kind:.Button } }
         with zipfile.ZipFile(io.BytesIO(first)) as bundle:
             names = set(bundle.namelist())
             self.assertIn("assets/atlas/README.md", names)
-            for name in ("InterVariable.ttf", "Inter-LICENSE.txt"):
-                self.assertEqual(bundle.read("assets/" + name), (package.ROOT/"assets/sona"/name).read_bytes())
+            self.assertNotIn("assets/InterVariable.ttf", names)
+            self.assertIn(b'salty.install_font("assets/Inter.ttc")', bundle.read("desk/main.blood"))
+            self.assertEqual(bundle.read("assets/Inter-LICENSE.txt"),
+                             package.source_bytes(package.ROOT / "assets/sona/Inter-LICENSE.txt"))
+            fonts = bundle.read("assets/Inter.ttc")
+            self.assertEqual(fonts, (package.ROOT / "assets/Inter.ttc").read_bytes())
+            self.assertEqual(struct.unpack_from(">4sII", fonts), (b"ttcf", 0x10000, 3))
+            # Undo only the collection-relative offsets. Every other byte must match
+            # Rune 4db55851's Inter Regular, Medium and SemiBold, in that order.
+            offsets = (*struct.unpack_from(">III", fonts, 12), len(fonts))
+            for i, digest in enumerate((
+                "40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82",
+                "97ad806f526e41546d46365bb3a393145f75b7b1568913db74549ad8b8dba872",
+                "78a843fade9d4612a5567302fb595b56976eb5fcebf4fea5a5912d638bafcde3",
+            )):
+                start = offsets[i]
+                face = bytearray(fonts[start:offsets[i+1]])
+                count, = struct.unpack_from(">H", face, 4)
+                for j in range(count):
+                    field = 20 + 16*j
+                    absolute, = struct.unpack_from(">I", face, field)
+                    struct.pack_into(">I", face, field, absolute-start)
+                self.assertEqual(sha256(face).hexdigest(), digest)
             self.assertIn("AGENTS.md", names)
             self.assertEqual(bundle.read("tools/compiler_env.py"), package.source_bytes(package.ROOT/"tools/compiler_env.py"))
             for name in ("offscreen.py", "scene.blood.in", "bitmap.cpp.in"):

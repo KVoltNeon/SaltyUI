@@ -24,11 +24,30 @@ pub struct RowSelection {
 priv struct RowClick {
     priv key: u64 = 0
     priv at: u64 = 0
+    priv point: Point = .{ x:0.0,y:0.0 }
+    priv held: bool = false
+    priv second: bool = false
 }
 
-priv fn double_click(mut last: RowClick, key: u64, now: u64) -> bool {
-    let twice = now > 0 && last.key == key && now >= last.at && now-last.at <= 400000000
-    last = if twice { .{} } else { RowClick { key,at:now } }
+// Rune 4db55851 runtime/input/pointer/press.rs pairs the two downs. Each
+// press must also stay within the headless interval and per-axis slop.
+priv fn within_click(last: RowClick, e: Event) -> bool {
+    e.time_ns >= last.at && e.time_ns-last.at <= 500000000 &&
+        (e.data.x-last.point.x).abs() <= 4.0 && (e.data.y-last.point.y).abs() <= 4.0
+}
+
+priv fn begin_click(mut last: RowClick, key: u64, e: Event) {
+    let second = !last.held && last.key == key && within_click(last,e)
+    last = .{ key,at:e.time_ns,point:.{ x:e.data.x,y:e.data.y },held:true,second }
+}
+
+priv fn double_click(mut last: RowClick, key: u64, e: Event) -> bool {
+    if !last.held || last.key != key || e.time_ns == 0 || !within_click(last,e) {
+        last = .{}
+        return false
+    }
+    let twice = last.second
+    if twice { last = .{} } else { last.held = false }
     twice
 }
 
@@ -61,7 +80,8 @@ priv fn select_row(mut s: RowSelection, index: u64, count: u64, extend: bool, to
     } else {
         s.anchor = id
         s.anchor_index = index
-        if !s.multiple || !toggle { s.selected.clear() }
+        // A missing Shift anchor starts a one-row range, even with Ctrl held.
+        if !s.multiple || !toggle || extend { s.selected.clear() }
         if !s.selected.remove(id) { let _ = s.selected.insert(id) }
     }
     s.cursor = id
@@ -74,9 +94,15 @@ priv fn select_row(mut s: RowSelection, index: u64, count: u64, extend: bool, to
 // delayed activation if the app has replaced or reordered those rows.
 priv fn row_input(mut s: RowSelection, e: Event, f: Frame, mut out: Commands,
     owner: u64, count: u64, id_at: u64 -> u64) -> RowReply {
-    if e.kind is .Blur | .Cancel | .KeyDown | .Wheel || e.kind == .Down && f.pressed != s.last.key { s.last = .{} }
     let focus = e.kind == .Focus && f.has_focus(e.data.key)
     let down = e.kind == .Down
+    if down && e.data.key == 1 && f.pressed != 0 {
+        begin_click(mut s.last,f.pressed,e)
+    } else if down || e.kind is .Blur | .Cancel | .KeyDown | .Wheel ||
+        s.last.held && (e.kind == .Move && !within_click(s.last,e) ||
+        e.kind == .Up && (f.releasing != s.last.key || f.hover != s.last.key)) {
+        s.last = .{}
+    }
     if !focus && !down && !accepted_press(f,e) { return .Ignored }
     for pane in f.scrolls {
         if pane.key != owner || !pane.active { continue }
@@ -113,9 +139,11 @@ priv fn row_step_key(key: u64) -> bool {
 
 priv fn row_key(mut s: RowSelection, e: Event, f: Frame, owner: u64, count: u64,
     position: Option<u64>, id_at: u64 -> u64) -> RowReply {
-    if !f.has_focus(owner) || e.kind != .KeyDown || e.alt() || count == 0 { return .Ignored }
+    if !f.has_focus(owner) || e.kind != .KeyDown || e.alt() { return .Ignored }
+    let key = e.data.key
+    if count == 0 && key != 27 { return .Ignored }
     if e.control() {
-        if !s.multiple || e.data.key != 65 || e.shift() { return .Ignored }
+        if !s.multiple || key != 65 || e.shift() { return .Ignored }
         s.selected.clear()
         for i in 0..count {
             let id = id_at(i)
@@ -123,7 +151,6 @@ priv fn row_key(mut s: RowSelection, e: Event, f: Frame, owner: u64, count: u64,
         }
         return .Changed
     }
-    let key = e.data.key
     if key != 13 && key != 27 && !row_step_key(key) { return .Ignored }
     // Home and End choose an edge independently of the old cursor. A
     // missing ID otherwise requires checking every row in the data source.
@@ -133,11 +160,20 @@ priv fn row_key(mut s: RowSelection, e: Event, f: Frame, owner: u64, count: u64,
         return if e.key_repeat() { .Changed } else { .Open(s.cursor) }
     }
     if key == 27 {
-        if !s.multiple || s.selected.len() <= 1 { return .Ignored }
-        if at is .Some(i) { return select_row(mut s,i,count,false,false,false,id_at) }
+        // Rune TableState also dismisses a removed cursor or anchor when
+        // only one row was selected, including after the table emptied.
+        let range = s.multiple && s.selected.len() > 1
+        if at is .Some(i) {
+            if !range { return .Ignored }
+            return select_row(mut s,i,count,false,false,false,id_at)
+        }
+        let orphan = s.cursor != 0 || s.anchor != 0 && row_index_of(s.anchor,s.anchor_index,count,id_at).is_none()
+        if !range && !orphan { return .Ignored }
         s.selected.clear()
         s.cursor = 0
         s.anchor = 0
+        s.index = 0
+        s.anchor_index = 0
         return .Changed
     }
     let page = 1u64
@@ -165,8 +201,9 @@ priv fn row_key(mut s: RowSelection, e: Event, f: Frame, owner: u64, count: u64,
     select_row(mut s,target,count,e.shift(),false,true,id_at)
 }
 
-priv fn row_cursor(s: RowSelection, height: f32, header: f32 = 0.0) -> RowCursor {
-    RowCursor { index:s.index,version:s.version,height,header,highlight: if s.multiple { s.cursor } else { 0 } }
+priv fn row_cursor(s: RowSelection, theme: WidgetTheme, height: f32, header: f32 = 0.0) -> RowCursor {
+    RowCursor { index:s.index,version:s.version,height,header,highlight: if s.multiple { s.cursor } else { 0 },
+        ink:theme.focus,ring:row_pane_ring(theme) }
 }
 
 priv fn row_pane(move list: El, name: str, role: AccessibleRole, s: RowSelection) -> El {
@@ -196,10 +233,11 @@ priv fn data_row<T: std.Json>(id: u64, name: str, s: RowSelection, role: Accessi
     // TableStyle averages the stripe and selection in straight linear light.
     // Combine the opaque colors before applying their mean opacity.
     let hover = if role is .TreeItem { control_hover(t) }
-        else { mix_color(0,mix_color(t.text,t.focus,0.5),if dark { 0.1375 } else { 0.115 }) }
+        else { interpolate_color(linear_color(t.text),linear_color(t.focus),0.5,if dark { 0.1375 } else { 0.115 }) }
     let item = row().named("$id").press(name,message).selected(selected).press_scale(1.0)
         .fill(fill).hover(if selected { 0 } else { hover }).clip()
-    item.stock_motion = .Some(.Linear)
+    let base = if dark { WidgetTheme.dark() } else { WidgetTheme.light() }
+    item.stock_motion = if t.focus == base.focus { .Some(.Neutral { dark }) } else { .Some(.Linear) }
     if role is .TreeItem { item.timing = .Snap }
     item.role = .Some(role)
     item.skip_tab = true
@@ -348,13 +386,14 @@ priv fn resize_event(mut t: Table, e: Event, f: Frame, owner: u64) -> bool {
             }
             if !up && e.kind != .Move { return false }
             d.dragged = d.dragged || x != start
+            if e.kind == .Move && !within_click(t.click,e) { t.click = .{} }
             if d.dragged {
                 set_pair(mut t,d,d.a+(x-start))
                 t.click = .{}
                 if up { t.release_frame = f.revision()+1 }
             } else if up {
                 if f.hover != d.key { t.click = .{} }
-                else if double_click(mut t.click,d.line,e.time_ns) { release_divider(mut t,d,true) }
+                else if double_click(mut t.click,d.line,e) { release_divider(mut t,d,true) }
             }
             t.resize = if up { .None } else { .Some(d) }
             return true
@@ -366,7 +405,8 @@ priv fn resize_event(mut t: Table, e: Event, f: Frame, owner: u64) -> bool {
         if x.is_finite() && table_divider(t,f,owner,f.pressed) is .Some(d) {
             // The grip's key names only the left column. Its line belongs
             // to the pair, so a changed neighbor starts a fresh click.
-            if d.line != t.click.key { t.click = .{} }
+            begin_click(mut t.click,d.line,e)
+            t.selection.last = .{}
             t.resize = .Some(Divider { origin:x,held:true,..d })
             return true
         }
@@ -414,6 +454,8 @@ priv fn table_header<T: std.Json>(mut f: Frame, table: Table, width: f32, column
         table.resize_time
     } else { control_start(f) }
     let rule = control_separator(t)
+    // Rune table/render.rs places the separator below the cell hover wash.
+    header.push(el().size(width,1.0).absolute(0.0,TABLE_HEADER-1.0).fill(rule))
     for i in 0..columns.len() {
         let c = table.columns[i]
         if c.hidden { continue }
@@ -424,6 +466,7 @@ priv fn table_header<T: std.Json>(mut f: Frame, table: Table, width: f32, column
         }
         let sorted = table.sorted == c.id
         let label = text(c.title).font(t.size,t.button_weight).line_height(t.size*1.5).color(if sorted { t.text } else { t.muted })
+        label.grid_baseline = .Some(0.0)
         let cell = row().size(w,TABLE_HEADER).padding(10.0,0.0).gap(2.0).align(c.align,.Center)
             .named("${c.id}").motion(.Still).clip().child(move label)
         if c.sortable {
@@ -434,13 +477,13 @@ priv fn table_header<T: std.Json>(mut f: Frame, table: Table, width: f32, column
         cell.name = c.title.clone()
         if sorted {
             cell.value = if table.descending { "descending" } else { "ascending" }
-            cell.push(icon(if table.descending { Icon.chevron_down() } else { Icon.chevron_up() },14.0))
+            cell.push(icon(disclosure_chevron(14.0),14.0).color(t.text)
+                .icon_rotation(if table.descending { 0.0 } else { std.f32.TAU*0.5 }))
         }
         header.push(move cell)
     }
     let drawn = 0.0f64
-    let cell = 0u64
-    header.push(el().size(width,1.0).absolute(0.0,TABLE_HEADER-1.0).fill(rule))
+    let cell = 1u64
     for i in 0..columns.len() {
         let c = table.columns[i]
         if c.hidden { continue }
@@ -484,7 +527,7 @@ pub fn Frame.table<T: std.Json>(mut f: Frame, table: Table, count: u64, width: f
         }
     }
     let columns = table_widths(table,width)
-    let cursor = row_cursor(table.selection,TABLE_ROW,TABLE_HEADER)
+    let cursor = row_cursor(table.selection,theme,TABLE_ROW,TABLE_HEADER)
     // Reduced motion preserves the top row's ID and partial-row offset on
     // sort. A later navigation request wins. Resolve only on the new paint.
     if table.anchor != 0 && table.anchor_version == cursor.version {
@@ -508,9 +551,11 @@ pub fn Frame.table<T: std.Json>(mut f: Frame, table: Table, count: u64, width: f
             let value = cell(id,c.id)
             if !values.is_empty() { values = "$values " }
             values = "$values$value"
-            let block = el().named("${c.id}").size(columns[i].size.to_f32(),TABLE_ROW)
-                .padding(10.0,0.0).motion(.Still).clip().child(text(value).line_height(theme.size*1.5).align(c.align,.Center))
+            let block = text(value).named("${c.id}").size(columns[i].size.to_f32(),TABLE_ROW)
+                .padding(10.0,0.0).motion(.Still).clip().align(c.align,.Center)
+                .font(theme.size).line_height(theme.size*1.5).color(theme.text)
             block.role = .Some(.TableCell)
+            block.grid_baseline = .Some(0.0)
             block.name = c.title.clone()
             block.value = move value
             item.push(move block)
@@ -533,7 +578,7 @@ pub fn Table.handle(mut t: Table, e: Event, f: Frame, mut out: Commands, count: 
     if owner == 0 || !f.order.contains(owner) { return .Ignored }
     let reply = row_input(mut t.selection,e,f,mut out,owner,count,id_at)
     if reply != .Ignored {
-        if e.kind == .Activate && !e.control() && !e.shift() && double_click(mut t.selection.last,e.data.key,e.time_ns) {
+        if e.kind == .Activate && !e.control() && !e.shift() && double_click(mut t.selection.last,e.data.key,e) {
             return .Open(t.selection.cursor)
         }
         return reply

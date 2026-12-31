@@ -1,0 +1,582 @@
+namespace salty
+
+// Timed text and placement informed by Rune 4db55851, rune-media-av
+// video/text_track and rune-kit-core subtitles (MIT, copyright 2026 Anomaly).
+
+@derive(Copy)
+priv struct CueMove {
+    priv a: Point
+    priv b: Point
+    priv start_ms: f32 = 0.0
+    priv end_ms: f32 = 0.0
+}
+
+/// One caption over [start,end) seconds. Alignment uses the ASS numeric keypad.
+pub struct SubtitleCue {
+    pub start: f64
+    pub end: f64
+    pub order: u64
+    pub text: str = ""
+    pub layer: i32 = 0
+    pub alignment: u32 = 2
+    pub style: str = ""
+    pub actor: str = ""
+    pub color: u32 = 0xffffffff
+    pub font_size: f32 = 0.0
+    pub left: f32 = 0.0
+    pub right: f32 = 0.0
+    pub vertical: f32 = 0.0
+    pub play_width: u32 = 0
+    pub play_height: u32 = 0
+    pub fade_in_ms: u32 = 0
+    pub fade_out_ms: u32 = 0
+    priv motion: Option<CueMove> = .None
+}
+
+/// A parsed, seekable text track. The caller owns the playback clock.
+pub struct SubtitleTrack {
+    priv cues: Vec<SubtitleCue> = []
+    priv max_end: Vec<f64> = []
+}
+
+pub fn SubtitleTrack.len(t: SubtitleTrack) -> u64 { t.cues.len() }
+
+priv fn cue_time(seconds: f64) -> f64 {
+    if seconds.is_finite() && seconds > 0.0 { seconds } else { 0.0 }
+}
+
+priv fn cue_window(t: SubtitleTrack, now: f64) -> (u64,u64) {
+    let lo = 0u64
+    let hi = t.len()
+    while lo < hi {
+        let mid = (lo+hi)/2
+        if t.cues[mid].start <= now { lo = mid+1 } else { hi = mid }
+    }
+    let first = lo
+    while first > 0 && t.max_end[first-1] > now { first -= 1 }
+    (first,lo)
+}
+
+/// Return overlapping captions in ascending layer, start and source order.
+pub fn SubtitleTrack.active(t: SubtitleTrack, seconds: f64) -> Vec<SubtitleCue> {
+    let now = cue_time(seconds)
+    let (first,last) = cue_window(t,now)
+    let out: Vec<SubtitleCue> = []
+    for i in first..last {
+        if t.cues[i].end > now { out.push(t.cues[i].clone()) }
+    }
+    // Stable sorting preserves the chronological order within each layer.
+    out.sort_by_key { cue => cue.layer }
+    move out
+}
+
+/// Return the next start or end strictly after the current playback time.
+pub fn SubtitleTrack.next_boundary(t: SubtitleTrack, seconds: f64) -> Option<f64> {
+    let now = cue_time(seconds)
+    let (first,last) = cue_window(t,now)
+    let next = if last < t.len() { t.cues[last].start } else { 0.0 }
+    for i in first..last {
+        let end = t.cues[i].end
+        if end > now && (next == 0.0 || end < next) { next = end }
+    }
+    if next > 0.0 { .Some(next) } else { .None }
+}
+
+priv fn cue_integer(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for c in s.chars() { if c < 48 || c > 57 { return .None } }
+    try std.num.parse_u64(s)
+}
+
+priv fn cue_timestamp(s: str, vtt: bool) -> Option<f64> {
+    let fields = std.text.splitn(s,":",4)
+    let n = fields.len()
+    if n != 3 && !(vtt && n == 2) { return .None }
+    let frac = std.text.splitn(fields[n-1],".",3)
+    if frac.len() > 2 { return .None }
+    let hours: Option<u64> = if n == 3 { cue_integer(fields[0]) } else { .Some(0) }
+    let .Some(h) = hours else { return .None }
+    let .Some(m) = cue_integer(fields[n-2]) else { return .None }
+    let .Some(sec) = cue_integer(frac[0]) else { return .None }
+    if m >= 60 || sec >= 60 { return .None }
+    if vtt {
+        if fields[0].len() < 2 || fields[n-2].len() != 2 || frac[0].len() != 2 ||
+            frac.len() != 2 || frac[1].len() != 3 { return .None }
+        let .Some(ms) = cue_integer(frac[1]) else { return .None }
+        let tail = m*60000+sec*1000+ms
+        if h > (18446744073709551615u64-tail)/3600000 { return .None }
+        return .Some((h*3600000+tail).to_f64()/1000.0)
+    }
+    if h > 999999 { return .None }
+    let base = (h*3600+m*60+sec).to_f64()
+    if frac.len() == 1 { return .Some(base) }
+    if frac[1].len() > 6 { return .None }
+    let .Some(part) = cue_integer(frac[1]) else { return .None }
+    let scale = 1.0f64
+    for _ in 0..frac[1].len() { scale *= 10.0 }
+    .Some(base+part.to_f64()/scale)
+}
+
+priv fn cue_entity(body: str) -> Option<u32> {
+    match body {
+        "amp" => .Some(38)
+        "lt" => .Some(60)
+        "gt" => .Some(62)
+        "nbsp" => .Some(160)
+        "quot" => .Some(34)
+        "apos" => .Some(39)
+        "lrm" => .Some(8206)
+        "rlm" => .Some(8207)
+        _ => {
+            if !body.starts_with("#") { return .None }
+            let hex = body.starts_with("#x") || body.starts_with("#X")
+            let start = if hex { 2u64 } else { 1 }
+            let digits = body[start..body.len()]
+            for c in digits.chars() {
+                if !(c >= 48 && c <= 57) && !(hex && ((c >= 65 && c <= 70) || (c >= 97 && c <= 102))) { return .None }
+            }
+            let v: Option<u64> = try std.num.parse_u64_radix(digits,if hex { 16u8 } else { 10u8 })
+            if v is .Some(n) && n > 0 && n <= 1114111 && (n < 55296 || n > 57343) { return .Some(n.to_u32()) }
+            .None
+        }
+    }
+}
+
+// Consume source spans once. Decoded entities never become new markup.
+priv fn vtt_text(mut out: str, line: str) {
+    let first = 0u64
+    let i = 0u64
+    while i < line.len() {
+        let byte = line.byte(i)
+        if byte == 60 {
+            let j = i+1
+            while j < line.len() && line.byte(j) != 60 && line.byte(j) != 62 { j += 1 }
+            if j < line.len() && line.byte(j) == 62 {
+                out.push(line[first..i])
+                i = j+1
+                first = i
+                continue
+            }
+        } else if byte == 38 {
+            let j = i+1
+            while j < line.len() && j <= i+16 && line.byte(j) != 59 { j += 1 }
+            if j < line.len() && j <= i+16 && line.byte(j) == 59 && cue_entity(line[i+1..j]) is .Some(ch) {
+                out.push(line[first..i])
+                std.text.push_char(mut out,std.text.Char(ch))
+                i = j+1
+                first = i
+                continue
+            }
+        } else if byte == 0 {
+            out.push(line[first..i])
+            out.push("\u{fffd}")
+            first = i+1
+        }
+        i += 1
+    }
+    out.push(line[first..line.len()])
+}
+
+priv fn vtt_keyword(s: str, word: str) -> bool {
+    s.starts_with(word) && (s.len() == word.len() || s.byte(word.len()) == 32 || s.byte(word.len()) == 9)
+}
+
+priv fn vtt_timing(line: str) -> Option<(f64,f64)> {
+    let times = std.text.splitn(line,"-->",3)
+    if times.len() != 2 { return .None }
+    let raw = times[0]
+    let begin = 0u64
+    let stop = raw.len()
+    while begin < stop && (raw.byte(begin) == 32 || raw.byte(begin) == 9) { begin += 1 }
+    while stop > begin && (raw.byte(stop-1) == 32 || raw.byte(stop-1) == 9) { stop -= 1 }
+    let right = times[1]
+    let i = 0u64
+    while i < right.len() && (right.byte(i) == 32 || right.byte(i) == 9) { i += 1 }
+    let first = i
+    while i < right.len() && right.byte(i) != 32 && right.byte(i) != 9 { i += 1 }
+    let .Some(a) = cue_timestamp(raw[begin..stop],true) else { return .None }
+    let .Some(b) = cue_timestamp(right[first..i],true) else { return .None }
+    if b > a { .Some((a,b)) } else { .None }
+}
+
+priv fn read_vtt(mut t: SubtitleTrack, src: str) -> bool {
+    let skip = true
+    let cue = SubtitleCue { start:0.0,end:0.0,order:0 }
+    let payload = false
+    let identifier = false
+    let start = 0u64
+    while start <= src.len() {
+        let end = start
+        while end < src.len() && src.byte(end) != 10 && src.byte(end) != 13 { end += 1 }
+        let line = src[start..end]
+        start = end+1
+        if start < src.len() && src.byte(end) == 13 && src.byte(start) == 10 { start += 1 }
+        if line.is_empty() { skip = false; identifier = false }
+        if skip { continue }
+        if cue.end > 0.0 && (line.is_empty() || line.contains("-->")) {
+            if !cue.text.is_empty() {
+                if t.len() == 65536 { return false }
+                t.cues.push(move cue)
+            }
+            cue = SubtitleCue { start:0.0,end:0.0,order:t.len() }
+            payload = false
+        }
+        if line.is_empty() { continue }
+        if cue.end > 0.0 {
+            if payload { cue.text.push("\n") }
+            vtt_text(mut cue.text,line)
+            payload = true
+        } else if !identifier && (vtt_keyword(line,"NOTE") || vtt_keyword(line,"STYLE") || vtt_keyword(line,"REGION")) {
+            skip = true
+        } else if !identifier && !line.contains("-->") {
+            identifier = true
+        } else {
+            identifier = false
+            if vtt_timing(line) is .Some(pair) {
+                cue.start = pair.0
+                cue.end = pair.1
+            } else { skip = true }
+        }
+    }
+    if !cue.text.is_empty() {
+        if t.len() == 65536 { return false }
+        t.cues.push(move cue)
+    }
+    true
+}
+
+@derive(Copy)
+priv struct CueStyle {
+    priv alignment: u32 = 2
+    priv size: f32 = 20.0
+    priv color: u32 = 0xffffffff
+    priv left: f32 = 0.0
+    priv right: f32 = 0.0
+    priv vertical: f32 = 0.0
+}
+
+priv fn ass_alignment(s: str, ssa: bool) -> u32 {
+    let code: Option<u32> = try std.num.parse_u32(s.trim())
+    let value = code ?? 0
+    if !ssa { return if value <= 9 { value } else { 0 } }
+    match value { 1 | 2 | 3 => value, 5 | 6 | 7 => value+2, 9 | 10 | 11 => value-5, _ => 0 }
+}
+
+priv fn ass_color(value: str) -> Option<u32> {
+    let n = value.len()
+    while n > 0 && value.byte(n-1) == 38 { n -= 1 }
+    let raw = value[0..n]
+    let bits = 0u32
+    if raw.starts_with("&H") || raw.starts_with("&h") {
+        if n < 3 || n > 10 { return .None }
+        let v: Option<u64> = try std.num.parse_u64_radix(raw[2..n],16)
+        let .Some(x) = v else { return .None }
+        bits = x.to_u32()
+    } else {
+        let v: Option<i64> = try std.num.parse_i64(raw)
+        let .Some(x) = v else { return .None }
+        if x < -2147483648 || x > 4294967295 { return .None }
+        bits = (x & 4294967295).to_u32()
+    }
+    .Some(bits.swap_bytes() ^ 255)
+}
+
+priv fn ass_name(value: str) -> str {
+    let name = value.trim()
+    if name.starts_with("*") { return name[1..name.len()].trim().clone() }
+    name.clone()
+}
+
+priv fn ass_margin(value: str) -> f32 {
+    let num: Option<i32> = try std.num.parse_i32(value)
+    std.num.max(num ?? 0,0).to_f32()
+}
+
+priv fn ass_style(raw: str, columns: Vec<str>, ssa: bool) -> (str,CueStyle) {
+    let style = CueStyle {}
+    let name = ""
+    let values = std.text.splitn(raw,",",columns.len()+1)
+    for i in 0..std.num.min(columns.len(),values.len()) {
+        let value = values[i].trim()
+        match columns[i] {
+            "name" => { name = ass_name(value) }
+            "alignment" => {
+                let a = ass_alignment(value,ssa)
+                if a != 0 { style.alignment = a }
+            }
+            "fontsize" => {
+                let size: Option<f32> = try std.num.parse_f32(value)
+                if size is .Some(v) && v.is_finite() && v > 0.0 { style.size = v }
+            }
+            "primarycolour" | "primarycolor" => { style.color = ass_color(value) ?? style.color }
+            "marginl" => { style.left = ass_margin(value) }
+            "marginr" => { style.right = ass_margin(value) }
+            "marginv" => { style.vertical = ass_margin(value) }
+            _ => {}
+        }
+    }
+    (move name,style)
+}
+
+@derive(Copy)
+priv struct CueTags {
+    priv drawing: bool = false
+    priv wrap: u32
+    priv aligned: bool = false
+    priv faded: bool = false
+}
+
+priv fn ass_tag(mut cue: SubtitleCue, mut state: CueTags, tag: str) {
+    let n = tag.len()
+    if n == 0 { return }
+    if tag.starts_with("an") || tag.starts_with("a") {
+        let ssa = !tag.starts_with("an")
+        let offset = if ssa { 1u64 } else { 2 }
+        let a = ass_alignment(tag[offset..n],ssa)
+        if !state.aligned && a > 0 { cue.alignment = a; state.aligned = true }
+    } else if tag.starts_with("pos(") || tag.starts_with("move(") || tag.starts_with("fad(") {
+        let offset = if tag.starts_with("move(") { 5u64 } else { 4 }
+        let end = std.text.find_byte_in(tag,offset,n,41)
+        if end == n { return }
+        let args = std.text.splitn(tag[offset..end].clone(),",",7)
+        if tag.starts_with("fad(") {
+            if args.len() != 2 || state.faded { return }
+            let a: Option<u32> = try std.num.parse_u32(args[0].trim())
+            let b: Option<u32> = try std.num.parse_u32(args[1].trim())
+            if a is .Some(x) && b is .Some(y) {
+                cue.fade_in_ms = x
+                cue.fade_out_ms = y
+                state.faded = true
+            }
+            return
+        }
+        if cue.motion.is_some() { return }
+        if offset == 4 && args.len() != 2 || offset == 5 && args.len() != 4 && args.len() != 6 { return }
+        let v: Vec<f32> = [0.0,0.0,0.0,0.0,0.0,0.0]
+        for i in 0..args.len() {
+            let num: Option<f32> = try std.num.parse_f32(args[i].trim())
+            let .Some(x) = num else { return }
+            if !x.is_finite() { return }
+            v[i] = x
+        }
+        let a = Point { x:v[0],y:v[1] }
+        let b = if offset == 4 { a } else { Point { x:v[2],y:v[3] } }
+        cue.motion = .Some(CueMove { a,b,start_ms:v[4],end_ms:v[5] })
+    } else if tag.starts_with("p") || tag.starts_with("q") {
+        let value: Option<u32> = try std.num.parse_u32(tag[1..n].trim())
+        if value is .Some(x) {
+            if tag.byte(0) == 112 { state.drawing = x > 0 }
+            else if x <= 3 { state.wrap = x }
+        }
+    }
+}
+
+priv fn ass_payload(mut cue: SubtitleCue, raw: str, wrap: u32) {
+    let state = CueTags { wrap }
+    let pos = 0u64
+    while pos < raw.len() {
+        let open = std.text.find_byte_in(raw,pos,raw.len(),123)
+        let close = if open < raw.len() { std.text.find_byte_in(raw,open+1,raw.len(),125) } else { raw.len() }
+        let stop = if close == raw.len() { close } else { open }
+        if !state.drawing && pos < stop {
+            let soft = if state.wrap == 2 { "\n" } else { " " }
+            cue.text.push(raw[pos..stop].clone().replace("\\N","\n").replace("\\n",soft).replace("\\h","\u{a0}"))
+        }
+        if close == raw.len() { break }
+        let depth = 0u64
+        let first = 0u64
+        for i in open+1..close+1 {
+            let ch = raw.byte(i)
+            if i == close || (ch == 92 && depth == 0) {
+                if first > 0 { ass_tag(mut cue,mut state,raw[first..i].clone().trim()) }
+                first = i+1
+            } else if ch == 40 { depth += 1 }
+            else if ch == 41 && depth > 0 { depth -= 1 }
+        }
+        pos = close+1
+    }
+}
+
+priv struct AssScript {
+    priv styles: Map<str,CueStyle>
+    priv columns: Vec<str> = []
+    priv x: u32 = 0
+    priv y: u32 = 0
+    priv wrap: u32 = 0
+}
+
+priv fn ass_dialogue(s: AssScript, raw: str, order: u64) -> Option<SubtitleCue> {
+    let cols = s.columns
+    let values = std.text.splitn(raw,",",cols.len())
+    let cue = SubtitleCue { start:-1.0,end:-1.0,order }
+    let text = ""
+    for i in 0..std.num.min(cols.len(),values.len()) {
+        let value = values[i].trim()
+        match cols[i] {
+            "layer" => { let n: Option<i32> = try std.num.parse_i32(value); cue.layer = n ?? 0 }
+            "start" => { cue.start = cue_timestamp(value,false) ?? -1.0 }
+            "end" => { cue.end = cue_timestamp(value,false) ?? -1.0 }
+            "style" => { cue.style = ass_name(value) }
+            "name" | "actor" => { cue.actor = value.clone() }
+            "marginl" => { cue.left = ass_margin(value) }
+            "marginr" => { cue.right = ass_margin(value) }
+            "marginv" => { cue.vertical = ass_margin(value) }
+            "text" => { text = values[i].clone() }
+            _ => {}
+        }
+    }
+    if cue.start < 0.0 || cue.end <= cue.start || text.is_empty() { return .None }
+    let style = s.styles.lookup(std.text.lower(cue.style)) ?? (s.styles.lookup("default") ?? CueStyle {})
+    cue.font_size = style.size
+    cue.color = style.color
+    cue.alignment = style.alignment
+    if cue.left == 0.0 { cue.left = style.left }
+    if cue.right == 0.0 { cue.right = style.right }
+    if cue.vertical == 0.0 { cue.vertical = style.vertical }
+    cue.play_width = s.x
+    cue.play_height = s.y
+    if s.x == 0 && s.y == 0 { cue.play_width = 384; cue.play_height = 288 }
+    else if s.x == 0 {
+        cue.play_width = if s.y == 1024 { 1280 } else { std.num.max(1u64,std.num.min(s.y.to_u64()*4,4294967295)/3).to_u32() }
+    } else if s.y == 0 {
+        cue.play_height = if s.x == 1280 { 1024 } else { std.num.max(1u64,std.num.min(s.x.to_u64()*3,4294967295)/4).to_u32() }
+    }
+    ass_payload(mut cue,text,s.wrap)
+    if cue.text.is_empty() { .None } else { .Some(move cue) }
+}
+
+priv fn ass_columns(src: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in std.text.splitn(src,",",65) {
+        if out.len() == 64 { break }
+        out.push(std.text.lower(item.trim()))
+    }
+    move out
+}
+
+priv fn read_ass(mut t: SubtitleTrack, src: str) -> bool {
+    let script = AssScript { styles:Map.new() }
+    let section = ""
+    let styles = 0u64
+    let i = 0u64
+    while i < src.len() {
+        let end = std.text.find_byte_in(src,i,src.len(),10)
+        let stop = end
+        while stop > i && src.byte(stop-1) == 13 { stop -= 1 }
+        let line = src[i..stop]
+        i = end+1
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with(";") { continue }
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            let name = std.text.lower(trimmed[1..trimmed.len()-1].clone().trim())
+            if name == "events" {
+                script.columns = ass_columns("Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text")
+            } else if name == "v4 styles" {
+                script.columns = ass_columns("Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,TertiaryColour,BackColour,Bold,Italic,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV")
+            } else if name == "v4+ styles" {
+                script.columns = ass_columns("Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,Outline,Shadow,Alignment,MarginL,MarginR,MarginV")
+            } else if section.is_empty() && name != "script info" { return false }
+            section = if name.is_empty() { "other" } else { name.clone() }
+            continue
+        }
+        if section.is_empty() { return false }
+        let pair: Option<std.text.Pair> = try std.text.split_once(line,":")
+        let .Some(parts) = pair else { continue }
+        let key = std.text.lower(parts.before.trim())
+        if section == "script info" {
+            let n: Option<u32> = try std.num.parse_u32(parts.after.trim())
+            if key == "playresx" { script.x = n ?? 0 }
+            else if key == "playresy" { script.y = n ?? 0 }
+            else if key == "wrapstyle" && n is .Some(w) && w <= 3 { script.wrap = w }
+        } else if key == "format" {
+            script.columns = ass_columns(parts.after)
+        } else if (section == "v4 styles" || section == "v4+ styles") && key == "style" {
+            if styles == 4096 { return false }
+            let (name,data) = ass_style(parts.after,script.columns,section == "v4 styles")
+            if !name.is_empty() {
+                script.styles.insert(std.text.lower(name),data)
+                styles += 1
+            }
+        } else if section == "events" && key == "dialogue" {
+            if ass_dialogue(script,parts.after,t.len()) is .Some(cue) {
+                if t.len() == 65536 { return false }
+                t.cues.push(move cue)
+            }
+        }
+    }
+    !section.is_empty()
+}
+
+/// Read a UTF-8 WebVTT, ASS or SSA text track. Skip malformed cues. Reject
+/// missing headers and tracks over 8 MiB, 65,536 cues or 4,096 styles.
+pub fn SubtitleTrack.parse(input: str) -> Option<SubtitleTrack> {
+    if input.len() > 8388608 { return .None }
+    let start = if input.starts_with("\u{feff}") { 3u64 } else { 0 }
+    let src = input[start..input.len()]
+    let t = SubtitleTrack {}
+    if vtt_keyword(src,"WEBVTT") || src.starts_with("WEBVTT\n") || src.starts_with("WEBVTT\r") {
+        if !read_vtt(mut t,src) { return .None }
+    } else if !read_ass(mut t,src) { return .None }
+    t.cues.sort_by(|a: SubtitleCue,b: SubtitleCue| -> std.Ordering {
+        if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal }
+    })
+    let latest = 0.0f64
+    for cue in t.cues {
+        latest = std.num.max(latest,cue.end)
+        t.max_end.push(latest)
+    }
+    .Some(move t)
+}
+
+/// Playback geometry in logical points. Positioned cues ignore margins.
+@derive(Copy)
+pub struct SubtitleLayout {
+    pub anchor: Point
+    pub max_width: f32
+    pub size: f32
+    pub opacity: f32
+    pub positioned: bool
+}
+
+/// Resolve the alignment anchor, wrap width, font size, movement and fade.
+/// Pass the current absolute playback time, including after a seek.
+pub fn SubtitleCue.layout(c: SubtitleCue, seconds: f64, viewport: Rect, bottom_offset: f32 = 0.0) -> SubtitleLayout {
+    let w = if viewport.w.is_finite() && viewport.w > 0.0 { viewport.w } else { 0.0f32 }
+    let h = if viewport.h.is_finite() && viewport.h > 0.0 { viewport.h } else { 0.0f32 }
+    let offset = if bottom_offset.is_finite() && bottom_offset > 0.0 { bottom_offset } else { 0.0f32 }
+    let script = c.play_width > 0 && c.play_height > 0
+    let sx = if script { w/c.play_width.to_f32() } else { 1.0f32 }
+    let sy = if script { h/c.play_height.to_f32() } else { 1.0f32 }
+    let size = if script { std.num.max(1.0f32,c.font_size*sy) } else { std.num.clamp(h*0.05,12.0,48.0) }
+    let duration = (c.end-c.start)*1000.0
+    let ms = (cue_time(seconds)-c.start)*1000.0
+    let opacity = 1.0f64
+    if c.fade_in_ms > 0 { opacity = std.num.min(opacity,ms/c.fade_in_ms.to_f64()) }
+    if c.fade_out_ms > 0 { opacity = std.num.min(opacity,(duration-ms)/c.fade_out_ms.to_f64()) }
+    let point = Point { x:0.0,y:0.0 }
+    let max_width = w
+    if c.motion is .Some(m) {
+        let a = m.start_ms.to_f64()
+        let b = if a == 0.0 && m.end_ms == 0.0 { duration } else { m.end_ms.to_f64() }
+        let u = if b <= a { if ms < a { 0.0f32 } else { 1.0f32 } } else { std.num.clamp((ms-a)/(b-a),0.0,1.0).to_f32() }
+        point.x = (m.a.x+(m.b.x-m.a.x)*u)*sx
+        point.y = (m.a.y+(m.b.y-m.a.y)*u)*sy
+    } else {
+        let l = if script { c.left*sx } else { std.num.max(8.0f32,w*0.05) }
+        let r = if script { c.right*sx } else { l }
+        let v = if script { c.vertical*sy } else { std.num.max(12.0f32,h*0.06) }
+        v = std.num.min(v,std.num.max(0.0f32,h-1.0))
+        if l+r > w-1.0 && l+r > 0.0 {
+            let k = std.num.max(0.0f32,w-1.0)/(l+r)
+            l *= k
+            r *= k
+        }
+        max_width = std.num.max(1.0f32,w-l-r)
+        point.x = match c.alignment%3 { 1 => l, 2 => l+max_width*0.5, _ => w-r }
+        point.y = if c.alignment <= 3 { h-v-offset }
+            else if c.alignment <= 6 { h*0.5 } else { v }
+    }
+    point.x += viewport.x
+    point.y += viewport.y
+    SubtitleLayout { anchor:point,max_width,size,opacity:std.num.clamp(opacity,0.0,1.0).to_f32(),positioned:c.motion.is_some() }
+}

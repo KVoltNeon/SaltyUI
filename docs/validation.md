@@ -21,6 +21,108 @@ Windows runs each desktop command alone after headless work finishes. To split t
 
 ## Local 0.5.0 checks
 
+### Windows exact table and tree replays
+
+On Windows x64, BLOOD 0.0.27 and LLVM 22.1.8, compare the static collection with Rune `4db55851` on the 96 DPI CPU renderer. The final captures match all 704 primary frames and 76 held-press frames byte for byte. All 864 label crops match. The additional retained-scroll check covers 36 landing and post-landing frames at six viewport heights. The [engineering record](engineering/authoring-0.5.0.md#windows-retained-scrolling-and-layer-precision) describes the scope, retained window behavior and separate variable-font control.
+
+Use `../SaltyUI-references/parity-050-windows/rows-match-final-win027/` for the final inputs. See `review.html` for frame pairs, `ttc-bgra.csv` and `held-bgra.csv` for the two sets of hashes, and `final-equal.log` for the unchanged previous captures. The 1,206 row samples, 11,608 hit probes and 1,038 editor samples matched. Compare painted and accessible bounds independently in `confirmed/access/access.log`. The retained diagnostic in `confirmed/access/original.log` requires them to be identical within SaltyUI. Rune itself clips them differently on 72 of 4,429 rows at the 0.01 DIP tolerance.
+
+The independent square guide and rounded fill probe compares 64 fractional positions per scale at 96, 144 and 192 DPI. `shape-probe.py` checks all 192 raw frames against `../retained-shape-win027/rune/frames.bgra`. The old `coverage.py` half-up formula still fails on ties. Preserve that log alongside `rounding.log` and the direct Rune comparison. Repeated mask sampling, cache eviction, clipping and variable text probes are in `probe.log`, `wic.log`, `clipcheck.log`, `marks.log` and `grid.log`.
+
+The final source passed `tools/check_changed.py` with 151 focused tests, all 16 headless checks and all 10 serial GUI checks. This covered 1,231 BLOOD tests, 124 Python tests with six platform skips and all 14 example builds. The display copy verified 379 inputs and changed only the test host placement and bounds logging. All 279 observations across 72 process and window pairs stayed inside DISPLAY2 at 96 DPI. Windows did not supply nonempty IME preedit or GCS_RESULTSTR. See `focus.log`, `headless-final.log`, `desktop.log` and `display2-bounds.tsv`. This run did not cover Linux, macOS or live assistive technology.
+
+### Windows static Inter and row color
+
+The [static Inter replay](engineering/authoring-0.5.0.md#windows-static-inter-and-row-color) used Windows x64, 96 DPI, BLOOD 0.0.27, LLVM 22.1.8 and Rune `4db55851`. All 151 focused tests passed. The 1,206 row samples, 11,608 hit probes and 693 plus 345 editor samples matched Rune. All 4,429 painted rectangles and the corresponding accessibility bounds matched their respective reference values within 0.01 DIP. The two clipping models still differ in the same 72 cases within each framework. In the supplemental held press, release selected the remounted child. Static Inter matched 174 of 704 complete frames, 736 of 864 label crops and all 14,336 sampled boundary pixels. The fixed variable-font comparison has no completely identical frame.
+
+The offscreen WIC checks covered all 64 horizontal phases, cache churn, multiline fallback, nested clipping and 64 fractional fill and guide positions at 96, 144 and 192 DPI. In a separate 5,544-sample grid, the variable masks stayed unchanged. An extreme-coordinate probe found that multiplying a finite y origin by 64 could overflow before sampling. Both coordinates now have the same guard. In the corrected probe, y values of 1e37, -1e37 and 1e38 reached no mask lookup. Every one of 1,408 primary and 76 supplemental images remained byte-identical after the guard.
+
+All 16 headless checks and 10 serial Windows GUI checks passed on the final isolated run. This includes 1,231 BLOOD tests, 124 Python tests with six platform skips, and all 14 example builds. The software paint probe exercised both private fonts. All 279 observations of 72 process and window pairs were inside DISPLAY2 at 96 DPI. Nonempty IME preedit and GCS_RESULTSTR remained unavailable. Linux and macOS rendering were not rechecked. An earlier overlapping Studio run saw duplicate definitions in the other run's temporary sources. The complete rerun ran alone and passed.
+
+Under `../SaltyUI-references/parity-050-windows/`, inspect `rows-ink3-win027/review.html` for the image pairs and `rows-safe-win027/safe-verify.log` and `safe-ttc.log` for the final source and capture checks. The desktop validation copy changes Windows placement and records the window bounds. The staging script compares the remaining inputs with the working tree before launching any windows.
+
+### Windows glyph hinting and tree guides
+
+Windows x64 with BLOOD 0.0.27 and LLVM 22.1.8. All 139 focused tests passed. The [paired replay](engineering/authoring-0.5.0.md#windows-glyph-hinting-and-tree-guides) reduced average error by 20.8% and matched the original 5,264 tree and 1,904 table edge samples. The guide crossing is outside those strips. Nine of 704 frames gained unequal pixels despite lower mean error. The matching-font control had 12 such frames. Neither set contains a pixel-identical frame.
+
+The four behavior traces matched all 1,206 samples and 11,608 center hits. The editor replays matched 693 and 345 steps. All traces were byte-identical to the preceding run. The independent comparisons of 4,429 paint and accessibility bounds still pass at 0.01 DIP. The earlier supplemental assertion requiring paint and accessibility to be identical still fails. Both implementations differ on the same 72 rows at this tolerance.
+
+The WIC checks covered 64 horizontal phases, cache replacement, fallback, and 64 fractional guide and rounded-fill positions at each of 96, 144 and 192 DPI. The separate glyph grid compared the shipped font to static faces in the same renderer at 96 DPI. It covered 63 characters at 6 through 16 pixels, two weights and four horizontal phases. Of 5,544 samples, 80 improved at 13 or 14 pixels and the rest held. Only the 96 DPI replay compared the full renderer with Rune.
+
+All 16 headless and 10 serial Windows GUI checks passed, including 1,228 BLOOD tests and all 14 example builds. The Python suite ran 124 cases with six platform skips. The new dot and slash probes failed on the previous WIC renderer and passed on the new one. The desktop run verified 378 staged inputs and used the same validation-only window placement and logging described below. All 275 position records across 71 process and window pairs were within DISPLAY2 at 96 DPI. Nonempty IME preedit and `GCS_RESULTSTR` remained unavailable. See `headless-final.log`, `desktop.log`, `display2-bounds.tsv` and `marks.log`.
+
+Local evidence is in `../SaltyUI-references/parity-050-windows/rows-hint-win027/`. See `review.html`, `behavior.log`, `grid.log`, `wic.log`, `coverage.log` and `focus.log`. After replay run `python -B` on `grid.py`, `wic.py`, `probe.py`, `marks.py` and `coverage.py` in the study folder. The separate tree checks in `hold/` repeat the procedure below.
+
+### Windows glyph masks and tree edges
+
+On Windows x64 with BLOOD 0.0.27 and LLVM 22.1.8, all 139 focused tests passed. The [visual comparison](engineering/authoring-0.5.0.md#windows-glyph-masks-and-tree-edges) matched all 5,264 tree and 1,904 table edge samples. Average error and the number of unequal pixels fell in each of the 704 frames with the shipped font and in the separate matching-font replay. No frame matched exactly. The WIC checks covered cold and cached draws, phase changes and fallback at 96, 144 and 192 DPI. Only 96 DPI has a paired Rune replay here.
+
+The four row schedules matched 438/438, 396/396, 228/228 and 144/144 samples. All 11,608 row-center probes matched. Comparing the raw traces before and after the remount fix showed only the 12 expected cursor and selection changes at 544, 576, 640 and 840 ms across three sizes. All 4,429 painted and accessible rectangles matched their corresponding Rune traces within 0.01 DIP. The supplemental assertion equating paint with accessibility still fails. At the 0.01 DIP tolerance both frameworks differ between those two rectangles on the same 72 rows. The two editor replays matched all 693 and 345 steps.
+
+The full Windows run passed 16/16 headless checks and 10/10 serial desktop checks. All 1,228 BLOOD tests passed. The Python suite ran 124 cases with six platform skips. All 14 examples built. The GUI pass used a copy of the same 378 inputs with validation-only window placement and position logging on DISPLAY2 at 96 DPI. All 278 positions for 71 process and window pairs stayed on that display. The IME probe could not obtain nonempty preedit or `GCS_RESULTSTR` text, so both cases remain unverified. See `headless-final.log`, `desktop.log` and `display2-bounds.tsv`.
+
+Local evidence lives in `../SaltyUI-references/parity-050-windows/rows-remount-win027/`. See `review.html`, `reference-audit.log`, `final-verify.log`, `behavior.log`, `frame-check.log`, `wic.log`, `probe.log` and `focus.log`. In that directory, `hold/` contains an additional headless tree check. Run `python -B probe.py` and `blood test tests/hold.blood` there. Both motion modes passed after the closing gap vanished, including release while absent, a disabled return, blur and release over a sibling.
+
+### Windows variable fonts and scrolling captions
+
+On Windows x64 with BLOOD 0.0.27 and LLVM 22.1.8, all 139 focused tests passed. The extended caption check failed against the version that only fitted the font. The [visual replay](engineering/authoring-0.5.0.md#windows-variable-fonts-and-scrolling-captions) reduced both average channel error and the count of unequal pixels in all 704 frames against both earlier baselines. This includes all 17 prior regressions. No frame was pixel-identical.
+
+The four row schedules matched 426/438, 396/396, 228/228 and 144/144 samples. All 11,608 row-center hits matched. The same 12 cursor and selection differences protect a press canceled on removal. All 4,429 painted rectangles and accessible rectangles matched their respective Rune traces within 0.01 DIP. The older external check still fails when it requires the two kinds of rectangles to be identical. They differ on the same 72 rows in both implementations at that tolerance. Both editor replays reproduced their 693 and 345 steps.
+
+The full `--all --no-gui --run --jobs 2 --keep-going` pass completed 16/16 checks including 1,228 BLOOD tests, both package checks, Studio review and 14 demo and probe builds. Python tools ran 124 tests with six skips. The serial `--all --gui-only --run --jobs 1 --keep-going` pass completed 10/10 checks including the new private-font digit check on initial paint and replay. The validation copy matched 378 inputs apart from test-only window placement and logging. All 277 recorded nonminimized positions across 71 process and window handle pairs stayed on DISPLAY2 at (-1920,360), 1920 × 1080 and 96 DPI. System settings were unchanged. The input method supplied no nonempty preedit or result strings.
+
+See `../SaltyUI-references/parity-050-windows/rows-variable-final-win027/` for `review.html`, `audit/final.log`, `compare-wheel.log`, `confirmed.log`, `headless-final.log`, `desktop.log` and `display2-bounds.tsv`.
+
+### Windows ink coverage and reduced tree fades
+
+On Windows x64 with BLOOD 0.0.27 and LLVM 22.1.8, all 126 focused tests passed. Only the new same-time paint regression failed when the 85 row tests ran against the previous source. The [704-frame comparison](engineering/authoring-0.5.0.md#windows-ink-coverage-and-reduced-tree-fades) improved 555 shipped-font frames and worsened 17. Peak estimated reduced-motion opacity error fell from 0.15938 to 0.00242. The separate matching-font comparison reduced average RGB error by 13.1% and 9.7% across the two sets.
+
+The combined row replay matched 426/438 samples. The 12 disagreements remain limited to cursor and selection after a stale release at 544, 576, 640 and 840 ms at each of three sizes. Timing matched 396/396, End/Home 228/228 and clicks 144/144. All 4,429 hit probes matched. Painted and accessible rectangles each matched their own Rune traces within 0.01 DIP. The older supplemental equality assertion still fails. Both implementations differ between the two rectangles on the same 72 rows at that tolerance. The editor replays reproduced all 693 and 345 steps.
+
+The full Windows run passed 16/16 headless checks with `--all --no-gui --run --jobs 2 --keep-going`, including 1,228 BLOOD tests, both package checks, Studio review and 14 example and probe builds. Python tools ran 124 tests with six skips. The serial `--all --gui-only --run --jobs 1 --keep-going` run passed 10/10 checks. The test copy matched 378 inputs except for test window placement and logging. All 274 recorded nonminimized positions across 70 process and window handle pairs were inside DISPLAY2 at (-1920,360), 1920 × 1080 and 96 DPI. No system settings changed. Nonempty IME preedit and result strings remained unavailable.
+
+See `../SaltyUI-references/parity-050-windows/rows-coverage-win027/` for `headless-final.log`, `desktop.log`, `display2-bounds.tsv`, `confirmed.log`, `regression-proof.log`, `frame-check.log` and the two comparison galleries. The editor results are in the sibling `coverage-area-repeat-027/` and `coverage-hard-repeat-027/` folders.
+
+### Windows glyph coverage and moving edges
+
+Windows x64, BLOOD 0.0.27 and LLVM 22.1.8. The [two visual comparisons](engineering/authoring-0.5.0.md#windows-glyph-coverage-and-moving-edges) covered 704 frames. Average channel error fell 2.4% on the original set and 4.1% on the additional labels. Two dark reduced-motion frames in the additional set worsened slightly. All 125 focused tests passed. Three regression checks failed on the preceding source.
+
+The final row replays matched 426/438 combined, 396/396 timing, 228/228 End/Home and 144/144 click samples. All 12 differences remain confined to canceling the stale press after remount. All 4,429 painted and accessible bounds passed the independent comparison at 0.01 DIP. The older assertion requiring the two sets to be identical still fails. Both editor runs reproduced all 693 and 345 steps.
+
+The full `--all --no-gui --run --jobs 2 --keep-going` run passed 16/16 checks including 1,227 BLOOD tests, the Studio review, both package checks and 14 demo and probe builds. The Python tools ran 124 tests with six skips. The serial `--all --gui-only --run --jobs 1 --keep-going` run passed 10/10 checks. All 274 nonminimized observations across 70 process and window handle pairs stayed inside DISPLAY2 at (-1920,360), 1920 × 1080 and 96 DPI. We verified 378 staged inputs with only test window placement and logging changed. No system settings changed. Nonempty IME preedit and result strings remained unavailable.
+
+See `headless-final.log`, `desktop.log`, `display2-bounds.tsv`, `confirmed.log`, `frame-check.log`, `paired/review.html` and `other/review.html` under `../SaltyUI-references/parity-050-windows/rows-raster-final-win027/`.
+
+### Windows table text and interrupted hover
+
+On Windows x64 with BLOOD 0.0.27 and LLVM 22.1.8, the [three new regressions](engineering/authoring-0.5.0.md#windows-table-text-and-interrupted-hover) failed on the preceding source and all 82 targeted tests passed on the current source. The focused run passed 8/8 checks. The combined replay retained the 12 held-press differences, and timing, End/Home, double clicks and both editor runs matched. The 352-frame comparison reduced mean absolute RGB channel error by 40.2%. Glyph coverage and moving edges still differ.
+
+The full `--all --no-gui --run --jobs 2 --keep-going` run passed 16/16 checks including 1,225 BLOOD tests, 14 demo and probe builds, both package checks and the Studio review. The Python tools ran 124 tests with six skips. The serial `--all --gui-only --run --jobs 1 --keep-going` run passed 10/10 checks. All 274 recorded nonminimized positions across 70 process and window handle pairs stayed within DISPLAY2 at (-1920,360), 1920 × 1080 and 96 DPI. The validation copy matched the 378 staged inputs except for test window placement and logging. No system settings changed. Nonempty IME preedit and result strings remained unavailable.
+
+See `headless-final.log`, `desktop.log`, `display2-bounds.tsv` and `paired/review.html` under `../SaltyUI-references/parity-050-windows/rows-motion-win027/`.
+
+### Windows row accessibility and visual comparison
+
+Windows x64, BLOOD 0.0.27 and LLVM 22.1.8. The [row study](engineering/authoring-0.5.0.md#windows-row-accessibility-and-visual-comparison) checked 4,429 painted and accessible row bounds independently within 0.01 DIP of Rune. The earlier supplemental assertion equating those two sets still fails. The combined replay retains 12 held-press differences. Timing, End/Home, double clicks and both editor replays matched. Across 352 offscreen frames the mean absolute RGB channel difference fell 12.7%. None of the frames matched pixel for pixel.
+
+The focused run passed 8/8 checks. After the final palette change the three targeted checks passed, including 79 row tests. The full `--all --no-gui --run --jobs 2 --keep-going` run passed 16/16 checks, including 1,222 BLOOD tests, 14 demo and probe builds, the Studio review and both package checks. The Python tools ran 124 tests with six skips.
+
+The serial `--all --gui-only --run --jobs 1 --keep-going` run passed 10/10 checks on DISPLAY2 at (-1920,360), 1920 × 1080 and 96 DPI. All 274 recorded nonminimized positions across 70 process and window handle pairs were inside that display. We checked 378 staged inputs before and after the run. Only initial placement, window movement and position logging differed in the validation copy. No system settings changed. Nonempty IME preedit and result strings remained unavailable. See `headless-final.log`, `desktop.log`, `display2-bounds.tsv` and `paired/review.html` under `../SaltyUI-references/parity-050-windows/rows-visual-win027/`.
+
+### Windows table and tree follow-up
+
+Windows x64, BLOOD 0.0.27 and LLVM 22.1.8. The [row replays](engineering/authoring-0.5.0.md#windows-table-and-tree-follow-up) retain the 12 held-press differences. The two editor comparisons reproduced all 693 and 345 steps. The initial focused run passed 8 checks. After correcting secondary release during tree collapse, all 95 table, tree and menu tests and the three focused tree checks passed.
+
+The final split run with `--keep-going` passed 16/16 headless checks with `--jobs 2` and 10/10 desktop checks with `--jobs 1`. It included 1,217 BLOOD tests, all 14 demo and probe builds, the Studio review and both package checks. The Python tools ran 124 tests with six skips. Nonempty IME preedit and result strings remained unavailable on the installed keyboard.
+
+The same placement method described below kept all 275 recorded nonminimized positions inside DISPLAY2 at (-1920,360), 1920 × 1080 and 96 DPI. The desktop copy matched the 378 staged inputs except for window placement and logging. No system settings changed. See `headless-final.log`, `desktop.log` and `display2-bounds.tsv` under `../SaltyUI-references/parity-050-windows/rows-next-win027/`.
+
+### Windows editor replay and secondary display
+
+Windows x64 at 96 DPI, BLOOD 0.0.27 and LLVM 22.1.8. The [two editor replays](engineering/authoring-0.5.0.md#windows-final-paragraph-and-preedit-replay) matched 693 and 345 samples. The focused plan passed 8 checks. The full Windows run used the split commands above with `--jobs 1 --keep-going`. All 16 headless checks and 10 desktop checks passed, including 1,213 BLOOD tests. The Python tools ran 124 tests with six platform skips. The IME service probe skipped nonempty preedit and result strings on the installed keyboard.
+
+The drivers assume primary-screen coordinates. The desktop run used a temporary copy with only Win32 placement and bounds logging added to `native/window_win.cpp`. Startup used the second monitor's origin plus (38,38). The host translated subsequent primary-relative moves before presentation. All 278 observed nonminimized positions stayed inside the 1920 × 1080 display at (-1920,360). The tests, expected values and system settings were unchanged. The original checkout supplied the headless checks and package. Logs and the isolated host are under `../SaltyUI-references/parity-050-windows/editor-next-win027/`.
+
 ### Linux after the Windows sync
 
 2026-12-30, Arch Linux x86-64, BLOOD 0.0.27, Clang and GTK 3. From `933bc0f` through `b2ea9f5`, four commits changed 103 files. The baseline retained only the root workspace migration over the synced tree. Its source manifest in `../SaltyUI-references/parity-050/series/linux027-base/` starts with SHA-256 `36798945`. Logs are in the sibling `parity-050/linux027/` directory. Use the [Linux dependencies](linux.md) and an isolated Xvfb display at 96 DPI.
