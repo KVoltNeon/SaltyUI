@@ -54,7 +54,7 @@ In `Application.view`, pass the composed tree to `f.show_actions<NoteAction>(mov
 
 Use direct drawing for custom artwork, plots or dense surfaces. All layers share the frame clock and reduced motion preference.
 
-This guide targets the 0.5.0 checkout with BLOOD 0.0.27. Start with the [photo counter](../tests/consumer/starter.blood.in) or [try a local upgrade](migration.md#working-with-050).
+This guide targets SaltyUI 0.5.0 with BLOOD 0.0.27. Start with the [photo counter](../tests/consumer/starter.blood.in) or [upgrade an existing app](migration.md#working-with-050).
 
 For a modal or edge drawer, see [popovers, dialogs and drawers](pickers.md#popovers-dialogs-and-drawers). For an inline disclosure, use `.expanded(open)` on its button and keep `details.named("details").shown(open)` in the row or column. The button reports the expanded or collapsed state immediately. Closing removes the drawer controls from input while the size, gap and paint animate together. Use `.shown(open,.{ x: 16.0,restore: "toggle" })` for a horizontal offset and focus return to a named sibling. Use `restore_id` for a window-wide `.identified(...)` trigger in another group. Set `timed: true` to follow the theme’s enter and exit durations. See [drawer motion](motion.md#open-a-drawer) and the `print_row` starter recipe.
 

@@ -804,6 +804,10 @@ class CheckChangedGitAndExecutionTests(unittest.TestCase):
     def test_zero_skipped_or_unrecognized_test_results_never_report_success(self) -> None:
         for result, expected in (
             ("ok listed=0 picked=0 executed=0 passed=0 failed=0 skipped=1 refused=0", 2),
+            ("ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=1 refused=0", 2),
+            ("ok listed=0 picked=1 executed=1 passed=1 failed=0 refused=0", 2),
+            ("ok listed=0 picked=1 executed=1 passed=1 failed=1 failed=0 skipped=0 refused=0", 2),
+            ("ok listed=0 picked=1 passed=1 failed=0 skipped=0 refused=0 cached=1", 2),
             ("ok listed=0 picked=1 executed=0 passed=1 failed=0 skipped=0 refused=0", 2),
             ("", 2),
             ("ok listed=0 picked=1 executed=0 passed=1 failed=0 skipped=0 refused=0 cached=1", 0),

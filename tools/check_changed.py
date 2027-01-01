@@ -896,11 +896,14 @@ def parse_blood_test_summary(output: str) -> tuple[bool, dict | None, str | None
     summary = output.rstrip().rpartition("\n")[2].strip()
     if not re.fullmatch(r"ok(?: \w+=\d+)+", summary):
         return False, None, f"unrecognized BLOOD test summary line: {summary}"
-    counts = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", summary)}
-    valid = (counts.get("failed") == counts.get("refused") == 0
+    fields = re.findall(r"(\w+)=(\d+)", summary)
+    counts = {k: int(v) for k, v in fields}
+    valid = (len(counts) == len(fields)
+            and counts.get("failed") == counts.get("refused") == counts.get("skipped") == 0
             and counts.get("picked") == counts.get("passed")
             and counts.get("passed", 0) > 0
-            and counts["passed"] == counts.get("executed", 0) + counts.get("cached", 0))
+            and "executed" in counts
+            and counts["passed"] == counts["executed"] + counts.get("cached", 0))
     return valid, {"summary": summary, **counts}, None if valid else f"incomplete BLOOD test summary: {summary}"
 
 

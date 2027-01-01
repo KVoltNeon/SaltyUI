@@ -6,7 +6,9 @@ See the [app authoring guide](authoring.md) and [starter and upgrades](updates.m
 
 ## Working with 0.5.0
 
-[Upgrade the workspace to BLOOD 0.0.27](toolchain.md#upgrading-a-workspace) and test the existing app. Then run `blood run salty.blood -- local /path/to/SaltyUI`, then `blood test`. The release lock stays unchanged. Use `blood run salty.blood -- offline` to return to your cached release. The new constructors require the 0.5.0 sources.
+[Upgrade the workspace to BLOOD 0.0.27](toolchain.md#upgrading-a-workspace) and test the existing app. To upgrade, run `blood run salty.blood -- update v0.5.0`, review `salty.lock`, then run `blood check`, `blood test` and rebuild. To try a checkout without changing the lock, use `blood run salty.blood -- local /path/to/SaltyUI`. Use `blood run salty.blood -- offline` to return to your cached release. See [upgrade and rollback](updates.md#upgrade-and-roll-back).
+
+Review exhaustive matches in your app. [Kind](../src/window.blood) adds `SelectText`, `Adjust`, `DropText`, `CustomAction` and `Placement`. Route the new events to the controls that handle them. Check [AccessibleRole](../src/services.blood) for new roles including tables and trees, [ButtonIntent](../src/widgets.blood) for additional styles, and [Easing](../src/motion.blood) for `CubicBezier` and `Steps`.
 
 The named light and dark palettes now use neutral desktop colors and [smaller controls](view.md). Check layouts that assume 36 DIP controls. Use `.comfortable()` to keep that height, and use `theme.button_weight` when injecting label measurements. A literal theme retains the previous sizes. A plain picker displays the selected value. Use `.prompt(...)` for a persistent label.
 

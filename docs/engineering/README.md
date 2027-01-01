@@ -6,7 +6,7 @@ Keep a short, versioned record per release. Link small reproducible cases and po
 
 | Cycle | Decision record | Follow-up |
 | --- | --- | --- |
-| 0.5.0 | [El authoring and independent review](authoring-0.5.0.md) · [Rune capability matrix](rune-parity.md) · [Gemini source reviews](gemini-0.5.0/README.md) | Compare the measured controls and verify desktop appearance and keyboard behavior on Windows and macOS. |
+| 0.5.0 | [Release retrospective](release-0.5.0.md) · [El authoring and independent review](authoring-0.5.0.md) · [Rune capability matrix](rune-parity.md) · [Gemini source reviews](gemini-0.5.0/README.md) | Recheck cached test identities, desktop appearance and keyboard behavior on Windows and macOS. |
 | 0.4.0 | [Release verification and retrospective](release-0.4.0.md) | Compare test identity with counts on a held-out suite. |
 | Three-product study | [Audit](rune-study/README.md), [review](rune-study/review.md), [reproductions](rune-study/iterations.md) and [authoring trials](rune-study/authoring-trials.md) | Keep c7ead93 as the control. Track initial builds, accessible actions and retargeting through interruptions. See the [retrospective](rune-study/authoring-trials.md#retrospective). |
 | Music reference, exploratory | [Setup and first observations](music-reference.md) | Check the cost of preparing an isolated designer workspace. |

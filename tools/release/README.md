@@ -8,6 +8,8 @@ From the repository root run `python -B tools/release/package.py --new ../my-app
 
 ## Verify
 
+Check the [Rune capability matrix](../../docs/engineering/rune-parity.md) with `python -B tools/inventory/rune_study.py` on a host with the pinned study checkout. Record its revision and counts separately from the historical inventory check in `--all`.
+
 To test the [consumer pin](salty.lock), run `python -B tools/release/verify.py --pinned`. This stages the local checkout in a sample app, syncs from a cold cache, compares every staged file with the pinned archive, runs the app test and builds with `--release`. The consumer lock changes only on a deliberate upgrade. New framework packages continue to generate their own starter locks.
 
 To test the current framework checkout, run
@@ -20,7 +22,7 @@ Pass `--blood PATH` to select a compiler. A temporary workspace tests an offline
 
 ## Package on Windows x64
 
-For the 0.5.0 candidate use `--output build/rc-0.5.0` with the package command and run the ZIP check from that directory. Run `python -B tools/release/upgrade.py` with BLOOD 0.0.27 on PATH and the v0.4.0 Git tag available. It reconstructs the historical starter from the tag, checks the old library against its published digest and uses a local file mirror for upgrade and rollback. Repeat with `--from-version v0.3.0` and `--from-version v0.2.0` for older starters. For all three versions the script raises the compiler pin in a temporary copy of the client to 0.0.27 before the first build. Rollback checks the original lock, application and library files and keeps the new compiler pin.
+For the 0.5.0 candidate use `--output build/rc-0.5.0` with the package command and pass the ZIP path in that directory to the checker. Run `python -B tools/release/upgrade.py` with BLOOD 0.0.27 on PATH and the v0.4.0 Git tag available. It reconstructs the historical starter from the tag, checks the old library against its published digest and uses a local file mirror for upgrade and rollback. Repeat with `--from-version v0.3.0` and `--from-version v0.2.0` for older starters. For all three versions the script raises the compiler pin in a temporary copy of the client to 0.0.27 before the first build. Rollback checks the original lock, application and library files and keeps the new compiler pin.
 
 The Desktop workflow compares SHA-256 of the two-file portable manifest across its Windows, Ubuntu and macOS jobs. The internal App.zip fixture and library are compared before adding the source tree and Windows binaries. Inspect the individual printed SHA-256 values if the manifests differ. After publishing, run both `python -B tools/release/verify.py --published` and `python -B tools/release/upgrade.py --published` from the release checkout. The latter uses the original v0.4.0 starter and unchanged updater with the public download routes in both directions.
 
