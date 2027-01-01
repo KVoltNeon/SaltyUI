@@ -89,6 +89,7 @@ class CheckChangedMappingTests(unittest.TestCase):
             (("node_graph",), ("node_graph", "zoom_pan")),
             (("image_zoom", "zoom_pan"), ("image_zoom", "zoom_pan")),
             (("media_viewer",), ("media_viewer", "geometry")),
+            (("media_viewer_paint",), ("media_viewer", "render/path")),
             (("line_selection",), ("line_selection", "document", "diff")),
             (("document", "diff"), ("line_selection",)),
             (("syntax", "rich_spans_pills"), ("syntax", "rich_spans_pills")),

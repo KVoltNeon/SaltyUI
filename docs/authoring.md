@@ -152,6 +152,8 @@ Handle a child popup first. For Escape, check `f.dismiss_popup(f.path(["image-pr
 
 For [media comparison](../src/media_viewer.blood), pass a single `ViewerCamera` to `compute_viewer_layout`. Choose the pane with `pane_at_point` and store annotation points in normalized media coordinates. Convert to export pixels only when exporting. `evaluate_ghost_visibility` takes an authored frame, hold length, playhead frame and ghost configuration.
 
+Call `f.media_annotations(key,origin,state,layout,frame,ghost)` after drawing the media. Route events through `state.handle(e,f,key,layout,frame,brush)`, including moves, releases outside the viewer, and cancellation. Use the same layout and secondary frame in both calls. The viewer tracks the pressed pane and handles focused undo and redo. For input already in viewport coordinates, use `state.annotate` with your own capture logic. See the [two-up and wipe tests](../tests/media_viewer_tests.blood).
+
 ## Code selections and highlighting
 
 Convert a [GutterEvent](../src/line_selection.blood) with `to_line_event()` and feed it to `LineSelection.step` with a visible row lookup. Report the selection on `.Ended`. Send `.Cancel` on capture loss. Source offsets are zero-based and displayed line numbers start at one by default.

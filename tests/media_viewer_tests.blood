@@ -3,6 +3,181 @@ namespace salty
 // Rune Kit Core 4db55851 media_viewer/{tests,math,interaction,machine,state}.rs.
 // MIT copyright 2026 Anomaly, see NOTICE.md.
 
+priv struct ViewerProbe {
+    priv state: MediaViewerState = .{}
+    priv brush: AnnotationBrush = .{ tool:.Pen,color:0x238ec8ff,width:0.04 }
+    priv mode: ViewerMode = .TwoUp
+    priv camera: ViewerCamera = .{}
+    priv key: u64 = 61
+    priv playhead: i64 = 4
+    priv readonly: bool = false
+}
+
+priv fn probe_layout(a: ViewerProbe) -> ViewerLayout {
+    compute_viewer_layout(.{ x:408.0,y:200.0 },AspectRatio.new(1.0,1.0),a.mode,a.camera)
+}
+
+impl Application for ViewerProbe {
+    fn view(a: ViewerProbe, mut f: Frame) {
+        assert f.media_annotations(a.key,.{ x:24.0,y:16.0 },a.state,probe_layout(a),a.playhead)
+        assert f.control_target(62,Rect.new(38.0,226.0,120.0,24.0),"Other")
+    }
+    fn event(mut a: ViewerProbe, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if a.state.handle(e,f,a.key,probe_layout(a),a.playhead,a.brush,.None,1.0,a.readonly) { return .Redraw }
+        .Quiet
+    }
+}
+
+priv fn viewer_input(mut a: ViewerProbe, mut f: Frame, e: Event) {
+    let commands = Commands.new()
+    let _ = dispatch(mut a,mut f,e,mut commands)
+    draw_at(a,mut f,.{ width:480.0,height:280.0 },f.time_ns+16000000)
+}
+
+priv fn viewer_ink(f: Frame) -> Vec<(u32,f32)> {
+    let result: Vec<(u32,f32)> = []
+    for cmd in f.scene.commands {
+        if cmd is .Premium { kind:4,b,width,.. } { result.push((b,width)) }
+    }
+    move result
+}
+
+test "a captured viewer draws in both panes, commits on outside release and scopes undo by focus" {
+    let a = ViewerProbe {}
+    a.state.set_secondary_frame_offset(3)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,480.0,280.0))
+    f.focused = true
+    draw_at(a,mut f,.{ width:480.0,height:280.0 },0)
+    viewer_input(mut a,mut f,.{ kind:.Down,data:.{ key:1,x:332.0,y:116.0 } })
+    assert f.pressed == 61 && f.access.find(61,.Group,.{ focused:true }).is_some()
+    assert a.state.active_stroke() is .Some(stroke) && stroke.frame == 7 &&
+        stroke.kind is .Freehand(pts) && pts[0] == NormPoint.new(0.5,0.5)
+    assert viewer_ink(f).len() == 2
+    viewer_input(mut a,mut f,.{ kind:.Move,data:.{ x:5.0,y:196.0 } })
+    assert viewer_ink(f).len() == 2 && f.pressed == 61
+    viewer_input(mut a,mut f,.{ kind:.Up,data:.{ key:1,x:5.0,y:242.0 } })
+    let paths = viewer_ink(f)
+    assert paths.len() == 1 && paths[0].0 == 0x238ec8ff && paths[0].1 == 8.0
+    assert a.state.annotations().len() == 1 && a.state.annotations()[0].kind is .Freehand(pts) &&
+        pts.len() == 2 && pts[1] == NormPoint.new(0.0,0.9)
+    let undo = Event { kind:.KeyDown,data:.{ key:90,modifiers:2 } }
+    assert f.request_focus(62)
+    viewer_input(mut a,mut f,undo)
+    assert viewer_ink(f).len() == 1
+    assert f.request_focus(a.key)
+    viewer_input(mut a,mut f,undo)
+    assert viewer_ink(f).is_empty() && a.state.can_redo()
+    viewer_input(mut a,mut f,.{ kind:.KeyDown,data:.{ key:90,modifiers:3 } })
+    assert viewer_ink(f).len() == 1
+    a.camera.zoom = 2.0
+    a.readonly = true
+    viewer_input(mut a,mut f,undo)
+    assert viewer_ink(f)[0].1 == 16.0
+    viewer_input(mut a,mut f,.{ kind:.Down,data:.{ key:1,x:332.0,y:116.0 } })
+    assert a.state.active_stroke().is_none()
+}
+
+test "losing viewer capture discards ink and restores erased strokes without leaving a preview ring" {
+    let a = ViewerProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,480.0,280.0))
+    f.focused = true
+    let down = Event { kind:.Down,data:.{ key:1,x:124.0,y:116.0 } }
+    let moved = Event { kind:.Move,data:.{ x:124.0,y:116.0 } }
+    draw_at(a,mut f,.{ width:480.0,height:280.0 },0)
+    for loss in [Kind.Cancel,Kind.Blur,Kind.Move] {
+        viewer_input(mut a,mut f,down)
+        assert a.state.active_stroke().is_some()
+        if loss == .Move { a.key += 10 }
+        viewer_input(mut a,mut f,.{ kind:loss,data:.{ x:110.0,y:108.0 } })
+        assert a.state.active_stroke().is_none() && viewer_ink(f).is_empty()
+        f.focused = true
+    }
+    viewer_input(mut a,mut f,down)
+    viewer_input(mut a,mut f,.{ kind:.Up,data:.{ key:1,x:124.0,y:116.0 } })
+    a.brush.tool = .Eraser
+    viewer_input(mut a,mut f,moved)
+    assert viewer_ink(f).len() == 3 && viewer_ink(f)[1].1 == 1.25
+    viewer_input(mut a,mut f,down)
+    assert a.state.annotations().is_empty() && viewer_ink(f).len() == 1
+    viewer_input(mut a,mut f,.{ kind:.Cancel,data:.{} })
+    assert a.state.annotations().len() == 1 && viewer_ink(f).len() == 2
+    a.mode = .SplitWipe
+    viewer_input(mut a,mut f,moved)
+    assert viewer_ink(f).len() == 2 && viewer_ink(f)[1].1 == 1.25
+    viewer_input(mut a,mut f,.{ kind:.Move,data:.{ x:228.0,y:116.0 } })
+    assert viewer_ink(f).len() == 1 && a.state.eraser.is_none()
+}
+
+test "idle eraser hover survives read-only input and history while focus loss rolls back a captured erase" {
+    let a = ViewerProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,480.0,280.0))
+    f.focused = true
+    draw_at(a,mut f,.{ width:480.0,height:280.0 },0)
+    let down = Event { kind:.Down,data:.{ key:1,x:124.0,y:116.0 } }
+    let up = Event { kind:.Up,data:.{ key:1,x:472.0,y:255.0 } }
+    viewer_input(mut a,mut f,down)
+    viewer_input(mut a,mut f,up)
+    a.brush.tool = .Eraser
+    a.readonly = true
+    viewer_input(mut a,mut f,.{ kind:.Move,data:.{ x:124.0,y:116.0 } })
+    assert viewer_ink(f).len() == 3
+    viewer_input(mut a,mut f,down)
+    assert a.state.annotations().len() == 1 && a.state.drag.is_none()
+    viewer_input(mut a,mut f,up)
+    a.readonly = false
+    viewer_input(mut a,mut f,.{ kind:.KeyDown,data:.{ key:90,modifiers:2 } })
+    assert a.state.annotations().is_empty() && viewer_ink(f).len() == 1
+    viewer_input(mut a,mut f,.{ kind:.KeyDown,data:.{ key:89,modifiers:2 } })
+    assert a.state.annotations().len() == 1 && viewer_ink(f).len() == 3
+    viewer_input(mut a,mut f,down)
+    assert a.state.annotations().is_empty()
+    assert f.request_focus(62)
+    viewer_input(mut a,mut f,up)
+    assert f.focus == 62 && a.state.annotations().len() == 1 && a.state.eraser.is_none()
+    assert a.state.undo() && a.state.annotations().is_empty() && !a.state.can_undo()
+}
+
+test "wipe clips are offset from a single stage with one shared layer and ghost tint preserves source alpha" {
+    let s = MediaViewerState {}
+    let a = NormPoint.new(0.1,0.4)
+    let b = NormPoint.new(0.9,0.6)
+    for (id,slot,frame,color) in [(1u64,MediaSlot.Shared,3i64,0x0000ffffu32),
+        (2u64,MediaSlot.Secondary,3i64,0xe03050ffu32),(3u64,MediaSlot.Primary,3i64,0x0077bbffu32),
+        (4u64,MediaSlot.Shared,2i64,0xffaa0080u32)] {
+        s.add_annotation(.{ id,slot,frame,color,opacity:0.5,kind:.Line { start:a,end:b } })
+    }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,270.0))
+    let layout = compute_viewer_layout(.{ x:200.0,y:200.0 },AspectRatio.new(1.0,1.0),.SplitWipe,.{},0.25)
+    assert f.media_annotations(61,.{ x:24.0,y:16.0 },s,layout,3,.{ enabled:true,tint_before:.Some(0x20b05000),max_opacity:0.5 },.Some(40))
+    let paths = viewer_ink(f)
+    assert paths.len() == 4 && paths[0].0 == 0x0077bb80 && paths[1].0 == 0xe0305080
+    assert paths[2].0 == 0x20b05020 && paths[3].0 == 0x0000ff80
+    let clips: Vec<Rect> = []
+    for cmd in f.scene.commands { if cmd is .Clip(rect) { clips.push(rect) } }
+    assert f.scene.is_balanced() && clips.len() == 3
+    assert clips[0] == Rect.new(24.0,16.0,50.0,200.0) && clips[1] == Rect.new(74.0,16.0,150.0,200.0)
+    assert clips[2] == Rect.new(24.0,16.0,200.0,200.0)
+}
+
+test "freehand pressure groups uniform samples, splits changing pressure and suppresses invisible ink" {
+    let s = MediaViewerState {}
+    let a = NormPoint.new(0.15,0.25,0.0)
+    let b = NormPoint.new(0.5,0.25,0.02)
+    let c = NormPoint.new(0.85,0.25,0.0)
+    for (id,pressure) in [(1u64,0.0f32),(2u64,1.0f32)] {
+        s.add_annotation(.{ id,frame:0,color:0xf04422bb,stroke_width:0.05,
+            kind:.Freehand([a,b,NormPoint { pressure,..c }]) })
+    }
+    s.add_annotation(.{ id:3,frame:0,color:0x193657ff,kind:.Freehand([a]) })
+    s.add_annotation(.{ id:4,frame:0,color:0xf04422ff,opacity:0.002,kind:.Arrow { start:a,end:b } })
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,200.0))
+    let layout = compute_viewer_layout(.{ x:200.0,y:200.0 },AspectRatio.new(1.0,1.0),.Single,.{})
+    assert f.media_annotations(61,.{ x:0.0,y:0.0 },s,layout,0)
+    let paths = viewer_ink(f)
+    assert paths.len() == 4 && paths[0].1 == 3.5 && paths[3].1 == 1.0
+    assert (paths[1].1-3.565).abs() < 0.001 && (paths[2].1-6.815).abs() < 0.001
+}
+
 test "annotation capture locks two-up strokes to the starting pane and secondary frame" {
     let s = MediaViewerState {}
     let cam = ViewerCamera {}

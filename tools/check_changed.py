@@ -185,6 +185,7 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
     **{f"src/{module}.blood": ((f"tests/{module}_tests.blood",), (), ()) for module in _MODEL_MODULES},
     "src/image_zoom.blood": (("tests/image_zoom_tests.blood", "tests/zoom_pan_tests.blood"), (), ()),
     "src/media_viewer.blood": (("tests/media_viewer_tests.blood", "tests/geometry_tests.blood"), (), ()),
+    "src/media_viewer_paint.blood": (("tests/media_viewer_tests.blood", "tests/render/path_tests.blood"), (), ()),
     "src/line_selection.blood": (("tests/line_selection_tests.blood", "tests/document_tests.blood", "tests/diff_tests.blood"), (), ()),
     **{f"src/{module}.blood": (("tests/syntax_tests.blood", "tests/rich_spans_pills_tests.blood"), (), ())
        for module in ("syntax", "rich_spans_pills")},

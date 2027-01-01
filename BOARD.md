@@ -6,7 +6,7 @@ Full 1:1 [Rune port to BLOOD](AGENTS.md) under the SaltyUI name. Use `rune_study
 
 ## Next parity work
 
-1. Check the [matrix](docs/engineering/rune-parity.md) for new missing capabilities first. Continue the [Windows integrations](docs/engineering/rune-parity.md#windows-integration-of-viewer-and-editor-models) in order. Preview focus restoration has Windows replay coverage. Next verify rendered media annotations and capture, gutter gestures across folds, then incremental highlighting after edits. Keep platform and rendering gaps open. Follow the [design workflow](docs/design-workflow.md) for new experiences.
+1. Check the [matrix](docs/engineering/rune-parity.md) for new missing capabilities first. Continue the [Windows integrations](docs/engineering/rune-parity.md#windows-integration-of-viewer-and-editor-models) in order. Preview focus and rendered annotation capture have Windows replay coverage. Next verify gutter gestures across folds, then incremental highlighting after edits. Keep platform and rendering gaps open. Follow the [design workflow](docs/design-workflow.md) for new experiences.
 2. Optimize [ChatGPT Pro usage](docs/engineering/README.md#chatgpt-pro-efficiency) throughout development. Start with one focused lookup and a brief check plan. Reuse work and measure retries, user corrections and quality on a fresh case. Preserve independent reviews, isolation and full validation.
 3. Review N01 through N12 in `../SaltyUI-references/parity-050/neon-xhigh-20261230-1915/README.md` on the host holding those drafts. No integration or approval yet.
 

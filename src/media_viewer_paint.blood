@@ -1,0 +1,160 @@
+namespace salty
+
+// Rune Kit Core 4db55851 media_viewer/{paint,interaction,view}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+priv fn annotation_line(mut f: Frame, mut path: VectorPath, a: Point, b: Point, width: f32, color: u32) -> bool {
+    // Vector strokes have round caps, including the short single-sample dot.
+    path.clear()
+    path.move_to(a.x,a.y)
+    path.line_to(b.x,b.y)
+    f.draw_path(path,0,color,width)
+}
+
+priv fn pressure_width(width: f32, pressure: f32) -> f32 {
+    std.num.max(1.0,width*(0.35+0.65*media_unit(pressure,1.0)))
+}
+
+priv fn annotation_pen(mut f: Frame, mut path: VectorPath, points: [NormPoint], stage: Rect,
+    camera: ViewerCamera, width: f32, color: u32) -> bool {
+    if points.is_empty() { return true }
+    let first = points[0]
+    let p = media_to_screen(first.xy(),stage,camera)
+    let w = pressure_width(width,first.pressure)
+    if points.len() == 1 {
+        return annotation_line(mut f,mut path,p,.{ x:p.x+0.1,y:p.y },w,color)
+    }
+    // Keep a uniform translucent stroke in one path to avoid dark joins.
+    let uniform = !points.any({ pt => (pt.pressure-first.pressure).abs() >= 0.03 })
+    if uniform { path.move_to(p.x,p.y) }
+    for i in 1..points.len() {
+        let next = media_to_screen(points[i].xy(),stage,camera)
+        if uniform { path.line_to(next.x,next.y) }
+        else {
+            let segment = pressure_width(width,0.5*(points[i-1].pressure+points[i].pressure))
+            if !annotation_line(mut f,mut path,p,next,segment,color) { return false }
+        }
+        p = next
+    }
+    !uniform || f.draw_path(path,0,color,w)
+}
+
+priv fn annotation_paint(mut f: Frame, mut path: VectorPath, stroke: AnnotationStroke, vis: GhostVisibility,
+    stage: Rect, camera: ViewerCamera) -> bool {
+    let scale = media_unit(stroke.opacity,0.0)*media_unit(vis.opacity_scale,0.0)
+    let alpha = (stroke.color & 255).to_f32()*scale
+    if alpha <= 0.002*255.0 { return true }
+    let color = ((vis.tint ?? stroke.color) & 0xffffff00) | alpha.round().to_u32()
+    let norm = std.num.max(0.0005,media_finite(stroke.stroke_width,0.005))
+    let width = std.num.max(1.0,media_finite(norm*(stage.h*camera.zoom),0.005*stage.h))
+    path.clear()
+    match stroke.kind {
+        .Freehand(points) => return annotation_pen(mut f,mut path,points.view_of(),stage,camera,width,color)
+        .Line { start,end } => return annotation_line(mut f,mut path,media_to_screen(start.xy(),stage,camera),
+            media_to_screen(end.xy(),stage,camera),width,color)
+        .Arrow { start,end } => {
+            let a = media_to_screen(start.xy(),stage,camera)
+            let b = media_to_screen(end.xy(),stage,camera)
+            if !annotation_line(mut f,mut path,a,b,width,color) { return false }
+            let dx = b.x-a.x
+            let dy = b.y-a.y
+            let length = (dx*dx+dy*dy).sqrt()
+            if length <= 1.0 { return true }
+            let scale_head = std.num.min(std.num.max(width*3.8,8.0),length*0.45)/length
+            let x = dx*scale_head
+            let y = dy*scale_head
+            path.clear()
+            path.move_to(b.x-x-y*0.48,b.y-y+x*0.48)
+            path.line_to(b.x,b.y)
+            path.line_to(b.x-x+y*0.48,b.y-y-x*0.48)
+        }
+        .Rect { min,max } => {
+            let a = media_to_screen(min.xy(),stage,camera)
+            let b = media_to_screen(max.xy(),stage,camera)
+            path.move_to(a.x,a.y)
+            path.line_to(b.x,a.y)
+            path.line_to(b.x,b.y)
+            path.line_to(a.x,b.y)
+            path.close()
+        }
+        .Ellipse { center,radius } => {
+            for i in 0..32 {
+                let pt = media_to_screen(ellipse_sample(center.xy(),radius,i,32),stage,camera)
+                if i == 0 { path.move_to(pt.x,pt.y) } else { path.line_to(pt.x,pt.y) }
+            }
+            path.close()
+        }
+    }
+    f.draw_path(path,0,color,width)
+}
+
+priv fn annotation_ring(mut f: Frame, mut path: VectorPath, center: Point, radius: f32, theme: WidgetTheme) -> bool {
+    path.clear()
+    for i in 0..24 {
+        let pt = ellipse_sample(center,.{ x:radius,y:radius },i,24)
+        if i == 0 { path.move_to(pt.x,pt.y) } else { path.line_to(pt.x,pt.y) }
+    }
+    path.close()
+    f.draw_path(path,scaled_ink_alpha(theme.danger,0.16),theme.text,1.25)
+}
+
+priv fn annotation_slot(slot: MediaSlot, pane: MediaSlot, wipe: bool) -> bool {
+    if wipe { slot == pane } else { slot_matches(slot,pane) }
+}
+
+// Project through the entire original stage. Only the clip shrinks on a wipe.
+priv fn annotation_layer(mut f: Frame, s: MediaViewerState, pane: PaneLayout, origin: Point,
+    camera: ViewerCamera, visible: [(u64,GhostVisibility)], wipe: bool, theme: WidgetTheme) -> bool {
+    if media_empty(pane.stage) || media_empty(pane.clip) { return true }
+    let stage = pane.stage
+    stage.x += origin.x
+    stage.y += origin.y
+    let clip = pane.clip
+    clip.x += origin.x
+    clip.y += origin.y
+    let path = VectorPath.new()
+    let ok = true
+    f.scene.clip(clip)
+    for (i,vis) in visible {
+        if annotation_slot(s.ink[i].slot,pane.slot,wipe) &&
+            !annotation_paint(mut f,mut path,s.ink[i],vis,stage,camera) { ok = false }
+    }
+    // A shared live stroke follows the pointer in both two-up panes, even
+    // when their playheads differ. Only committed strokes use ghost timing.
+    if s.drawing is .Some(active) && annotation_slot(active.slot,pane.slot,wipe) {
+        if !annotation_paint(mut f,mut path,active,.{ kind:.Active },stage,camera) { ok = false }
+    }
+    if s.eraser is .Some((slot,point,radius)) && (!wipe || pane.slot == .Shared) && slot_matches(slot,pane.slot) {
+        let r = std.num.max(3.0,media_finite(radius*(stage.h*camera.zoom)))
+        if !annotation_ring(mut f,mut path,media_to_screen(point.xy(),stage,camera),r,theme) { ok = false }
+    }
+    f.scene.unclip()
+    ok
+}
+
+/// Draw after the media and before any viewer chrome. The focusable group
+/// owns the viewport. Route events to MediaViewerState.handle with this key.
+pub fn Frame.media_annotations(mut f: Frame, key: u64, origin: Point, s: MediaViewerState,
+    layout: ViewerLayout, frame: i64, ghost: GhostConfig = .{}, secondary_frame: Option<i64> = .None,
+    label: str = "Media viewer", theme: WidgetTheme = .{}) -> bool {
+    let box = Rect.new(origin.x,origin.y,layout.viewport.x,layout.viewport.y)
+    if !f.control_target(key,box,label,.Group) { return false }
+    let playhead = std.num.max(0,frame)
+    let camera = clamp_camera(layout.camera,1.0,std.f32.MAX)
+    let wipe = layout.mode == .SplitWipe
+    let visible = visible_annotations_for_frame(s.annotations(),playhead,ghost)
+    let ok = annotation_layer(mut f,s,layout.primary,origin,camera,visible.view_of(),wipe,theme)
+    if layout.secondary is .Some(b) {
+        if layout.mode == .TwoUp {
+            let secondary = annotation_frame(s,playhead,secondary_frame)
+            if secondary != playhead { visible = visible_annotations_for_frame(s.annotations(),secondary,ghost) }
+        }
+        if !annotation_layer(mut f,s,b,origin,camera,visible.view_of(),wipe,theme) { ok = false }
+    }
+    if wipe {
+        let full = PaneLayout { slot:.Shared,clip:layout.primary.stage,..layout.primary }
+        if !annotation_layer(mut f,s,full,origin,camera,visible.view_of(),true,theme) { ok = false }
+    }
+    f.focus_ring(key,box,.{ theme })
+    ok
+}

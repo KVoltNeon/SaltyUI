@@ -199,6 +199,8 @@ pub struct ViewerLayout {
     pub secondary: Option<PaneLayout> = .None
     pub wipe_divider: Option<(Point,Point)> = .None
     pub wipe_handle: Option<Point> = .None
+    pub aspect: AspectRatio = .{}
+    pub camera: ViewerCamera = .{}
 }
 
 priv fn viewer_pane(slot: MediaSlot, outer: Rect, aspect: AspectRatio, camera: ViewerCamera) -> PaneLayout {
@@ -216,9 +218,9 @@ pub fn compute_viewer_layout(viewport: Point, aspect: AspectRatio, mode: ViewerM
         outer.w = (outer.w-gap)*0.5
         let primary = viewer_pane(.Primary,outer,aspect,camera)
         outer.x = outer.w+gap
-        return ViewerLayout { viewport:size,mode,primary,secondary:.Some(viewer_pane(.Secondary,outer,aspect,camera)) }
+        return ViewerLayout { viewport:size,mode,aspect,camera,primary,secondary:.Some(viewer_pane(.Secondary,outer,aspect,camera)) }
     }
-    let layout = ViewerLayout { viewport:size,mode,primary:viewer_pane(.Primary,outer,aspect,camera) }
+    let layout = ViewerLayout { viewport:size,mode,aspect,camera,primary:viewer_pane(.Primary,outer,aspect,camera) }
     if mode == .Single { return layout }
     let other = layout.primary
     other.slot = .Secondary
@@ -456,6 +458,11 @@ priv fn sweep_hits(a: Point, b: Point, p: Point, q: Point, threshold: f32, aspec
         distance_to_segment_aspect(q,a,b,aspect) <= threshold
 }
 
+priv fn ellipse_sample(center: Point, radius: Point, i: u64, steps: u64) -> Point {
+    let (sn,cs) = (i.to_f32()/steps.to_f32()*std.f32.TAU).sin_cos()
+    Point { x:center.x+radius.x.abs()*cs,y:center.y+radius.y.abs()*sn }
+}
+
 priv fn annotation_hit(kind: AnnotationKind, a: Point, b: Point, threshold: f32, aspect: AspectRatio) -> bool {
     match kind {
         .Freehand(points) => {
@@ -474,12 +481,9 @@ priv fn annotation_hit(kind: AnnotationKind, a: Point, b: Point, threshold: f32,
                 sweep_hits(max.xy(),q,a,b,threshold,aspect) || sweep_hits(q,min.xy(),a,b,threshold,aspect)
         }
         .Ellipse { center,radius } => {
-            let rx = radius.x.abs()
-            let ry = radius.y.abs()
-            let prev = Point { x:center.x+rx,y:center.y }
+            let prev = ellipse_sample(center.xy(),radius,0,24)
             for i in 1..25 {
-                let (sn,cs) = (i.to_f32()/24.0*std.f32.TAU).sin_cos()
-                let pt = Point { x:center.x+rx*cs,y:center.y+ry*sn }
+                let pt = ellipse_sample(center.xy(),radius,i,24)
                 if sweep_hits(prev,pt,a,b,threshold,aspect) { return true }
                 prev = pt
             }
@@ -555,6 +559,7 @@ pub struct AnnotationBrush {
 
 @derive(Copy)
 priv struct AnnotationDrag {
+    priv target_key: u64 = 0
     priv pane: MediaSlot
     priv point: NormPoint
     priv tool: AnnotationTool
@@ -579,6 +584,7 @@ pub struct MediaViewerState {
     priv erased_any: bool = false
     priv drag: Option<AnnotationDrag> = .None
     priv drawing: Option<AnnotationStroke> = .None
+    priv eraser: Option<(MediaSlot,NormPoint,f32)> = .None
 }
 
 pub fn MediaViewerState.annotations(s: MediaViewerState) -> [AnnotationStroke] { s.ink.view_of() }
@@ -623,6 +629,21 @@ priv fn extend_annotation(mut stroke: AnnotationStroke, drag: AnnotationDrag, pt
     stroke.kind = .Freehand(move points)
 }
 
+priv fn annotation_radius(brush: AnnotationBrush) -> f32 {
+    std.num.clamp(media_finite(brush.eraser_radius,0.025),0.002,0.25)
+}
+
+priv fn annotation_frame(s: MediaViewerState, playhead: i64, override_frame: Option<i64>) -> i64 {
+    std.num.max(override_frame ?? playhead.saturating_add(s.secondary_offset),0)
+}
+
+priv fn cancel_annotation(mut s: MediaViewerState) {
+    if s.drag is .Some(drag) && drag.tool == .Eraser { s.cancel_erase() }
+    s.drawing = .None
+    s.drag = .None
+    s.eraser = .None
+}
+
 /// Route primary pointer events in viewport coordinates. Wipe handles and
 /// Alt presses stay with navigation. Keep forwarding captured moves outside
 /// the pane. Release commits the last move, cancellation restores prior ink.
@@ -634,12 +655,12 @@ pub fn MediaViewerState.annotate(mut s: MediaViewerState, e: Event, layout: View
     secondary_frame: Option<i64> = .None, pressure: f32 = 1.0) -> bool {
     let at = Point { x:e.data.x,y:e.data.y }
     let playhead = std.num.max(frame,0)
-    let secondary = std.num.max(secondary_frame ?? playhead.saturating_add(s.secondary_offset),0)
+    let secondary = annotation_frame(s,playhead,secondary_frame)
     if s.drag is .Some(active) && (active.tool != brush.tool || active.mode != layout.mode ||
         active.playhead != playhead || (secondary_frame.is_some() && secondary != active.secondary_frame)) {
         settle_annotation(mut s)
     }
-    let radius = std.num.clamp(media_finite(brush.eraser_radius,0.025),0.002,0.25)
+    let radius = annotation_radius(brush)
     if e.kind == .Down {
         if e.data.key != 1 || e.alt() || brush.tool == .Navigate || s.drag.is_some() ||
             hit_test_wipe_handle(at,layout) { return false }
@@ -648,8 +669,10 @@ pub fn MediaViewerState.annotate(mut s: MediaViewerState, e: Event, layout: View
         let drag = AnnotationDrag { pane:pane.slot,point:p,tool:brush.tool,mode:layout.mode,playhead,secondary_frame:secondary }
         let target = drag.target()
         if brush.tool == .Eraser {
+            s.eraser = .Some((pane.slot,p,radius))
             let _ = s.erase_segment(target,.{ slot:pane.slot,a:p,b:p },aspect,radius,brush.erase_mode)
         } else {
+            s.eraser = .None
             let id = s.allocate_annotation_id()
             // Shape anchors retain press pressure until the first move.
             let kind: AnnotationKind = match brush.tool {
@@ -667,9 +690,7 @@ pub fn MediaViewerState.annotate(mut s: MediaViewerState, e: Event, layout: View
     let .Some(drag) = s.drag else { return false }
     let escape = e.kind == .KeyDown && e.data.key == 27 && !e.alt() && !e.control() && !reserved_chord(e)
     if e.kind is .Cancel | .Blur | .Close || escape {
-        if drag.tool == .Eraser { s.cancel_erase() }
-        s.drawing = .None
-        s.drag = .None
+        cancel_annotation(mut s)
     } else if e.kind == .Up && e.data.key == 1 {
         s.drag = .None
         if s.drawing.take() is .Some(stroke) { s.add_annotation(move stroke) }
@@ -687,9 +708,57 @@ pub fn MediaViewerState.annotate(mut s: MediaViewerState, e: Event, layout: View
             }
             let last = crossed ?? first
             s.drag = .Some(AnnotationDrag { pane:last.slot,point:last.b,..drag })
+            s.eraser = .Some((last.slot,last.b,radius))
         }
     } else { return false }
     true
+}
+
+/// Route events from Frame.media_annotations. Capture stays with the
+/// original viewer even outside its bounds. A detached viewer loses it.
+pub fn MediaViewerState.handle(mut s: MediaViewerState, e: Event, f: Frame, key: u64,
+    layout: ViewerLayout, frame: i64, brush: AnnotationBrush, secondary_frame: Option<i64> = .None,
+    pressure: f32 = 1.0, read_only: bool = false) -> bool {
+    let held = s.drag.is_some()
+    let live = f.access.entry(key)
+    let focused = f.has_focus(key) && f.pending_focus.is_none()
+    if s.drag is .Some(drag) && (drag.target_key != key || !captured_press(f,key) || !focused ||
+        live.is_none() || read_only || e.kind is .Cancel | .Blur | .Close) {
+        cancel_annotation(mut s)
+        return true
+    }
+    let shown = s.eraser.is_some()
+    if !held && (brush.tool != .Eraser || live.is_none() ||
+        e.kind is .Cancel | .Blur | .Close | .Leave) { s.eraser = .None }
+    let cleared = shown && s.eraser.is_none()
+    let .Some(node) = live else { return cleared }
+    // Use the unclipped origin. Hit boxes may start at a viewport edge.
+    let data = e.data
+    data.x -= node.x
+    data.y -= node.y
+    if !held && e.kind == .Move && f.pressed == 0 && brush.tool == .Eraser {
+        let at = Point { x:data.x,y:data.y }
+        let preview: Option<(MediaSlot,NormPoint,f32)> = .None
+        if f.hit(e.data.x,e.data.y) == key && !hit_test_wipe_handle(at,layout) &&
+            pane_at_point(at,layout) is .Some(pane) {
+            preview = .Some((pane.slot,screen_to_media_clamped(at,pane.stage,layout.camera,1.0),annotation_radius(brush)))
+        }
+        if s.eraser == preview { return false }
+        s.eraser = preview
+        return true
+    }
+    if read_only { return cleared }
+    if e.kind == .KeyDown {
+        if !focused || e.alt() || reserved_chord(e) || f.composing_field == key { return cleared }
+        if e.control() && (e.data.key == 90 || e.data.key == 89) {
+            if e.data.key == 89 || e.shift() { let _ = s.redo() } else { let _ = s.undo() }
+            return true
+        }
+    }
+    if e.kind == .Down && (!captured_press(f,key) || !focused) { return cleared }
+    let used = s.annotate(.{ kind:e.kind,data,time_ns:e.time_ns },layout,layout.camera,layout.aspect,frame,brush,secondary_frame,pressure)
+    if e.kind == .Down && used && s.drag is .Some(drag) { s.drag = .Some(AnnotationDrag { target_key:key,..drag }) }
+    used || cleared || held && s.drag.is_none()
 }
 
 pub fn MediaViewerState.allocate_annotation_id(mut s: MediaViewerState) -> u64 {
@@ -718,6 +787,7 @@ pub fn MediaViewerState.finish_erase(mut s: MediaViewerState) -> bool {
     if s.drag is .Some(drag) && drag.tool == .Eraser { s.drag = .None }
     let snapshot = s.erase_snapshot.take()
     let .Some(before) = move snapshot else { return false }
+    s.eraser = .None
     if !s.erased_any { return false }
     s.erased_any = false
     s.record_edit(move before)
@@ -725,6 +795,7 @@ pub fn MediaViewerState.finish_erase(mut s: MediaViewerState) -> bool {
 }
 
 pub fn MediaViewerState.cancel_erase(mut s: MediaViewerState) {
+    s.eraser = .None
     if s.drag is .Some(drag) && drag.tool == .Eraser { s.drag = .None }
     let snapshot = s.erase_snapshot.take()
     if move snapshot is .Some(before) { s.ink = move before }
