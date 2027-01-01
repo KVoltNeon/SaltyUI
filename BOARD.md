@@ -1,6 +1,6 @@
 # SaltyUI handoff · 0.5.0
 
-[Experimental 0.5.0 release](docs/notes-0.5.0.md) · [Migration](docs/migration.md#working-with-050) · [Release checks](tools/release/README.md) · [Retrospective](docs/engineering/release-0.5.0.md)
+[Published v0.5.0](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.5.0) · [Notes](docs/notes-0.5.0.md) · [Verification](docs/validation.md#published-v050) · [Open work](docs/validation.md#work-remaining-at-v050) · [Migration](docs/migration.md#working-with-050) · [Retrospective](docs/engineering/release-0.5.0.md)
 
 Full 1:1 [Rune port to BLOOD](AGENTS.md) under the SaltyUI name. Use `rune_study` (`4db55851`), separate from GPUI and the old symbol inventory. After the [parallel comparisons](docs/engineering/rune-parity.md#parallel-model-comparisons) and [credential and showreel checks](docs/engineering/rune-parity.md#credentials-and-showreel-comparison), the [lookup](docs/agent-map.md) reports 0 missing rows and 192 partial. All 192 remain open. See [slider comparisons](docs/engineering/rune-parity.md#slider-trace) and [live input](docs/engineering/rune-parity.md#slider-density-and-live-input) for remaining pixel differences and physical display latency.
 

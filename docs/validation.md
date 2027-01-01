@@ -21,6 +21,42 @@ The runner prints elapsed time per check and the three slowest commands. Up to t
 
 Windows runs each desktop command alone after headless work finishes. To split the run across desktop sessions, use `--all --no-gui --run` followed by `--all --gui-only --run` on the same sources. The desktop pass rebuilds its demos to avoid testing stale binaries. After a successful headless run you can repeat the desktop pass independently. Keep timing measurements separate from compilation and other validation work.
 
+## Published v0.5.0
+
+[Release](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.5.0) · [Desktop validation](https://github.com/KVoltNeon/SaltyUI/actions/runs/53077354455) · [Supplemental checks](https://github.com/KVoltNeon/SaltyUI/actions/runs/53077408775) · [Retrospective](engineering/release-0.5.0.md)
+
+GitHub published this experimental release on 2027-01-01 UTC at `35c72d1b15587c332be14d6a02e4df6d6265dfad`. Run the [integration commands](#running-checks-after-an-edit) and [distribution checks](../tools/release/README.md) on this tag with BLOOD 0.0.27. The ZIP includes 734 framework files, 27 starter files, 49 Windows files and a top-level guide. Its 12 Windows x64 programs are unsigned. The updater TAR includes 200 framework and native sources, the member manifest and five attribution files.
+
+| Public file | Bytes | SHA-256 |
+| --- | ---: | --- |
+| [SaltyUI-v0.5.0.zip](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.5.0/SaltyUI-v0.5.0.zip) | 24,840,191 | `e6d3d8315ba4e9db72c4b35fcd115f03939759d7a4290eb9302b032b6255abaf` |
+| [SaltyUI-v0.5.0.tar](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.5.0/SaltyUI-v0.5.0.tar) | 3,194,880 | `3d25e06c1b02923cca61e422ef2f10d36859f6ccbaf6583c4acae997483e8cf5` |
+| [SHA256SUMS](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.5.0/SHA256SUMS) | 170 | `33b406d71879b5c95523ba6f7db7c74b9cf47ac0fbbc1aa3a51032b63de0cd92` |
+
+### Release checks
+
+- Windows 11 x64 build 26300, LLVM 22.1.8, Python 3.14.10. The serial run passed 16/16 headless checks and 10/10 desktop checks. The [Windows placement procedure](#windows-viewer-and-editor-integration) recorded 283 placements across 73 window instances, all within the requested 1920 × 1080 display at 96 DPI. The IME probe verified candidate positioning, cancellation and committed character paths. Nonempty preedit and result strings still require a live IME. Foreground transfer was unavailable while another process was active locally. The hosted run exercised it.
+- The Desktop workflow ran all 2,732 BLOOD tests with zero skipped or refused on Windows Server 2025, Ubuntu 24.04 and macOS 26. All three portable manifests matched the local SHA-256 `c02c4c1ebd9890cc834abac440037065e2a5c38dd65f39be79e483aa3b8c716f`. The supplemental workflow at `2be45f3` also checked out and verified the release commit before testing.
+- Python unittest discovery found 142 test IDs. Comparing verbose results by qualified name confirmed that each test passed on at least one host. Local Windows skipped eight, hosted Windows seven, Ubuntu five, macOS eight and supplemental Ubuntu with fish and zsh three.
+- Ubuntu exercised GTK, ATK, private fonts, Xvfb and 2× Wayland under Weston. The virtual display limits hardware coverage. macOS exercised AppKit. The supplemental macOS 15 run repeated AppKit and 72 text and caret cases. The iOS simulator exercised drawing, cancellation and activation. Android compiled and verified a debug APK. No physical mobile device was used. WebAssembly covered dispatch, semantics and the Canvas replay.
+- After extracting to a path containing spaces, the starter ran 39 tests from the offline cache and the included Framework sources, then restored the original pin. The extracted Framework ran all 2,732 tests. Inspect the [starter preview](../tools/release/starter.md#preview) at 300 × 540, 480 × 458 and 800 × 560. The preceding candidate changed the heading before the canvas, making it briefly unreadable. The released starter switches both together. The switch thumb uses the text color. Across four frames at each size the preview reported no shortened text in 96 control samples.
+- The three public downloads matched the local candidate byte for byte. Check the ZIP with `tools/release/check_demos.py` and the starter with `tests/services/picker.ps1 -Starter -Executable PATH`. The hosted Windows job passed with the stock launcher. On the preceding candidate, Windows initially placed six additional Workspace inspector windows on the primary monitor. On the local dual-monitor desktop, a test launcher translated window positions, placed Workspace inspectors before first display and logged the bounds of the packaged programs. The launcher is only for testing. All 12 demo checks passed on both ZIPs. The local ZIP produced 140 position readings across 18 windows and the public ZIP produced 143 across 18. Each stayed on the smaller screen at 96 DPI.
+- Run `python -B tools/release/upgrade.py --from-version TAG` with the local mirror, then with `--candidate DIR --sha256 DIGEST` and finally with `--published`. All nine upgrades and rollbacks passed. The v0.4.0, v0.3.0 and v0.2.0 clients restored 65, 47 and 39 files respectively, including the manifest. The original locks and application sources matched. Each temporary client retained the compiler pin change to 0.0.27. `python -B tools/release/verify.py --published` passed the cold download and rejection checks. The downloaded starter passed 39 tests and its Windows accessibility interaction.
+
+### Work remaining at v0.5.0
+
+The [Rune matrix at this release](https://github.com/KVoltNeon/SaltyUI/blob/v0.5.0/docs/engineering/rune-parity.md) covers 155 packages and 316 indexed source families at `4db55851`. The matrix lists 0 missing capabilities and 192 partial capabilities. All 192 remain open. The table groups the 13 matrix sections by area and counts each row once. The work per row varies.
+
+| Area | Open rows | Examples of remaining work |
+| --- | ---: | --- |
+| Themes, controls, validation, lists, feedback and data | 72 | Compare disabled actions, field errors, clipped menus, editable cells and table scrolling. |
+| Layout, animation, runtime, rendering and media | 47 | Check retained state, interruptions, device scaling and pixel differences. |
+| Hosts, services, input and accessibility | 33 | Verify physical mixed-DPI transfers, live IME, native capture, screen readers and more mobile and web interactions. |
+| Authoring, documents, media controls, text and language | 28 | Restore preview focus, render annotations, check capture, handle gutter gestures across folds and update highlighting after edits. |
+| Developer experience and supporting packages | 12 | Compare setup time, API discovery, preview capture and inspection against Rune. |
+
+Follow the [next priorities](../BOARD.md#next-parity-work). The four viewer and editor integrations come first unless a new missing capability is found.
+
 ## Local 0.5.0 checks
 
 ### Windows viewer and editor integration
