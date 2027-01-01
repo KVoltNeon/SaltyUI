@@ -21,6 +21,38 @@ The runner prints elapsed time per check and the three slowest commands. Up to t
 
 Windows runs each desktop command alone after headless work finishes. To split the run across desktop sessions, use `--all --no-gui --run` followed by `--all --gui-only --run` on the same sources. The desktop pass rebuilds its demos to avoid testing stale binaries. After a successful headless run you can repeat the desktop pass independently. Keep timing measurements separate from compilation and other validation work.
 
+## Published v0.5.1
+
+[Release](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.5.1) · [Desktop checks](https://github.com/KVoltNeon/SaltyUI/actions/runs/53090924357) · [Supplemental checks](https://github.com/KVoltNeon/SaltyUI/actions/runs/53091064643) · [Retrospective](engineering/release-0.5.1.md)
+
+GitHub published commit `78c048cb649a882d1d557f17c206925af079dcad` on 2027-01-01 UTC. Reproduce the [release checks](../tools/release/README.md) on this tag with BLOOD 0.0.30. All three public downloads matched the local candidate byte for byte.
+
+| Public file | Bytes | SHA-256 |
+| --- | ---: | --- |
+| [SaltyUI-v0.5.1.zip](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.5.1/SaltyUI-v0.5.1.zip) | 24,752,963 | `52d8243b33b5a9efc25bc003ee5a2aa167aa23488b8ed46bfdecf1aeae137b9a` |
+| [SaltyUI-v0.5.1.tar](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.5.1/SaltyUI-v0.5.1.tar) | 3,215,360 | `6ef94e960edfe629ea7613d9f2ac0d93f03724d1b48530120aea2f676199f6d2` |
+| [SHA256SUMS](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.5.1/SHA256SUMS) | 170 | `505afd8ebfa4622d331dfc939f80725f75ad18b97ed2dc7e0f141fa0b765070b` |
+
+### Platform coverage
+
+- Windows 11 x64 build 26300, LLVM 22.1.8 and Python 3.14.10 passed 16/16 headless and 10/10 desktop checks. The [placement procedure](#windows-viewer-and-editor-integration) recorded 283 observations across 73 windows on the smaller 1920 × 1080 display at 96 DPI. Both Windows runs covered IME candidate positioning, cancellation and character input. Only the hosted run exercised foreground transfer. Nonempty preedit and result strings still need a live IME.
+- Windows Server 2025, Ubuntu 24.04 and macOS 26 each ran 2,743 BLOOD tests with zero skips or refusals. Their portable manifests matched the local SHA-256 `5c1e7d24584999be7995af6bfa26f768ec4f81eccb31760b3ac1a94c1342c3e3`. The supplemental workflow at `21d7bca` checked out and verified the release revision. All 144 Python test IDs passed on at least one host. Local Windows skipped eight, hosted Windows seven, Ubuntu five, macOS eight and supplemental Ubuntu with fish and zsh three.
+- Ubuntu exercised GTK, ATK, private fonts, Xvfb and 2× Wayland under Weston. macOS exercised AppKit. macOS 15 also passed 72 text and caret cases. The iOS simulator drew the view, handled cancellation and activated a switch. Android built and verified a debug APK. Neither run used a physical mobile device. WebAssembly covered dispatch, semantics and Canvas commands.
+- At 96 DPI the [preview and annotation replays](engineering/rune-parity.md#windows-integration-of-viewer-and-editor-models) matched the 0.0.27 pixel hashes, control trees and semantics across 42 frames in the Windows Direct2D software renderer. This comparison checks for compiler regressions. The [Rune matrix](https://github.com/KVoltNeon/SaltyUI/blob/v0.5.1/docs/engineering/rune-parity.md) still has 192 partial capabilities.
+
+### Distribution and rollback
+
+- The ZIP contains 737 Framework files, 27 App files, 49 Windows files and a guide. The TAR contains 201 source files, a package manifest and five attribution files. The extracted Framework ran all 2,743 tests. The starter passed 39 tests offline, against the included Framework and again after restoring the pin. In the [theme switch preview](../tools/release/starter.md#preview), 12 frames at 300 × 540, 480 × 458 and 800 × 560 showed readable headings and no shortened text across 96 control samples.
+- All 12 unsigned x64 demos passed on both ZIPs. The hosted Windows job used the stock launcher. A local test launcher positioned the unchanged programs and Workspace inspectors before display. It recorded 146 readings on the candidate and 148 on the download across 18 windows each, all on the smaller screen at 96 DPI. Both extracted starter builds passed the Windows accessibility probe.
+- `python -B tools/release/verify.py --published` passed the cold install and rejected edited files, cache corruption, a changed checksum and a malformed archive. For each prior starter, run `python -B tools/release/upgrade.py --from-version TAG` locally, with `--candidate DIR --sha256 DIGEST` and with `--published`. All 12 round trips preserved the app source and restored the original lock and managed files, including the managed manifest. The clients retained the compiler pin at 0.0.30.
+
+| Starter | Tests before upgrade | Tests on 0.5.1 | Tests after rollback | Files restored |
+| --- | ---: | ---: | ---: | ---: |
+| v0.5.0 | 39 | 39 | 39 | 207 |
+| v0.4.0 | 12 | 12 | 12 | 65 |
+| v0.3.0 | 1 | 1 | 1 | 47 |
+| v0.2.0 | 1 | 1 | 1 | 39 |
+
 ## Local 0.5.1 checks
 
 Windows x64 with BLOOD 0.0.30 and LLVM 22.1.8. The [toolchain probe](toolchain.md#0030-probe) checked the native Unicode round trip. The preview and annotation comparisons in the [Windows viewer and editor record](engineering/rune-parity.md#windows-integration-of-viewer-and-editor-models) describe the original 0.0.27 replays. The new uniform gutter cases cover merged folds, header selection, visible numbering and saturated offsets. Reproduce the focused checks with `blood test tests/image_zoom_tests.blood tests/media_viewer_tests.blood tests/line_selection_tests.blood`.

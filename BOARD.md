@@ -1,6 +1,6 @@
 # SaltyUI handoff · 0.5.1
 
-[0.5.1 release notes](docs/notes-0.5.1.md) · [Migration](docs/migration.md#working-with-051) · [Verification](docs/validation.md) · [Retrospective](docs/engineering/release-0.5.1.md)
+[Published v0.5.1](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.5.1) · [Notes](docs/notes-0.5.1.md) · [Verification](docs/validation.md#published-v051) · [Migration](docs/migration.md#working-with-051) · [Retrospective](docs/engineering/release-0.5.1.md)
 
 [Published v0.5.0](https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.5.0) · [Notes](docs/notes-0.5.0.md) · [Verification](docs/validation.md#published-v050) · [Open work](docs/validation.md#work-remaining-at-v050) · [Migration](docs/migration.md#working-with-050) · [Retrospective](docs/engineering/release-0.5.0.md)
 
