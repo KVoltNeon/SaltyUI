@@ -649,8 +649,8 @@ int main(void) {
     g_signal_connect(bar, "bounds-changed", G_CALLBACK(bounds_changed), &moved);
     progress.state = SUI_INDETERMINATE | 2;
     progress.x = 13.75f;
-    const char pending[] = "Transfer\0Indexing\0";
-    CHECK(sui_accessibility_publish(token, &progress, 1, pending, sizeof pending - 1));
+    const char indexing[] = "Transfer\0Indexing\0";
+    CHECK(sui_accessibility_publish(token, &progress, 1, indexing, sizeof indexing - 1));
     CHECK(has_state(bar, ATK_STATE_INDETERMINATE) && !has_state(bar, ATK_STATE_ENABLED));
     CHECK(!strcmp(atk_object_get_description(bar), "Indexing"));
     gint bx, by, bw, bh;

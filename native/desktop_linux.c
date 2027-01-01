@@ -57,7 +57,7 @@ static void font_info(const char *file) {
     hb_face_t *font = hb_face_create(blob,0);
     hb_ot_var_axis_info_t weight;
     if (hb_ot_var_find_axis_info(font,HB_OT_TAG_VAR_AXIS_WEIGHT,&weight)) {
-        face.variable_file = g_canonicalize_filename(file,NULL);
+        face.variable_file = g_strdup(file);
         pango_fc_font_map_set_default_substitute(PANGO_FC_FONT_MAP(face.map),
             prefer_variable_file,face.variable_file,NULL);
     }
@@ -69,7 +69,9 @@ static void font_info(const char *file) {
 uint32_t sui_render_install_font(const char *path, size_t n, float tracking, float at, float em) {
     if (face.in_use || face.map || !path || !n || n >= 32768 || !g_utf8_validate(path,n,NULL) ||
         !isfinite(tracking) || !isfinite(at) || !isfinite(em) || at < 0) return 0;
-    char *file = g_strndup(path,n);
+    char *input = g_strndup(path,n);
+    char *file = g_canonicalize_filename(input,NULL);
+    g_free(input);
     FcConfig *config = FcInitLoadConfigAndFonts();
     FcFontSet *fonts = config && FcConfigAppFontAddFile(config,(const FcChar8 *)file)
         ? FcConfigGetFonts(config,FcSetApplication) : NULL;

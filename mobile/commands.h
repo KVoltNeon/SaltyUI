@@ -18,5 +18,8 @@ typedef struct {
     SuiOp ops[16];
 } SuiMobileFrame;
 
+#if defined(_WIN32) && defined(SUI_MOBILE_BUILD)
+__declspec(dllexport)
+#endif
 uint32_t sui_mobile_frame(SuiMobileFrame *out, uint32_t state, uint32_t kind, uint32_t key,
                           float x, float y, float width, float height, float scale);

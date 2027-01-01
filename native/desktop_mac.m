@@ -700,18 +700,48 @@ uint32_t sui_render_metrics(const char *bytes, size_t count, float size, uint32_
     return sui_render_tracked_metrics(bytes,count,size,weight,0,out);
 }
 
+// Core Text positions trailing RTL spaces at negative x. The scene's
+// physical left origin includes them, just like its measured line width.
+static CGFloat lineInset(CTLineRef line) {
+    CFRange range = CTLineGetStringRange(line);
+    if (!range.length || !CTLineGetTrailingWhitespaceWidth(line)) return 0;
+    CGFloat end = CTLineGetOffsetForStringIndex(line,range.location + range.length,NULL);
+    return end < 0 ? -end : 0;
+}
+
+// At a direction change both logical edges can have the same pair of
+// offsets. Choose the primary edge of the enclosing run. At line end
+// the last embedded run has no following glyph, so use its far edge.
+static CGFloat primaryOffset(CTLineRef line, CFIndex at) {
+    CGFloat other;
+    CGFloat x = CTLineGetOffsetForStringIndex(line,at,&other);
+    if (x == other) return x;
+    CFRange text = CTLineGetStringRange(line);
+    BOOL end = at == text.location + text.length;
+    CFArrayRef runs = CTLineGetGlyphRuns(line);
+    for (CFIndex i = 0; i < CFArrayGetCount(runs); ++i) {
+        CTRunRef run = CFArrayGetValueAtIndex(runs,i);
+        CFRange r = CTRunGetStringRange(run);
+        if ((end ? r.location + r.length : r.location) != at) continue;
+        BOOL rtl = (CTRunGetStatus(run) & kCTRunStatusRightToLeft) != 0;
+        return rtl == end ? MAX(x,other) : MIN(x,other);
+    }
+    return x;
+}
+
 uint64_t sui_render_hit(const char *bytes, size_t count, float size, uint32_t weight, float x) {
     @autoreleasepool {
         NSString *text = decode(bytes, count);
         CTLineRef line = createLine(text, size, weight, NULL);
         if (!line) return UINT64_MAX;
-        CFIndex index = CTLineGetStringIndexForPosition(line, CGPointMake(x, 0));
+        CGFloat local = x - lineInset(line);
+        CFIndex index = CTLineGetStringIndexForPosition(line, CGPointMake(local, 0));
         if (index > 0 && index < (CFIndex)text.length) {
             NSRange cluster = [text rangeOfComposedCharacterSequenceAtIndex:index];
             if (index != (CFIndex)cluster.location) {
-                CGFloat a = CTLineGetOffsetForStringIndex(line, cluster.location, NULL);
-                CGFloat b = CTLineGetOffsetForStringIndex(line, NSMaxRange(cluster), NULL);
-                index = fabs(x - a) < fabs(x - b) ? cluster.location : NSMaxRange(cluster);
+                CGFloat a = primaryOffset(line,cluster.location);
+                CGFloat b = primaryOffset(line,NSMaxRange(cluster));
+                index = fabs(local - a) < fabs(local - b) ? cluster.location : NSMaxRange(cluster);
             }
         }
         CFRelease(line);
@@ -730,7 +760,7 @@ uint32_t sui_render_caret(float w, float h, const char *bytes, size_t count, uin
         SuiMetrics metrics;
         CTLineRef line = createLine(decode(bytes, count), size, weight, &metrics);
         if (!line) return 0;
-        out->x = count ? CTLineGetOffsetForStringIndex(line, before.length, NULL) : 0;
+        out->x = count ? lineInset(line) + primaryOffset(line,before.length) : 0;
         out->y = (h - metrics.height) * 0.5f;
         out->height = metrics.height;
         CFRelease(line);
@@ -753,7 +783,7 @@ static void drawTracked(uint64_t token, float x, float y, float w, float h, cons
         if (!line) return;
         CGContextSaveGState(context);
         CGContextClipToRect(context, CGRectMake(x, y, w, h));
-        CGContextTranslateCTM(context, x, y + (h - metrics.height) * 0.5 + metrics.baseline);
+        CGContextTranslateCTM(context, x + lineInset(line), y + (h - metrics.height) * 0.5 + metrics.baseline);
         CGContextScaleCTM(context, 1, -1);
         CGContextSetTextMatrix(context, CGAffineTransformIdentity);
         CGContextSetTextPosition(context, 0, 0);
@@ -771,11 +801,12 @@ uint32_t sui_render_cursor_stops(const char *s, size_t n, float size, uint32_t w
         NSString *text = decode(s,n);
         CTLineRef line = createLine(text,size,weight,NULL);
         if (!line) return 0;
+        CGFloat inset = lineInset(line);
         uint32_t at = 0;
         for (size_t i = 0; i < count; ++i) {
             if (i) at += sui_utf16_units(s,offsets[i-1],offsets[i]);
             if (at > text.length) { CFRelease(line); return 0; }
-            positions[i] = n ? CTLineGetOffsetForStringIndex(line,at,NULL) : 0;
+            positions[i] = n ? inset + primaryOffset(line,at) : 0;
         }
         CFRelease(line);
         return 1;
@@ -793,8 +824,9 @@ void sui_render_mark(uint64_t token, float x, float y, float w, float h,
         SuiMetrics metrics;
         CTLineRef line = createLine(decode(bytes, count), size, weight, &metrics);
         if (!line) return;
-        CGFloat a = CTLineGetOffsetForStringIndex(line, before.length, NULL);
-        CGFloat b = CTLineGetOffsetForStringIndex(line, through.length, NULL);
+        CGFloat inset = lineInset(line);
+        CGFloat a = inset + primaryOffset(line,before.length);
+        CGFloat b = first == last ? a : inset + primaryOffset(line,through.length);
         CGFloat top = y + (h - metrics.height) * 0.5;
         CGContextSaveGState(context);
         CGContextClipToRect(context, CGRectMake(x, y, w, h));

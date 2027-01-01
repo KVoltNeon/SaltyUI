@@ -120,6 +120,17 @@ static void drop_payloads(SuiView *view) {
     [board releaseGlobally];
 }
 
+// Ordering, activation and Dock transitions can finish on a later event.
+// Exercise the actual app pump, then check the requested state as usual.
+static void awaitWindow(BOOL (^ready)(void)) {
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:3.0];
+    while (!ready() && deadline.timeIntervalSinceNow > 0) {
+        SuiEvent event;
+        CHECK(sui_next(&event, 10));
+        if (event.kind != IDLE) sui_take(NULL, 0);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         uint64_t token = publish_picker();
@@ -246,17 +257,21 @@ int main(void) {
         NSWindow *window = view.window;
         uint64_t peer = sui_open("Focus peer", 10, 240, 140);
         CHECK(peer && peer != token);
+        awaitWindow(^BOOL{ return NSApp.active && NSApp.keyWindow == windows[@(peer)]; });
         if (NSApp.active) {
             CHECK(NSApp.keyWindow == windows[@(peer)]);
             sui_window_action(token, 5);
+            awaitWindow(^BOOL{ return NSApp.keyWindow == window && window.firstResponder == view; });
             CHECK(NSApp.keyWindow == window && window.firstResponder == view);
         } else {
             puts("SKIP key window transfer while AppKit is inactive");
         }
         sui_close(peer);
         sui_window_action(token, 1);
+        awaitWindow(^BOOL{ return window.miniaturized; });
         CHECK(window.miniaturized);
         sui_window_action(token, 5);
+        awaitWindow(^BOOL{ return !window.miniaturized && window.visible; });
         CHECK(!window.miniaturized && window.visible);
         [window orderOut:nil];
         sui_window_action(token, 5);

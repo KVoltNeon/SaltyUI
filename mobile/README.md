@@ -66,6 +66,11 @@ buffer is 2,856 bytes and contains a header, one semantic node and up to 16
 ordered drawing operations. Text is bounded to 127 UTF-8 bytes per label and 95
 bytes per semantic string. Calls must be serialized.
 
+Android links the [Linux accessibility publishers](../docs/api.md) for editor
+state, ranges and custom actions. The Lights bridge accepts a plain node through
+those entry points. Any editor metadata, range or action fails publication
+before the node is copied. The bridge returns `UINT32_MAX` for that frame.
+
 The Android host treats a release with `MotionEvent.FLAG_CANCELED` as a
 cancellation. The iOS host cancels on scene background and window detachment.
 To check either interruption, press the switch, interrupt, then release over

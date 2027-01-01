@@ -89,6 +89,17 @@ def check(proc, hwnd, capture=False):
         raise RuntimeError("Reduced-motion mode kept running")
     click(hwnd, 1136, 667)
     click(hwnd, 1108, 36)
+    if reduced:
+        # The system setting keeps Step active after the local switch is off.
+        # Sample either side of the stationary thumb, clear of its shadow.
+        wait(518, 706, lime)
+        wait(544, 706, 0xffffff)
+        wait(572, 706, 0x453c3b)
+        time.sleep(.65)
+        if sample(544, 706) != 0xffffff or sample(572, 706) != 0x453c3b:
+            raise RuntimeError("System reduced motion did not hold the stepped playhead")
+        click(hwnd, 1108, 36)
+        wait(629, 706, 0x453c3b)
     wait(532, 706, lime)
     print("Prism rotation, forms, palette, playback, scrubbing, keyboard, glow and reduction passed.")
 

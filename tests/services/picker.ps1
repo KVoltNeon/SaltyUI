@@ -59,12 +59,16 @@ public static class SaltyPickerProbe {
             case 0: id = Child(client, 43, "Count 0, add one", 0); break;
             case 1:
                 if (Child(client,43,"Count 1, add one",0)==0) return false;
-                id = Child(client,43,"Photo: Alpine lake",0x400); break;
+                id = Child(client,46,"Photo",0x400);
+                if (id == 0 || client.get_accValue(id) != "Alpine lake") return false;
+                break;
             case 2:
                 if (Child(client,42,"Find a photo",0)==0) return false;
                 id = Child(client,34,"Coastal path",0); break;
-            case 3: return Child(client,43,"Photo: Coastal path",0x400)>0 &&
-                                 Child(client,43,"Count 1, add one",0)>0;
+            case 3:
+                id = Child(client,46,"Photo",0x400);
+                return id > 0 && client.get_accValue(id) == "Coastal path" &&
+                       Child(client,43,"Count 1, add one",0)>0;
         }
         if (id == 0) return false;
         client.accDoDefaultAction(id);

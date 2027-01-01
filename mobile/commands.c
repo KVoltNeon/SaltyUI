@@ -1,3 +1,4 @@
+#define SUI_MOBILE_BUILD
 #include "commands.h"
 #include <stddef.h>
 #include <string.h>
@@ -100,9 +101,33 @@ uint32_t sui_accessibility_publish(uint64_t token, const void *entries, size_t c
     return 1;
 }
 
-#if defined(_WIN32)
-__declspec(dllexport)
-#endif
+// Android selects BLOOD's Linux publishers. The fixed Lights packet has
+// no editor, range or custom action fields. Reject metadata before copying
+// the node. Slice pointers are borrowed only for this synchronous call.
+uint32_t sui_accessibility_publish_editor(uint64_t token, const void *entries, size_t count,
+        const char *bytes, size_t len, uint64_t key, uint64_t anchor, uint64_t caret, uint64_t revision) {
+    if (key || anchor || caret || revision) return 0;
+    return sui_accessibility_publish(token,entries,count,bytes,len);
+}
+
+uint32_t sui_accessibility_publish_ranges(uint64_t token, const void *entries, size_t count,
+        const char *bytes, size_t len, uint64_t key, uint64_t anchor, uint64_t caret, uint64_t revision,
+        const void *ranges, size_t range_count) {
+    (void)ranges;
+    if (range_count) return 0;
+    return sui_accessibility_publish_editor(token,entries,count,bytes,len,key,anchor,caret,revision);
+}
+
+uint32_t sui_accessibility_publish_actions(uint64_t token, const void *entries, size_t count,
+        const char *bytes, size_t len, uint64_t key, uint64_t anchor, uint64_t caret, uint64_t revision,
+        const void *ranges, size_t range_count, const uint64_t *keys, size_t action_count,
+        const int32_t *ids, size_t id_count, const char *names, size_t name_bytes) {
+    (void)keys; (void)ids; (void)names;
+    if (action_count || id_count || name_bytes) return 0;
+    return sui_accessibility_publish_ranges(token,entries,count,bytes,len,key,anchor,caret,revision,
+        ranges,range_count);
+}
+
 uint32_t sui_mobile_frame(SuiMobileFrame *out, uint32_t state, uint32_t kind, uint32_t key,
                           float x, float y, float width, float height, float scale) {
     if (frame || !out) return UINT32_MAX;
