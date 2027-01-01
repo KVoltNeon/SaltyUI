@@ -16,6 +16,8 @@ priv struct PopupScope {
     priv close_disabled: bool = false
     priv outside_dismiss: Option<bool> = .None
     priv auto_focus: bool = false
+    priv autofocus_key: u64 = 0
+    priv opener: u64 = 0
     priv grip: Option<DialogGrip> = .None
     priv first: u64 = 0
     priv outside: Option<u64> = .None
@@ -109,10 +111,13 @@ priv fn reset_popup(mut f: Frame) {
 // return follows the named target, before that control paints its ring.
 priv fn restore_overlay_key(mut f: Frame, path: str, key: u64) {
     let .Some(old) = f.last_popup else { return }
-    if !(old.modeless || old.auto_focus) || old.restore == 0 || f.focus != old.restore ||
-        f.focus == key || f.paint_only || f.access.focused { return }
+    if f.paint_only || f.focus == key { return }
+    let restoring = (old.modeless || old.auto_focus) && old.restore != 0 && f.focus == old.restore && !f.access.focused
+    if !restoring && old.opener == 0 && old.parent == 0 { return }
     let original = if f.saved_keys is .Some(keys) { keys.get(path) ?? 0 } else { f.ids.keys.get(path) ?? 0 }
-    if original != old.restore { return }
+    if original == 0 || original == key { return }
+    if old.opener == original || old.parent != 0 { f.ids.live.insert("?rebound/$original",key) }
+    if !restoring || original != old.restore { return }
     if f.pointer_focus == f.focus { f.pointer_focus = key }
     f.focus = key
 }
@@ -208,13 +213,22 @@ priv fn capture_survives_overlay(f: Frame, prev_popup: Option<PopupScope>, prev_
     true
 }
 
+// Rune modal_focus::FocusLost and Return. Only the fully painted order
+// tells us if the focused child or requested return target went away.
+priv fn popup_recovery(f: Frame) -> u64 {
+    let target = if f.last_popup is .Some(old) && old.parent == f.popup_trigger() && f.focus == old.restore {
+        old.opener
+    } else if f.popup is .Some(layer) { layer.autofocus_key } else { 0 }
+    if target != 0 && target != f.focus && !f.order.contains(f.focus) && f.order.contains(target) { target } else { 0 }
+}
+
 priv fn commit_popup(mut f: Frame, prev_popup: Option<PopupScope>, prev_depth: u64, staged: bool) {
     if f.last_popup is .Some(old) && old.grip is .Some(g) && g.press.is_some() &&
         !(f.popup is .Some(active) && active.grip is .Some(next) && next.press.is_some()) &&
         !f.swallowed.contains(1) { f.swallowed.push(1) }
     let fallback = f.popup is .Some(layer) && layer.auto_focus && !f.order.contains(f.focus)
-    let after = 0u64
-    let pointer_fallback = false
+    let after = popup_recovery(f)
+    let pointer_fallback = after != 0 && f.pointer_focus == f.focus && f.focus != 0
     if f.last_popup is .Some(old) && old.trigger != f.popup_trigger() {
         // With focus return disabled, reset_popup cleared the child's focus.
         // Retire its pointer cue only once we know the surface really closed.
@@ -236,7 +250,7 @@ priv fn commit_popup(mut f: Frame, prev_popup: Option<PopupScope>, prev_depth: u
                     f.pointer_focus == f.last_popup_focus || f.pointer_focus == old.trigger)
                 if pointer_fallback { f.pointer_focus = 0 }
                 f.focus = 0
-                fallback = f.popup is .Some(parent) && parent.modal
+                fallback = after != 0 || f.popup is .Some(parent) && parent.modal
             } else {
                 fallback = true
                 after = old.after

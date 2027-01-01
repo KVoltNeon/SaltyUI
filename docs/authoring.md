@@ -146,6 +146,10 @@ Create one `HeadlessPrivacy {}` per fixture. Set the initial status with `set_he
 
 Keep one [ImageZoom](../src/image_zoom.blood) per image. Call `measure(window,natural,band)` after a size change. It returns the preview body and fitted image size. Subtract the body origin before passing pointer positions to `hits_image`, `zoom_at`, `wheel` or `magnify`. Scale 1 fits the image. Call `actual_size()` for its original size. This camera applies changes immediately.
 
+For a modal preview, draw the page first. While open, call `f.image_preview(zoom,move body,out,fit,into,close)` with your full-window content and four action messages. Close receives focus. The optional seventh argument is a page key for focus return. A missing or disabled target falls back to the live opener. To place just the bar in a custom surface, use `zoom.controls(out,fit,into,close)`.
+
+Handle a child popup first. For Escape, check `f.dismiss_popup(f.path(["image-preview"]),e)` before calling `zoom.key(e)`. For other keys call `zoom.key(e)` directly. On `.Some(false)` redraw, on `.Some(true)` close, and on `.None` continue routing input. This lets a zoomed image fit on the first Escape even if a zoom command has just arrived. See the [preview focus example](../tests/image_zoom_tests.blood).
+
 For [media comparison](../src/media_viewer.blood), pass a single `ViewerCamera` to `compute_viewer_layout`. Choose the pane with `pane_at_point` and store annotation points in normalized media coordinates. Convert to export pixels only when exporting. `evaluate_ghost_visibility` takes an authored frame, hold length, playhead frame and ghost configuration.
 
 ## Code selections and highlighting

@@ -44,6 +44,199 @@ test "preview controls route the level to fit and keep close independent of zoom
     }
 }
 
+// Rune image_zoom/preview_a11y_tests.rs opens over an unrelated focus target.
+priv struct PreviewFocusProbe {
+    priv zoom: ImageZoom = .{}
+    priv open: bool = false
+    priv label: str = ""
+    priv restore: u64 = 0
+    priv removed: bool = false
+    priv disabled: bool = false
+    priv details: bool = true
+    priv nested: bool = false
+    priv other_action: u64 = 6
+}
+
+impl Application for PreviewFocusProbe {
+    fn view(a: PreviewFocusProbe, mut f: Frame) {
+        let page = col().child(button("bg-trigger","Open",5u64).size(96.0,28.0))
+            .child(button("bg-other","Other",a.other_action).size(96.0,28.0))
+        if !a.removed { page = page.child(button("return-target","Return",7u64).disabled(a.disabled).size(96.0,28.0)) }
+        assert f.show_actions<u64>(move page)
+        if a.open {
+            let body = col()
+            if a.details { body = body.child(button("body","Details",8u64).size(96.0,28.0)) }
+            assert f.image_preview<u64>(a.zoom,move body,1u64,2u64,3u64,4u64,a.restore,.{},.{ preview:a.label.clone() })
+            if a.nested {
+                assert f.popover_actions<u64>(["image-preview","body"],true,"Details",button("save","Save",9u64).h(28.0))
+            }
+        }
+    }
+    fn event(mut a: PreviewFocusProbe, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if a.nested && f.dismiss_popup(f.path(["image-preview","body"]),e) {
+            a.nested = false
+            return .Redraw
+        }
+        if a.open && (e.data.key != 27 || f.dismiss_popup(f.path(["image-preview"]),e)) && a.zoom.key(e) is .Some(close) {
+            a.open = !close
+            return .Redraw
+        }
+        let .Some(id) = f.action<u64>(e) else { return .Quiet }
+        match id {
+            1 => { a.zoom.zoom_out() }
+            2 => { a.zoom.fit() }
+            3 => { a.zoom.zoom_in() }
+            4 => { a.open = false }
+            5 => { a.open = true }
+            _ => return .Quiet
+        }
+        .Redraw
+    }
+}
+
+test "preview autofocus overrides the body, traps Tab and returns to a distinct key on all dismissals" {
+    for (width,label) in [(240.0f32,"   "),(900.0f32,"Architecture diagram")] {
+        let packet = Packet { width,height:400.0 }
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,400.0))
+        f.focused = true
+        let out = Commands.new()
+        let a = PreviewFocusProbe { label:label.clone() }
+        draw_at(a,mut f,packet,0)
+        let other = f.path(["bg-other"])
+        a.restore = f.path(["return-target"])
+        assert a.restore != 0 && other != 0 && other != a.restore
+        let now = 0u64
+        for key in [27u64,32u64,1u64] {
+            let _ = f.request_focus(other)
+            a.open = true
+            now += 10000000
+            draw_at(a,mut f,packet,now)
+            let root = f.path(["image-preview"])
+            let close = f.path(["image-preview","image-preview-controls","image-preview-close"])
+            assert close != 0 && f.focus == close && f.access.find(close,.Button,.{ focused:true }).is_some()
+            assert f.popup_trigger() == root && f.access.find(root,.Dialog).is_some()
+            assert f.access.entry(other).is_none() && f.access.entry(a.restore).is_none()
+            let title = if width == 240.0 { "Preview" } else { label }
+            assert std.text.from_utf8_lossy(f.access.strings.view_of()).contains("${title}\u{0}")
+            if key == 27 {
+                for reverse in [false,true] {
+                    let visited: Vec<u64> = []
+                    for _ in 0..8 {
+                        let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key:9,modifiers:if reverse { 1 } else { 0 } } },mut out)
+                        now += 10000000
+                        draw_at(a,mut f,packet,now)
+                        assert f.focus != 0 && f.focus != other && f.focus != a.restore && f.focus != f.path(["bg-trigger"])
+                        visited.push(f.focus)
+                    }
+                    for name in ["zoom-out","zoom-level","zoom-in","close"] {
+                        assert visited.contains(f.path(["image-preview","image-preview-controls","image-preview-${name}"]))
+                    }
+                }
+            }
+            if key == 1 {
+                let .Some(box) = f.target_bounds(close) else { assert false; return }
+                let pos = box.center()
+                for kind in [Kind.Down,Kind.Up] {
+                    let _ = dispatch(mut a,mut f,.{ kind,data:.{ key:1,x:pos.x,y:pos.y } },mut out)
+                    now += 10000000
+                    draw_at(a,mut f,packet,now)
+                }
+            } else {
+                let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key } },mut out)
+                now += 10000000
+                draw_at(a,mut f,packet,now)
+            }
+            assert !a.open && f.focus == a.restore && f.access.find(a.restore,.Button,.{ focused:true }).is_some()
+        }
+    }
+}
+
+test "zoomed Escape fits before closing and a lost or disabled return key falls back to the live opener" {
+    let packet = Packet { width:480.0,height:320.0 }
+    for mode in 0..4 {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,480.0,320.0))
+        f.focused = true
+        let a = PreviewFocusProbe {}
+        let out = Commands.new()
+        draw_at(a,mut f,packet,0)
+        let other = f.path(["bg-other"])
+        if mode != 3 { assert f.request_focus(other) }
+        if mode != 0 { a.restore = f.path(["return-target"]) }
+        a.open = true
+        a.zoom.set_reduced_motion(true)
+        let _ = a.zoom.measure(.{ x:480.0,y:320.0 },.{ x:960.0,y:640.0 },0.0)
+        draw_at(a,mut f,packet,10000000)
+        let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key:187,modifiers:2 } },mut out)
+        if mode == 0 { draw_at(a,mut f,packet,15000000) }
+        assert a.zoom.owns_escape()
+        let escape = Event { kind:.KeyDown,data:.{ key:27 } }
+        let _ = dispatch(mut a,mut f,escape,mut out)
+        assert a.open && !a.zoom.owns_escape()
+        if mode != 0 { draw_at(a,mut f,packet,20000000) }
+        let _ = dispatch(mut a,mut f,escape,mut out)
+        assert !a.open
+        a.removed = mode == 1 || mode == 3
+        a.disabled = mode == 2
+        draw_at(a,mut f,packet,30000000)
+        assert f.focus == (if mode == 3 { 0 } else { other })
+        if mode != 3 { assert f.access.find(other,.Button,.{ focused:true }).is_some() }
+    }
+}
+
+test "preview surface takes pointer focus and losing an inner tab stop refocuses Close" {
+    let packet = Packet { width:480.0,height:320.0 }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,480.0,320.0))
+    f.focused = true
+    let a = PreviewFocusProbe { open:true }
+    let out = Commands.new()
+    draw_at(a,mut f,packet,0)
+    let root = f.path(["image-preview"])
+    let close = f.path(["image-preview","image-preview-controls","image-preview-close"])
+    for kind in [Kind.Down,Kind.Up] {
+        let _ = dispatch(mut a,mut f,.{ kind,data:.{ key:1,x:140.0,y:120.0 } },mut out)
+        draw_at(a,mut f,packet,10000000)
+        assert a.open && f.focus == root && f.pointer_focus == root
+    }
+    let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key:9 } },mut out)
+    draw_at(a,mut f,packet,20000000)
+    assert f.focus == f.path(["image-preview","body"]) && f.pointer_focus == 0
+    a.details = false
+    draw_at(a,mut f,packet,30000000)
+    assert f.focus == close && f.pointer_focus == 0 && f.access.find(close,.Button,.{ focused:true }).is_some()
+}
+
+test "the preview remembers a rebound page opener under a nested popover" {
+    let packet = Packet { width:480.0,height:320.0 }
+    for nested in [false,true] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,480.0,320.0))
+        f.focused = true
+        let a = PreviewFocusProbe {}
+        let out = Commands.new()
+        draw_at(a,mut f,packet,0)
+        let old = f.path(["bg-other"])
+        assert f.request_focus(old)
+        a.open = true
+        a.nested = nested
+        draw_at(a,mut f,packet,10000000)
+        a.other_action = 10
+        draw_at(a,mut f,packet,20000000)
+        let opener = f.path(["bg-other"])
+        assert opener != 0 && opener != old
+        let escape = Event { kind:.KeyDown,data:.{ key:27 } }
+        if nested {
+            let save = f.path(["image-preview","body","save"])
+            assert save != 0 && f.request_focus(save)
+            let _ = dispatch(mut a,mut f,escape,mut out)
+            draw_at(a,mut f,packet,30000000)
+            assert a.open && !a.nested && f.focus == f.path(["image-preview","body"])
+        }
+        draw_at(a,mut f,packet,40000000)
+        let _ = dispatch(mut a,mut f,escape,mut out)
+        draw_at(a,mut f,packet,50000000)
+        assert !a.open && f.focus == opener && f.access.find(opener,.Button,.{ focused:true }).is_some()
+    }
+}
+
 priv struct PreviewPointerProbe { priv actions: Vec<u64> = [] }
 
 impl Application for PreviewPointerProbe {
