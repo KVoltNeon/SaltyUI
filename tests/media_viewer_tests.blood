@@ -1,7 +1,194 @@
 namespace salty
 
-// Rune Kit Core 4db55851 media_viewer/tests.rs and math.rs.
+// Rune Kit Core 4db55851 media_viewer/{tests,math,interaction,machine,state}.rs.
 // MIT copyright 2026 Anomaly, see NOTICE.md.
+
+test "annotation capture locks two-up strokes to the starting pane and secondary frame" {
+    let s = MediaViewerState {}
+    let cam = ViewerCamera {}
+    let aspect = AspectRatio.new(1.0,1.0)
+    let layout = compute_viewer_layout(.{ x:408.0,y:200.0 },aspect,.TwoUp,cam)
+    let brush = AnnotationBrush { tool:.Pen,color:42,slot:.Secondary,hold_frames:2 }
+    let down = Event { kind:.Down,data:.{ key:1,x:308.0,y:100.0 } }
+    assert !s.annotate(.{ kind:.Down,data:.{ key:1,x:204.0,y:100.0 } },layout,cam,aspect,1,brush)
+    assert s.annotate(down,layout,cam,aspect,1,brush,.Some(8),0.7)
+    assert s.annotate(.{ kind:.Move,data:.{ x:308.1,y:100.0 } },layout,cam,aspect,1,brush)
+    assert s.annotate(.{ kind:.Move,data:.{ x:70.0,y:150.0 } },layout,cam,aspect,1,brush,.Some(8),0.3)
+    assert s.annotations().is_empty() && !s.can_undo()
+    let .Some(active) = s.active_stroke() else { assert false; return }
+    assert active.kind is .Freehand(pts) && pts.len() == 2 &&
+        pts[0] == NormPoint.new(0.5,0.5,0.7) && pts[1] == NormPoint.new(0.0,0.75,0.3)
+    assert s.annotate(.{ kind:.Up,data:.{ key:1 } },layout,cam,aspect,1,brush)
+    assert s.active_stroke().is_none() && s.annotations().len() == 1
+    let a = s.annotations()[0]
+    assert a.frame == 8 && a.slot == .Secondary && a.hold_frames == 2 && a.color == 42
+    assert s.undo() && s.annotations().is_empty() && s.redo()
+    brush.tool = .Rect
+    assert s.annotate(down,layout,cam,aspect,1,brush)
+    assert s.annotate(.{ kind:.Move,data:.{ x:258.0,y:50.0 } },layout,cam,aspect,1,brush)
+    assert s.active_stroke() is .Some(r) && r.kind is .Rect { min,max } &&
+        min == NormPoint.new(0.25,0.25) && max == NormPoint.new(0.5,0.5)
+    assert s.annotate(.{ kind:.Blur,data:.{} },layout,cam,aspect,1,brush)
+    assert s.annotations().len() == 1 && s.active_stroke().is_none()
+    assert s.annotate(down,layout,cam,aspect,1,brush)
+    assert s.undo() && s.active_stroke().is_none()
+    assert !s.annotate(.{ kind:.Up,data:.{ key:1 } },layout,cam,aspect,1,brush)
+    assert s.annotations().is_empty() && s.redo() && s.annotations().len() == 1
+    assert s.annotate(down,layout,cam,aspect,1,brush,.Some(8))
+    assert !s.annotate(.{ kind:.Up,data:.{ key:1 } },layout,cam,aspect,1,brush,.Some(9))
+    assert s.active_stroke().is_none() && s.annotations().len() == 1
+}
+
+test "secondary offset changes settle captured gestures before frame clamping" {
+    let s = MediaViewerState {}
+    let cam = ViewerCamera {}
+    let aspect = AspectRatio.new(1.0,1.0)
+    let layout = compute_viewer_layout(.{ x:408.0,y:200.0 },aspect,.TwoUp,cam)
+    let pen = AnnotationBrush { tool:.Pen,color:42 }
+    let down = Event { kind:.Down,data:.{ key:1,x:308.0,y:100.0 } }
+    let up = Event { kind:.Up,data:.{ key:1 } }
+    assert s.secondary_frame_offset() == 0
+    s.set_secondary_frame_offset(-1)
+    assert s.annotate(down,layout,cam,aspect,0,pen)
+    s.set_secondary_frame_offset(-1)
+    assert s.active_stroke() is .Some(a) && a.frame == 0
+    s.set_secondary_frame_offset(-2)
+    assert s.active_stroke().is_none() && !s.annotate(up,layout,cam,aspect,0,pen)
+    assert s.annotations().is_empty() && !s.can_undo()
+    assert s.annotate(down,layout,cam,aspect,0,pen)
+    assert s.annotate(up,layout,cam,aspect,0,pen)
+    let eraser = AnnotationBrush { tool:.Eraser,color:0 }
+    assert s.annotate(down,layout,cam,aspect,0,eraser) && s.annotations().is_empty()
+    s.set_secondary_frame_offset(-1)
+    assert !s.annotate(up,layout,cam,aspect,0,eraser)
+    assert s.undo() && s.annotations().len() == 1
+    s.set_secondary_frame_offset(5)
+    assert s.annotate(down,layout,cam,aspect,std.i64.MAX,pen)
+    assert s.active_stroke() is .Some(b) && b.frame == std.i64.MAX
+    assert s.annotate(up,layout,cam,aspect,std.i64.MAX,pen)
+    assert s.annotate(down,layout,cam,aspect,1,pen,.Some(3))
+    assert s.annotate(up,layout,cam,aspect,1,pen)
+    assert s.annotations()[2].frame == 3
+}
+
+test "two-up erasure stays on the secondary frame and slot across the gap" {
+    let s = MediaViewerState {}
+    let cam = ViewerCamera {}
+    let aspect = AspectRatio.new(1.0,1.0)
+    let layout = compute_viewer_layout(.{ x:408.0,y:200.0 },aspect,.TwoUp,cam)
+    let brush = AnnotationBrush { tool:.Eraser,color:0 }
+    let p = NormPoint.new(0.5,0.5)
+    s.add_annotation(.{ id:1,frame:1,slot:.Secondary,color:0,kind:.Freehand([p]) })
+    s.add_annotation(.{ id:2,frame:8,slot:.Primary,color:0,kind:.Freehand([p]) })
+    s.add_annotation(.{ id:3,frame:8,slot:.Secondary,color:0,kind:.Freehand([p]) })
+    s.set_secondary_frame_offset(7)
+    for cancel in [true,false] {
+        assert s.annotate(.{ kind:.Down,data:.{ key:1,x:358.0,y:100.0 } },layout,cam,aspect,1,brush)
+        assert s.annotations().len() == 3
+        assert s.annotate(.{ kind:.Move,data:.{ x:100.0,y:100.0 } },layout,cam,aspect,1,brush)
+        assert s.annotations().len() == 2 && s.annotations()[0].id == 1 && s.annotations()[1].id == 2
+        if cancel { assert s.annotate(.{ kind:.Cancel,data:.{} },layout,cam,aspect,1,brush) }
+        else {
+            assert s.annotate(.{ kind:.Up,data:.{ key:1 } },layout,cam,aspect,1,brush)
+            assert s.undo()
+        }
+        assert s.annotations().len() == 3 && s.annotations()[2].id == 3
+    }
+}
+
+test "annotation shapes retain press pressure and commit the last move" {
+    let s = MediaViewerState {}
+    let cam = ViewerCamera {}
+    let aspect = AspectRatio.new(1.0,1.0)
+    let layout = compute_viewer_layout(.{ x:200.0,y:200.0 },aspect,.Single,cam)
+    let down = Event { kind:.Down,data:.{ key:1,x:150.0,y:50.0 } }
+    let motion = Event { kind:.Move,data:.{ x:50.0,y:100.0 } }
+    let up = Event { kind:.Up,data:.{ key:1,x:180.0,y:180.0 } }
+    let a = NormPoint.new(0.75,0.25,0.5)
+    let b = NormPoint.new(0.25,0.5,0.75)
+    for tool in [AnnotationTool.Line,AnnotationTool.Arrow,AnnotationTool.Rect,AnnotationTool.Ellipse] {
+        let brush = AnnotationBrush { tool,color:7 }
+        assert s.annotate(down,layout,cam,aspect,-2,brush,.None,0.5)
+        let .Some(active) = s.active_stroke() else { assert false; return }
+        assert active.frame == 0
+        if tool == .Rect { assert active.kind is .Rect { min,max } && min == a && max == a }
+        if tool == .Ellipse {
+            assert active.kind is .Ellipse { center,radius } && center == a && radius.x == 0.0 && radius.y == 0.0
+        }
+        assert s.annotate(motion,layout,cam,aspect,0,brush,.None,0.75)
+        assert !s.annotate(.{ kind:.Up,data:.{ key:2 } },layout,cam,aspect,0,brush)
+        assert s.annotate(up,layout,cam,aspect,0,brush)
+    }
+    let ink = s.annotations()
+    assert ink.len() == 4
+    assert ink[0].kind is .Line { start,end } && start == a && end == b
+    assert ink[1].kind is .Arrow { start,end } && start == a && end == b
+    assert ink[2].kind is .Rect { min,max } && min == NormPoint.new(0.25,0.25) && max == NormPoint.new(0.75,0.5)
+    assert ink[3].kind is .Ellipse { center,radius } && center == NormPoint.new(0.5,0.375) &&
+        radius.x == 0.25 && radius.y == 0.125
+}
+
+test "annotation context changes settle edits while Escape rolls back the gesture" {
+    let s = MediaViewerState {}
+    let cam = ViewerCamera {}
+    let aspect = AspectRatio.new(1.0,1.0)
+    let layout = compute_viewer_layout(.{ x:200.0,y:200.0 },aspect,.Single,cam)
+    let wipe = compute_viewer_layout(.{ x:200.0,y:200.0 },aspect,.SplitWipe,cam)
+    let pen = AnnotationBrush { tool:.Pen,color:7 }
+    let eraser = AnnotationBrush { tool:.Eraser,color:0 }
+    let down = Event { kind:.Down,data:.{ key:1,x:100.0,y:100.0 } }
+    let up = Event { kind:.Up,data:.{ key:1 } }
+    let escape = Event { kind:.KeyDown,data:.{ key:27 } }
+    assert !s.annotate(.{ kind:.Down,data:.{ key:1,x:100.0,y:100.0,modifiers:4 } },layout,cam,aspect,5,pen)
+    assert s.annotate(down,layout,cam,aspect,5,pen)
+    assert !s.annotate(up,wipe,cam,aspect,5,pen)
+    assert s.active_stroke().is_none() && !s.can_undo()
+    assert s.annotate(down,layout,cam,aspect,5,pen)
+    assert !s.annotate(up,layout,cam,aspect,6,pen)
+    assert s.annotations().is_empty() && s.active_stroke().is_none()
+    assert s.annotate(down,layout,cam,aspect,5,pen)
+    assert s.annotate(up,layout,cam,aspect,5,pen)
+    assert s.annotations()[0].id == 3
+    assert s.annotate(down,layout,cam,aspect,5,eraser)
+    assert s.annotations().is_empty()
+    assert !s.annotate(.{ kind:.KeyDown,data:.{ key:27,modifiers:2 } },layout,cam,aspect,5,eraser)
+    assert s.annotate(escape,layout,cam,aspect,5,eraser)
+    assert s.annotations().len() == 1 && !s.annotate(up,layout,cam,aspect,5,eraser)
+    assert s.annotate(down,layout,cam,aspect,5,eraser)
+    assert !s.annotate(up,layout,cam,aspect,5,pen)
+    assert s.annotations().is_empty() && s.undo() && s.annotations().len() == 1
+    let off = Event { kind:.Down,data:.{ key:1,x:120.0,y:100.0 } }
+    assert s.annotate(off,layout,cam,aspect,5,eraser)
+    assert s.annotations().len() == 1
+    eraser.eraser_radius = 0.125
+    assert s.annotate(.{ kind:.Move,data:off.data },layout,cam,aspect,5,eraser)
+    assert s.annotations().is_empty() && s.annotate(escape,layout,cam,aspect,5,eraser)
+    assert s.annotations().len() == 1 && s.can_redo()
+}
+
+test "annotation eraser reserves the wipe handle and groups both panes under one undo" {
+    let s = MediaViewerState {}
+    let cam = ViewerCamera { zoom:2.0 }
+    let aspect = AspectRatio {}
+    let layout = compute_viewer_layout(.{ x:800.0,y:600.0 },aspect,.SplitWipe,cam)
+    let brush = AnnotationBrush { tool:.Eraser,color:0 }
+    s.add_annotation(.{ id:1,frame:5,slot:.Primary,color:0,kind:.Freehand([NormPoint.new(0.375,0.5)]) })
+    s.add_annotation(.{ id:2,frame:5,slot:.Secondary,color:0,kind:.Freehand([NormPoint.new(0.625,0.5)]) })
+    assert !s.annotate(.{ kind:.Down,data:.{ key:1,x:401.0,y:300.0 } },layout,cam,aspect,5,brush)
+    for cancel in [true,false] {
+        assert s.annotate(.{ kind:.Down,data:.{ key:1,x:200.0,y:300.0 } },layout,cam,aspect,5,brush)
+        assert s.annotations().len() == 1
+        assert s.annotate(.{ kind:.Move,data:.{ x:620.0,y:300.0 } },layout,cam,aspect,5,brush)
+        assert s.annotations().is_empty()
+        if cancel { assert s.annotate(.{ kind:.Cancel,data:.{} },layout,cam,aspect,5,brush) }
+        else {
+            assert s.annotate(.{ kind:.Up,data:.{ key:1 } },layout,cam,aspect,5,brush)
+            assert s.undo()
+        }
+        assert s.annotations().len() == 2
+    }
+}
+
 
 test "media viewer centres letterbox and pillarbox bars at the source aspect" {
     let container = Rect.new(0.0,0.0,800.0,600.0)

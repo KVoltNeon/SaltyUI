@@ -229,7 +229,9 @@ def probe_cache(exe, folder, target):
         def step(vk):
             nonlocal tick
             tick += 1
-            send_key(hwnd, vk)
+            # This no-activate window can be blurred. Use the same redraw
+            # commands as the minimize test without taking keyboard focus.
+            post(hwnd, 0x0111, vk)
             wait_tick(tick)
 
         # 1. Stale overwrite reload + Option A retention when file disappears.

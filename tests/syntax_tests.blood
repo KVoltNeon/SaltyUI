@@ -2,6 +2,97 @@ namespace salty
 
 // Rune Kit 4db55851 syntax.rs and syntax/{theme,stream}.rs.
 // MIT copyright 2026 Anomaly, see NOTICE.md.
+priv fn syntax_fixture(tag: str, source: str) -> Vec<Highlight> {
+    assert !source.is_empty()
+    if tag != "custom" || source != "λ abc" { return [] }
+    [
+        Highlight { start:3,end:6,paint:.Color(0x446688ff) },
+        .{ start:0,end:1,paint:.Kind(.Keyword) },
+        .{ start:1,end:3,paint:.Kind(.Operator) },
+        .{ start:0,end:2,paint:.Kind(.Type) },
+        .{ start:0,end:5,paint:.Kind(.String) },
+        .{ start:2,end:2,paint:.Kind(.Number) },
+        .{ start:2,end:7,paint:.Kind(.Comment) },
+        .{ start:4,end:6,paint:.Kind(.Function) }
+    ]
+}
+
+test "document lexer filters split scalars and overlaps before theming and respects the source cap" {
+    let theme = SyntaxTheme { colors:[0x334455ffu32;17] }.with_weight(.Type,680.0)
+    let source = "λ abc\n"
+    source.push(std.text.repeat("z",131072))
+    let d = Document.new(source)
+    let spans = d.syntax_spans("custom",theme,.Some(syntax_fixture))
+    assert spans.len() == 2 && spans[0].start == 0 && spans[0].end == 2
+    assert spans[0].weight == .Some(680.0) && spans[0].color == .Some(0x334455ff)
+    assert spans[1].start == 3 && spans[1].end == 6 && spans[1].color == .Some(0x446688ff)
+    d.select(6,false)
+    d.select(7,true)
+    d.replace("")
+    assert d.syntax_spans("custom",theme,.Some(syntax_fixture)).is_empty()
+    d.undo()
+    let restored = d.syntax_spans("custom",theme,.Some(syntax_fixture))
+    assert restored.len() == 2 && restored[1].end == 6
+}
+
+priv fn syntax_descending_fixture(tag: str, source: str) -> Vec<Highlight> {
+    assert tag == "custom" && source.len() == 64
+    let out: Vec<Highlight> = []
+    for i in 0..source.len() {
+        let end = source.len()-i
+        out.push(.{ start:end-1,end,paint:.Color(0x113355ff) })
+        out.push(.{ start:end-1,end,paint:.Color(0x6688aaff) })
+    }
+    move out
+}
+
+test "document lexer preserves the first paint at each tied start when sorting descending ranges" {
+    let d = Document.new(std.text.repeat("a",64))
+    let theme = SyntaxTheme { colors:[0u32;17] }
+    let spans = d.syntax_spans("custom",theme,.Some(syntax_descending_fixture))
+    assert spans.len() == 64
+    for i in 0..spans.len() {
+        assert spans[i].start == i && spans[i].end == i+1 && spans[i].color == .Some(0x113355ff)
+    }
+}
+
+priv fn syntax_capacity_fixture(tag: str, source: str) -> Vec<Highlight> {
+    assert tag == "plain" && source.len() == 32770
+    let out: Vec<Highlight> = []
+    out.push(.{ start:0,end:2,paint:.Kind(.Type) })
+    out.push(.{ start:1,end:4,paint:.Kind(.Comment) })
+    for i in 2..source.len() {
+        out.push(.{ start:i,end:i+1,paint:.Kind(.Number) })
+    }
+    move out
+}
+
+test "document custom lexer counts only accepted ranges toward the token cap" {
+    let d = Document.new(std.text.repeat("a",32770))
+    let theme = SyntaxTheme { colors:[0u32;17] }.with(.Number,0x113355ff)
+    let spans = d.syntax_spans("plain",theme,.Some(syntax_capacity_fixture))
+    assert spans.len() == 32768 && spans[0].start == 0 && spans[0].end == 2
+    assert spans[1].start == 2 && spans[1].color == .Some(0x113355ff)
+    assert spans[32767].start == 32768 && spans[32767].end == 32769
+}
+
+test "document highlighting follows edits and undo without stale byte offsets" {
+    let d = Document.new("fn main()")
+    let theme = SyntaxTheme { colors:[0u32;17] }.with(.Function,0x113355ff)
+    assert d.syntax_spans("plain",theme).is_empty()
+    let spans = d.syntax_spans("auto",theme)
+    assert spans[1].start == 3 && spans[1].end == 7 && spans[1].color == .Some(0x113355ff)
+    d.select(0,false)
+    d.replace("// λ\n")
+    let after = d.syntax_spans("auto",theme)
+    assert after[0].start == 0 && after[0].end == 5
+    assert after[2].start == 9 && after[2].end == 13 && after[2].color == spans[1].color
+    let runs = rich_text_runs(d.text(),after,[])
+    assert runs.spans.len() > 0 && d.caret() == 6
+    d.undo()
+    assert d.syntax_spans("auto",theme)[1].start == 3
+}
+
 test "syntax plain tags bypass fallback and dotted captures inherit their closest kind" {
     for tag in ["","  ","\tTXT\n","aScIiDoC","No-highlight","restructuredtext","terminal","math","logs","imba"] {
         assert !Syntax.known(tag)

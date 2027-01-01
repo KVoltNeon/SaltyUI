@@ -925,6 +925,20 @@ def _run_check(check: Check, root: Path, env: dict[str, str], capture: bool) -> 
     return code, output, perf_counter() - start
 
 
+def _brief_failure(name: str, lines: list[str]) -> str:
+    # Long lint advice can push the actual warning out of both excerpts.
+    note = ""
+    if name == "blood-lint" and any(re.search(r": (warning|error) lint\[", line) for line in lines):
+        diagnostics = [line for line in lines if not re.search(r":\d+:\d+: advice lint\[", line)]
+        if len(diagnostics) < len(lines):
+            note = f"\nSee full log for lint advice ({len(lines) - len(diagnostics)} lines)."
+            lines = diagnostics
+    output = "\n".join(lines[:6] + ["..."] + lines[-6:] if len(lines) > 12 else lines)
+    if len(output) + len(note) > 2000:
+        output = output[:1000] + "\n...\n" + output[-1000 + len(note):]
+    return output + note
+
+
 def execute_plan(plan: Plan, root: Path, env: dict[str, str], keep_going: bool = False, jobs: int = 1,
                  log: TextIO | None = None) -> int:
     if not plan.checks:
@@ -981,9 +995,7 @@ def execute_plan(plan: Plan, root: Path, env: dict[str, str], keep_going: bool =
                         print(f"[{check.name}] exit={code} ({elapsed:.1f}s)\n{output.rstrip()}", file=log, flush=True)
                         lines = output.splitlines()
                         if code:
-                            output = "\n".join(lines[:6] + ["..."] + lines[-6:]) if len(lines) > 12 else output
-                            if len(output) > 2000:
-                                output = output[:1000] + "\n...\n" + output[-1000:]
+                            output = _brief_failure(check.name, lines)
                         elif check.name == "blood-test":
                             output = next((line for line in lines if line.startswith("ok listed=")), "")
                         else:

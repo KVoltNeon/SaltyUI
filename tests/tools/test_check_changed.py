@@ -838,6 +838,23 @@ class CheckChangedGitAndExecutionTests(unittest.TestCase):
                 self.assertEqual(saved.count("middle\n"), 100)
                 self.assertEqual(list(log.parent.iterdir()), [log])
 
+    def test_brief_lint_keeps_warning_between_long_advice_blocks(self) -> None:
+        advice = "src/a.blood:12:1: advice lint[unmarked_copy] " + "x" * 400 + "\n"
+        warning = "src/b.blood:21:2: warning lint[redundant_self_copy] remove copy\n"
+        output = advice * 8 + warning + advice * 8
+        check = cc.Check("blood-lint", ["blood", "lint"], "", [])
+        plan = cc.Plan("focused", [], [check], [], [])
+        log = StringIO()
+        with patch.object(cc, "_run_check", return_value=(1, output, 0.1)), \
+                redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err:
+            self.assertEqual(cc.execute_plan(plan, REPO_ROOT, {}, log=log), 1)
+        self.assertIn(warning, err.getvalue())
+        self.assertIn("lint advice (16 lines)", err.getvalue())
+        self.assertNotIn("unmarked_copy", err.getvalue())
+        self.assertIn(output, log.getvalue())
+        self.assertIn("unmarked_copy", cc._brief_failure("blood-lint", advice.splitlines()))
+        self.assertIn("unmarked_copy", cc._brief_failure("blood-check", output.splitlines()))
+
     def test_isolated_builds_overlap_but_gui_and_workspace_have_exclusive_access(self) -> None:
         barrier = Barrier(2, timeout=5)
         lock = Lock()

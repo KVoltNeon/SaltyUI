@@ -643,8 +643,12 @@ def _extract_validators(fns_by_key: dict[tuple[str | None, str], _FnDef], src_te
     max_app_key = int(_require_match(r"key\s*<\s*(0x[0-9a-fA-F]+|\d+)", editor_slot_fn.body, "max_app_key").group(1), 0) - 1
     max_open_pickers = 1 if _require_match(r'reserve_view\([^)]*"\?open"\)', validate_fn.body, "max_open_pickers") else 0
 
+    # Only the alternate-glyph constructor turns an Icon into a toggle.
+    _require_match(r"let\s+toggle\s*=\s*\(v\.kind is \.Icon\)\s*&&\s*v\.alternate\.present\(\)",
+                   bind_fn.body, "icon toggle binding")
     boolean_action_kinds = _extract_kinds(
-        _require_match(r"boolean\s*:\s*v\.kind\s+is\s+([^,\n}]+)", bind_fn.body, "boolean_action_kinds").group(1)
+        _require_match(r"boolean\s*:\s*toggle\s*\|\|\s*\(v\.kind\s+is\s+([^,\n}]+)\)",
+                       bind_fn.body, "boolean_action_kinds").group(1)
     )
     _require_match(r"v\.field_data is \.Some\(field\) && !field\.read_only && !field\.masked\s*\{\s*route\.multiline", bind_fn.body,
                    "editable field binding")
@@ -791,10 +795,15 @@ def _extract_validators(fns_by_key: dict[tuple[str | None, str], _FnDef], src_te
     }
 
 
-def _action_payload(kind: str, validators: dict[str, Any]) -> dict[str, Any]:
+def _action_payload(kind: str, validators: dict[str, Any], fn: _FnDef | None = None) -> dict[str, Any]:
     if kind not in validators["action_bindable_kinds"]:
         return {"bindable": False}
-    if kind in validators["boolean_action_kinds"]:
+    # Only the alternate assigned to the returned button affects its route.
+    if kind in validators["boolean_action_kinds"] or (
+        kind == "Icon" and fn and re.search(
+            r"(?m)^[ \t]*(\w+)\.alternate\s*=\s*\w+\.clone\(\)\s+move\s+\1\s*\Z", fn.body
+        )
+    ):
         return {"bindable": True, "payload": "Change.Checked(bool)"}
     if kind in validators["range_action_kinds"]:
         return {"bindable": True, "payload": "Change.Range(f32)", "helper": "Frame.slider_change"}
@@ -1423,7 +1432,7 @@ def build(
             "source": fn.source,
             "props": fn.params,
             "children": _control_children(fn, kind, validators),
-            "actions": _action_payload(kind, validators),
+            "actions": _action_payload(kind, validators, fn),
             "motion": _control_motion(fn, kind),
             "decorative_in_visual_button": (
                 kind in validators["visual_content_kinds"]
@@ -1518,8 +1527,8 @@ def build(
                   ("show", "show_actions", "place", "place_actions", "fit_actions", "transition_from",
                    "popover_actions", "hover_card_actions", "sheet_actions", "dialog_actions", "context_menu", "toasts")},
         "constructors": {**{name: describe(None, name) for name in element_ctors},
-                         **{f"Frame.{fn.name}": describe("Frame", fn.name) for fn in all_fns
-                            if fn.vis == "pub" and fn.owner == "Frame" and fn.return_type == "El"}},
+                         **{f"{fn.owner}.{fn.name}": describe(fn.owner, fn.name) for fn in all_fns
+                            if fn.vis == "pub" and fn.owner in ("Frame", "ImageZoom") and fn.return_type == "El"}},
         "commands": model_methods("Menu", "MenuBar", "ToastStack", "HoverCard", "Sheet", "DialogStyle"),
         "editors": {**model_methods("Field", "Picker", "Wheel", "NumberField", "NumberPadHold", "SliderRange",
                                     "ColorPicker", "Calendar", "DateTimeField", "ShortcutRecorder"),

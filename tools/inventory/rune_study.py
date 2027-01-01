@@ -134,16 +134,28 @@ def focus(rows, paths, files, term, limit):
             print(f"  Rune: {path}" + (f" {adjacent}" if adjacent in files else ""))
             if children:
                 print(f"    {stem}/", *children[:8], end=" ...\n" if len(children) > 8 else "\n")
-        local = [str((MATRIX.parent / p).resolve().relative_to(ROOT))
+        local = [(MATRIX.parent / p).resolve().relative_to(ROOT).as_posix()
                  for p in LOCAL_LINK.findall(code + tests)]
         print("  Local:", " ".join(dict.fromkeys(local)) or "no linked implementation or test")
     if len(matches) > limit:
         print(f"Showing {limit}/{len(matches)}. Narrow the term or raise --limit.")
 
 
+def default_checkout(references):
+    """Prefer a legacy checkout, linked worktree or bare repository."""
+    legacy = references / "rune-study"
+    versioned = references / f"rune-study-{PIN['rev'][:8]}"
+    for path in (legacy, versioned):
+        if not path.is_dir():
+            continue
+        if (path / ".git").exists() or ((path / "HEAD").is_file() and (path / "objects").is_dir()):
+            return path
+    return legacy
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--rune", type=Path, default=ROOT.parent / "SaltyUI-references/rune-study")
+    parser.add_argument("--rune", type=Path)
     search = parser.add_mutually_exclusive_group()
     search.add_argument("--find", help="Show matching rows and resolved upstream URLs")
     search.add_argument("--focus", help="Show gaps and paths by capability name or Rune module")
@@ -151,9 +163,10 @@ def main():
     args = parser.parse_args()
     if args.limit is not None and args.limit < 0:
         parser.error("--limit must be nonnegative")
+    checkout = args.rune or default_checkout(ROOT.parent / "SaltyUI-references")
 
     def git(*command):
-        return subprocess.check_output(["git", "-C", args.rune, *command]).decode("utf8")
+        return subprocess.check_output(["git", "-C", checkout, *command]).decode("utf8")
 
     rev = PIN["rev"]
     files = set(git("ls-tree", "-r", "--name-only", "-z", rev).rstrip("\0").split("\0"))

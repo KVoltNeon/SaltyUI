@@ -190,9 +190,18 @@ priv fn gutter_anchor(d: Document, anchor: u64) -> u64 {
     low
 }
 
-/// Default, unclaimed editor gutter gesture on a single-caret Document.
+@derive(Copy)
+priv struct GutterDrag {
+    priv start: u64
+    priv anchor: u64
+    priv caret: u64
+    priv last: GutterEvent
+    priv claimed: bool = false
+}
+
+/// Editor gutter gesture on a single-caret Document.
 pub struct GutterSelection {
-    priv drag: Option<(u64,u64,u64)> = .None
+    priv drag: Option<GutterDrag> = .None
 }
 
 pub fn GutterSelection.new() -> GutterSelection { GutterSelection {} }
@@ -202,22 +211,68 @@ pub fn GutterSelection.step(mut g: GutterSelection, mut d: Document, event: Gutt
     if event.phase == .Down {
         let saved = if d.caret() == d.first() { d.last() } else { d.first() }
         let start = if (event.mods & 1) != 0 { gutter_fold(gutter_anchor(d,saved),folds).0 } else { event.line }
-        g.drag = .Some((start,saved,d.caret()))
+        g.drag = .Some(GutterDrag { start,anchor:saved,caret:d.caret(),last:event })
     }
     let .Some(drag) = g.drag else { return }
+    if drag.claimed {
+        if event.phase is .Up | .Cancel { g.drag = .None }
+        else { g.drag = .Some(GutterDrag { last:event,..drag }) }
+        return
+    }
     if event.phase == .Cancel {
-        d.select(drag.1,false)
-        d.select(drag.2,true)
+        d.select(drag.anchor,false)
+        d.select(drag.caret,true)
         g.drag = .None
         return
     }
-    let first = d.start(std.num.min(drag.0,event.line))
-    let last = gutter_fold(std.num.max(drag.0,event.line),folds).1
+    // Releasing over the last hit ends capture without reapplying a changed plan.
+    if event.phase != .Down && event.line == drag.last.line {
+        if event.phase == .Up { g.drag = .None }
+        return
+    }
+    let first = d.start(std.num.min(drag.start,event.line))
+    let end_line = std.num.max(drag.start,event.line)
+    let fold = gutter_fold(end_line,folds)
+    // A drag anchor hidden by a new fold is not itself a fold header.
+    let last = if fold.0 == end_line { fold.1 } else { end_line }
     let after = d.start(last.saturating_add(1))
-    let forward = event.line >= drag.0
+    let forward = event.line >= drag.start
     d.select(if forward { first } else { after },false)
     d.select(if forward { after } else { first },true)
     if event.phase == .Up { g.drag = .None }
+    else { g.drag = .Some(GutterDrag { last:event,..drag }) }
+}
+
+/// Forward a gutter press and its captured events in gutter-local coordinates.
+/// The returned hit can also drive LineSelection through to_line_event().
+/// Returning true on Down claims the entire gesture before selection begins.
+/// Later callbacks observe the result of each step and cannot change the claim.
+pub fn GutterSelection.handle(mut g: GutterSelection, mut d: Document, plan: GutterPlan,
+    e: Event, pad_y: f32 = 0.0, folds: [(u64,u64)] = [], clicks: u32 = 1,
+    on_gutter_press: Option<fn(GutterEvent) -> bool> = .None) -> Option<GutterEvent> {
+    let hit = if e.kind == .Down && e.data.key == 1 {
+        let .Some(line) = plan.hit_source_line(e.data.y,pad_y) else { g.drag = .None; return .None }
+        GutterEvent { phase:.Down,anchor_line:line,line,first_line:plan.first_number,
+            mods:e.data.modifiers.to_u64(),clicks }
+    } else {
+        let .Some(drag) = g.drag else { return .None }
+        let next = drag.last
+        next.first_line = plan.first_number
+        if e.kind is .Cancel | .Blur | .Close { next.phase = .Cancel }
+        else if e.kind == .Move || e.kind == .Up && e.data.key == 1 {
+            next.line = plan.hit_source_line(e.data.y,pad_y) ?? drag.last.line
+            if e.kind == .Move && next.line == drag.last.line { return .None }
+            next.phase = if e.kind == .Up { .Up } else { .Move }
+        } else { return .None }
+        next
+    }
+    if hit.phase == .Down && on_gutter_press is .Some(press) && press(hit) {
+        g.drag = .Some(GutterDrag { start:hit.line,anchor:0,caret:0,last:hit,claimed:true })
+    } else {
+        g.step(mut d,hit,folds)
+        if hit.phase != .Down && on_gutter_press is .Some(notify) { let _ = notify(hit) }
+    }
+    .Some(hit)
 }
 
 /// Source lines are zero-based. Wrapped rows may repeat a source line, and

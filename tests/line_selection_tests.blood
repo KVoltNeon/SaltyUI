@@ -24,6 +24,108 @@ priv fn gutter_click(mut s: LineSelection, e: GutterEvent, expected: Option<Line
     assert !s.tracking() && s.selected() == expected
 }
 
+priv fn claim_breakpoint(e: GutterEvent) -> bool {
+    e.phase == .Down && e.line == 1 || e.phase == .Move && e.anchor_line == 0
+}
+
+test "gutter claims only on Down and preserves external selection through release or cancellation" {
+    let d = Document.new("a\nb\nc")
+    let g = GutterSelection.new()
+    let plan = GutterPlan.build(10.0,[.{ source:0,rows:3,height:20.0,first_height:20.0 },.{ source:1 },.{ source:2 }])
+    let down = Event { kind:.Down,data:.{ key:1,y:28.0,modifiers:2 } }
+    let motion = Event { kind:.Move,data:.{ y:39.0 } }
+    let up = Event { kind:.Up,data:.{ key:1,y:27.5 } }
+    for cancel in [true,false] {
+        d.select(0,false)
+        let .Some(a) = g.handle(mut d,plan,down,8.0,[],2,.Some(claim_breakpoint)) else { assert false; return }
+        assert a.line == 1 && d.first() == 0 && d.last() == 0
+        d.select(1,true)
+        let .Some(b) = g.handle(mut d,plan,motion,8.0,[],1,.Some(claim_breakpoint)) else { assert false; return }
+        assert b.line == 2 && b.anchor_line == 1 && b.mods == 2 && b.clicks == 2 && d.selected() == "a"
+        assert g.handle(mut d,plan,motion,8.0).is_none()
+        if cancel {
+            assert g.handle(mut d,plan,.{ kind:.Cancel,data:.{} },8.0) is .Some(c) && c.phase == .Cancel && c.line == 2
+        } else {
+            assert g.handle(mut d,plan,up,8.0) is .Some(c) && c.phase == .Up && c.line == 0
+        }
+        assert d.selected() == "a" && g.handle(mut d,plan,up,8.0).is_none()
+    }
+    down.data.y = 27.5
+    assert g.handle(mut d,plan,down,8.0,[],1,.Some(claim_breakpoint)).is_some() && d.selected() == "a\n"
+    assert g.handle(mut d,plan,motion,8.0,[],1,.Some(claim_breakpoint)).is_some() && d.selected() == d.text()
+    assert g.handle(mut d,plan,up,8.0).is_some() && d.selected() == "a\n"
+}
+
+test "gutter hit routing preserves press metadata across wraps and selects folded source bytes" {
+    let plan = GutterPlan.build(20.0,[.{ source:0,rows:2 },.{ source:1 },.{ source:4 }],10)
+    let folds: Vec<(u64,u64)> = [(1,3)]
+    let d = Document.new("λ\nfold\nhidden\nend\ntail")
+    let g = GutterSelection.new()
+    let s = LineSelection.new()
+    let down = Event { kind:.Down,data:.{ key:1,y:10.0,modifiers:2 } }
+    let .Some(a) = g.handle(mut d,plan,down,8.0,folds,2) else { assert false; return }
+    assert a.line_number() == 10 && d.selected() == "λ\n"
+    assert s.step(a.to_line_event(),code_row).is_none()
+    assert g.handle(mut d,plan,.{ kind:.Move,data:.{ y:47.0 } },8.0,folds).is_none()
+    let .Some(b) = g.handle(mut d,plan,.{ kind:.Move,data:.{ y:48.0 } },8.0,folds) else { assert false; return }
+    assert b.anchor_line_number() == 10 && b.line_number() == 11 && b.clicks == 2 && b.mods == 2
+    assert d.selected() == "λ\nfold\nhidden\nend\n"
+    assert s.step(b.to_line_event(),code_row).is_none() && s.selected() == code_lines(10,11)
+    let empty = GutterPlan.uniform(0,20.0)
+    let up = Event { kind:.Up,data:.{ key:1,y:0.0 } }
+    let .Some(c) = g.handle(mut d,empty,up,8.0,folds) else { assert false; return }
+    assert c.line == 1 && c.phase == .Up && d.caret() == d.start(4)
+    assert s.step(c.to_line_event(),code_row) == .Some(.Ended(code_lines(10,11)))
+    down.data.y = 78.0
+    assert g.handle(mut d,plan,down,8.0,folds).is_some() && d.selected() == "tail"
+    assert g.handle(mut d,plan,.{ kind:.Cancel,data:.{} },8.0,folds) is .Some(cancel) &&
+        cancel.phase == .Cancel && cancel.line == 4
+    assert d.caret() == d.start(4) && d.first() == 0 && g.handle(mut d,plan,up).is_none()
+}
+
+test "gutter Shift keeps the press line separate from the folded selection anchor across cancellation" {
+    let d = Document.new("a\nb\nc\nd\ne")
+    let anchor = d.start(4)
+    let caret = d.start(2)
+    d.select(anchor,false)
+    d.select(caret,true)
+    let g = GutterSelection.new()
+    let folds: Vec<(u64,u64)> = [(1,3)]
+    let folded = GutterPlan.build(10.0,[.{ source:0 },.{ source:1 },.{ source:4 }],20)
+    let expanded = GutterPlan.uniform(5,10.0,40)
+    let down = Event { kind:.Down,data:.{ key:1,y:25.0,modifiers:1 } }
+    let .Some(a) = g.handle(mut d,folded,down,0.0,folds,3) else { assert false; return }
+    assert a.anchor_line_number() == 24 && d.selected() == "b\nc\nd\ne"
+    assert a.to_line_event() == .Press { at:.Code(24),column:.Numbers,shift:true }
+    let .Some(b) = g.handle(mut d,expanded,.{ kind:.Move,data:.{ y:5.0 } }) else { assert false; return }
+    assert b.anchor_line_number() == 44 && b.line_number() == 40 && b.mods == 1 && b.clicks == 3
+    assert d.caret() == 0 && d.selected() == "a\nb\n"
+    let .Some(c) = g.handle(mut d,folded,.{ kind:.Blur,data:.{} },0.0,folds) else { assert false; return }
+    assert c.phase == .Cancel && c.anchor_line_number() == 24 && c.line_number() == 20
+    assert c.mods == 1 && c.clicks == 3 && d.caret() == d.start(2) && d.last() == d.start(4)
+    assert g.handle(mut d,expanded,.{ kind:.Up,data:.{ key:1 } }).is_none()
+}
+
+test "gutter release only reapplies selection on a changed source hit" {
+    let d = Document.new("a\nb\nc\nd\ne")
+    let g = GutterSelection.new()
+    let expanded = GutterPlan.uniform(5,10.0)
+    let folded = GutterPlan.build(10.0,[.{ source:0 },.{ source:1 },.{ source:4 }],50)
+    let folds: Vec<(u64,u64)> = [(1,3)]
+    let down = Event { kind:.Down,data:.{ key:1,y:15.0 } }
+    let up = Event { kind:.Up,data:.{ key:1,y:15.0 } }
+    assert g.handle(mut d,expanded,down).is_some() && d.selected() == "b\n"
+    assert g.handle(mut d,folded,.{ kind:.Move,data:.{ y:15.0 } },0.0,folds).is_none()
+    let .Some(a) = g.handle(mut d,folded,up,0.0,folds) else { assert false; return }
+    assert a.phase == .Up && a.line_number() == 51 && d.selected() == "b\n"
+    assert g.handle(mut d,expanded,up).is_none()
+    down.data.y = 25.0
+    assert g.handle(mut d,expanded,down).is_some() && d.selected() == "c\n"
+    up.data.y = 5.0
+    let .Some(b) = g.handle(mut d,folded,up,0.0,folds) else { assert false; return }
+    assert b.anchor_line == 2 && b.line == 0 && d.caret() == 0 && d.selected() == "a\nb\nc\n"
+}
+
 test "code editor and code view gutter clicks drags and cancellation" {
     let s = LineSelection.new()
     let e = gutter_press(10,1)

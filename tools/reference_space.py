@@ -11,9 +11,18 @@ GB = 1_000_000_000
 LIMIT = 10 * GB
 
 
+def windows_long_path(path):
+    """Extend an absolute Windows path so cache entries can exceed MAX_PATH."""
+    if path.startswith(("\\\\?\\", "\\\\.\\")):
+        return path
+    return "\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path
+
+
 def usage(root):
     """Count allocated bytes where available. Do not follow links or count hard links twice."""
     root = root.resolve()
+    if os.name == "nt":
+        root = Path(windows_long_path(str(root)))
     pending = [root]
     seen = set()
     total = 0

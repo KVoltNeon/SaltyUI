@@ -3,6 +3,90 @@ namespace salty
 // Adapted from Rune Kit 4db55851, image_zoom/engine_tests.rs (reduced motion).
 // MIT copyright 2026 Anomaly, see NOTICE.md.
 
+test "preview controls route the level to fit and keep close independent of zoom" {
+    for width in [240.0f32,960.0f32] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,240.0))
+        let z = ImageZoom.new()
+        z.set_reduced_motion(true)
+        let _ = z.measure(.{ x:width,y:240.0 },.{ x:1024.0,y:768.0 },48.0)
+        let initial = z.level()
+        let closed = false
+        for (name,id) in [("zoom-in",3u64),("zoom-out",1u64),("zoom-in",3u64),
+                ("zoom-level",2u64),("zoom-in",3u64),("close",4u64)] {
+            f.begin(.{ width,height:240.0 })
+            assert f.show_actions<u64>(el().child(z.controls(1u64,2u64,3u64,4u64)))
+            f.commit()
+            assert f.tab_order().len() == 4
+            let .Some(plus) = f.target_bounds(f.path(["image-preview-controls","image-preview-zoom-in"])) else { assert false; return }
+            let .Some(close) = f.target_bounds(f.path(["image-preview-controls","image-preview-close"])) else { assert false; return }
+            let y = close.center().y
+            assert pointer_hit(f,(plus.right()+close.x)*0.5,y).is_none()
+            assert pointer_hit(f,close.right()+1.0,y).is_none()
+            assert pointer_hit(f,close.right()+3.0,y) == .Some(0)
+            assert pointer_hit(f,close.center().x,y) == .Some(f.path(["image-preview-controls","image-preview-close"]))
+            let key = f.path(["image-preview-controls","image-preview-${name}"])
+            let .Some(node) = f.access.find(key,.Button) else { assert false; return }
+            assert node.x >= 0.0 && node.x+node.width <= width
+            assert (node.y+node.height-226.0).abs() <= 0.5
+            assert f.action<u64>(.{ kind:.Down,data:.{ key } }).is_none()
+            let .Some(action) = f.action<u64>(.{ kind:.Activate,data:.{ key } }) else { assert false; return }
+            assert action == id
+            match action {
+                1 => { z.zoom_out() }
+                2 => { z.fit() }
+                3 => { z.zoom_in() }
+                _ => { closed = true }
+            }
+            if id == 1 || id == 2 { assert z.level() == initial }
+            else { assert z.level() > initial }
+        }
+        assert closed && z.zoomed()
+    }
+}
+
+priv struct PreviewPointerProbe { priv actions: Vec<u64> = [] }
+
+impl Application for PreviewPointerProbe {
+    fn view(_a: PreviewPointerProbe, mut f: Frame) {
+        let z = ImageZoom.new()
+        let _ = f.show_actions<u64>(el()
+            .child(el().named("backdrop").size(f.bounds.w,f.bounds.h).press("Dismiss",5u64))
+            .child(z.controls(1u64,2u64,3u64,4u64)))
+    }
+    fn event(mut a: PreviewPointerProbe, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if f.action<u64>(e) is .Some(id) { a.actions.push(id) }
+        .Quiet
+    }
+}
+
+test "preview releases stay with the pressed control and the pill shields the backdrop" {
+    for width in [240.0f32,960.0f32] {
+        let a = PreviewPointerProbe {}
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,240.0))
+        let out = Commands.new()
+        let packet = Packet { width,height:240.0 }
+        draw_at(a,mut f,packet,0)
+        let key = f.path(["image-preview-controls","image-preview-zoom-in"])
+        let .Some(plus) = f.target_bounds(key) else { assert false; return }
+        let .Some(close) = f.target_bounds(f.path(["image-preview-controls","image-preview-close"])) else { assert false; return }
+        let x = plus.center().x
+        let y = plus.center().y
+        let end = close.center().x
+        let _ = dispatch(mut a,mut f,.{ kind:.Down,data:.{ key:1,x,y } },mut out)
+        assert f.pressed == key
+        draw_at(a,mut f,packet,10000000)
+        let _ = dispatch(mut a,mut f,.{ kind:.Up,data:.{ key:1,x:end,y } },mut out)
+        assert f.pressed == 0 && a.actions.is_empty()
+        for at in [(plus.right()+close.x)*0.5,close.right()+1.0,x,end,close.right()+3.0] {
+            let mouse = Packet { key:1,x:at,y }
+            let _ = dispatch(mut a,mut f,.{ kind:.Down,data:mouse },mut out)
+            let _ = dispatch(mut a,mut f,.{ kind:.Up,data:mouse },mut out)
+            assert f.pressed == 0
+        }
+        assert a.actions == [3u64,4u64,5u64]
+    }
+}
+
 test "image zoom measures the preview body and anchors actual size, pan and fit" {
     let z = ImageZoom.new()
     z.set_reduced_motion(true)
@@ -326,4 +410,33 @@ test "stage touch ownership and click suppression survive captured pan" {
     z.drag(down)
     z.drag(up)
     assert z.scale() == 1.0
+}
+
+// Rune 4db55851, rune/src/labels_tests.rs and rune-kit-core/src/image_zoom/controls.rs.
+test "preview buttons expose default and localized accessible names" {
+    let c = I18n.new([.{ id:"de",tag:"de",messages:[
+        ("out","Verkleinern"),("fit","Anpassen"),("in","Vergrößern"),("close","Schließen")
+    ] }])
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,480.0,240.0))
+    f.enable_inspection(true)
+    let z = ImageZoom.new()
+    for localized in [false,true] {
+        f.begin(.{ width:480.0,height:240.0 })
+        let controls = if localized {
+            z.controls(1u64,2u64,3u64,4u64,.{},ImageZoomLabels {
+                zoom_out:c.text("out"),zoom_to_fit:c.text("fit"),zoom_in:c.text("in"),close:c.text("close")
+            })
+        } else { z.controls(1u64,2u64,3u64,4u64) }
+        assert f.show_actions<u64>(el().child(move controls))
+        f.commit()
+        assert f.tab_order().len() == 4
+        let info = f.snapshot()
+        for (name,en,de) in [("zoom-out","Zoom out","Verkleinern"),("zoom-level","Zoom to fit","Anpassen"),
+                ("zoom-in","Zoom in","Vergrößern"),("close","Close","Schließen")] {
+            let key = f.path(["image-preview-controls","image-preview-${name}"])
+            let expected = if localized { de } else { en }
+            assert f.access.find(key,.Button).is_some() && f.access.description(key).is_none()
+            assert info.nodes.any({ node => node.key == key && node.label == expected })
+        }
+    }
 }

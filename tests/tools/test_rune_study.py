@@ -28,6 +28,28 @@ class RuneStudyTests(unittest.TestCase):
             self.assertEqual(space.main(["--reserve-mb", "1"]), 1)
             self.assertIn("archived", out.getvalue())
 
+    def test_windows_long_paths_preserve_device_and_unc_prefixes(self):
+        for path, extended in (
+            (r"C:\cache", r"\\?\C:\cache"),
+            (r"\\server\share\cache", r"\\?\UNC\server\share\cache"),
+            (r"\\.\C:\cache", r"\\.\C:\cache"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(space.windows_long_path(path), extended)
+                self.assertEqual(space.windows_long_path(extended), extended)
+
+    @unittest.skipUnless(os.name == "nt", "Windows path limit")
+    def test_reference_size_includes_deep_cache_entries(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            item = Path(space.windows_long_path(str(root))) / ("a" * 140) / ("b" * 140)
+            item.parent.mkdir()
+            try:
+                item.write_bytes(b"cache")
+                self.assertEqual(space.usage(root), root.stat().st_size + item.parent.stat().st_size + 5)
+            finally:
+                item.unlink(missing_ok=True)
+
     @unittest.skipIf(os.name == "nt", "creating symbolic links can require Windows developer mode")
     def test_reference_size_ignores_link_cycles_and_counts_shared_files_once(self):
         with TemporaryDirectory() as tmp:
@@ -37,6 +59,42 @@ class RuneStudyTests(unittest.TestCase):
             (root / "alias").hardlink_to(item)
             (root / "loop").symlink_to(root)
             self.assertEqual(space.usage(root), space.usage(item) + root.stat().st_blocks * 512)
+
+    def test_default_checkout_skips_nonrepositories_and_prefers_legacy_git_layouts(self):
+        with TemporaryDirectory() as tmp:
+            refs = Path(tmp)
+            legacy = refs / "rune-study"
+            versioned = refs / f"rune-study-{study.PIN['rev'][:8]}"
+            self.assertEqual(study.default_checkout(refs), legacy)
+            (versioned / ".git").mkdir(parents=True)
+            self.assertEqual(study.default_checkout(refs), versioned)
+            legacy.touch()
+            self.assertEqual(study.default_checkout(refs), versioned)
+            legacy.unlink()
+            legacy.mkdir()
+            self.assertEqual(study.default_checkout(refs), versioned)
+            (legacy / ".git").touch()
+            self.assertEqual(study.default_checkout(refs), legacy)
+            (legacy / ".git").unlink()
+            (legacy / "HEAD").touch()
+            (legacy / "objects").mkdir()
+            self.assertEqual(study.default_checkout(refs), legacy)
+
+    def test_explicit_checkout_reads_full_pin_without_discovery(self):
+        with patch.object(sys, "argv", ["rune_study.py", "--rune", "custom"]), \
+                patch.object(study, "default_checkout") as discover, \
+                patch.object(study.subprocess, "check_output", return_value=b"") as git, \
+                patch.object(study, "matrix", return_value={}):
+            with self.assertRaisesRegex(ValueError, "Empty API index"):
+                study.main()
+        discover.assert_not_called()
+        rev = study.PIN["rev"]
+        prefix = ["git", "-C", Path("custom")]
+        self.assertEqual([call.args[0] for call in git.call_args_list], [
+            prefix + ["ls-tree", "-r", "--name-only", "-z", rev],
+            prefix + ["show", f"{rev}:docs/api-index.md"],
+            prefix + ["show", f"{rev}:docs/kit-api-index.md"],
+        ])
 
     def test_shipped_matrix_has_current_pin_and_local_evidence(self):
         rows = study.matrix(study.MATRIX.read_text(encoding="utf8"))

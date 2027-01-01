@@ -211,8 +211,11 @@ class CatalogGenerationTests(unittest.TestCase):
                      "keycaps", "shortcut_recorder", "link", "number_pad", "Frame.wheel_picker", "status",
                      "range_slider", "number_field", "color_picker", "calendar", "Frame.date_time_field", "Frame.date_time_wheel",
                      "Frame.table", "Frame.tree", "Frame.tab_strip", "callout", "description_list", "master_detail",
-                     "accordion", "accordion_item", "progress", "progress_circle", "loader", "spinner", "skeleton"):
+                     "accordion", "accordion_item", "progress", "progress_circle", "loader", "spinner", "skeleton",
+                     "ImageZoom.controls"):
             self.assertEqual(doc["elements"]["constructors"][name]["returns"], "El")
+        zoom = doc["elements"]["constructors"]["ImageZoom.controls"]
+        self.assertEqual([p["name"] for p in zoom["params"]], ["out", "fit", "into", "close", "theme", "labels"])
         self.assertEqual([p["name"] for p in doc["elements"]["modifiers"]["on_press"]["params"]], ["id", "label"])
         self.assertEqual(
             [item["name"] for item in doc["icons"]["constructors"]],
@@ -360,7 +363,8 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertEqual(doc["limits"]["edits"]["max_label_bytes"], 256)
         self.assertEqual(doc["limits"]["edits"]["max_spacing_dips"], 64)
         self.assertEqual(doc["limits"]["edits"]["max_button_choices"], 64)
-        self.assertEqual(doc["limits"]["edits"]["operations"], ["Spacing", "Label", "Move", "Button"])
+        self.assertEqual(doc["limits"]["edits"]["operations"],
+                         ["Spacing", "Label", "Move", "Button", "InsertChild", "MoveChild"])
         self.assertEqual(doc["limits"]["edits"]["editable_groups"], ["Column", "Row", "Stack", "Toolbar", "Grid"])
 
         by_name = {item["name"]: item for item in doc["controls"]}
@@ -446,6 +450,10 @@ class CatalogGenerationTests(unittest.TestCase):
 
         self.assertEqual(by_name["section"]["children"]["reserved_names"], ["heading"])
         self.assertEqual(by_name["checkbox"]["actions"], {"bindable": True, "payload": "Change.Checked(bool)"})
+        self.assertEqual(by_name["icon_toggle"]["actions"]["payload"], "Change.Checked(bool)")
+        self.assertEqual(doc["actions"]["payloads"]["Icon"], "Change.Press")
+        for name in ("icon_action", "icon_button", "button"):
+            self.assertEqual(by_name[name]["actions"]["payload"], "Change.Press")
         self.assertEqual(by_name["switch_control"]["actions"], {"bindable": True, "payload": "Change.Checked(bool)"})
         self.assertEqual(by_name["slider"]["actions"]["payload"], "Change.Range(f32)")
         self.assertEqual(by_name["field"]["actions"]["payload"], "Change.Text(str)")
@@ -496,6 +504,11 @@ pub fn View.three() -> View { View { kind:.Button } }
         mutated["src/form_field.blood"] = mutated["src/form_field.blood"].replace(
             b"pub required: bool = false", b"pub required: bool = true"
         )
+        mutated["src/button_content.blood"] = mutated["src/button_content.blood"].replace(
+            b"button.alternate = on.clone()",
+            b"let spare = View.icon_action(name, label, off, resolved, hint)\n"
+            b"    spare.alternate = on.clone()",
+        )
         mutated_tar = package.runtime(mutated)
         doc = catalog.build(version, mutated_tar, recipes, workspace=workspace)
 
@@ -507,6 +520,7 @@ pub fn View.three() -> View { View { kind:.Button } }
         self.assertEqual(doc["motion"]["segmented"]["seconds"], 0.25)
         self.assertEqual(doc["limits"]["edits"]["max_batch_edits"], 16)
         self.assertEqual(by_name["segmented"]["children"]["selected_count"], 2)
+        self.assertEqual(by_name["icon_toggle"]["actions"]["payload"], "Change.Press")
         self.assertTrue(doc["defaults"]["form_field"]["required"])
         self.assertEqual(
             by_name["form_field"]["options"][2],
