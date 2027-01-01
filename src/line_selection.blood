@@ -167,13 +167,18 @@ pub fn GutterEvent.to_line_event(e: GutterEvent) -> LineEvent {
 }
 
 // Sorted, disjoint inclusive source ranges from the collapsed fold plan.
-priv fn gutter_fold(line: u64, folds: [(u64,u64)]) -> (u64,u64) {
+priv fn gutter_after(line: u64, folds: [(u64,u64)]) -> u64 {
     let low: u64 = 0
     let high = folds.len()
     while low < high {
         let mid = low+(high-low)/2
         if folds[mid].0 <= line { low = mid+1 } else { high = mid }
     }
+    low
+}
+
+priv fn gutter_fold(line: u64, folds: [(u64,u64)]) -> (u64,u64) {
+    let low = gutter_after(line,folds)
     if low > 0 && folds[low-1].1 >= line { return folds[low-1] }
     (line,line)
 }
@@ -205,6 +210,7 @@ pub struct GutterSelection {
 }
 
 pub fn GutterSelection.new() -> GutterSelection { GutterSelection {} }
+pub fn GutterSelection.tracking(g: GutterSelection) -> bool { g.drag.is_some() }
 
 pub fn GutterSelection.step(mut g: GutterSelection, mut d: Document, event: GutterEvent,
     folds: [(u64,u64)] = []) {
@@ -269,7 +275,8 @@ pub fn GutterSelection.handle(mut g: GutterSelection, mut d: Document, plan: Gut
     if hit.phase == .Down && on_gutter_press is .Some(press) && press(hit) {
         g.drag = .Some(GutterDrag { start:hit.line,anchor:0,caret:0,last:hit,claimed:true })
     } else {
-        g.step(mut d,hit,folds)
+        if folds.is_empty() { g.step(mut d,hit,plan.collapsed.view_of()) }
+        else { g.step(mut d,hit,folds) }
         if hit.phase != .Down && on_gutter_press is .Some(notify) { let _ = notify(hit) }
     }
     .Some(hit)
@@ -286,10 +293,106 @@ pub struct GutterPlan {
     priv number_ranges: Vec<(u64,u64)> = []
     priv sources: Vec<u64> = []
     priv bounds: Vec<(f32,f32,f32)> = []
+    priv ranges: Vec<FoldRange> = []
+    priv collapsed: Vec<(u64,u64)> = []
+    priv heads: Vec<u64> = []
 }
 
-pub fn GutterPlan.uniform(count: u64, height: f32, first_line: u64 = 1) -> GutterPlan {
-    GutterPlan { line_px:height,first_number:std.num.max(1u64,first_line),uniform_rows:.Some((count,height)) }
+/// A zero-based inclusive source range. The header stays visible.
+/// Rune 4db55851, code_editor/fold.rs.
+@derive(Copy, Eq)
+pub struct FoldRange {
+    pub start_line: u64
+    pub end_line: u64
+    pub collapsed: bool = false
+}
+
+pub fn toggle_fold(mut ranges: [FoldRange], start_line: u64) -> bool {
+    let changed = false
+    for r in mut ranges {
+        if r.start_line == start_line {
+            r.collapsed = !r.collapsed
+            changed = true
+        }
+    }
+    changed
+}
+
+/// Uniform rows keep only fold boundaries. Duplicate headers prefer the
+/// longest range, then the collapsed one. Merge overlapping hidden bodies.
+pub fn GutterPlan.uniform(count: u64, height: f32, first_line: u64 = 1, folds: [FoldRange] = []) -> GutterPlan {
+    let p = GutterPlan { line_px:height,first_number:std.num.max(1u64,first_line),uniform_rows:.Some((count,height)) }
+    if count < 2 || folds.is_empty() { return move p }
+    let sorted: Vec<FoldRange> = []
+    for r in folds {
+        let end_line = std.num.min(r.end_line,count-1)
+        if end_line > r.start_line { sorted.push(FoldRange { end_line,..r }) }
+    }
+    sorted.sort_by_key { r => r.start_line }
+    for r in sorted {
+        let n = p.ranges.len()
+        if n > 0 && p.ranges[n-1].start_line == r.start_line {
+            let old = p.ranges[n-1]
+            if r.end_line > old.end_line || r.end_line == old.end_line && r.collapsed { p.ranges[n-1] = r }
+        } else { p.ranges.push(r) }
+    }
+    let hidden = 0u64
+    for r in p.ranges {
+        if !r.collapsed { continue }
+        let n = p.collapsed.len()
+        if n > 0 && r.start_line <= p.collapsed[n-1].1 {
+            let (start,end) = p.collapsed[n-1]
+            if r.end_line > end {
+                hidden += r.end_line-end
+                p.collapsed[n-1] = (start,r.end_line)
+            }
+        } else {
+            p.heads.push(r.start_line-hidden)
+            p.collapsed.push((r.start_line,r.end_line))
+            hidden += r.end_line-r.start_line
+        }
+    }
+    p.uniform_rows = .Some((count-hidden,height))
+    move p
+}
+
+pub fn GutterPlan.fold_at(p: GutterPlan, line: u64) -> Option<FoldRange> {
+    let lo = 0u64
+    let hi = p.ranges.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if p.ranges[mid].start_line < line { lo = mid+1 } else { hi = mid }
+    }
+    if lo < p.ranges.len() && p.ranges[lo].start_line == line { .Some(p.ranges[lo]) } else { .None }
+}
+
+/// Project one visible logical line, independent of its soft wraps.
+pub fn GutterPlan.visible_to_source_line(p: GutterPlan, index: u64) -> u64 {
+    let i = std.num.min(index,p.visible_line_count().saturating_sub(1))
+    if p.uniform_rows.is_none() { return if p.sources.is_empty() { 0 } else { p.sources[i] } }
+    let lo = 0u64
+    let hi = p.heads.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if p.heads[mid] < i { lo = mid+1 } else { hi = mid }
+    }
+    if lo == 0 { i } else { p.collapsed[lo-1].1+(i-p.heads[lo-1]) }
+}
+
+/// Hidden lines resolve to the enclosing visible header.
+pub fn GutterPlan.source_to_visible_line(p: GutterPlan, line: u64) -> u64 {
+    if p.uniform_rows is .Some(rows) {
+        let n = gutter_after(line,p.collapsed.view_of())
+        let i = if n == 0 { line } else { p.heads[n-1]+line.saturating_sub(p.collapsed[n-1].1) }
+        return std.num.min(i,rows.0.saturating_sub(1))
+    }
+    let lo = 0u64
+    let hi = p.sources.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if p.sources[mid] <= line { lo = mid+1 } else { hi = mid }
+    }
+    lo.saturating_sub(1)
 }
 
 pub fn GutterPlan.hit_source_line(plan: GutterPlan, local_y: f32, pad_y: f32) -> Option<u64> {
@@ -304,7 +407,7 @@ pub fn GutterPlan.hit_source_line(plan: GutterPlan, local_y: f32, pad_y: f32) ->
         let estimate = (y.to_f64()/h).floor()
         let i = if estimate >= last.to_f64() { last } else { estimate.to_u64() }
         if (i.to_f64()*h).to_f32() <= y && (i == last || ((i+1).to_f64()*h).to_f32() > y) {
-            return .Some(i)
+            return .Some(plan.visible_to_source_line(i))
         }
         // Locate the final coincident top even for very large documents.
         let lo = 0u64
@@ -313,7 +416,7 @@ pub fn GutterPlan.hit_source_line(plan: GutterPlan, local_y: f32, pad_y: f32) ->
             let mid = lo+(hi-lo)/2
             if (mid.to_f64()*h).to_f32() <= y { lo = mid+1 } else { hi = mid }
         }
-        return .Some(lo.saturating_sub(1))
+        return .Some(plan.visible_to_source_line(lo.saturating_sub(1)))
     }
     let n = plan.row_to_source_line.len()
     if n == 0 { return .None }
