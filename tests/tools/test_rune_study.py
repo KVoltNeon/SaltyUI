@@ -50,15 +50,24 @@ class RuneStudyTests(unittest.TestCase):
             finally:
                 item.unlink(missing_ok=True)
 
-    @unittest.skipIf(os.name == "nt", "creating symbolic links can require Windows developer mode")
-    def test_reference_size_ignores_link_cycles_and_counts_shared_files_once(self):
+    def test_reference_size_counts_hard_links_once_and_independent_copies_twice(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
             item = root / "fixture"
             item.write_bytes(b"x" * 65536)
             (root / "alias").hardlink_to(item)
+            copy = root / "copy"
+            copy.write_bytes(item.read_bytes())
+            info = root.stat()
+            folder = info.st_blocks * 512 if hasattr(info, "st_blocks") else info.st_size
+            self.assertEqual(space.usage(root), folder + space.usage(item) + space.usage(copy))
+
+    @unittest.skipIf(os.name == "nt", "creating symbolic links can require Windows developer mode")
+    def test_reference_size_ignores_link_cycles(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
             (root / "loop").symlink_to(root)
-            self.assertEqual(space.usage(root), space.usage(item) + root.stat().st_blocks * 512)
+            self.assertEqual(space.usage(root), root.stat().st_blocks * 512)
 
     def test_default_checkout_skips_nonrepositories_and_prefers_legacy_git_layouts(self):
         with TemporaryDirectory() as tmp:

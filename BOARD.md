@@ -21,6 +21,7 @@ limit=../SaltyUI-references/parity-050/limited
 
 ## Preserve for later work
 
+- [Windows archive and recovery](docs/engineering/README.md#windows-reference-storage). Keep `../SaltyUI-references/cache-backup-33439e3/` with the snapshot when moving machines.
 - On Linux see `../SaltyUI-references-archive/linux-46bf817/README.md` and its adjacent SHA256SUMS. Historical probes, captures, compiler 0.0.26 and idle Cargo builds are compressed. Retrieve individual cases as needed. Restore compatible dependencies into the empty shared target or let Cargo rebuild them. The pinned source, pending reviews, current compiler and limiter remain active. Check `python -B tools/reference_space.py` before and after substantial work.
 - [Windows comparisons](docs/engineering/authoring-0.5.0.md#windows-retained-scrolling-and-layer-precision) live under `../SaltyUI-references/parity-050-windows/`. Retain `wheel-histories-win027` for scrolling, separate from the picker. 773 of 3,204 extended samples differed. Preserve live-child release after reopening, distinct row and column IDs, static Inter for controls and Inter Variable for Sona. Recheck Linux sparse and dense frames, 1,908 focus and selection samples, live IME and covered toasts.
 - [Prior handoff, approvals, build hashes and release history](https://github.com/KVoltNeon/SaltyUI/blob/46bf8178c5a3539502f331c3a2e33b56bcd5a94e/BOARD.md) are also available via `git show 46bf817:BOARD.md`. The desktop refresh stays paused. Preserve frozen builds and blind submissions.
