@@ -24,6 +24,8 @@ After the offline restore, run the following command here on Windows or little-e
 python -B tools/premium/offscreen.py --sizes 300x540 480x458 800x560 --times-ms 0 18 80 380 --tap 18 theme
 ~~~
 
+Check the heading and switch in all four frames. The root uses `.motion(.Still)` so the canvas changes with the text at 18 ms. The switch thumb uses the text color for contrast and keeps moving until it settles.
+
 For a different font, pass `--font path/to/font.ttf` and use the same file in `salty.install_font` before window creation. Omit the flag if your scene factory installs its own font and supply that factory with an explicit `--app`. Open the strips and JSON in `build/offscreen`. Each size starts with a fresh `library()`. Pass `--factory "my_app()"` to use a different constructor. Use `--tap 18 add` for the counter or `--reduced` to check reduced motion. Use unique visible names. Reports flag shortened text and show the measured font size, line height and available space. Inspect the frames for contrast and balance as well. A controlled clock cannot measure live smoothness.
 
 ## Compose a screen
