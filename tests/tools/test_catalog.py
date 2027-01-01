@@ -22,6 +22,7 @@ if str(RELEASE_DIR) not in sys.path:
 
 import catalog
 import package
+import recipes as recipe_search
 import verify
 
 
@@ -73,7 +74,10 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertEqual([p["name"] for p in scroll["params"]], ["options"])
         self.assertEqual(scroll["queries"]["Frame.scroll_info"]["returns"], "Option<ScrollInfo>")
         self.assertEqual(scroll["queries"]["ScrollInfo.limit"]["returns"], "f32")
-        self.assertEqual(doc["defaults"]["scroll"], {"anchor": True, "follow_end": False, "reveal": ""})
+        self.assertEqual(doc["defaults"]["scroll"], {
+            "anchor": True, "follow_end": False, "reveal": "", "min_thumb": 22.0,
+            "device_pixels": 0.0, "maintain_visible_content_position": "None",
+        })
         shown = elements["modifiers"]["shown"]
         self.assertEqual([p["name"] for p in shown["params"]], ["open", "style"])
         self.assertEqual(doc["defaults"]["presence"], {
@@ -91,25 +95,34 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertIn(preview, doc["recipes"])
         self.assertIn("visual_button", preview["controls"])
         self.assertEqual(preview["command"], "blood test")
+        swipe = list(recipe_search.filtered_recipes(doc["recipes"], "InboxRecipe.view button"))
+        self.assertEqual([item["test"] for item in swipe], [
+            "an interrupted closing swipe restores the Pin button without invoking it",
+            "a closed swipe row offers the same Pin command by keyboard",
+        ])
         transfer = next(item for item in doc["recipes"] if "transfer feedback" in item["test"])
         self.assertEqual(transfer.get("symbol"), "TransferRecipe.view")
         controls = {"badge", "progress", "progress_circle", "loader", "spinner", "skeleton",
                     "callout", "description_list", "accordion", "accordion_item"}
         self.assertLessEqual(controls, set(transfer["elements"]))
         self.assertNotIn("accordion_item", preview["elements"])
-        self.assertEqual(doc["enums"]["LoaderMode"], ["Normal", "Paused", "Essential"])
+        self.assertEqual(doc["enums"]["LoaderMode"], ["Normal", "Paused", "Essential", "EssentialPaused"])
         self.assertLessEqual({"ProgressBar", "Note", "DescriptionList", "Term", "Definition"},
                              set(doc["enums"]["AccessibleRole"]))
         source = recipes[preview["file"]].decode()
         self.assertIn(f'test "{preview["test"]}"', source)
         self.assertIn(f'impl salty.Application for {preview["symbol"].split(".")[0]}', source)
 
-        for target in (b"el", b"El.on_press"):
+        for targets in ((b"el",), (b"El.on_press",), (b"el", b"El.on_press")):
             mutated = dict(files)
             path = "src/element.blood"
-            mutated[path] = mutated[path].replace(b"pub fn " + target + b"(", b"\npub fn " + target + b"(", 1)
-            with self.assertRaisesRegex(ValueError, "Missing element documentation"):
+            for target in targets:
+                mutated[path] = mutated[path].replace(b"pub fn " + target + b"(", b"\npub fn " + target + b"(", 1)
+            with self.assertRaisesRegex(ValueError, "Missing element documentation") as missing:
                 catalog.build(version, package.runtime(mutated), recipes, workspace=workspace)
+            for target in targets:
+                expected = "constructors.el" if target == b"el" else "modifiers.on_press"
+                self.assertIn(f"{expected} in src/element.blood", str(missing.exception))
 
     def test_another_draw_cannot_claim_an_unused_application(self) -> None:
         version, _files, tar, recipes, workspace = _shipped_inputs()
@@ -231,7 +244,7 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertEqual(doc["defaults"]["text_style"]["overflow"], "Ellipsis")
         self.assertEqual(doc["defaults"]["icon_style"]["stroke"], 1.7)
         self.assertEqual(doc["defaults"]["icon_style"]["view_box"], {"x": 0.0, "y": 0.0, "w": 24.0, "h": 24.0})
-        self.assertEqual(doc["defaults"]["form_field"], {"help": "", "error": "", "required": False})
+        self.assertEqual(doc["defaults"]["form_field"], {"help": "", "error": "", "required": False, "description": "", "prefix": ""})
         self.assertEqual(doc["defaults"]["theme"]["palettes"], ["light", "dark"])
         self.assertEqual(doc["defaults"]["theme"]["comfortable"]["height"], 36.0)
         self.assertEqual(doc["defaults"]["theme"]["compact"]["height"], 24.0)
@@ -332,7 +345,7 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertEqual(doc["limits"]["view"]["max_gradient_stops"], 32)
         self.assertEqual(doc["limits"]["view"]["label_measure_passes"], 8)
 
-        self.assertEqual(doc["limits"]["motion"]["refresh_hz_min"], 24)
+        self.assertEqual(doc["limits"]["motion"]["refresh_hz_min"], 15)
         self.assertEqual(doc["limits"]["motion"]["refresh_hz_max"], 1000)
         self.assertEqual(doc["limits"]["motion"]["refresh_hz_fallback"], 60)
         self.assertEqual(doc["limits"]["motion"]["spring_seconds_min"], 0.000001)
@@ -392,6 +405,8 @@ class CatalogGenerationTests(unittest.TestCase):
                 {"name": "help", "type": "str", "default": ""},
                 {"name": "error", "type": "str", "default": ""},
                 {"name": "required", "type": "bool", "default": False},
+                {"name": "description", "type": "str", "default": ""},
+                {"name": "prefix", "type": "str", "default": ""},
             ],
         )
         self.assertEqual(
@@ -463,6 +478,9 @@ pub fn View.three() -> View { View { kind:.Button } }
     def test_catalog_tracks_source_validator_and_default_changes(self) -> None:
         version, files, orig_tar, recipes, workspace = _shipped_inputs()
         mutated = dict(files)
+        mutated["src/animation.blood"] = mutated["src/animation.blood"].replace(
+            b"16666666u64", b"12500000u64"
+        )
         mutated["src/view_check.blood"] = mutated["src/view_check.blood"].replace(b"if depth > 96", b"if depth > 64")
         mutated["src/widgets.blood"] = mutated["src/widgets.blood"].replace(
             b"pub enter_ms: u32 = 160", b"pub enter_ms: u32 = 200"
@@ -483,6 +501,7 @@ pub fn View.three() -> View { View { kind:.Button } }
 
         by_name = {item["name"]: item for item in doc["controls"]}
         self.assertEqual(doc["limits"]["view"]["max_depth"], 64)
+        self.assertEqual(doc["limits"]["motion"]["refresh_hz_fallback"], 80)
         self.assertEqual(doc["motion"]["defaults"]["enter_ms"], 200)
         self.assertEqual(doc["motion"]["reveal"]["enter_ms"], 200)
         self.assertEqual(doc["motion"]["segmented"]["seconds"], 0.25)
@@ -509,6 +528,108 @@ pub fn View.three() -> View { View { kind:.Button } }
             self.assertIn("Framework/src/premium.blood", bundle.namelist())
             self.assertIn("Framework/native/premium_win.inc", bundle.namelist())
             self.assertFalse(any(path.endswith(".zip") for path in bundle.namelist()))
+
+    def test_recipe_explorer_matches_all_tokens_in_catalog_order(self) -> None:
+        rows = [
+            {"test": "ui-button--variants", "controls": ["button"], "elements": []},
+            {"test": "slider", "symbol": "gain_row", "controls": [], "elements": ["slider"]},
+        ]
+        def search(query):
+            return list(recipe_search.filtered_recipes(rows, query))
+
+        self.assertEqual(search("  "), rows)
+        self.assertEqual(search("VaRiants\tBUTTON"), rows[:1])
+        self.assertEqual(search("ui-button ·"), rows[:1])
+        self.assertEqual(search("ROW gain_ slider"), rows[1:])
+        self.assertEqual(search("button slider"), [])
+
+    def test_recipe_labels_and_ascii_case_match_gallery(self) -> None:
+        for prefix in ("ui-", "rune-", "components-", ""):
+            self.assertEqual(recipe_search.story_label(prefix + "drag-drop--a--b"), "drag drop · a  b")
+        row = {"test": "ui-Édit--menu", "controls": [], "elements": []}
+        self.assertEqual(list(recipe_search.filtered_recipes([row], "ÉDIT\u2003· menu")), [row])
+        self.assertEqual(list(recipe_search.filtered_recipes([row], "édit")), [])
+
+    def test_run_recipe_isolates_the_selected_test_and_preserves_exit_status(self) -> None:
+        rows = [
+            {"test": "edit title", "controls": ["button"], "elements": []},
+            {"test": "edit title and save", "controls": ["field"], "elements": []},
+        ]
+        with patch.object(recipe_search.subprocess, "run") as launch:
+            button = list(recipe_search.filtered_recipes(rows, "button"))
+            with self.assertRaisesRegex(ValueError, "Cannot isolate BLOOD test"):
+                recipe_search.run_recipe(rows, button)
+            launch.assert_not_called()
+            launch.return_value.returncode = 7
+            field = list(recipe_search.filtered_recipes(rows, "field"))
+            self.assertEqual(recipe_search.run_recipe(rows, field), 7)
+            self.assertEqual(launch.call_args.args[0], ["blood", "test", "-k", "edit title and save"])
+            self.assertNotIn("BLOOD_DB", launch.call_args.kwargs["env"])
+
+    def test_project_write_failure_preserves_empty_destination_and_allows_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as temp, patch.object(package, "local_files", return_value={
+            "package.blood": b'version: "0.5.0"'
+        }), patch.object(package, "app_files") as files:
+            target = Path(temp)
+            files.return_value = {"desk/main.blood": b"app", "desk/main.blood/conflict": b""}
+            with self.assertRaises(OSError):
+                package.new_project(target, no_git=True)
+            self.assertEqual(list(target.iterdir()), [])
+            files.return_value = {"desk/main.blood": b"app", "desk/recipes.blood": b"recipes"}
+            package.new_project(target, no_git=True)
+            self.assertEqual((target / "desk/recipes.blood").read_bytes(), b"recipes")
+
+    def test_project_refuses_symlink_to_empty_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            real = Path(temp) / "real"
+            real.mkdir()
+            link = Path(temp) / "link"
+            try:
+                link.symlink_to(real, target_is_directory=True)
+            except OSError as error:
+                self.skipTest(f"Cannot create directory symlinks on this host ({error})")
+            with self.assertRaisesRegex(ValueError, "symlink"):
+                package.new_project(link)
+            self.assertEqual(list(real.iterdir()), [])
+
+    def test_new_project_skips_git_in_a_parent_worktree(self) -> None:
+        with tempfile.TemporaryDirectory() as temp, patch.object(package, "local_files", return_value={
+            "package.blood": b'version: "0.5.0"'
+        }), patch.object(package, "app_files", return_value={"README.md": b"starter"}), patch.object(
+            package.subprocess, "run"
+        ) as run:
+            root = Path(temp)
+            (root / ".git").write_text("gitdir: elsewhere")
+            target = root / "empty"
+            target.mkdir()
+            package.new_project(target)
+            self.assertEqual((target / "README.md").read_bytes(), b"starter")
+            run.assert_not_called()
+
+    def test_new_project_matches_portable_app_and_refuses_existing_content(self) -> None:
+        version, _, tar, _, _ = _shipped_inputs()
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp) / "nested" / "demo"
+            package.new_project(target, no_git=True)
+            with zipfile.ZipFile(io.BytesIO(package.starter(version, tar))) as app:
+                self.assertEqual({p.relative_to(target).as_posix(): p.read_bytes()
+                                  for p in target.rglob("*") if p.is_file()},
+                                 {name: app.read(name) for name in app.namelist()})
+            output = subprocess.check_output(
+                [sys.executable, "-B", "tools/recipes.py", "SLIDER", "mixer"], cwd=target, text=True)
+            self.assertIn("desk/recipes.blood", output)
+            self.assertIn("typed mixer", output)
+            for terms in ([], ["unknown-recipe-name"]):
+                result = subprocess.run(
+                    [sys.executable, "-B", "tools/recipes.py", "--run", *terms],
+                    cwd=target, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--run requires one matching example", result.stderr)
+            main = target / "desk/main.blood"
+            main.write_bytes(b"local changes")
+            with self.assertRaisesRegex(FileExistsError, "not empty"):
+                package.new_project(target)
+            self.assertEqual(main.read_bytes(), b"local changes")
 
     def test_starter_zip_is_deterministic_bound_and_verified(self) -> None:
         version, _files, tar, _recipes, _workspace = _shipped_inputs()
@@ -571,6 +692,22 @@ pub fn View.three() -> View { View { kind:.Button } }
             verified = catalog.verify_starter(work, version, tar)
             self.assertEqual(verified["runtime_sha256"], sha256(tar).hexdigest())
 
+            workspace = work / "workspace.blood"
+            original = workspace.read_bytes()
+            workspace.unlink()
+            with self.assertRaisesRegex(ValueError, "missing workspace.blood"):
+                catalog.verify_starter(work, version, tar)
+            for bad_pin in (b'// toolchain: "0.0.27"', b'toolchain: ""',
+                            b'toolchain: "0.0.27"\n toolchain: "0.0.26"'):
+                with self.subTest(pin=bad_pin):
+                    workspace.write_bytes(original.replace(b'toolchain: "0.0.27"', bad_pin))
+                    with self.assertRaisesRegex(ValueError, "one toolchain pin"):
+                        catalog.verify_starter(work, version, tar)
+            workspace.write_bytes(original.replace(b"0.0.27", b"0.0.26"))
+            with self.assertRaisesRegex(ValueError, "does not match pinned BLOOD"):
+                catalog.verify_starter(work, version, tar)
+            workspace.write_bytes(original)
+
             # Tampering with runtime_sha256 in components.json fails verification.
             tampered = dict(verified)
             tampered["runtime_sha256"] = "0" * 64
@@ -629,7 +766,7 @@ class StaleRecipeAndFixtureTests(unittest.TestCase):
                     'salty.View.slider("gain", "Gain")',
                     1,
                 ),
-                "expects 3..7 args",
+                "expects 3..10 args",
             ),
             (
                 "too_many_args",

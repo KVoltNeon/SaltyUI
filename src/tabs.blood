@@ -1,5 +1,15 @@
 namespace salty
 
+// Tab statuses from Rune 4db55851 rune-kit-core/shell/tab_strip/tab/slot.rs (MIT, Anomaly).
+@derive(Copy, Eq)
+pub enum TabItemStatus { Busy, Attention, Unread, Failed, Saved }
+
+/// Decorative content built by Tab.avatar. Keep the subtree out of inline tab and exit records.
+pub struct TabAvatar {
+    priv layers: Vec<El>
+    priv valid: bool
+}
+
 pub struct Tab {
     pub key: u64
     pub label: str
@@ -11,6 +21,52 @@ pub struct Tab {
     pub mark: u32 = 0
     /// A matching TabGroup key, or zero for an ungrouped document.
     pub group: u64 = 0
+    pub lead: Option<TabAvatar> = .None
+    /// A semantic status takes precedence over the unlabelled mark color.
+    pub status: Option<TabItemStatus> = .None
+    /// Overrides the spoken status without changing the visible or accessible title.
+    pub description: Option<str> = .None
+}
+
+/// Center decorative El content in the tab's 16 point lead slot in place of its icon.
+/// Use text, image, icon and layout layers. The tab owns the name and activation.
+pub fn Tab.avatar(move tab: Tab, move content: El) -> Tab {
+    let valid = tab_avatar_layer(mut content,0)
+    tab.lead = .Some(TabAvatar { layers:[move content],valid })
+    move tab
+}
+
+priv fn tab_description(tab: Tab) -> str {
+    if tab.description is .Some(label) { return label.clone() }
+    let .Some(status) = tab.status else { return "" }
+    match status {
+        .Busy => "Working"
+        .Saved => "Saved"
+        .Attention => "Needs attention"
+        .Unread => "Unread"
+        .Failed => "Failed"
+    }
+}
+
+priv fn tab_mark(tab: Tab, t: WidgetTheme) -> u32 {
+    let .Some(status) = tab.status else { return tab.mark }
+    match status {
+        .Busy | .Saved => 0
+        .Attention => t.warning
+        .Unread => t.accent
+        .Failed => t.danger
+    }
+}
+
+// Closing copies have no interactive parent to hide decorative captions.
+priv fn tab_avatar_layer(mut layer: El, depth: u64) -> bool {
+    if depth > 96 || layer.has_press || layer.viewport.is_some() || layer.role.is_some() || layer.widget.is_some() ||
+        !(layer.drawing is .None) { return false }
+    layer.decorative_label = true
+    for child in mut layer.children {
+        if !tab_avatar_layer(mut child,depth+1) { return false }
+    }
+    true
 }
 
 @derive(Copy, Eq)
@@ -62,14 +118,22 @@ pub fn tab_change(f: Frame, e: Event, tabs: [Tab], selected: u64) -> Option<u64>
         }
         return .None
     }
-    if e.kind != .KeyDown || e.alt() || e.control() || e.shift() { return .None }
+    if e.kind != .KeyDown || reserved_chord(e) || e.alt() || e.control() || e.shift() { return .None }
     let code = e.data.key
-    if code != 35 && code != 36 && code != 37 && code != 39 { return .None }
-    let order = [tab.key for tab in tabs if !tab.disabled && f.access.actionable(tab.key)]
-    if order.is_empty() || !order.contains(f.focus) { return .None }
-    let anchor = if order.contains(selected) { selected } else { f.focus }
-    let target = if code == 36 { order[0] } else if code == 35 { order[order.len() - 1] }
-        else { focus_next(order, anchor, code == 37) }
+    if (code < 33 || code > 37) && code != 39 { return .None }
+    let focused = tabs.len()
+    let anchor = tabs.len()
+    for i in 0..tabs.len() {
+        let tab = tabs[i]
+        if (tab.key != f.focus && tab.key != selected) || tab.disabled || !f.access.actionable(tab.key) { continue }
+        if tab.key == f.focus { focused = i }
+        if tab.key == selected { anchor = i }
+    }
+    if focused == tabs.len() { return .None }
+    if anchor == tabs.len() { anchor = focused }
+    let .Some(to) = resolve_roving_step(.Some(anchor),tab_step(code,code == 37),tabs.len(),true,
+        { j => tabs[j].disabled || !f.access.actionable(tabs[j].key) }) else { return .None }
+    let target = tabs[to].key
     if target == selected { .None } else { .Some(target) }
 }
 
@@ -124,8 +188,8 @@ priv fn tab_indicator(mut f: Frame, key: u64, strip: Rect, boxes: Vec<Rect>, ind
 /// One stop in the Tab sequence. A single pill follows the selected tab.
 /// Use distinct stable IDs for the strip, each tab, and its panel.
 pub fn Frame.tabs(mut f: Frame, key: u64, rect: Rect, tabs: [Tab], selected: u64,
-    theme: WidgetTheme = .{}) -> bool {
-    if key == 0 || tabs.is_empty() || f.bounds.intersect(rect).is_empty() { return false }
+    theme: WidgetTheme = .{}, label: str = "") -> bool {
+    if key == 0 || f.order.contains(key) || tabs.is_empty() || f.bounds.intersect(rect).is_empty() { return false }
     let tracks: Vec<FlexItem> = []
     let seen = Set.new<u64>()
     let index = tabs.len()
@@ -133,12 +197,14 @@ pub fn Frame.tabs(mut f: Frame, key: u64, rect: Rect, tabs: [Tab], selected: u64
     for tab in tabs {
         if tab.key == 0 || tab.key == key || f.access.contains(tab.key) || f.order.contains(tab.key) ||
             tab.label.is_empty() || tab.label.contains("\u{0}") || !seen.insert(tab.key) { return false }
+        if tab.description is .Some(description) && description.contains("\u{0}") { return false }
         if tab.key == selected && !tab.disabled { index = tracks.len() }
         if tab.key == f.focus { owns_focus = true }
         let w = f.label_width(tab.label, theme.size, theme.button_weight)
         tracks.push(FlexItem.new(w + theme.padding * 2.0, 1.0, 0.0, rect.w))
     }
-    if index == tabs.len() { return false }
+    if index == tabs.len() || (owns_focus && f.access.focused && f.has_focus(f.focus)) { return false }
+    if !f.access.add(key,.TabList,label,"",f.bounds.intersect(rect)) { return false }
     if owns_focus && f.pressed == 0 { f.focus = selected }
     let boxes = flex_row(rect, 0.0, tracks)
     tab_indicator(mut f, key, rect, boxes, index, selected, theme)
@@ -149,7 +215,7 @@ pub fn Frame.tabs(mut f: Frame, key: u64, rect: Rect, tabs: [Tab], selected: u64
         let box = boxes[i]
         let visible = f.bounds.intersect(box)
         if visible.is_empty() { continue }
-        if !register_control(mut f,id,visible,.Button,tabs[i].label,"",.{ disabled, selected: active }) { return false }
+        if !register_control(mut f,id,visible,.Tab,tabs[i].label,tab_description(tabs[i]),.{ disabled, selected: active }) { return false }
         if !active && !disabled { f.skip_tab(id) }
         let ink = if disabled { theme.disabled } else if active { theme.accent } else { theme.muted }
         let hover = !disabled && !active && f.hover == id
@@ -160,9 +226,9 @@ pub fn Frame.tabs(mut f: Frame, key: u64, rect: Rect, tabs: [Tab], selected: u64
         let face = tab_face(box, i, tabs.len())
         if !active { f.scene.fill(face, tint, theme.radius) }
         // Limit leading space in wide tabs and keep compact titles centered.
-        let label = face
-        label.w = std.num.min(face.w, tracks[i].basis + 2.0 * (theme.size + 3.0))
-        centered_label(mut f, label, tabs[i].label, theme.size, caption, theme.button_weight)
+        let caption_box = face
+        caption_box.w = std.num.min(face.w, tracks[i].basis + 2.0 * (theme.size + 3.0))
+        centered_label(mut f, caption_box, tabs[i].label, theme.size, caption, theme.button_weight)
         if !disabled && f.pointer_focus != id && f.has_focus(id) { f.focus_ring(id, inset(face, 5.0), .{ theme }) }
     }
     true
@@ -172,7 +238,7 @@ pub fn Frame.tabs(mut f: Frame, key: u64, rect: Rect, tabs: [Tab], selected: u64
 pub fn Frame.tab_panel(mut f: Frame, key: u64, rect: Rect, label: str) -> bool {
     let visible = f.bounds.intersect(rect)
     if label.is_empty() || visible.is_empty() { return false }
-    f.access.add(key, .Text, label, "", visible)
+    f.access.add(key, .TabPanel, label, "", visible)
 }
 
 // Stock strip interaction and geometry informed by rune-headless and
@@ -210,6 +276,10 @@ pub struct TabGroup {
     pub collapsed: bool = false
 }
 
+/// Rune headless Tabs activation policy. Manual movement leaves the active panel mounted.
+@derive(Copy, Eq)
+pub enum TabActivation { Automatic, Manual }
+
 /// An app-owned strip. Keys identify documents independently of position.
 pub struct TabStrip {
     pub items: Vec<Tab>
@@ -217,6 +287,8 @@ pub struct TabStrip {
     pub selected: u64
     pub layout: TabLayout = .Fit
     pub reorder: bool = true
+    pub activation: TabActivation = .Automatic
+    pub wrap: bool = true
     priv name: str
     priv drag: Option<TabDrag> = .None
     priv cancelled: u64 = 0
@@ -289,13 +361,14 @@ priv fn movable_tab(a: Tab, b: Tab) -> bool {
     !b.disabled && a.pinned == b.pinned && a.group == b.group
 }
 
-priv fn next_strip_tab(s: TabStrip, start: u64, backward: bool) -> u64 {
-    let i = start
-    for _ in 0..s.items.len() {
-        i = if backward { if i == 0 { s.items.len()-1 } else { i-1 } } else { (i+1)%s.items.len() }
-        if !s.items[i].disabled && !folded_tab(s,s.items[i].group) { return i }
+priv fn tab_step(key: u64, previous: bool) -> NavStep {
+    match key {
+        33 => .PageUp(10)
+        34 => .PageDown(10)
+        35 => .End
+        36 => .Home
+        _ => if previous { .Up } else { .Down }
     }
-    start
 }
 
 // A group moves as one contiguous span. A member drag stays in its partition.
@@ -370,16 +443,30 @@ priv fn tab_scroll(mut s: TabStrip, lane: TabLane, delta: f32, direct: bool) -> 
     .Changed
 }
 
+// A manual strip follows keyboard focus while it owns it. Returning from
+// outside the strip starts on the selected document again.
+priv fn tab_stop_id(s: TabStrip, f: Frame, holder: u64) -> u64 {
+    let focus = f.pending_focus ?? f.focus
+    if s.activation == .Manual && holder != 0 && focus != 0 {
+        for item in s.items {
+            if !item.disabled && tab_id(f,holder,item.key) == focus && !folded_tab(s,item.group) {
+                return item.key
+            }
+        }
+    }
+    s.selected
+}
+
 priv fn tab_keyboard(mut s: TabStrip, e: Event, f: Frame, mut out: Commands, holder: u64, lane: TabLane) -> TabReply {
     let key = e.data.key
-    if key == 9 && !s.follow && f.focus != 0 && f.focus == tab_id(f,holder,s.selected) {
+    if key == 9 && !s.follow && f.focus != 0 && f.focus == tab_id(f,holder,tab_stop_id(s,f,holder)) {
         s.follow = true
         s.offset = lane.offset
         return .Changed
     }
     let previous = key == (if lane.vertical { 38 } else { 37 })
     let next = key == (if lane.vertical { 40 } else { 39 })
-    if e.control() || (!previous && !next && (e.alt() || (key != 35 && key != 36))) ||
+    if e.control() || (!previous && !next && (e.alt() || (key < 33 || key > 36))) ||
         (e.shift() && !e.alt()) || f.pressed != 0 { return .Ignored }
     let focus = f.pending_focus ?? f.focus
     if focus == 0 || !(f.has_focus(focus) || f.pending_focus == .Some(focus)) { return .Ignored }
@@ -393,12 +480,17 @@ priv fn tab_keyboard(mut s: TabStrip, e: Event, f: Frame, mut out: Commands, hol
         s.offset = lane.offset
         return tab_move(mut s,i,to)
     }
-    let anchor = if key == 35 { 0 } else if key == 36 { s.items.len()-1 } else { i }
-    let to = next_strip_tab(s,anchor,previous || key == 35)
+    let .Some(to) = resolve_roving_step(.Some(i),tab_step(key,previous),s.items.len(),s.wrap,
+        { j => s.items[j].disabled || folded_tab(s,s.items[j].group) }) else { return .Ignored }
     let id = s.items[to].key
     let target = tab_id(f,holder,id)
     if target == 0 { return .Ignored }
     out.send(.Focus(target))
+    if s.activation == .Manual {
+        s.follow = true
+        s.offset = lane.offset
+        return .Changed
+    }
     tab_choose(mut s,id,lane.offset)
 }
 
@@ -549,7 +641,11 @@ priv fn tab_cell<T: std.Json>(mut f: Frame, tab: Tab, holder: u64, measured: f32
     selected: bool, stop: bool, hot: bool, message: T, t: WidgetTheme, exiting: bool = false) -> El {
     let close = tab.closable && !tab.pinned
     let small = !vertical && (tab.pinned || w <= 44.0)
-    let slot = close && hot || tab.mark != 0
+    let dot = tab_mark(tab,t)
+    let busy = tab.status == .Some(.Busy)
+    let symbol = busy || tab.status == .Some(.Saved)
+    let show_close = close && hot && (!small || selected)
+    let slot = close && hot || dot != 0 || symbol
     let x = if vertical { 8.0 } else { 6.0 }
     let key = tab_id(f,holder,tab.key)
     let active = if selected { 1.0f32 } else { 0.0 }
@@ -565,27 +661,43 @@ priv fn tab_cell<T: std.Json>(mut f: Frame, tab: Tab, holder: u64, measured: f32
     if !exiting {
         body = body.named("tab").press(tab.label,message).selected(selected).hover(0).press_scale(1.0).disabled(tab.disabled)
         body.role = .Some(.Tab)
+        body.value = tab_description(tab)
         body.inset_focus = true
         body.skip_tab = !stop
     }
-    if !small || !(close && selected && hot) {
-        let mark = if tab.icon.present() { icon(tab.icon.clone(),16.0).color(if selected { t.text } else { t.muted }) }
-            else { el().size(15.0,15.0).radius(2.5).border(control_color(0,t.track,0.54)) }
-        let pos = if small { (w-16.0)*0.5 } else { x }
-        let pad = if tab.icon.present() { 0.0 } else { 0.5 }
-        body.push(mark.absolute(pos+pad,(h-16.0)*0.5+pad))
+    let lead = 16.0f32
+    let lead_top = (h-lead)*0.5
+    if !small || !(symbol || show_close) {
+        let mark = if tab.lead is .Some(avatar) {
+            row().size(lead,lead).center().child(avatar.layers[0].clone())
+        } else if tab.icon.present() { icon(tab.icon.clone(),lead).color(if selected { t.text } else { t.muted }) }
+            else { el().size(lead-1.0,lead-1.0).radius(2.5).border(control_color(0,t.track,0.54)) }
+        let pos = if small { (w-lead)*0.5 } else { x }
+        let pad = if tab.lead.is_some() || tab.icon.present() { 0.0 } else { 0.5 }
+        body.push(mark.absolute(pos+pad,lead_top+pad))
     }
-    let title = x*2.0+16.0
+    let title = x*2.0+lead
     let end = if slot { 24.0 } else if vertical { 0.0 } else { 4.0 }
     let room = w-title-x-end
     if !small && room > 0.0 && !(slot && !vertical && w <= 64.0) {
         body.push(tab_title(tab,room,h,measured,title,control_color(faint,t.text,color),face,slot,t))
     }
     if key != 0 && f.hover == key && (small || measured > room) { body.hint = tab.label.clone() }
-    if tab.mark != 0 && !(close && hot && (!small || selected)) {
+    if symbol && !show_close {
+        // Rune hides these marks from accessibility, including during tab exit.
+        let mark = if busy {
+            let ink = if dark { t.text } else { t.muted }
+            let sweep = spinner("busy","Working",14.0,.Some(ink))
+            sweep.role = .None
+            move sweep
+        } else { icon(Icon.check(),14.0).color(t.success) }
+        body.push(mark.absolute(if small { (w-14.0)*0.5 } else { w-21.0 },(h-14.0)*0.5))
+    } else if dot != 0 && !show_close {
         let size = if small { 6.0 } else { 7.0 }
-        let sx = if small { w*0.5+5.0 } else { w-14.0-size*0.5 }
-        body.push(el().absolute(sx,if small { 3.0 } else { (h-size)*0.5 }).size(size,size).radius(size*0.5).fill(tab.mark))
+        // Icon-only dots straddle the top trailing corner even on taller rows.
+        let sx = if small { (w+lead-size)*0.5 } else { w-14.0-size*0.5 }
+        let sy = if small { lead_top-size*0.5 } else { (h-size)*0.5 }
+        body.push(el().absolute(sx,sy).size(size,size).radius(size*0.5).fill(dot))
     }
     let item = el().named("${tab.key}").size(w,h).motion(.Reflow).child(move body)
     item.stock_motion = .Some(.Linear)
@@ -641,7 +753,7 @@ priv fn tab_chevron<T: std.Json>(mut f: Frame, owner: u64, width: f32, height: f
     move box
 }
 
-priv fn tab_extent(mut f: Frame, s: TabStrip, viewport: f32, gap: f32, t: WidgetTheme) -> TabLane {
+priv fn tab_extent(mut f: Frame, s: TabStrip, viewport: f32, gap: f32, t: WidgetTheme, reveal: u64) -> TabLane {
     let vertical = s.layout is .Vertical(_)
     let lane = TabLane { name:s.name.clone(),layout:s.layout,vertical,viewport }
     let pinned = 0u64
@@ -663,6 +775,14 @@ priv fn tab_extent(mut f: Frame, s: TabStrip, viewport: f32, gap: f32, t: Widget
         if tab.key == 0 || !seen.insert(tab.key) || !has_name(tab.label) || tab.label.contains("\u{0}") ||
             (tab.pinned && (pinned != lane.slots.len() || tab.group != 0)) || (tab.icon.present() && !tab.icon.valid()) {
             f.failure = bad_view(s.name,"tabs","Use distinct positive keys, nonblank titles, valid icons and pinned items first")
+            return move lane
+        }
+        if tab.description is .Some(description) && description.contains("\u{0}") {
+            f.failure = bad_view(tab.label,"description","Remove NUL from the tab description")
+            return move lane
+        }
+        if tab.lead is .Some(avatar) && !avatar.valid {
+            f.failure = bad_view(tab.label,"avatar","Use decorative layers without controls in a tab avatar")
             return move lane
         }
         if tab.pinned { pinned += 1 }
@@ -690,7 +810,7 @@ priv fn tab_extent(mut f: Frame, s: TabStrip, viewport: f32, gap: f32, t: Widget
         let close = tab.closable && !tab.pinned
         let measured = if visible { f.label_width(tab.label,t.size,t.button_weight).ceil() } else { 0.0 }
         let length = if !visible { 0.0f32 } else if vertical { t.height } else if tab.pinned { 36.0 } else if s.layout == .Scroll {
-            std.num.clamp(measured+(if close || tab.mark != 0 { 58.0 } else { 38.0 }),28.0,224.0)
+            std.num.clamp(measured+(if close || tab.status.is_some() || tab.mark != 0 { 58.0 } else { 38.0 }),28.0,224.0)
         } else { 28.0 }
         if visible { count += 1 }
         lane.slots.push(.{ id:tab.key,start:0.0,length,measured,header,group:tab.group,pinned:tab.pinned,enabled:!tab.disabled,close })
@@ -710,7 +830,7 @@ priv fn tab_extent(mut f: Frame, s: TabStrip, viewport: f32, gap: f32, t: Widget
     let offset = std.num.clamp(s.offset,0.0,lane.limit)
     if s.follow {
         for slot in lane.slots {
-            if slot.id != s.selected || !slot.enabled || slot.length == 0.0 { continue }
+            if slot.id != reveal || !slot.enabled || slot.length == 0.0 { continue }
             let pad = std.num.clamp((viewport-slot.length)*0.5,0.0,if vertical { 16.0 } else { 24.0 })
             offset = std.num.max(offset,slot.start+slot.length+pad-viewport)
             offset = std.num.min(offset,slot.start-pad)
@@ -776,10 +896,11 @@ pub fn Frame.tab_strip<T: std.Json>(mut f: Frame, strip: TabStrip, width: f32, m
         return el()
     }
     let gap = if vertical { 3.0f32 } else { 6.0 }
-    let lane = tab_extent(mut f,strip,if vertical { h } else { width },gap,theme)
-    if f.failure.is_some() { return el() }
     let owner = f.identified(strip.name)
     let holder = f.find_key(owner,"items") ?? 0
+    let reveal = tab_stop_id(strip,f,holder)
+    let lane = tab_extent(mut f,strip,if vertical { h } else { width },gap,theme,reveal)
+    if f.failure.is_some() { return el() }
     let clock = f.key(0,"\u{0}strip-${strip.name}") ?? 0
     // A corrective first paint can already resolve owner. It still has no
     // committed strip to animate from and must offer all its targets now.
@@ -791,7 +912,7 @@ pub fn Frame.tab_strip<T: std.Json>(mut f: Frame, strip: TabStrip, width: f32, m
     root.name = label.clone()
     let rail = el().named("items").size(width,h).motion(.Still)
     rail.stock_motion = .Some(.Linear)
-    rail.pin = .Some(if vertical { Point { x:0.0,y:-lane.offset } } else { Point { x:-lane.offset,y:0.0 } })
+    rail = rail.absolute(if vertical { 0.0 } else { -lane.offset },if vertical { -lane.offset } else { 0.0 })
     let lift = lane.slots.len()
     let end = lift
     let to = lift
@@ -816,7 +937,7 @@ pub fn Frame.tab_strip<T: std.Json>(mut f: Frame, strip: TabStrip, width: f32, m
     let best = 0.0f32
     for slot in lane.slots {
         if !slot.enabled || slot.length == 0.0 { continue }
-        if slot.id == strip.selected { stop = slot.id; break }
+        if slot.id == reveal { stop = slot.id; break }
         let visible = std.num.min(lane.viewport,slot.start+slot.length-lane.offset) -
             std.num.max(0.0,slot.start-lane.offset)
         if visible <= 0.0 { continue }
@@ -838,7 +959,7 @@ pub fn Frame.tab_strip<T: std.Json>(mut f: Frame, strip: TabStrip, width: f32, m
                 let lead = slot.start-gap-slot.header+(if group { shift } else { 0.0 })
                 let item = tab_header(g,if vertical { width } else { slot.header },
                     if vertical { slot.header } else { theme.height },stop == 0,message,theme)
-                item.pin = .Some(if vertical { Point { x:0.0,y:lead } } else { Point { x:lead,y:0.0 } })
+                item = item.absolute(if vertical { 0.0 } else { lead },if vertical { lead } else { 0.0 })
                 if group || el_resized(f) { item = item.motion(timing) }
                 if group && raised { dragged.push(move item) } else { rail.push(move item) }
                 separator = false
@@ -856,7 +977,7 @@ pub fn Frame.tab_strip<T: std.Json>(mut f: Frame, strip: TabStrip, width: f32, m
         let along = slot.start+shift
         cell = cell.motion(timing)
         if raised && !group && !f.reduced_motion { cell.zoom = 1.03 }
-        cell.pin = .Some(if vertical { Point { x:0.0,y:along } } else { Point { x:along,y:0.0 } })
+        cell = cell.absolute(if vertical { 0.0 } else { along },if vertical { along } else { 0.0 })
         if tint != 0 { cell.push(tab_line(w,theme.height,vertical,tint)) }
         if clock != 0 && (slot.close || slot.group != 0) {
             let m = sample_presence(mut f,clock,slot.id,true,Tempo.Snap.curve(),snap,control_start(f)).0
@@ -880,7 +1001,7 @@ pub fn Frame.tab_strip<T: std.Json>(mut f: Frame, strip: TabStrip, width: f32, m
         let ghost = tab_cell(mut f,face.tab,0,face.measured,face.width,theme.height,vertical,face.selected,
             false,face.hot,message,theme,true)
         ghost.local_name = "closing-${face.tab.key}"
-        ghost.pin = .Some(if vertical { Point { x:0.0,y:face.start } } else { Point { x:face.start,y:0.0 } })
+        ghost = ghost.absolute(if vertical { 0.0 } else { face.start },if vertical { face.start } else { 0.0 })
         if face.tint != 0 { ghost.push(tab_line(face.width,theme.height,vertical,face.tint)) }
         rail.push(tab_pose(move ghost,progress))
         lane.faces.push(move face)
@@ -897,9 +1018,11 @@ pub fn Frame.tab_strip<T: std.Json>(mut f: Frame, strip: TabStrip, width: f32, m
 
 /// Mount the selected content only. The panel adds no extra Tab stop.
 pub fn TabStrip.panel(s: TabStrip, move content: El) -> El {
-    for tab in s.items {
+    for i in 0..s.items.len() {
+        let tab = s.items[i]
         if tab.key != s.selected || tab.disabled { continue }
-        let box = el().named("${s.name}/panel").motion(.Still).child(move content)
+        // Rune Tabs.build_parts scopes local control keys to the active panel index.
+        let box = el().named("${s.name}-panel-$i").motion(.Still).child(move content)
         box.name = tab.label.clone()
         box.role = .Some(.TabPanel)
         return move box

@@ -1,0 +1,249 @@
+namespace salty
+
+// Rune 4db55851, rolling_text/{tokens,wheel} (MIT, Anomaly, see NOTICE.md).
+// One number with ASCII digits. Key integer and fractional digits by their place,
+// grouping marks by the number of digits to their right, and signs by role.
+@derive(Copy)
+priv struct RollingNumber {
+    priv sign: u8 = 0
+    priv currency: u8 = 0
+    priv digits: u64 = 0
+    priv groups: u64 = 0
+    priv point: u64 = 0
+    priv start: u64 = 0
+    priv end: u64 = 0
+}
+
+priv fn rolling_number(text: str) -> Option<RollingNumber> {
+    let n = RollingNumber {}
+    let i = 0u64
+    // Leave bidi, multi-number and combining text to the shaped caption path.
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < 32 { return .None }
+        if c >= 128 || c == 36 || (c >= 48 && c <= 57) { break }
+        if (c == '-' || c == '+') && (i == 0 || text.byte(i-1) == 32) { break }
+        i += 1
+    }
+    n.start = i
+    if i < text.len() && (text.byte(i) == '-' || text.byte(i) == '+') {
+        n.sign = text.byte(i)
+        i += 1
+    } else if i < text.len() && text.byte(i) >= 128 && text[i..std.text.next_grapheme(text,i)] == "−" {
+        n.sign = 1
+        i += 3
+    }
+    if i < text.len() && text.byte(i) == 36 {
+        n.currency = 36
+        i += 1
+    } else if i < text.len() && text.byte(i) >= 128 {
+        let end = std.text.next_grapheme(text,i)
+        for code in 2u64..11 {
+            if text[i..end] == rolling_face(code.to_u8()) {
+                n.currency = code.to_u8()
+                i = end
+                break
+            }
+        }
+    }
+    let run = 0u64
+    while i < text.len() && text.byte(i) != '.' {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' {
+            n.digits += 1
+            run += 1
+        } else if c == ',' && run > 0 && (n.groups == 0 || run == 3) {
+            n.groups += 1
+            run = 0
+        } else { break }
+        i += 1
+    }
+    if run == 0 || (n.groups > 0 && run != 3) { return .None }
+    n.point = i
+    if i < text.len() && text.byte(i) == '.' {
+        i += 1
+        while i < text.len() && text.byte(i) >= 48 && text.byte(i) <= 57 { i += 1 }
+        if i == n.point+1 { return .None }
+    }
+    n.end = i
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < 32 || c >= 128 || (c >= 48 && c <= 57) { return .None }
+        i += 1
+    }
+    .Some(n)
+}
+
+// The shared integer slots include the union of both sets of grouping marks.
+// Zero means that the slot opens or closes during this change.
+priv fn rolling_code(text: str, n: RollingNumber, index: u64, point: u64, groups: u64) -> u8 {
+    if index == 0 { return n.sign }
+    if index == 1 { return n.currency }
+    if index >= point {
+        let at = n.point+(index-point)
+        return if at < n.end { text.byte(at) } else { 0 }
+    }
+    let from_end = point-index-1
+    if from_end < groups*4 && from_end%4 == 3 {
+        return if from_end/4 < n.groups { 44 } else { 0 }
+    }
+    let place = from_end-std.num.min(groups,from_end/4)
+    if place >= n.digits { return 0 }
+    text.byte(n.point-1-place-std.num.min(n.groups,place/3))
+}
+
+// Static faces avoid allocating substrings on every paint.
+priv fn rolling_face(code: u8) -> str {
+    // The non-ASCII prefix symbols use compact codes below the ASCII range.
+    match code {
+        1 => "−", 2 => "€", 3 => "£", 4 => "¥", 5 => "₹",
+        6 => "₩", 7 => "₽", 8 => "₺", 9 => "₪", 10 => "฿",
+        48 => "0", 49 => "1", 50 => "2", 51 => "3", 52 => "4",
+        53 => "5", 54 => "6", 55 => "7", 56 => "8", 57 => "9",
+        45 => "-", 43 => "+", 36 => "\u{24}", 44 => ",", _ => "."
+    }
+}
+
+// The entrance is Rune's 49-point piecewise curve. The slot opens on the
+// main spring, independently of the delayed rise of the entering digit.
+priv fn rolling_rise_sample(i: u64) -> f32 {
+    if i >= 48 { return 1.0 }
+    let p = std.num.max(0.0,(i.to_f32()/48.0-0.14)/0.86)
+    let x = 10.0*p
+    1.0-(1.0+x)*(-x).exp()
+}
+
+priv fn rolling_rise(seconds: f32) -> f32 {
+    let at = std.num.clamp(seconds*96.0,0.0,48.0)
+    let i = at.to_u64()
+    let a = rolling_rise_sample(i)
+    a+(rolling_rise_sample(i+1)-a)*(at-i.to_f32())
+}
+
+priv fn rolling_fade(seconds: f32, duration: f32) -> f32 {
+    if seconds <= 0.0 { return 0.0 }
+    let x = 10.0*seconds/duration
+    1.0-(1.0+x)*(-x).exp()
+}
+
+priv fn rolling_label(mut f: Frame, rect: Rect, old: str, next: str, size: f32, color: u32,
+    weight: u32, t: f32, elapsed: f32) -> bool {
+    let .Some(a) = rolling_number(old) else { return false }
+    let .Some(b) = rolling_number(next) else { return false }
+    if old[..a.start] != next[..b.start] { return false }
+    let prefix = old[..a.start].clone()
+    // Keep a common literal run whole so it is shaped once. Only the changed
+    // ending fades, including suffixes that appear when a count becomes plural.
+    let shared = 0u64
+    while a.end+shared < old.len() && b.end+shared < next.len() &&
+        old.byte(a.end+shared) == next.byte(b.end+shared) { shared += 1 }
+    let suffix = old[a.end..a.end+shared].clone()
+    let leaving = old[a.end+shared..].clone()
+    let entering = next[b.end+shared..].clone()
+    let leading = if prefix.is_empty() { 0.0 } else { f.label_width(prefix,size,weight) }
+    let trailing = if suffix.is_empty() { 0.0 } else { f.label_width(suffix,size,weight) }
+    let before_width = if leaving.is_empty() { 0.0 } else { f.label_width(leaving,size,weight) }
+    let after_width = if entering.is_empty() { 0.0 } else { f.label_width(entering,size,weight) }
+    let groups = std.num.max(a.groups,b.groups)
+    let point = 2u64+std.num.max(a.digits,b.digits)+groups
+    let count = point+std.num.max(a.end-a.point,b.end-b.point)
+    // Retained wheels anchor the outward cascade. Count actual target
+    // columns, excluding slots occupied only by outgoing characters.
+    let ordinal = 0u64
+    let first_anchor = std.u64.MAX
+    let last_anchor = 0u64
+    let first_entry = std.u64.MAX
+    let last_entry = 0u64
+    let trend = 0i32
+    let widths: [f32;58] = [0.0f32;58]
+    let width = leading+trailing+before_width*(1.0-t)+after_width*t
+    for i in 0u64..count {
+        let first = rolling_code(old,a,i,point,groups)
+        let last = rolling_code(next,b,i,point,groups)
+        if last != 0 {
+            if first >= 48 && last >= 48 {
+                first_anchor = std.num.min(first_anchor,ordinal)
+                last_anchor = ordinal
+            } else if first != last {
+                first_entry = std.num.min(first_entry,ordinal)
+                last_entry = ordinal
+            }
+            ordinal += 1
+        }
+        if trend == 0 && (first >= 48 || last >= 48) {
+            let before = std.num.max(first,48)
+            let after = std.num.max(last,48)
+            if before != after { trend = if after > before { 1 } else { -1 } }
+        }
+        for code in [first,last] {
+            if code != 0 && widths[code.to_u64()] == 0.0 {
+                widths[code.to_u64()] = f.label_width(rolling_face(code),size,weight)
+            }
+        }
+        width += (1.0-t)*widths[first.to_u64()]+t*widths[last.to_u64()]
+        if width > rect.w { return false }
+    }
+    let span = std.num.max(first_anchor.saturating_sub(first_entry),last_entry.saturating_sub(last_anchor)).saturating_sub(1)
+    let step = std.num.min(0.0225,0.15/std.num.max(1u64,span).to_f32())
+    ordinal = 0
+    let x = rect.center().x-width*0.5
+    f.scene.clip(rect)
+    if leading > 0.0 {
+        f.scene.text(Rect.new(x,rect.y,leading,rect.h),prefix,size,color,weight)
+        x += leading
+    }
+    for i in 0u64..count {
+        let first = rolling_code(old,a,i,point,groups)
+        let last = rolling_code(next,b,i,point,groups)
+        if first == 0 && last == 0 { continue }
+        let left = widths[first.to_u64()]
+        let right = widths[last.to_u64()]
+        let advance = left*(1.0-t)+right*t
+        if first == last {
+            f.scene.text(Rect.new(x,rect.y,advance,rect.h),rolling_face(first),size,color,weight)
+        } else if first < 48 || last < 48 {
+            if first != 0 {
+                let duration = if first >= 48 { 0.325f32 } else { 0.18f32 }
+                let alpha = 1.0-rolling_fade(elapsed,duration)
+                f.scene.text(Rect.new(x,rect.y,left,rect.h),rolling_face(first),size,scaled_ink_alpha(color,alpha),weight)
+            }
+            if last != 0 {
+                let rank = std.num.max(first_anchor.saturating_sub(ordinal),ordinal.saturating_sub(last_anchor))
+                let since = elapsed-step*rank.saturating_sub(1).to_f32()
+                let y = if last >= 48 { rect.y+rect.h*(1.0-rolling_rise(since)) } else { rect.y }
+                let hold = if last == 44 { 0.07f32 } else { 0.0f32 }
+                let alpha = if last >= 48 { t } else { rolling_fade(since-hold,0.18) }
+                if y < rect.bottom() {
+                    f.scene.text(Rect.new(x,y,right,rect.h),rolling_face(last),size,scaled_ink_alpha(color,alpha),weight)
+                }
+            }
+        } else {
+            let from = first.to_i32()-48
+            let delta = last.to_i32()-48-from
+            if delta*trend < 0 { delta += trend*10 }
+            let position = (from+10).to_f32()+delta.to_f32()*t
+            let base = position.floor()
+            for j in 0u64..2 {
+                let digit = (base.to_u64()+j)%10
+                let y = rect.y+(base+j.to_f32()-position)*rect.h
+                if y < rect.bottom() {
+                    f.scene.text(Rect.new(x,y,advance,rect.h),rolling_face((digit+48).to_u8()),size,color,weight)
+                }
+            }
+        }
+        if last != 0 { ordinal += 1 }
+        x += advance
+    }
+    if trailing > 0.0 {
+        f.scene.text(Rect.new(x,rect.y,trailing,rect.h),suffix,size,color,weight)
+        x += trailing
+    }
+    if before_width > 0.0 {
+        f.scene.text(Rect.new(x,rect.y,before_width,rect.h),leaving,size,scaled_ink_alpha(color,1.0-t),weight)
+    }
+    if after_width > 0.0 {
+        f.scene.text(Rect.new(x,rect.y,after_width,rect.h),entering,size,scaled_ink_alpha(color,t),weight)
+    }
+    f.scene.unclip()
+    true
+}

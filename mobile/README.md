@@ -21,7 +21,8 @@ The script compiles arm64 device and simulator static libraries. It links the
 `mobile/out/ios-sim-arm64/Lights.app` for the simulator. CI or
 `SALTY_IOS_SMOKE=1` requests an isolated temporary iPhone simulator. The check
 waits for a draw callback, drives press, cancel, release and accessibility
-activation, then deletes only its temporary device. If no compatible installed
+activation, and invokes the scene background callback during a press. It then
+deletes only its temporary device. If no compatible installed
 runtime is detected, the script reports a warning and limits verification to the build.
 
 For manual input testing, use an already booted arm64 iPhone simulator.
@@ -64,6 +65,24 @@ The host passes the previous opaque state word and a single event to
 buffer is 2,856 bytes and contains a header, one semantic node and up to 16
 ordered drawing operations. Text is bounded to 127 UTF-8 bytes per label and 95
 bytes per semantic string. Calls must be serialized.
+
+The Android host treats a release with `MotionEvent.FLAG_CANCELED` as a
+cancellation. The iOS host cancels on scene background and window detachment.
+To check either interruption, press the switch, interrupt, then release over
+the switch. Its value should stay unchanged until the next complete tap.
+Repeat with a second finger down before releasing either finger, in both lift
+orders. Neither finger should toggle the switch. Android also clears the
+active pointer on pause or detachment. The iOS simulator probe uses synthetic
+contact identities to check ownership and late releases across backgrounding.
+
+Android pause/resume and iOS scene deactivation/activation dispatch Blur and
+Focus. Blur clears a held press and removes the switch focus indicator. Return
+to the same host to recover its focus target. On Android activity recreation,
+the BLOOD restore event (`0x10001`) retains only the saved switch value.
+
+Touch release (`0x10004`) dispatches Up then Leave in one BLOOD frame. A mouse
+release (`4`) keeps hover until the pointer exits. Android forwards mouse and
+pen hover and replays single-pointer movement history before the current sample.
 
 The shared renderer references `sui_render_premium` and `sui_render_caret` even
 when the Lights scene contains only labels and rounded boxes. The adapter provides

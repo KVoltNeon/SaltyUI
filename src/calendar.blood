@@ -21,6 +21,12 @@ pub fn DateRange.contains(range: DateRange, date: CivilDate) -> bool {
     n >= civil_ordinal(range.start) && n <= civil_ordinal(range.end)
 }
 
+/// Inclusive day count, including a single day when the endpoints coincide.
+pub fn DateRange.len_days(range: DateRange) -> u32 {
+    let ordered = DateRange.new(range.start,range.end)
+    (civil_ordinal(ordered.end)-civil_ordinal(ordered.start)+1).to_u32()
+}
+
 /// A controlled calendar. Supply today's date explicitly for deterministic replay.
 /// Range selection keeps the previous commitment until the second pick.
 pub struct Calendar {
@@ -33,9 +39,15 @@ pub struct Calendar {
     pub min: Option<CivilDate> = .None
     pub max: Option<CivilDate> = .None
     pub blocked: Vec<CivilDate> = []
+    /// Inclusive range limits. Zero counts as one and the minimum takes precedence.
+    pub min_span: Option<u32> = .None
+    pub max_span: Option<u32> = .None
+    /// Blocked endpoints are always excluded. Strict ranges also exclude blocked interiors.
+    pub allow_disabled_in_range: bool = true
     pub disabled: bool = false
     priv anchor: Option<CivilDate> = .None
     priv hover: Option<CivilDate> = .None
+    priv preview_focus: Option<CivilDate> = .None
     priv held: Option<CivilDate> = .None
     priv pending: Option<CivilDate> = .None
 }
@@ -69,22 +81,80 @@ pub fn Calendar.day(c: Calendar, index: u64) -> Option<CivilDate> {
     start.add_days(index.to_i32()-week_offset(start,c.format))
 }
 
+// Both endpoints have already passed selectable. Preserve Rune's scan limit
+// when a disabled-date filter is present, even though our list is sparse.
+priv fn calendar_span(c: Calendar, range: DateRange) -> bool {
+    let span = range.len_days()
+    let low = std.num.max(c.min_span ?? 1u32,1u32)
+    if span < low || c.max_span is .Some(high) && span > std.num.max(low,high) { return false }
+    if c.allow_disabled_in_range || c.blocked.is_empty() { return true }
+    if span > 3660 { return false }
+    for i in 0..c.blocked.len() {
+        if range.contains(c.blocked[i]) { return false }
+    }
+    true
+}
+
 /// Pending range only. A disabled interior day is not selected or actionable.
 pub fn Calendar.preview(c: Calendar) -> Option<DateRange> {
     let .Some(anchor) = c.anchor else { return .None }
     if !selectable(c,anchor) { return .None }
-    let target = c.hover ?? c.cursor
-    .Some(DateRange.new(anchor,if selectable(c,target) { target } else { anchor }))
+    // Header navigation moves the view without changing the keyboard endpoint.
+    // An unavailable hover falls back to the last valid keyboard preview.
+    for candidate in [c.hover,c.preview_focus] {
+        let .Some(target) = candidate else { continue }
+        let range = DateRange.new(anchor,target)
+        if selectable(c,target) && calendar_span(c,range) { return .Some(range) }
+    }
+    .Some(DateRange.new(anchor,anchor))
+}
+
+// Only substitute slots in the pattern. Day labels can themselves contain braces.
+priv fn range_status_text(pattern: str, fallback: str, start: str, end: str = "") -> str {
+    let template = date_word(pattern,"")
+    if !template.contains("{start}") || template.contains("{end}") != !end.is_empty() { return fallback.clone() }
+    let parts = template.split("{")
+    if parts.len() > 9 || parts[0].contains("}") { return fallback.clone() }
+    let text = parts[0].clone()
+    for i in 1..parts.len() {
+        let token = parts[i].split("}")
+        if token.len() != 2 { return fallback.clone() }
+        if token[0] == "start" { text.push(start) }
+        else if token[0] == "end" { text.push(end) }
+        else { return fallback.clone() }
+        text.push(token[1])
+    }
+    move text
 }
 
 priv fn calendar_status(c: Calendar, labels: DateLabels) -> str {
     if !c.range { return "" }
-    if c.anchor is .Some(date) && selectable(c,date) { return "Range start ${civil_label(date,labels)}, select end date" }
+    if c.anchor is .Some(date) && selectable(c,date) {
+        let day = civil_label(date,labels)
+        return range_status_text(labels.range_anchor_status_pattern,"Range start $day, select end date",day)
+    }
     if c.selected is .Some(r) {
-        if r.start == r.end { return "Selected range ${civil_label(r.start,labels)}" }
-        return "Selected range ${civil_label(r.start,labels)} to ${civil_label(r.end,labels)}"
+        let start = civil_label(r.start,labels)
+        if r.start == r.end {
+            return range_status_text(labels.range_selected_single_pattern,"Selected range $start",start)
+        }
+        let end = civil_label(r.end,labels)
+        return range_status_text(labels.range_selected_pattern,"Selected range $start to $end",start,end)
     }
     ""
+}
+
+priv fn range_cell_text(labels: DateLabels, r: DateRange, date: CivilDate, preview: bool) -> str {
+    if preview {
+        if r.start == r.end { return date_word(labels.range_single_preview,"Range start") }
+        if date == r.start { return date_word(labels.range_start_preview,"Range start preview") }
+        if date == r.end { return date_word(labels.range_end_preview,"Range end preview") }
+        return date_word(labels.range_middle_preview,"In range preview")
+    }
+    if r.start == r.end { return date_word(labels.range_single,"Range start and end") }
+    if date == r.start { return date_word(labels.range_start,"Range start") }
+    if date == r.end { return date_word(labels.range_end,"Range end") }
+    date_word(labels.range_middle,"In selected range")
 }
 
 priv fn calendar_cursor(c: Calendar) -> str { "calendar/${c.name}/cursor" }
@@ -145,12 +215,16 @@ priv fn calendar_pick(mut c: Calendar, date: CivilDate) -> CalendarReply {
     c.cursor = date
     c.hover = .None
     if c.range {
-        if c.anchor.take() is .Some(start) && selectable(c,start) {
+        if c.anchor is .Some(start) && selectable(c,start) {
             let range = DateRange.new(start,date)
+            if !calendar_span(c,range) { return .Changed }
+            c.anchor = .None
+            c.preview_focus = .None
             c.selected = .Some(range)
             return .Picked(range)
         }
         c.anchor = .Some(date)
+        c.preview_focus = .Some(date)
         return .Changed
     }
     let range = DateRange.new(date,date)
@@ -193,7 +267,9 @@ pub fn Calendar.handle(mut c: Calendar, e: Event, f: Frame, mut out: Commands) -
             let name = calendar_header(months)
             if f.find_key(id,name) != .Some(e.data.key) { continue }
             let .Some(date) = calendar_page(c,months) else { return .Ignored }
-            c.cursor = calendar_target(c,date,1) ?? calendar_target(c,date,-1) ?? date
+            // Keep the requested month even when its last day or every day
+            // is blocked. Roving focus is resolved separately from the view.
+            c.cursor = date
             c.hover = .None
             return .Changed
         }
@@ -213,6 +289,7 @@ pub fn Calendar.handle(mut c: Calendar, e: Event, f: Frame, mut out: Commands) -
     let .Some(day) = focused else { return .Ignored }
     if e.data.key == 27 {
         c.hover = .None
+        c.preview_focus = .None
         return if c.anchor.take().is_some() { .Changed } else { .Dismiss }
     }
     let page = if e.shift() { 12i32 } else { 1 }
@@ -233,13 +310,15 @@ pub fn Calendar.handle(mut c: Calendar, e: Event, f: Frame, mut out: Commands) -
     c.cursor = calendar_target(c,raw ?? limit,if back { -1 } else { 1 }) ?? day
     c.pending = .Some(c.cursor)
     c.hover = .None
+    if c.anchor is .Some(anchor) {
+        c.preview_focus = if calendar_span(c,DateRange.new(anchor,c.cursor)) { .Some(c.cursor) } else { .None }
+    }
     if cursor != 0 && cursor != f.focus { out.send(.Focus { key:cursor }) }
     .Changed
 }
 
-priv fn day_button<T: std.Json>(c: Calendar, date: CivilDate, roving: Option<CivilDate>, action: T, t: WidgetTheme, labels: DateLabels) -> El {
+priv fn day_button<T: std.Json>(c: Calendar, date: CivilDate, roving: Option<CivilDate>, preview: Option<DateRange>, action: T, t: WidgetTheme, labels: DateLabels) -> El {
     let active = selectable(c,date)
-    let preview = c.preview()
     let range = if preview.is_some() { preview } else { c.selected }
     let inside = range is .Some(r) && r.contains(date)
     let end = inside && range is .Some(r) && (date == r.start || date == r.end)
@@ -272,10 +351,7 @@ priv fn day_button<T: std.Json>(c: Calendar, date: CivilDate, roving: Option<Civ
     }
     if border { cell = cell.border(t.focus) }
     if c.range && range is .Some(r) && inside {
-        let pending = preview.is_some() && r.start != r.end
-        cell.value = if date == r.start { if pending { "Range start preview" } else { "Range start" } }
-            else if date == r.end { if pending { "Range end preview" } else { "Range end" } }
-            else if pending { "In range preview" } else { "In selected range" }
+        cell.value = range_cell_text(labels,r,date,preview.is_some())
     }
     if today {
         if !cell.value.is_empty() { cell.value.push(", ") }
@@ -330,13 +406,35 @@ pub fn calendar<T: std.Json>(model: Calendar, action: T, theme: WidgetTheme = .{
     days.group_state.multiselectable = model.range
     days.group_state.disabled = model.disabled
     let roving = calendar_roving(model)
+    let preview = model.preview()
     for week in 0..6 {
         let line = row().gap(2.0).h(28.0)
         for i in 0..7 {
-            if model.day(week*7+i) is .Some(date) { line.push(day_button(model,date,roving,action,theme,labels)) }
+            if model.day(week*7+i) is .Some(date) { line.push(day_button(model,date,roving,preview,action,theme,labels)) }
             else { line.push(spacer()) }
         }
         days.push(move line)
     }
     col().named(model.name).identified(model.name).w(236.0).gap(6.0).child(move head).child(move days)
+}
+
+/// Mount a calendar on a button after show_actions. Route events to
+/// Calendar.handle first. Close on Picked, Dismiss or an outside dismissal
+/// from Frame.dismiss_popup. The modeless layer returns focus to its button.
+pub fn Frame.calendar_popover<T: std.Json>(mut f: Frame, trigger: [str], open: bool, model: Calendar,
+    action: T, theme: WidgetTheme = .{}, labels: DateLabels = .{}) -> bool {
+    let owner = overlay_trigger(f,trigger)
+    let live = open && !model.disabled && owner != 0 && f.access.actionable(owner)
+    // The opening pass resolves the day identities. The popup correction
+    // pass paints the focused day and its accessibility state together.
+    if live && !f.paint_only && f.focused && f.focus_scope == owner && f.saved_keys.is_some() &&
+        !(f.last_popup is .Some(old) && old.trigger == owner) {
+        let cursor = f.identified(calendar_cursor(model))
+        if cursor != 0 {
+            f.focus = cursor
+            f.pointer_focus = 0
+        }
+    }
+    f.popover_actions<T>(trigger,live,date_word(labels.calendar,"Calendar"),calendar(model,action,theme,labels),
+        theme,.{width:252.0,padding:8.0,close_on_escape:model.anchor.is_none()})
 }

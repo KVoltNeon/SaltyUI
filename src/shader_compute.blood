@@ -1,0 +1,361 @@
+namespace salty
+
+// Rune 4db55851, rune-paint shader_spec and rune-el / rune-runtime
+// runtime/cx/shader_status. MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+pub enum ShaderStatus { Pending, Ready, Failed }
+
+pub fn ShaderStatus.is_pending(s: ShaderStatus) -> bool { s == .Pending }
+pub fn ShaderStatus.is_ready(s: ShaderStatus) -> bool { s == .Ready }
+pub fn ShaderStatus.is_failed(s: ShaderStatus) -> bool { s == .Failed }
+
+/// One renderer report keyed by ShaderSpec content hash.
+@derive(Copy, Eq)
+pub struct ShaderReport {
+    pub hash: u64
+    pub status: ShaderStatus
+}
+
+/// Settled statuses for one runtime. Unseen and compiling shaders are pending.
+pub struct ShaderStatusStore {
+    priv entries: Vec<ShaderReport> = []
+}
+
+/// Record a fresh set per view or memo build. Pass the last committed view's
+/// reads to sync and reset, keeping speculative reads separate.
+pub struct ShaderReads {
+    priv records: Vec<ShaderReport> = []
+}
+
+pub fn ShaderStatusStore.shader_status(store: ShaderStatusStore, hash: u64) -> ShaderStatus {
+    for entry in store.entries {
+        if entry.hash == hash { return entry.status }
+    }
+    .Pending
+}
+
+pub fn ShaderReads.len(reads: ShaderReads) -> u64 { reads.records.len() }
+
+priv fn shader_watched(reads: ShaderReads, hash: u64) -> bool {
+    for entry in reads.records {
+        if entry.hash == hash { return true }
+    }
+    false
+}
+
+priv fn note_shader_read(mut reads: ShaderReads, report: ShaderReport) {
+    if !shader_watched(reads,report.hash) { reads.records.push(report) }
+}
+
+/// Unlike a direct store lookup, this query subscribes the view to changes.
+pub fn ShaderReads.shader_status(mut reads: ShaderReads, store: ShaderStatusStore, hash: u64) -> ShaderStatus {
+    let status = store.shader_status(hash)
+    note_shader_read(mut reads,.{ hash,status })
+    status
+}
+
+/// Reuse a cached scope only when all of its observed statuses still match.
+/// A failed validation leaves the new view's dependencies untouched.
+pub fn ShaderReads.replay(mut reads: ShaderReads, store: ShaderStatusStore, cached: ShaderReads) -> bool {
+    for entry in cached.records {
+        if store.shader_status(entry.hash) != entry.status { return false }
+    }
+    for entry in cached.records { note_shader_read(mut reads,entry) }
+    true
+}
+
+priv fn set_shader_status(mut store: ShaderStatusStore, report: ShaderReport) -> bool {
+    for i in 0..store.entries.len() {
+        if store.entries[i].hash != report.hash { continue }
+        if store.entries[i].status == report.status { return false }
+        if report.status.is_pending() {
+            let last = store.entries.len()-1
+            let tail = store.entries[last]
+            store.entries[i] = tail
+            store.entries.truncate(last)
+        } else {
+            store.entries[i] = report
+        }
+        return true
+    }
+    if report.status.is_pending() { return false }
+    store.entries.push(report)
+    true
+}
+
+/// Apply every report in order. Return one wake decision for the entire
+/// batch, even if a later report reverses an earlier transition.
+pub fn ShaderStatusStore.sync_shader_statuses(mut store: ShaderStatusStore, watched: ShaderReads, reports: [ShaderReport]) -> bool {
+    let dirty = false
+    for report in reports {
+        if set_shader_status(mut store,report) && shader_watched(watched,report.hash) { dirty = true }
+    }
+    dirty
+}
+
+/// Renderer teardown returns every shader to pending, including unwatched ones.
+pub fn ShaderStatusStore.reset_shader_statuses(mut store: ShaderStatusStore, watched: ShaderReads) -> bool {
+    let dirty = false
+    for entry in store.entries {
+        if shader_watched(watched,entry.hash) { dirty = true; break }
+    }
+    store.entries.clear()
+    dirty
+}
+
+// Rune rune-render-core/src/element_shader/abi.rs, UniformBlock::from_draw_with_bound.
+// Logical values only. No native struct layout is assumed.
+@derive(Copy)
+pub struct ShaderUniformHeader {
+    pub size: Point
+    pub pixel_size: Point
+    pub layer_offset: Point
+    pub layer_size: Point
+    pub scale: f32
+    pub time: f32
+    pub param_count: u32
+    pub srgb_blend: u32
+}
+
+priv fn shader_finite(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { value } else { fallback }
+}
+
+priv fn shader_pixel_size(rect: Rect) -> Point {
+    Point {
+        x: std.num.max(shader_finite(rect.w,1.0),1.0),
+        y: std.num.max(shader_finite(rect.h,1.0),1.0)
+    }
+}
+
+pub fn ShaderUniformHeader.from_draw(logical: Point, element: Rect, layer: Rect,
+    scale: f32, time: f32, param_count: u32, srgb_blend: bool) -> ShaderUniformHeader {
+    ShaderUniformHeader {
+        size: .{x:shader_finite(logical.x,0.0),y:shader_finite(logical.y,0.0)},
+        pixel_size: shader_pixel_size(element),
+        layer_offset: .{x:shader_finite(layer.x-element.x,0.0),y:shader_finite(layer.y-element.y,0.0)},
+        layer_size: shader_pixel_size(layer),
+        scale: shader_finite(scale,1.0),
+        time: shader_finite(time,0.0),
+        param_count: std.num.min(param_count,64),
+        srgb_blend: if srgb_blend { 1 } else { 0 }
+    }
+}
+
+@derive(Copy)
+pub struct ShaderTexUniform {
+    pub atlas_uv: Rect
+    pub place_rect: Rect
+    pub size: Point
+    pub flags: u32
+}
+
+priv fn shader_valid_rect(rect: Rect) -> bool {
+    rect.x.is_finite() && rect.y.is_finite() && rect.w.is_finite() && rect.h.is_finite() &&
+        rect.w > 0.0 && rect.h > 0.0
+}
+
+/// Unbound pages and invalid slots must sample transparent black.
+pub fn ShaderTexUniform.sanitized(slot: ShaderTexUniform, has_page: bool, bound: bool) -> ShaderTexUniform {
+    if has_page && bound && shader_valid_rect(slot.atlas_uv) && shader_valid_rect(slot.place_rect) &&
+        slot.size.x.is_finite() && slot.size.y.is_finite() && slot.size.x >= 0.0 && slot.size.y >= 0.0 {
+        return slot
+    }
+    let empty = Rect.new(0.0,0.0,0.0,0.0)
+    ShaderTexUniform { atlas_uv:empty,place_rect:empty,size:.{x:0.0,y:0.0},flags:0 }
+}
+
+// Rune rune-el/src/el/shader.rs. Preserve raw bits, including NaN payloads.
+pub struct ShaderUniforms {
+    priv words: [u32;64] = [0u32;64]
+    priv count: u64 = 0
+}
+
+pub fn ShaderUniforms.len(params: ShaderUniforms) -> u64 { params.count }
+pub fn ShaderUniforms.is_empty(params: ShaderUniforms) -> bool { params.count == 0 }
+
+pub fn ShaderUniforms.push_slice(mut params: ShaderUniforms, values: [f32]) {
+    for value in values {
+        if params.count == 64 { break }
+        params.words[params.count] = value.to_bits()
+        params.count += 1
+    }
+}
+
+/// Each call pads its final partial float independently.
+pub fn ShaderUniforms.bytes(mut params: ShaderUniforms, raw: [u8]) {
+    let pos = 0u64
+    while pos < raw.len() && params.count < 64 {
+        let word = raw[pos].to_u32()
+        if raw.len()-pos >= 2 { word |= raw[pos+1].to_u32() << 8 }
+        if raw.len()-pos >= 3 { word |= raw[pos+2].to_u32() << 16 }
+        if raw.len()-pos >= 4 { word |= raw[pos+3].to_u32() << 24 }
+        params.words[params.count] = word
+        params.count += 1
+        pos += 4
+    }
+}
+
+priv fn shader_write_point(mut out: Vec<u8>, p: Point) {
+    out.push_u32_le(p.x.to_bits())
+    out.push_u32_le(p.y.to_bits())
+}
+
+priv fn shader_write_rect(mut out: Vec<u8>, r: Rect) {
+    out.push_u32_le(r.x.to_bits())
+    out.push_u32_le(r.y.to_bits())
+    out.push_u32_le(r.w.to_bits())
+    out.push_u32_le(r.h.to_bits())
+}
+
+/// Append the 496-byte WGSL uniform block. Each bit identifies a texture
+/// with both a page and a successful binding. Absent slots are all zero.
+pub fn ShaderUniformHeader.encode(header: ShaderUniformHeader, params: ShaderUniforms,
+    textures: [ShaderTexUniform], bound_mask: u32, mut out: Vec<u8>) {
+    shader_write_point(mut out,header.size)
+    shader_write_point(mut out,header.pixel_size)
+    shader_write_point(mut out,header.layer_offset)
+    shader_write_point(mut out,header.layer_size)
+    out.push_u32_le(header.scale.to_bits())
+    out.push_u32_le(header.time.to_bits())
+    out.push_u32_le(header.param_count)
+    out.push_u32_le(header.srgb_blend)
+    for i in 0..64u64 { out.push_u32_le(params.words[i]) }
+    for i in 0..4u64 {
+        if i >= textures.len() || (bound_mask & (1u32 << i.to_u32())) == 0 {
+            for _ in 0..12 { out.push_u32_le(0) }
+            continue
+        }
+        let slot = textures[i].sanitized(true,true)
+        shader_write_rect(mut out,slot.atlas_uv)
+        shader_write_rect(mut out,slot.place_rect)
+        shader_write_point(mut out,slot.size)
+        out.push_u32_le(slot.flags)
+        out.push_u32_le(0)
+    }
+}
+
+// rune-gpu/src/indirect.rs and types/flags.rs. INDIRECT is bit 8 of BufferUsages.
+// Supply the target's maximum pointer value for cross-target validation.
+pub fn validate_dispatch(usage: u32, offset: u64, buffer_size: u64,
+    pointer_max: u64 = std.u64.MAX) -> Result<u64,str> {
+    if (usage & 256) == 0 {
+        return .Err("dispatch_workgroups_indirect buffer is missing BufferUsages::INDIRECT")
+    }
+    if offset % 4 != 0 {
+        return .Err("dispatch_workgroups_indirect offset ${offset} must be a multiple of 4 bytes")
+    }
+    if offset > std.u64.MAX-12 {
+        return .Err("dispatch_workgroups_indirect offset ${offset} overflows 12-byte DispatchIndirectArgs")
+    }
+    let end = offset+12
+    if end > buffer_size {
+        return .Err("dispatch_workgroups_indirect range ${offset}..${end} exceeds buffer size ${buffer_size}")
+    }
+    if end > pointer_max {
+        return .Err("dispatch_workgroups_indirect range ${offset}..${end} exceeds platform pointer width")
+    }
+    .Ok(offset)
+}
+
+@derive(Copy, Eq)
+pub struct DispatchIndirectArgs {
+    pub x: u32
+    pub y: u32
+    pub z: u32
+}
+
+/// Metal and WebGPU use three consecutive u32 workgroup counts.
+pub fn DispatchIndirectArgs.encode(args: DispatchIndirectArgs, mut data: Vec<u8>) {
+    data.push_u32_le(args.x)
+    data.push_u32_le(args.y)
+    data.push_u32_le(args.z)
+}
+
+pub fn DispatchIndirectArgs.decode(data: [u8], usage: u32, offset: u64) -> Result<DispatchIndirectArgs,str> {
+    if validate_dispatch(usage,offset,data.len()) is .Err(error) { return .Err(error.clone()) }
+    .Ok(DispatchIndirectArgs {
+        x: std.bytes.load_u32_le(data,offset),
+        y: std.bytes.load_u32_le(data,offset+4),
+        z: std.bytes.load_u32_le(data,offset+8)
+    })
+}
+
+// rune-gpu/src/metal/compute.rs. Validate before flushing bindings. A false
+// result skips encoding, while an error must be reported to the device.
+pub struct ComputePassState {
+    pub device: u64
+    pub max_groups: u32
+    pub supports_indirect: bool
+    pub active: bool = true
+    priv pipeline_ready: bool = false
+}
+
+pub fn ComputePassState.set_pipeline(mut pass: ComputePassState, device: u64, compiled: bool) -> Result<(),str> {
+    if !pass.active { return .Ok(()) }
+    if pass.device != device {
+        pass.pipeline_ready = false
+        return .Err("ComputePass::set_pipeline: compute pipeline belongs to a different device")
+    }
+    pass.pipeline_ready = compiled
+    .Ok(())
+}
+
+pub fn ComputePassState.dispatch_workgroups(pass: ComputePassState, x: u32, y: u32, z: u32,
+    groups: ComputeBindGroups = .{}) -> Result<bool,str> {
+    if !pass.active || x == 0 || y == 0 || z == 0 { return .Ok(false) }
+    let limit = pass.max_groups
+    if x > limit || y > limit || z > limit {
+        return .Err("ComputePass::dispatch_workgroups: workgroup count (${x}, ${y}, ${z}) exceeds device limit ${limit}")
+    }
+    compute_groups_ready(pass,groups)
+}
+
+/// None for buffer_size denotes a destroyed or unavailable indirect buffer.
+pub fn ComputePassState.dispatch_workgroups_indirect(pass: ComputePassState, device: u64,
+    buffer_size: Option<u64>, usage: u32, offset: u64, groups: ComputeBindGroups = .{}) -> Result<bool,str> {
+    if !pass.active { return .Ok(false) }
+    if !pass.supports_indirect {
+        return .Err("dispatch_workgroups_indirect: Metal device does not support indirect dispatch execution")
+    }
+    if device != pass.device {
+        return .Err("dispatch_workgroups_indirect: indirect buffer belongs to a different device")
+    }
+    if buffer_size is .Some(size) {
+        if validate_dispatch(usage,offset,size) is .Err(error) { return .Err(error.clone()) }
+        return compute_groups_ready(pass,groups)
+    }
+    .Ok(false)
+}
+
+// Metal Bindings::flush checks eight slots. Masks are supplied by the
+// graphics owner after comparing bound and expected layout entries.
+@derive(Copy)
+pub struct ComputeBindGroups {
+    pub group_count: u32 = 0
+    pub required: u32 = 0
+    pub bound: u32 = 0
+    pub mismatched: u32 = 0
+    pub invalid: u32 = 0
+}
+
+priv fn compute_groups_ready(pass: ComputePassState, groups: ComputeBindGroups) -> Result<bool,str> {
+    if !pass.pipeline_ready { return .Ok(false) }
+    let active = (1u32 << std.num.min(groups.group_count,8))-1
+    if (groups.invalid & active) != 0 { return .Ok(false) }
+    if groups.required == 0 { return .Ok(true) }
+    for index in 0..8u32 {
+        let bit = 1u32 << index
+        if (groups.required & bit) == 0 { continue }
+        if (groups.bound & bit) == 0 {
+            return .Err("compute pass: bind group at index ${index} is missing for active pipeline layout")
+        }
+        if (active & bit) == 0 {
+            return .Err("compute pass: bind group at index ${index} is out of range for active pipeline layout")
+        }
+        if (groups.mismatched & bit) != 0 {
+            return .Err("compute pass: bind group at index ${index} does not match active pipeline layout")
+        }
+    }
+    .Ok(true)
+}

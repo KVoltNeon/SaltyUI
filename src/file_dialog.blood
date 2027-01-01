@@ -1,0 +1,287 @@
+namespace salty
+
+// Rune Kit Core 4db55851, rune-el/src/file_dialog/filter.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+@derive(Eq)
+pub enum FilterPattern { Wildcard, Mime(str), Extension(str) }
+
+priv fn file_mime_token(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { continue }
+        if b >= 128 || !"!#$%&'+-.^_`|~".contains(s[i..i+1]) { return false }
+    }
+    true
+}
+
+/// Classify one filter before formatting it for the host picker.
+pub fn parse_filter_pattern(raw: str) -> Option<FilterPattern> {
+    if raw.contains("\u{0}") { return .None }
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    if s == "*" || s == "*.*" || s == "*/*" { return .Some(.Wildcard) }
+    if s.contains("/") {
+        let parts = s.split("/")
+        if parts.len() != 2 || !file_mime_token(parts[0]) ||
+            (parts[1] != "*" && !file_mime_token(parts[1])) { return .None }
+        return .Some(.Mime(std.text.ascii_lower_str(s)))
+    }
+    let i = 0u64
+    while i < s.len() && s.byte(i) == 42 { i += 1 }
+    while i < s.len() && s.byte(i) == 46 { i += 1 }
+    let ext = s[i..s.len()].trim()
+    if ext.is_empty() || ext == "*" { return .Some(.Wildcard) }
+    .Some(.Extension(ext.clone()))
+}
+
+/// Extension-only pickers skip MIME types and preserve wildcard entries.
+pub fn extension_only_filter(entries: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in entries {
+        if parse_filter_pattern(raw) is .Some(pattern) {
+            if pattern is .Wildcard { out.push("*") }
+            if pattern is .Extension(ext) { out.push(ext.clone()) }
+        }
+    }
+    out
+}
+
+// Rune Kit Core 4db55851, rune-shell/src/file_dialog/portal_format.rs.
+/// XDG FileChooser globs match case-sensitively. Expand ASCII letters only
+/// outside escapes and character classes. UTF-8 continuation bytes cannot
+/// equal ASCII syntax, so copying them verbatim preserves each scalar.
+pub fn extension_glob(ext: str) -> str {
+    let out: Vec<u8> = [42,46]
+    let i = 0u64
+    while i < ext.len() {
+        let b = ext.byte(i)
+        i += 1
+        if b == 92 {
+            out.push(b)
+            if i < ext.len() { out.push(ext.byte(i)); i += 1 }
+        } else if b == 91 {
+            out.push(b)
+            if i < ext.len() && (ext.byte(i) == 33 || ext.byte(i) == 94) {
+                out.push(ext.byte(i))
+                i += 1
+            }
+            if i < ext.len() && ext.byte(i) == 93 { out.push(93); i += 1 }
+            while i < ext.len() {
+                let c = ext.byte(i)
+                out.push(c)
+                i += 1
+                if c == 93 { break }
+                if c == 92 && i < ext.len() { out.push(ext.byte(i)); i += 1 }
+            }
+        } else if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) {
+            let lower: u8 = if b <= 90 { b+32 } else { b }
+            out.push(91)
+            out.push(lower)
+            out.push(lower-32)
+            out.push(93)
+        } else { out.push(b) }
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+@derive(Eq)
+pub struct PortalFileFilter {
+    pub label: str
+    pub patterns: Vec<(u32,str)> = []
+}
+
+/// Keep the original Save index when empty and invalid groups are skipped.
+/// Pattern type 0 means glob and 1 means MIME.
+pub fn portal_filters_indexed(groups: [(str,Vec<str>)]) -> Vec<(u64,PortalFileFilter)> {
+    let sent: Vec<(u64,PortalFileFilter)> = []
+    for i in 0..groups.len() {
+        let auto_label = groups[i].0.is_empty()
+        let filter = PortalFileFilter { label:groups[i].0.clone() }
+        for raw in groups[i].1 {
+            if parse_filter_pattern(raw) is .Some(pattern) {
+                if auto_label && !filter.label.is_empty() { filter.label.push(", ") }
+                match pattern {
+                    .Wildcard => {
+                        if auto_label { filter.label.push("*") }
+                        filter.patterns.push((0,"*"))
+                    }
+                    .Mime(mime) => {
+                        if auto_label { filter.label.push(mime) }
+                        filter.patterns.push((1,mime.clone()))
+                    }
+                    .Extension(ext) => {
+                        if auto_label { filter.label.push("*."); filter.label.push(ext) }
+                        filter.patterns.push((0,extension_glob(ext)))
+                    }
+                }
+            }
+        }
+        if !filter.patterns.is_empty() { sent.push((i,move filter)) }
+    }
+    sent
+}
+
+pub fn match_current_filter(sent: [(u64,PortalFileFilter)], current: PortalFileFilter) -> Option<u64> {
+    for entry in sent {
+        if entry.1 == current { return .Some(entry.0) }
+    }
+    .None
+}
+
+// Rune 4db55851 rune-el/src/file_dialog/choice.rs and
+// rune-shell/src/file_dialog/{portal,portal_format}.rs.
+@derive(Copy, Eq)
+pub enum FileDialogKind { Open, Save, Folder }
+
+pub struct FileDialogCheckbox {
+    pub id: str
+    pub label: str
+    pub checked: bool
+}
+
+/// Unix PathBuf is byte-preserving. A decoded filename need not be UTF-8.
+pub struct PortalFileChoice {
+    pub paths: Vec<Vec<u8>> = []
+    pub filter_index: Option<u64> = .None
+    pub checked: Vec<str> = []
+}
+
+priv fn usable_file_checkbox(cb: FileDialogCheckbox) -> bool {
+    !cb.id.trim().is_empty() && !cb.id.contains("\u{0}") &&
+        !cb.label.trim().is_empty() && !cb.label.contains("\u{0}")
+}
+
+/// The first usable declaration wins, including when it is unchecked.
+/// Missing replies keep the declared default. A present value must be "true".
+pub fn checked_from_choices(boxes: [FileDialogCheckbox], reply: [(str,str)]) -> Vec<str> {
+    let ids: Vec<str> = []
+    let seen: Vec<str> = []
+    for cb in boxes {
+        if !usable_file_checkbox(cb) { continue }
+        if seen.any({ id => id == cb.id }) { continue }
+        seen.push(cb.id.clone())
+        let enabled = cb.checked
+        for pair in reply {
+            if pair.0 == cb.id { enabled = pair.1 == "true"; break }
+        }
+        if enabled { ids.push(cb.id.clone()) }
+    }
+    ids
+}
+
+priv fn portal_uri_path(uri: str) -> Option<Vec<u8>> {
+    if !uri.starts_with("file://") { return .None }
+    let i = 7u64
+    while i < uri.len() && uri.byte(i) != 47 { i += 1 }
+    if i == uri.len() || (i != 7 && std.text.ascii_lower_str(uri[7..i].clone()) != "localhost") { return .None }
+    let bytes: Vec<u8> = []
+    while i < uri.len() {
+        let b = uri.byte(i)
+        if b == 63 || b == 35 { break }
+        i += 1
+        if b == 37 && i+2 <= uri.len() {
+            let hi = uri_digit(uri.byte(i))
+            let lo = uri_digit(uri.byte(i+1))
+            if hi < 16 && lo < 16 {
+                bytes.push(hi*16+lo)
+                i += 2
+                continue
+            }
+        }
+        bytes.push(b)
+    }
+    .Some(move bytes)
+}
+
+/// Interpret a FileChooser Response after D-Bus unpacking. Single selection
+/// ignores trailing URIs. Multi-selection fails atomically for non-local URIs.
+pub fn portal_file_outcome(kind: FileDialogKind, multiple: bool, status: u32, uris: [str],
+        boxes: [FileDialogCheckbox] = [], reply: [(str,str)] = [],
+        sent: [(u64,PortalFileFilter)] = [],
+        current: Option<PortalFileFilter> = .None) -> Result<Option<PortalFileChoice>,str> {
+    if status == 1 || status == 2 { return .Ok(.None) }
+    if status != 0 { return .Err("file dialog portal response $status") }
+    if uris.len() == 0 { return .Ok(.None) }
+    let choice = PortalFileChoice { checked:checked_from_choices(boxes,reply) }
+    for uri in uris {
+        let path = portal_uri_path(uri)
+        if path.is_none() { return .Err("file dialog returned a non-local URI: $uri") }
+        if path is .Some(bytes) { choice.paths.push(bytes.clone()) }
+        if !multiple || kind == .Save { break }
+    }
+    if kind == .Save && current is .Some(selected) {
+        choice.filter_index = match_current_filter(sent,selected)
+    }
+    .Ok(.Some(move choice))
+}
+
+/// FileChooser request fields before D-Bus encoding. Empty vectors omit
+/// optional fields. Filter indices are retained locally for Save replies.
+pub struct PortalFileRequest {
+    pub handle_token: str
+    pub modal: bool = true
+    pub directory: bool
+    pub multiple: bool
+    pub current_folder: Vec<u8> = []
+    pub current_name: Option<str> = .None
+    pub accept_label: Option<str> = .None
+    pub filters: Vec<(u64,PortalFileFilter)> = []
+    pub choices: Vec<FileDialogCheckbox> = []
+}
+
+pub fn portal_file_request(kind: FileDialogKind, multiple: bool, token: str,
+        directory: [u8] = [], file_name: str = "", confirm_label: str = "",
+        groups: [(str,Vec<str>)] = [], boxes: [FileDialogCheckbox] = []) -> PortalFileRequest {
+    let request = PortalFileRequest { handle_token:token.clone(),directory:kind == .Folder,
+        multiple:multiple && kind != .Save }
+    if kind != .Folder { request.filters = portal_filters_indexed(groups) }
+    if directory.len() > 0 && !directory.any({ b => b == 0 }) {
+        for b in directory { request.current_folder.push(b) }
+        request.current_folder.push(0)
+    }
+    if kind == .Save && !file_name.is_empty() { request.current_name = .Some(file_name.clone()) }
+    if !confirm_label.trim().is_empty() && !confirm_label.contains("\u{0}") {
+        request.accept_label = .Some(confirm_label.clone())
+    }
+    for cb in boxes {
+        if !usable_file_checkbox(cb) || request.choices.any({ prior => prior.id == cb.id }) { continue }
+        request.choices.push(FileDialogCheckbox { id:cb.id.clone(),label:cb.label.clone(),checked:cb.checked })
+    }
+    request
+}
+
+/// The FileChooser version probe must precede folder selection. Older
+/// portals silently ignore the directory flag and return ordinary files.
+pub fn FileDialogKind.portal_method(kind: FileDialogKind, version: Option<u32> = .None) -> Result<str,str> {
+    if kind == .Save { return .Ok("SaveFile") }
+    if kind == .Folder {
+        if version is .Some(v) {
+            if v < 3 {
+                return .Err("XDG desktop portal FileChooser version $v does not support folder selection (requires version 3)")
+            }
+        } else {
+            return .Err("XDG desktop portal FileChooser does not advertise a valid version for folder selection (requires version 3)")
+        }
+    }
+    .Ok("OpenFile")
+}
+
+/// One portal a(ssa(ss)s) entry. The empty alternatives list declares a
+/// boolean checkbox. The initial selection is a string, not a D-Bus bool.
+pub struct PortalChoiceOption {
+    pub id: str
+    pub label: str
+    pub alternatives: Vec<(str,str)> = []
+    pub initial: str
+}
+
+pub fn PortalFileRequest.encode_choices(request: PortalFileRequest) -> Vec<PortalChoiceOption> {
+    let entries: Vec<PortalChoiceOption> = []
+    for cb in request.choices {
+        entries.push(PortalChoiceOption { id:cb.id.clone(),label:cb.label.clone(),
+            initial:if cb.checked { "true" } else { "false" } })
+    }
+    entries
+}

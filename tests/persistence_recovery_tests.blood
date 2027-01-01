@@ -1,0 +1,133 @@
+namespace salty
+
+// Rune 4db55851 app/{saved_state,dev_state}_tests.rs, MIT copyright 2026 Anomaly.
+test "saved state accepts empty and exact cap but rejects one byte over" {
+    assert SavedState.new([]) is .Some(empty) && empty.is_empty()
+    let .Some(exact) = SavedState.new(Vec.filled<u8>(262144,90)) else { assert false; return }
+    assert exact.len() == 262144 && !exact.is_empty()
+    assert exact.as_bytes()[0] == 90
+    let bytes = exact.into_bytes()
+    assert bytes.len() == 262144 && bytes[262143] == 90
+    assert SavedState.new(Vec.filled<u8>(262145,90)).is_none()
+}
+
+test "restore buffers once per window and ignores invalid runtime events" {
+    let main: SavedStateBuffer = .{}
+    let detail: SavedStateBuffer = .{}
+    main.set_initial([1])
+    let payload: Vec<u8> = [2,3]
+    assert !main.prepare_restore(false,payload)
+    payload[0] = 9
+    assert !main.prepare_restore(false,[])
+    assert !main.prepare_restore(false,Vec.filled<u8>(262145,0))
+    assert detail.prepare_restore(true,payload) && detail.take_initial().is_none()
+    let .Some(saved) = main.take_initial() else { assert false; return }
+    assert saved.into_bytes()[0] == 2 && main.take_initial().is_none()
+    main.set_initial([1])
+    main.set_initial([])
+    assert main.take_initial().is_none()
+    main.set_initial([1])
+    main.set_initial(Vec.filled<u8>(262145,0))
+    assert main.take_initial().is_none()
+}
+
+test "dev snapshot canonical padding, binary round trip and size caps" {
+    assert encode_dev_state_payload([]) == .Some("")
+    assert encode_dev_state_payload([0]) == .Some("AA==")
+    assert encode_dev_state_payload([1,2]) == .Some("AQI=")
+    assert encode_dev_state_payload([1,2,3]) == .Some("AQID")
+    assert encode_dev_state_payload([1,2,3,4]) == .Some("AQIDBA==")
+    assert decode_dev_state_payload("") is .Some(empty) && empty.is_empty()
+    let raw = Vec.filled<u8>(3145728,165)
+    for i in 0u64..256 { raw[i] = i.to_u8() }
+    let .Some(encoded) = encode_dev_state_payload(raw) else { assert false; return }
+    assert encoded.len() == 4194304
+    let .Some(decoded) = decode_dev_state_payload(encoded) else { assert false; return }
+    assert decoded == raw
+    raw.push(165)
+    assert encode_dev_state_payload(raw).is_none()
+    assert decode_dev_state_payload(std.text.repeat("A",4194308)).is_none()
+}
+
+test "dev snapshot rejects malformed RFC 4648 input" {
+    for bad in ["A","AA","AAA","AAAAA","====","A===","AA=A","AA==AAAA",
+        "AB==","AAB=","AA!A","AA A","AA-_","éééé"] {
+        assert decode_dev_state_payload(bad).is_none()
+    }
+}
+
+test "save hooks distinguish absent payloads from rejected byte counts" {
+    assert finalize_save_bytes([]) is .Empty
+    assert finalize_save_bytes(Vec.filled<u8>(262145,1)) is .Oversized(count) && count == 262145
+    let .Bytes(payload) = finalize_save_bytes(Vec.filled<u8>(262144,42)) else { assert false; return }
+    assert payload.len() == 262144 && payload[262143] == 42
+}
+
+test "staged previews isolate window keys and preserve explicit initial state" {
+    let bundle = SavedBundle { visible_stack:["main","prefs"],entries:[("main",[1]),("prefs",[2])] }
+    let root = SavedStateBuffer.with_staged_root(bundle)
+    let prefs = SavedStateBuffer.with_staged_root(bundle)
+    let other = SavedStateBuffer.with_staged_root(bundle)
+    prefs.rebind_staged_key(bundle,"prefs")
+    other.rebind_staged_key(bundle,"other")
+    assert root.take_initial() is .Some(main) && main.as_bytes()[0] == 1
+    assert prefs.take_initial() is .Some(page) && page.as_bytes()[0] == 2
+    assert other.take_initial().is_none()
+    let explicit = SavedStateBuffer.with_staged_root(bundle)
+    explicit.set_initial([3])
+    explicit.rebind_staged_key(bundle,"prefs")
+    explicit.clear_staged_initial()
+    let pending: Option<SavedBundle> = .Some(move bundle)
+    assert explicit.resolve_startup_bytes(mut pending) is .Some(saved) && saved.as_bytes()[0] == 3
+    assert pending.is_some()
+}
+
+test "startup consumes a newer staged root once and falls back to the preview" {
+    let bundle = SavedBundle { entries:[("main",[1])] }
+    let first = SavedStateBuffer.with_staged_root(bundle)
+    let second = SavedStateBuffer.with_staged_root(bundle)
+    let pending: Option<SavedBundle> = .Some(SavedBundle { entries:[("main",[2])] })
+    assert first.resolve_startup_bytes(mut pending) is .Some(newer) && newer.as_bytes()[0] == 2
+    assert pending.is_none() && first.take_initial().is_none()
+    assert second.resolve_startup_bytes(mut pending) is .Some(old) && old.as_bytes()[0] == 1
+}
+
+test "decoded bundles reject malformed siblings and count framing in the byte cap" {
+    let bad = SavedBundle { entries:[("main",[1]),("prefs",[])] }
+    assert bad.peek_pending_key_bytes("main").is_none()
+    let long_key = SavedBundle { visible_stack:[std.text.repeat("é",129)],entries:[("main",[1])] }
+    assert long_key.peek_pending_key_bytes("main").is_none()
+    let exact = SavedBundle { entries:[("main",Vec.filled<u8>(262080,1))] }
+    assert exact.peek_pending_key_bytes("main").is_some()
+    let over = SavedBundle { entries:[("main",Vec.filled<u8>(262081,1))] }
+    assert over.peek_pending_key_bytes("main").is_none()
+    let raw = SavedBundle { entries:[("main",Vec.filled<u8>(262144,1))],raw_root:true }
+    assert raw.peek_pending_key_bytes("main").is_some()
+    assert raw.peek_pending_key_bytes("prefs").is_none()
+}
+
+test "taking window payloads preserves duplicate key order and leaves the stack" {
+    let bundle = SavedBundle { visible_stack:["main","prefs"],
+        entries:[("prefs",[1]),("main",[2]),("prefs",[3]),("prefs",[4])] }
+    assert bundle.take_entry("other").is_none()
+    assert bundle.take_entry("prefs") is .Some(first) && first.as_bytes()[0] == 1
+    assert bundle.take_root_bytes() is .Some(root) && root.as_bytes()[0] == 2
+    assert bundle.take_root_bytes().is_none()
+    assert bundle.take_entry("prefs") is .Some(second) && second.as_bytes()[0] == 3
+    assert bundle.take_entry("prefs") is .Some(last) && last.as_bytes()[0] == 4
+    assert bundle.entries.is_empty() && !bundle.is_empty()
+}
+
+test "invalid startup staging clears stale bytes while invalid live events preserve them" {
+    let pending: Option<SavedBundle> = .None
+    assert stage_pending_bundle(mut pending,.Some(SavedBundle { entries:[("main",[1])] }))
+    let over = SavedBundle { raw_root:true,entries:[("main",Vec.filled<u8>(262145,1))] }
+    assert !stage_pending_bundle(mut pending,.Some(move over))
+    assert pending.is_none()
+    assert stage_pending_bundle(mut pending,.Some(SavedBundle { entries:[("main",[2])] }))
+    assert !stage_pending_bundle(mut pending,.None) && pending.is_none()
+    let live: SavedStateBuffer = .{}
+    assert !live.prepare_restore(false,[3])
+    assert !live.prepare_restore(false,[])
+    assert live.take_initial() is .Some(saved) && saved.as_bytes()[0] == 3
+}

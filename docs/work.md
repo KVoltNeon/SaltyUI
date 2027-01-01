@@ -2,7 +2,7 @@
 
 [with_work](../src/work.blood) starts one structured child task. Its first callback computes an owned, portable result. The second callback runs on the caller thread and may borrow a Work mailbox for the lifetime of an application. The channel has one slot and one result. Both the channel and the cancellation source close after the child joins.
 
-Use std.tasks.PoolTasks for native desktop work. Keep window handles, native services and mutable view state in the second callback. A worker should check stop.is_cancelled() between bounded chunks. Cancellation cannot interrupt an arbitrary blocking foreign call. Returning from the consumer requests cancellation and waits for that child to finish.
+Use std.tasks.PoolTasks for native desktop work. Keep window handles, native services and mutable view state in the second callback. The worker runs once even when the consumer returns before the worker starts. Cancellation suppresses delivery. Check stop.is_cancelled() at entry and between bounded chunks to skip unnecessary work. Cancellation cannot interrupt an arbitrary blocking foreign call. Returning from the consumer requests cancellation and waits for that child to finish.
 
 ## Desktop example
 
@@ -52,9 +52,10 @@ pub fn main() -> u8 {
 
 | Operation | Effect |
 | --- | --- |
+| work.is_pending() | Checks for outstanding delivery without taking the result. Returns false once queued, taken or cancelled. |
 | work.poll() | Takes a ready value without waiting. An empty open channel gives Pending. |
 | work.wait(timeout_ns) | Waits up to the requested number of nanoseconds. Use in checks or worker code where blocking is acceptable. |
-| work.cancel() | Signals the worker and closes delivery. Repeated calls are safe. Unread values are discarded at teardown. |
+| work.cancel() | Signals the worker and closes delivery. Repeated calls are safe. Cancellation discards a queued reply immediately. |
 | Ready(value) | Caller receives ownership once. Further polling reports Finished unless cancelled. |
 | Cancelled | Cancellation suppresses any unread result. |
 | Finished | The mailbox closed and contains no result. |

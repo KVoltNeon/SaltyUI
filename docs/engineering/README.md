@@ -14,6 +14,28 @@ Keep a short, versioned record per release. Link small reproducible cases and po
 | Sona performance | [Locked builds and rotating desktop runs](music-reference.md#performance-replay) | Exercise a changing element inside a scrolling clip. Require an actual reuse count and raw pixel comparison. |
 | Motion across apps | [Framework review against pinned Rune](motion-review.md) · [Reversal results](music-reference.md#reversal-and-playback-cpu) | Test discovery in a fresh non-media brief. Track manual matching between scroll areas. |
 
+## 0.5.0 agent workflow trial
+
+On Arch Linux x86-64 with BLOOD 0.0.27, the three startup files fell from 63,246 to 10,497 bytes against `46bf817`. Keep the [subsystem rows](../agent-routes.md) on demand and use [focused Rune lookup](../agent-map.md) for one capability. Full audit counts stayed at 50 missing and 142 partial.
+
+Compare `python -B tools/check_changed.py --jobs 1 --run --paths src/wheel_picker.blood` with and without `--brief` under the [local limiter](../../BOARD.md). The same three commands and 97 tests passed in 1.6 s each, printing 23,787 versus 767 bytes. The held-out `src/details.blood` pair passed 51 tests each, printing 23,655 versus 684 bytes (5.6 and 1.1 s in run order). Cache warmth confounds timing. Bytes measure potential context, not billed usage. Keep verbose mode for streaming. Tail-only output lost planning context, so retain skipped names and one full log. Recheck on Windows at release.
+
+The direct Linux compiler missed GTK headers. The existing wrapper passed all five wheel cases on retry. The 9.1 GiB in parity study targets included retained executables. Reject blanket deletion. Removing verified Cargo intermediates in two targets and a separate cache probe reclaimed 2,515,779,584 bytes. All 65 retained output files matched prior SHA-256 hashes.
+
+**Storage follow-up.** On this Linux host the next cleanup reduced 61.70 GB to 2.47 GB active plus 7.08 GB archived (9.54 GB combined before rounding). GNU tar compared all seven compressed groups against their originals. A streamed copy of `team-b/tables/REPORT.md` matched byte for byte. Keep the read-only baseline. N01 through N12 share only identical read-only Git packfiles by hard link. Pack hashes, HEAD and working tree status matched before and after. Use the [storage check](../agent-map.md#disk-use) and [local archive location](../../BOARD.md#preserve-for-later-work). Windows usage remains unmeasured.
+
+## Parallel port trial
+
+On Linux with BLOOD 0.0.27 the [viewer and editor run](rune-parity.md#viewer-and-editor-comparison) shared one probe. Nine additional medium Astra leads each took one feature and assigned three more to medium workers. All ten groups used separate module and test files. Workspace parsing exposed unrelated in-progress edits even for a single test path. Eight temporary compiler workspaces added about 167 MB of disposable cache. The final shared run covered the same 175 new tests and 27 dependency tests in one invocation. Keep distinct ownership, one compiler queue and a final combined run. Prefer grouped test files after sources parse over repeated isolated copies. Preserve isolated design trials. Wall time and usage savings remain unmeasured.
+
+For the [single slider](rune-parity.md#slider-trace), one Linux release build served 12 width, theme and mode combinations. An independent stock capture matched the 45 wide light continuous frames, trees and semantics. Reuse the binary for these cases. Keep other controls unverified and reject direct timing comparisons across unlike capture paths.
+
+Extending that slider run to 72 combinations exposed a missed final live edit on every release despite matching displayed values. Compare ordered callbacks, numeric accessibility ranges and rendered frames separately. Run `./blood.sh check` before replaying tests after moving a definition. A cross-file method failure took over two minutes through the test runner and seconds through the checker. Reuse optimized drivers only after verifying batch outputs. Keep the [performance boundaries](rune-parity.md#slider-trace) explicit. Subscription savings remain unmeasured.
+
+The [slider renderer trial](rune-parity.md#slider-rendering-and-gpu-cost) rejected a fast Rune driver after its disabled control differed in every test frame. Verify layer support on a small trace before timing a reference. Compare the worst frame as well as the mean. One change improved the exact pixel count while increasing peak error from 24 to 85. Retain an uncached control until every optimized capture agrees with it. Reuse the same release executable for wall time and separate GPU timestamp runs.
+
+The [slider scale trial](rune-parity.md#slider-density-and-live-input) reused 270 old frames to validate a new capture driver before adding scales and titles. Compare logical positions, physical edges, label ink and callbacks separately. Rounding only the center failed at fractional scales. Keep render time and input-to-visible latency as separate checks. An extra GTK queue delay reversed the original offscreen ranking. Test an immediate redraw in isolation before limiting it to captured slider movement. For static caption trials reuse one executable, vary the pen phase and score the title strips first. A finer outline alone made the result worse. Retain only changes that survive the full interaction trace.
+
 ## Entry template
 
 - **Scope and baseline.** Name the release, task, pin, environment, model, tool budget and fixed quality checks. Identify comparable prior work.

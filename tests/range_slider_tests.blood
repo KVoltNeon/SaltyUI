@@ -8,11 +8,13 @@ priv struct SliderRangeProbe {
     priv values: SliderRange = .{ low:25.0,high:75.0,max:100.0,step:5.0,gap:10.0 }
     priv disabled: bool = false
     priv scroll: bool = false
+    priv rtl: bool = false
 }
 
 impl Application for SliderRangeProbe {
     fn view(app: SliderRangeProbe, mut f: Frame) {
-        let clip = range_slider("clip","Clip",app.values,ClipHandle.Start,ClipHandle.End,.{ disabled:app.disabled })
+        let clip = range_slider("clip","Clip",app.values,ClipHandle.Start,ClipHandle.End,.{ disabled:app.disabled },
+            "Minimum","Maximum","","",.Regular,app.rtl)
         let content = if app.scroll {
             col().named("tracks").scroll()
                 .child(button("previous","Previous",ClipHandle.Start).h(24.0))
@@ -285,4 +287,105 @@ test "a malformed interval cannot displace live handles or publish a partial ran
         f.commit()
         assert f.tab_order() == [low,high] && f.access.len() == 3
     }
+}
+
+test "range handle value text stays separate from numeric editing" {
+    for width in [118.0f32,480.0f32] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,32.0))
+        let pair = SliderRange { low:20.0,high:80.0,max:100.0,step:10.0,gap:10.0 }
+        let clip = range_slider("clip","Clip",pair,ClipHandle.Start,ClipHandle.End,.{},
+            "Start","End","20%","80%").w(width).h(24.0)
+        assert f.show_actions<ClipHandle>(col().child(move clip))
+        f.commit()
+        let exposed = std.text.from_utf8_lossy(f.access.strings.view_of())
+        assert exposed.contains("Start\u{0}20%\u{0}") && exposed.contains("End\u{0}80%\u{0}")
+        let low = f.path(["clip","low"])
+        let high = f.path(["clip","high"])
+        assert f.access.range(low) is .Some(a) && a.current == 20.0 && a.min == 0.0 && a.max == 70.0 && a.step == 10.0
+        assert f.access.range(high) is .Some(b) && b.current == 80.0 && b.min == 30.0 && b.max == 100.0 && b.step == 10.0
+        assert f.request_focus(low)
+        let right = Event { kind:.KeyDown,data:.{ key:39 } }
+        assert pair.handle(right,f,ClipHandle.Start,ClipHandle.End)
+        assert pair.low == 30.0 && pair.high == 80.0
+        let request = Event { kind:.Adjust,data:.{ key:high,x:0.0 } }
+        assert pair.handle(request,f,ClipHandle.Start,ClipHandle.End)
+        assert pair.high == 40.0 && pair.low == 30.0
+        let increment = Event { kind:.Adjust,data:.{ key:low,delta:1.0 } }
+        assert !pair.handle(increment,f,ClipHandle.Start,ClipHandle.End)
+    }
+}
+
+test "locked range handles remain readable without publishing empty intervals" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,32.0))
+    let pair = SliderRange { low:0.0,high:1.0,gap:1.0 }
+    let clip = range_slider("clip","Clip",pair,ClipHandle.Start,ClipHandle.End).w(200.0).h(24.0)
+    assert f.show_actions<ClipHandle>(col().child(move clip))
+    f.commit()
+    for name in ["low","high"] {
+        let key = f.path(["clip",name])
+        assert f.access.find(key,.Slider).is_some() && f.access.range(key).is_none()
+    }
+}
+
+test "keyboard and assistive range steps snap before narrowing the halfway sum" {
+    let app = SliderRangeProbe { values:.{ low:0.15,high:0.9,step:0.1 } }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,32.0))
+    draw(app,mut f,.{ width:200.0,height:32.0 })
+    let low = f.path(["clip","low"])
+    assert f.request_focus(low)
+    for event in [Event { kind:.KeyDown,data:.{ key:39 } },Event { kind:.Adjust,data:.{ key:low,delta:1.0 } }] {
+        let values = app.values
+        assert values.handle(event,f,ClipHandle.Start,ClipHandle.End)
+        assert values.low == 0.3 && values.high == 0.9
+    }
+}
+
+test "range gap checks retain the exact separation of opposite signed endpoints" {
+    let values = ordered_range(.{ low:-0.1,high:0.9,min:-1.0,max:1.0,gap:1.0 })
+    assert values.low == 0.9f32-1.0f32 && values.high == 0.9
+    assert values.high.to_f64()-values.low.to_f64() == 1.0
+}
+
+test "range handles share Rune hit height and knob geometry across all five sizes" {
+    let pair = SliderRange { low:0.0,high:1.0 }
+    for width in [118.0f32,480.0f32] {
+        for size in [SliderSize.Mini,.Small,.Regular,.Large,.ExtraLarge] {
+            let f = Frame.new(0,0,Rect.new(0.0,0.0,width,64.0))
+            let clip = range_slider("clip","Clip",pair,ClipHandle.Start,ClipHandle.End,.{},
+                "Start","End","","",size).w(width)
+            assert f.show_actions<ClipHandle>(col().child(move clip))
+            f.commit()
+            assert f.sliders.len() == 2
+            let radius: f32 = match size {
+                .Mini => 6.0, .Small => 7.0, .Regular => 9.0, .Large => 10.0, .ExtraLarge => 12.0
+            }
+            for t in f.sliders {
+                let .Some(n) = f.access.entry(t.key) else { assert false; return }
+                assert n.height == size.height() && n.width == width*0.5
+                assert slider_spec(live_slider(t),t.value).knob == radius*2.0
+            }
+        }
+    }
+}
+
+test "RTL range mirrors the hit split and grabbed offset while retaining logical tab order" {
+    let app = SliderRangeProbe { rtl:true }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,118.0,32.0))
+    f.set_reduced_motion(true)
+    draw(app,mut f,.{ width:118.0,height:32.0 })
+    let low = f.path(["clip","low"])
+    let high = f.path(["clip","high"])
+    assert f.tab_order() == [low,high] && f.hit(84.0,12.0) == low && f.hit(34.0,12.0) == high
+    interval_event(mut app,mut f,.Down,1,80.0)
+    interval_event(mut app,mut f,.Move,0,60.0)
+    assert app.values.low == 45.0 && app.values.high == 75.0
+    interval_event(mut app,mut f,.Up,1,60.0)
+    if f.focus != low { assert f.request_focus(low) }
+    interval_event(mut app,mut f,.KeyDown,39)
+    assert app.values.low == 40.0
+    interval_event(mut app,mut f,.KeyDown,38)
+    assert app.values.low == 45.0
+    interval_event(mut app,mut f,.KeyDown,37)
+    assert app.values.low == 50.0
+    assert f.target_bounds(low) == .Some(Rect.new(46.5,0.0,71.5,24.0))
 }

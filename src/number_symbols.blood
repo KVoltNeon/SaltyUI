@@ -1,0 +1,112 @@
+namespace salty
+
+// Rune 4db55851, rune-headless/number_field/{grouping,spec}. MIT, see NOTICE.md.
+// Copyright 2026 Anomaly.
+
+/// Unicode scalar values for numeric editing. Zero disables optional separators.
+/// A period is accepted as an additional decimal unless used for grouping.
+@derive(Copy,Eq)
+pub struct DecimalSymbols {
+    pub decimal: u32 = 46
+    pub alternate: u32 = 0
+    pub group: u32 = 0
+}
+
+priv fn number_separator(c: u32) -> bool {
+    c >= 32 && c <= 0x10ffff && !(c >= 0xd800 && c <= 0xdfff) &&
+        !(c >= 127 && c <= 159) && c != 43 && c != 45 && !(c >= 48 && c <= 57)
+}
+
+priv fn clean_symbols(symbols: DecimalSymbols) -> DecimalSymbols {
+    let s = symbols
+    if !number_separator(s.decimal) || std.text.is_whitespace(std.text.Char(s.decimal)) { s.decimal = 46 }
+    if !number_separator(s.group) || s.group == s.decimal { s.group = 0 }
+    if !number_separator(s.alternate) || std.text.is_whitespace(std.text.Char(s.alternate)) ||
+        s.alternate == s.group || s.alternate == s.decimal || s.alternate == 46 { s.alternate = 0 }
+    s
+}
+
+priv fn space_group(c: std.text.Char) -> bool { c == 32 || c == 160 || c == 0x202f || c == 0x2009 }
+
+priv fn number_group(c: std.text.Char, group: u32) -> bool {
+    group != 0 && (c == std.text.Char(group) || space_group(c) && space_group(std.text.Char(group)) ||
+        (c == 39 || c == 0x2019) && (group == 39 || group == 0x2019))
+}
+
+priv fn number_point(c: std.text.Char, s: DecimalSymbols) -> bool {
+    c == std.text.Char(s.decimal) || c == 46 && s.group != 46 || s.alternate != 0 && c == std.text.Char(s.alternate)
+}
+
+priv fn has_number_point(text: str, s: DecimalSymbols) -> bool {
+    for c in text.chars() { if number_point(c,s) { return true } }
+    false
+}
+
+priv fn number_symbol(c: u32) -> str {
+    let text = ""
+    std.text.push_char(mut text,std.text.Char(c))
+    move text
+}
+
+// Rune keeps a trailing space-like group only for an unfinished integer.
+// A pasted fraction followed by whitespace remains a complete number.
+priv fn draft_digits(raw: str, s: DecimalSymbols) -> view str {
+    let grouped = space_group(std.text.Char(s.group))
+    let chars = std.text.chars(raw)
+    let start = 0u64
+    let end = 0u64
+    let tail = 0u64
+    while chars.next() is .Some(c) {
+        if !std.text.is_whitespace(c) { end = chars.at }
+        else if end == 0 { start = chars.at }
+        if c != 9 && c != 10 && c != 13 { tail = chars.at }
+    }
+    if end == 0 { return raw[0..0] }
+    if grouped && tail > end && normalize_digits(raw[start..tail],s) is .IncompleteGroup {
+        return raw[start..tail]
+    }
+    raw[start..end]
+}
+
+// Rune accepts variable-width digit groups while editing and writes groups
+// of three on commit. A trailing group can be continued but cannot be parsed.
+priv enum NumericInput { IncompleteGroup, Invalid, Plain(str) }
+
+priv fn normalize_digits(text: str, s: DecimalSymbols) -> NumericInput {
+    let plain = ""
+    let point = false
+    let after_group = false
+    let digit = false
+    for c in text.chars() {
+        if c >= 48 && c <= 57 {
+            digit = true
+            after_group = false
+            std.text.push_char(mut plain,c)
+        } else if (c == 43 || c == 45) && plain.is_empty() {
+            std.text.push_char(mut plain,c)
+        } else if !point && !after_group && number_point(c,s) {
+            plain.push(".")
+            point = true
+        } else if !point && digit && !after_group && number_group(c,s.group) {
+            after_group = true
+        } else { return .Invalid }
+    }
+    if after_group { return .IncompleteGroup }
+    .Plain(move plain)
+}
+
+priv fn display_digits(move plain: str, s: DecimalSymbols) -> str {
+    if s.group == 0 && s.decimal == 46 { return move plain }
+    let end = std.text.find_sub_in(plain,0,plain.len(),".") ?? plain.len()
+    let first = if plain.starts_with("-") || plain.starts_with("+") { 1u64 } else { 0 }
+    let text = ""
+    for i in 0..end {
+        if s.group != 0 && i > first && (end-i)%3 == 0 { std.text.push_char(mut text,std.text.Char(s.group)) }
+        text.push(plain[i..i+1])
+    }
+    if end < plain.len() {
+        std.text.push_char(mut text,std.text.Char(s.decimal))
+        text.push(plain[end+1..])
+    }
+    move text
+}

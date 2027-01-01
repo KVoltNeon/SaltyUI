@@ -1,0 +1,254 @@
+namespace salty
+
+// Rune Headless 4db55851 node_graph/tests.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+priv fn graph_sample(id: str, x: f32, y: f32) -> GraphNode {
+    GraphNode.new(id,id,.{ x,y }).size(160.0,80.0)
+}
+
+test "node graph unbounded pan zoom roundtrip fit and viewport snapshot" {
+    let g = NodeGraphState.new()
+    g.add_node(graph_sample("a",-200.0,-100.0))
+    g.add_node(graph_sample("b",600.0,300.0))
+    let initial = g.measure_viewport(.{ x:800.0,y:600.0 },20.0,0.25,8.0)
+    assert initial.0 == 1.0 && initial.1.x == 0.0 && initial.1.y == 0.0
+    let snapshot = g.viewport_snapshot()
+    assert g.camera.pan_by(.{ x:2400.0,y:-1800.0 })
+    let anchor = Point { x:310.0,y:220.0 }
+    let before = g.screen_to_world(anchor)
+    assert g.camera.zoom_at(2.25,anchor)
+    let after = g.screen_to_world(anchor)
+    assert (before.x-after.x).abs() < 0.01 && (before.y-after.y).abs() < 0.01
+    let screen = g.world_to_screen(after)
+    assert (screen.x-anchor.x).abs() < 0.01 && (screen.y-anchor.y).abs() < 0.01
+    g.fit_graph()
+    assert g.graph_bounds() == .Some(Rect.new(-200.0,-100.0,960.0,480.0))
+    let center = g.world_to_screen(.{ x:280.0,y:140.0 })
+    assert (center.x-400.0).abs() < 0.01 && (center.y-300.0).abs() < 0.01
+    assert (g.scale()-760.0/960.0).abs() < 0.00001
+    g.restore_viewport(snapshot)
+    let .Held { scale,pan } = g.viewport_snapshot().view else { assert false; return }
+    assert scale == 1.0 && pan.x == 0.0 && pan.y == 0.0
+}
+
+test "node graph viewport culling respects overscan and preserves draw order" {
+    let g = NodeGraphState.new()
+    g.add_node(graph_sample("near",-50.0,-20.0))
+    g.add_node(graph_sample("edge",430.0,0.0))
+    g.add_node(graph_sample("far",2000.0,2000.0))
+    let viewport = Point { x:800.0,y:600.0 }
+    let _ = g.measure_viewport(viewport,0.0,0.25,8.0)
+    assert g.visible_world_rect(viewport,std.f32.NAN) == Rect.new(-399.5,-299.5,800.0,600.0)
+    assert g.visible_node_ids(viewport,0.0) == ["near"]
+    assert g.visible_node_ids(viewport,80.0) == ["near","edge"]
+    g.add_node(graph_sample("near",400.5,0.0))
+    assert g.visible_node_ids(viewport,-5.0) == ["near"]
+    assert g.visible_node_ids(viewport,80.0) == ["near","edge"]
+}
+
+test "node graph bounds skip nonfinite rectangles and clamp span" {
+    let g = NodeGraphState.new()
+    assert g.graph_bounds().is_none() && g.selection_bounds().is_none()
+    let bad = graph_sample("nan",0.0,0.0)
+    bad.position.x = std.f32.NAN
+    g.add_node(move bad)
+    let infinite = graph_sample("inf",0.0,0.0)
+    infinite.size.x = std.f32.INFINITY
+    g.add_node(move infinite)
+    assert g.select_node("nan",false) && g.selection_bounds().is_none() && g.graph_bounds().is_none()
+    g.add_node(graph_sample("ok",10.0,20.0))
+    assert g.select_node("ok",true)
+    assert g.selection_bounds() == .Some(Rect.new(10.0,20.0,160.0,80.0))
+    g.add_node(graph_sample("wide",std.f32.MAX,0.0))
+    g.add_node(graph_sample("neg",-std.f32.MAX,0.0))
+    assert g.graph_bounds() == .Some(Rect.new(-std.f32.MAX,0.0,std.f32.MAX,100.0))
+}
+
+test "node graph selection fits parent relative nodes and falls back to the graph" {
+    let g = NodeGraphState.new()
+    let _ = g.measure_viewport(.{ x:400.0,y:300.0 },0.0,0.25,8.0)
+    assert g.camera.pan_by(.{ x:100.0,y:50.0 })
+    g.fit_selection()
+    assert g.camera.resolved().1.x == 0.0
+    g.add_node(graph_sample("parent",100.0,50.0))
+    g.add_node(graph_sample("child",800.0,50.0).parent("parent"))
+    assert !g.select_node("missing",false)
+    assert g.select_node("child",false) && !g.select_node("child",false)
+    assert g.selection_bounds() == .Some(Rect.new(900.0,100.0,160.0,80.0))
+    g.fit_selection()
+    let center = g.world_to_screen(.{ x:980.0,y:140.0 })
+    assert center.x == 200.0 && center.y == 150.0 && g.scale() == 1.0
+    assert g.select_node("child",true) && !g.is_node_selected("child")
+    g.fit_selection()
+    assert (g.scale()-400.0/960.0).abs() < 0.00001
+    assert node_el_key("g","a") == "g:node:a" && port_el_key("g","a","in") == "g:port:a:in"
+    assert edge_el_key("g","e") == "g:edge:e" && edge_label_el_key("g","e") == "g:edge-label:e"
+}
+
+test "node graph marquee uses world bounds and adds without toggling" {
+    let g = NodeGraphState.new()
+    let parent = graph_sample("group",100.0,80.0)
+    parent.selectable = false
+    g.add_node(move parent)
+    g.add_node(graph_sample("child",40.0,20.0).parent("group"))
+    g.add_node(graph_sample("other",0.0,0.0))
+    let r = normalize_rect(.{ x:340.0,y:190.0 },.{ x:300.0,y:180.0 })
+    assert r == Rect.new(300.0,180.0,40.0,10.0)
+    assert g.select_in_rect(r,false) && g.is_node_selected("child")
+    assert !g.select_in_rect(r,true) && !g.select_in_rect(r,false)
+    assert g.select_in_rect(Rect.new(100.0,80.0,0.0,0.0),true)
+    assert g.is_node_selected("child") && g.is_node_selected("other") && !g.is_node_selected("group")
+    assert g.select_in_rect(r,false) && !g.is_node_selected("other")
+    assert g.select_all() && !g.select_all() && !g.is_node_selected("group")
+    assert g.select_in_rect(Rect.new(-10.0,-10.0,1.0,1.0),false) && !g.clear_selection()
+}
+
+test "node graph snap spacing validates each axis independently" {
+    let p = Point { x:13.0,y:-11.0 }
+    let both = snap_point(p,.Some(16.0))
+    let neither = snap_point(p,.None)
+    let y = snap_point_xy(p,.Some(Point { x:std.f32.NAN,y:2.0 }))
+    let x = snap_point_xy(p,.Some(Point { x:2.0,y:-1.0 }))
+    assert both.x == 16.0 && both.y == -16.0
+    assert neither.x == p.x && neither.y == p.y
+    assert y.x == 13.0 && y.y == -12.0
+    assert x.x == 14.0 && x.y == -11.0
+}
+
+test "node graph nudges root-most draggable selections with one world snap and replays cancellation" {
+    let g = NodeGraphState.new()
+    let group = graph_sample("group",3.0,5.0)
+    group.draggable = false
+    g.add_node(move group)
+    g.add_node(graph_sample("child",10.0,9.0).parent("group"))
+    g.add_node(graph_sample("inner",1.0,2.0).parent("child"))
+    g.add_node(graph_sample("peer",31.0,20.0))
+    assert g.select_all()
+    g.set_snap_grid_xy(.Some(Point { x:8.0,y:std.f32.NAN }))
+    assert g.snap_grid().is_none()
+    let .Some(change) = g.nudge_selection(.{ x:2.0,y:4.0 }) else { assert false; return }
+    let .MoveNodes { phase,moves } = change else { assert false; return }
+    assert phase == .Commit && moves.len() == 2 && moves[0].id == "child" && moves[1].id == "peer"
+    assert moves[0].from.x == 10.0 && moves[0].to.x == 13.0 && moves[1].to.x == 34.0
+    let .Some(p) = g.world_position("inner") else { assert false; return }
+    assert p.x == 17.0 && p.y == 20.0
+    assert g.nudge_selection(.{ x:1.0,y:std.f32.NAN }).is_none()
+    g.apply_change(.MoveNodes { phase:.Cancel,moves:moves.clone() })
+    let .Some(restored) = g.world_position("inner") else { assert false; return }
+    assert restored.x == 14.0 && restored.y == 16.0
+    g.set_snap_grid(.Some(8.0))
+    assert g.snap_grid() == .Some(8.0)
+    let .Some(local) = g.move_node("child",.{ x:10.0,y:9.0 },true) else { assert false; return }
+    assert local.to.x == 8.0 && local.to.y == 8.0
+    assert g.move_node("child",.{ x:8.0,y:8.0 },false).is_none()
+}
+
+test "node graph port wiring validation and cycle rejection" {
+    let g = NodeGraphState.new()
+    g.add_node(graph_sample("a",0.0,0.0).port(PortSpec.input("in","In").data_type("number"))
+        .port(PortSpec.output("out","Out").data_type("number").max_connections(2))
+        .port(PortSpec.output("str_out","Text").data_type("string")))
+    g.add_node(graph_sample("b",200.0,0.0).port(PortSpec.input("in","In").data_type("number").max_connections(1))
+        .port(PortSpec.output("out","Out").data_type("number")))
+    g.add_node(graph_sample("c",400.0,0.0).port(PortSpec.input("in","In").data_type("number"))
+        .port(PortSpec.input("any_in","Any")).port(PortSpec.output("out","Out").data_type("number")))
+    let a = PortEndpoint.new("a","out")
+    let b = PortEndpoint.new("b","in")
+    let c = PortEndpoint.new("c","out")
+    let back = PortEndpoint.new("a","in")
+    assert g.validate_connection(PortEndpoint.new("missing","out"),b) is .Err(.MissingNode(_))
+    assert g.validate_connection(PortEndpoint.new("a","nope"),b) is .Err(.MissingPort(_))
+    assert g.validate_connection(a,back) is .Err(.SelfLoop)
+    assert g.validate_connection(a,c) is .Err(.SameDirection(.Output))
+    assert g.validate_connection(PortEndpoint.new("a","str_out"),b) is .Err(.TypeMismatch { .. })
+    assert g.validate_connection(PortEndpoint.new("a","str_out"),PortEndpoint.new("c","any_in")) is .Ok(_)
+    let .Ok(edge) = g.connect(b,a) else { assert false; return }
+    assert edge.from == a && edge.to == b && edge.id == "e-1" && edge.tone == .Accent
+    assert g.connect(a,b) is .Err(.DuplicateEdge)
+    g.set_allow_parallel_edges(true)
+    assert g.connect(a,b) is .Err(.PortFull { .. })
+    assert g.connect(PortEndpoint.new("b","out"),PortEndpoint.new("c","in")) is .Ok(_)
+    assert !g.has_cycle() && g.would_create_cycle("c","a")
+    assert g.connect(c,back) is .Err(.WouldCreateCycle)
+    assert g.edges().len() == 2 && connection_count(g.edges(),b) == 1
+    g.set_allow_cycles(true)
+    assert g.connect(c,back) is .Ok(_)
+    assert g.has_cycle() && g.edges()[2].id == "e-3"
+    assert g.connect(a,back) is .Err(.SelfLoop)
+    g.set_allow_self_loops(true)
+    assert g.connect(a,back) is .Ok(_)
+}
+
+test "node graph deletion deduplicates incident edges and replays connections" {
+    let g = NodeGraphState.new()
+    for id in ["a","b","c"] {
+        g.add_node(graph_sample(id,10.0,10.0).port(PortSpec.input("in","In")).port(PortSpec.output("out","Out")))
+    }
+    let a = PortEndpoint.new("a","out")
+    let c = PortEndpoint.new("c","in")
+    assert g.connect(a,PortEndpoint.new("b","in")) is .Ok(_)
+    assert g.connect(PortEndpoint.new("b","out"),c) is .Ok(_)
+    assert g.select_node("b",false) && g.select_edge("e-1",true)
+    let changes = g.delete_selection()
+    assert g.edges().is_empty() && g.world_position("b").is_none() && changes.len() == 2
+    let .RemoveNodes { ids,removed_edges } = changes[0] else { assert false; return }
+    assert ids.len() == 1 && ids[0] == "b" && removed_edges.len() == 2
+    assert changes[1] is .SelectionChanged { .. }
+    assert !g.is_edge_selected("e-1") && g.delete_selection().is_empty()
+    g.apply_change(.Connect { edge:GraphEdge.new("e-3",a,c) })
+    g.apply_change(.Connect { edge:GraphEdge.new("e-3",a,c) })
+    assert g.edges().len() == 1 && g.select_edge("e-3",false)
+    assert g.select_in_rect(Rect.new(500.0,500.0,1.0,1.0),false) && !g.is_edge_selected("e-3")
+    g.set_allow_parallel_edges(true)
+    let .Ok(next) = g.connect(a,c) else { assert false; return }
+    assert next.id == "e-4"
+    let removed = g.remove_edges(["e-4","e-4","missing","e-3"])
+    assert removed.len() == 2 && removed[0] == "e-4" && removed[1] == "e-3"
+}
+
+test "node graph removing an ancestor preserves child geometry and shifted selection" {
+    let g = NodeGraphState.new()
+    g.add_node(graph_sample("root",10.0,20.0))
+    g.add_node(graph_sample("parent",20.0,40.0).parent("root"))
+    g.add_node(graph_sample("child",5.0,10.0).parent("parent"))
+    assert g.select_node("child",false)
+    assert g.remove_node("parent").is_some() && g.is_node_selected("child")
+    let .Some(p) = g.world_position("child") else { assert false; return }
+    assert p.x == 35.0 && p.y == 70.0
+    g.add_edge(GraphEdge.new("loop",PortEndpoint.new("external","a"),PortEndpoint.new("external","b")))
+    assert g.has_cycle()
+}
+
+priv fn graph_allow_wire(request: ConnectionRequest) -> bool { request.from.port == "out" }
+priv fn graph_deny_wire(request: ConnectionRequest) -> bool { request.from.node == request.to.node }
+
+test "node graph nearest port reports an invalid target before a farther valid one" {
+    let g = NodeGraphState.new()
+    let _ = g.measure_viewport(.{ x:640.0,y:480.0 },0.0,0.25,8.0)
+    let pinned = PortSpec.input("pinned","Pinned")
+    pinned.offset = .Some(0.0)
+    g.add_node(graph_sample("source",0.0,0.0).port(PortSpec.output("out","Out").data_type("number")))
+    g.add_node(graph_sample("near",200.0,0.0).port(move pinned).port(PortSpec.input("in","In").data_type("text")))
+    g.add_node(graph_sample("far",220.0,0.0).port(PortSpec.input("in","In").data_type("number")))
+    let from = PortEndpoint.new("source","out")
+    let .Some(p) = g.port_world_position(PortEndpoint.new("near","in")) else { assert false; return }
+    assert p.x == 200.0 && (p.y-53.0).abs() < 0.001
+    let .Some(hit) = g.nearest_port_target(from,p,graph_allow_wire) else { assert false; return }
+    assert hit.0.node == "near" && !hit.1
+    let q = Point { x:228.0,y:p.y }
+    let .Some(denied) = g.nearest_port_target(from,q,graph_deny_wire) else { assert false; return }
+    assert denied.0.node == "far" && !denied.1
+    g.set_port_snap_radius_in(.Screen,10.0)
+    let .Some(allowed) = g.nearest_port_target(from,q,graph_allow_wire) else { assert false; return }
+    assert allowed.1
+    assert g.camera.zoom_at(2.0,p)
+    assert g.nearest_port_target(from,q,graph_allow_wire).is_none()
+    g.set_port_snap_radius(10.0)
+    assert g.nearest_port_target(from,q,graph_allow_wire).is_some()
+    assert g.select_all()
+    let selected = g.selected_nodes()
+    assert selected[0] == "far" && selected[1] == "near" && selected[2] == "source"
+    let changes = g.delete_selection()
+    let .RemoveNodes { ids,.. } = changes[0] else { assert false; return }
+    assert ids[0] == "far" && ids[2] == "source" && g.nodes().is_empty()
+}

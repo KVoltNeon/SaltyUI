@@ -1,0 +1,163 @@
+namespace salty
+
+// Rune Kit 4db55851 chart/mod.rs, line.rs and bar.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+// Marks use the same 100 by 100 view box for every plot. Strokes and
+// points keep their DIP sizes as the actual plot stretches.
+priv enum ChartMark {
+    Grid(f32,u32)
+    Guide(f32,u32)
+    Dot(Point,f32,u32)
+    Line(Vec<Point>,f32,u32)
+    Bar(Rect,u32)
+    Labels(Vec<str>,u64,Option<u64>,bool,u32,f32)
+}
+
+priv fn chart_canvas(move marks: Vec<ChartMark>) -> El {
+    El { drawing:.Chart(move marks),timing:.Still }
+}
+
+priv fn chart_root(key: str, label: str) -> El {
+    let root = col().named(key).gap(6.0).motion(.Still)
+    root.drawing = .ChartContainer
+    root.role = .Some(.Group)
+    if !label.trim().is_empty() { root.name = label.clone() }
+    move root
+}
+
+priv fn chart_text(words: str, ink: u32, t: WidgetTheme) -> El {
+    text(words).font(t.caption).color(ink).h(16.0).line_height(16.0).motion(.Still)
+}
+
+priv fn chart_key_item(words: str, ink: u32, t: WidgetTheme) -> El {
+    row().gap(4.0).child(el().size(8.0,8.0).radius(2.0).fill(ink)).child(chart_text(words,t.text,t))
+}
+
+priv fn chart_color(t: WidgetTheme, i: u64) -> u32 {
+    match i%5 {
+        0 => if t.accent == t.text { t.focus } else { t.accent }
+        1 => t.success
+        2 => t.warning
+        3 => t.danger
+        _ => t.focus
+    }
+}
+
+priv fn chart_x(i: u64, bands: u64) -> f32 {
+    (i.to_f32()+0.5)/std.num.max(1u64,bands).to_f32()*100.0
+}
+
+priv fn paint_chart(mut f: Frame, area: Rect, marks: Vec<ChartMark>) {
+    if area.is_empty() { return }
+    let sx = area.w/100.0
+    let sy = area.h/100.0
+    for mark in marks {
+        match mark {
+            .Grid(y,ink) => f.scene.fill(Rect.new(area.x,area.y+y*sy-0.5,area.w,1.0),ink)
+            .Guide(x,ink) => f.scene.fill(Rect.new(area.x+x*sx-0.5,area.y,1.0,area.h),ink)
+            .Bar(r,ink) => {
+                if !r.is_empty() { f.scene.fill(Rect.new(area.x+r.x*sx,area.y+r.y*sy,r.w*sx,r.h*sy),ink) }
+            }
+            .Dot(p,d,ink) => {
+                if d.is_finite() {
+                    // Rune line.rs uses a 0.001 view-unit horizontal stroke with round caps.
+                    let x = p.x*sx
+                    let span = (p.x+0.001)*sx-x
+                    f.scene.fill(Rect.new(area.x+x-d*0.5,area.y+p.y*sy-d*0.5,d+span,d),ink,d*0.5)
+                }
+            }
+            .Line(points,width,ink) => {
+                let path = VectorPath.new()
+                for i in 0..points.len() {
+                    let x = area.x+points[i].x*sx
+                    let y = area.y+points[i].y*sy
+                    if i == 0 { path.move_to(x,y) } else { path.line_to(x,y) }
+                }
+                let _ = f.draw_path(path,0,ink,width)
+            }
+            .Labels(names,n,cap,fit,ink,size) => paint_chart_labels(mut f,area,names,n,cap,fit,ink,size)
+        }
+    }
+}
+
+priv fn chart_frame(key: str, scale: ChartScale, labels: [str], move items: Vec<str>, height: f32,
+    move marks: Vec<ChartMark>, auto_fit: bool, cap: Option<u64>, t: WidgetTheme, format: fn(f32) -> str) -> El {
+    let grid: Vec<ChartMark> = []
+    // Rune paints low ticks first, independently of the top-down label layout.
+    for v in scale.ticks {
+        let y = 1.0-chart_frac(scale,v)
+        grid.push(.Grid(y*100.0,if v == 0.0 && scale.lo < 0.0 { t.border } else { t.divider }))
+    }
+    let axis = col().named("y-axis").h(height+16.0).align(.End,.Start).motion(.Still)
+    axis.drawing = .ChartAxis
+    let top = 0.0f32
+    for i in 0..scale.ticks.len() {
+        let v = scale.ticks[scale.ticks.len()-1-i]
+        let y = 1.0-chart_frac(scale,v)
+        let at = std.num.max(y*height,top)
+        let label = chart_text(format(v),t.muted,t).named("y-$i")
+        label.decorative_label = true
+        axis.push(el().h(at-top))
+        axis.push(move label)
+        top = at+16.0
+    }
+    let n = items.len()
+    let hits = row().named("bands").h(height).motion(.Still)
+    hits.role = .Some(.List)
+    hits.drawing = .ChartContainer
+    for i in 0..n {
+        let band = el().named("$key-band-$i").grow().h(height).motion(.Still)
+        band.name = items[i].clone()
+        band.role = .Some(.ListItem)
+        band.group_state.read_only = true
+        band.drawing = .ChartBand(i)
+        hits.push(move band)
+    }
+    let plot = el().named("$key-plot").h(height).motion(.Still)
+        .child(chart_canvas(move grid).named("grid")).child(chart_canvas(move marks).named("marks")).child(move hits)
+    let body = col().grow().child(move plot)
+    if !auto_fit || cap != .Some(0) {
+        let names: Vec<str> = []
+        let visible = false
+        for label in labels {
+            if !label.is_empty() { visible = true }
+            names.push(label.clone())
+        }
+        body.push(el().h(4.0))
+        let strip = if n == 0 || auto_fit && !visible { 0.0f32 } else { 16.0f32 }
+        body.push(chart_canvas([.Labels(move names,n,cap,auto_fit,t.muted,t.caption)]).named("x-axis").h(strip))
+    }
+    row().gap(6.0).align(.Start,.Start).child(move axis).child(move body)
+}
+
+/// Update app-owned hover from the committed band geometry. Pass the chart's
+/// full name path, then feed the index back through hovered(index,true).
+pub fn Frame.chart_hover(f: Frame, path: [str], e: Event, mut index: Option<u64>) -> bool {
+    if !(e.kind is .Move | .Leave | .Down | .Up | .Blur | .Cancel) { return false }
+    let next: Option<u64> = .None
+    // A raw overlay (such as a toast) can own a point without a focus target.
+    if !path.is_empty() && e.kind is .Move | .Down | .Up &&
+        pointer_hit(f,e.data.x,e.data.y,false,true) == .Some(0) && raw_surface(f,e.data.x,e.data.y) == 0 {
+        let key = path[path.len()-1]
+        let root = f.path(path)
+        if root != 0 && f.find_key(root,"$key-plot") is .Some(plot) && f.find_key(plot,"bands") is .Some(bands) {
+            for node in f.access.entries {
+                if node.role != semantic_role(.ListItem) || (node.state & (2 | OFFSCREEN)) != 0 { continue }
+                if !Rect.new(node.x,node.y,node.width,node.height).contains(e.data.x,e.data.y) { continue }
+                if f.ids.keys.lookup("?chart/$bands/${node.key}") is .Some(i) { next = .Some(i); break }
+            }
+            // Horizontal bars enter on individual rows but leave on the whole plot.
+            // Keep the last live row through the gaps and the category-name column.
+            if next.is_none() && index is .Some(old) && f.find_key(plot,"names").is_some() &&
+                f.find_key(bands,"$key-band-$old") is .Some(previous) &&
+                f.ids.keys.lookup("?chart/$bands/$previous") == index &&
+                f.access.find(root,.Group) is .Some(group) && f.access.find(bands,.List) is .Some(rows) &&
+                Rect.new(group.x,rows.y,group.width,rows.height).contains(e.data.x,e.data.y) {
+                next = index
+            }
+        }
+    }
+    if next == index { return false }
+    index = next
+    true
+}

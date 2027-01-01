@@ -481,3 +481,213 @@ test "invalid strip declarations preserve the prior motion, routes and published
     page_event(mut p,mut f,.Down,1,138.0)
     assert p.strip.selected == 2
 }
+
+test "pinned status dots track the empty avatar corner at different row heights" {
+    for height in [28.0f32,40.0f32] {
+        let p = pages(false)
+        p.strip.items[0].pinned = true
+        p.strip.items[0].mark = 0x167248ff
+        let f = page_frame()
+        let theme = WidgetTheme.dark()
+        theme.height = height
+        let strip = f.tab_strip(p.strip,f.bounds.w,PageCommand.Strip,theme)
+        assert f.show_actions<PageCommand>(col().child(move strip),theme)
+        f.commit()
+        let first = page_key(f,1)
+        assert f.access.find(first,.Tab,.{ selected:true }) is .Some(tab) && tab.width == 36.0
+        assert f.scene.commands.any({ c => c is .Box { rect,color,.. } &&
+            color == 0x167248ff && rect == Rect.new(23.0,height*0.5-11.0,6.0,6.0) })
+        assert f.hit(26.0,height*0.5-8.0) == first
+    }
+}
+
+test "custom tab avatars replace icons without adding names or targets" {
+    let p = pages(false)
+    let face = el().size(16.0,16.0).fill(0x115599ff).radius(8.0)
+        .child(text("AJ").font(9.0).center()).child(image("missing.jpg").radius(8.0))
+    p.strip.items[0] = Tab { key:1,label:"Overview",pinned:true,icon:Icon.play() }.avatar(move face)
+    let f = page_frame()
+    for width in [124.0f32,748.0f32] {
+        page_paint(p,mut f,f.time_ns+1,width)
+        let first = page_key(f,1)
+        assert f.hit(18.0,14.0) == first && f.tab_order().len() == 1
+        assert !std.text.from_utf8_lossy(f.access.strings.view_of()).contains("AJ")
+        assert f.scene.commands.any({ c => c is .Box { color,rect,.. } &&
+            color == 0x115599ff && rect == Rect.new(10.0,6.0,16.0,16.0) })
+        assert f.scene.commands.any({ c => c is .Premium { kind,radius,.. } && kind == 15 && radius == 8.0 })
+    }
+}
+
+test "a tab avatar rejects an independent action" {
+    let p = pages(false)
+    p.strip.items[0] = Tab { key:1,label:"Overview" }.avatar(el().press("Nested",PageCommand.Other))
+    let f = page_frame()
+    let _ = f.tab_strip(p.strip,f.bounds.w,PageCommand.Strip,WidgetTheme.light())
+    assert f.issue() is .Some(issue) && issue.property == "avatar"
+}
+
+test "manual tab movement skips disabled items and waits for Space or Enter" {
+    let p = pages(false)
+    let f = page_frame()
+    p.strip.activation = .Manual
+    p.strip.items[1].disabled = true
+    page_paint(p,mut f)
+    page_event(mut p,mut f,.KeyDown,9)
+    page_event(mut p,mut f,.KeyDown,39)
+    page_event(mut p,mut f,.KeyDown,40)
+    page_paint(p,mut f,100000000)
+    assert f.focus == page_key(f,3) && p.strip.selected == 1 && p.selects == 0
+    assert f.tab_order().len() == 1 && f.tab_order()[0] == f.focus
+    assert f.access.find(f.focus,.Tab,.{ focused:true }).is_some()
+    assert f.snapshot().nodes.any({ n => n.role == "tabpanel" && n.label == "Overview" })
+    page_event(mut p,mut f,.KeyDown,32)
+    page_event(mut p,mut f,.KeyUp,32)
+    assert p.strip.selected == 3 && p.selects == 1
+    page_event(mut p,mut f,.KeyDown,36)
+    page_paint(p,mut f,200000000)
+    assert f.focus == page_key(f,1) && p.strip.selected == 3
+    page_event(mut p,mut f,.KeyDown,13)
+    page_event(mut p,mut f,.KeyUp,13)
+    assert p.strip.selected == 1 && p.selects == 2
+}
+
+test "manual End reveals a clipped focus target without selecting its panel" {
+    let p = pages(false)
+    p.strip.activation = .Manual
+    let f = page_frame()
+    page_paint(p,mut f,1,124.0)
+    let last = page_key(f,6)
+    assert last != 0 && !f.access.actionable(last)
+    page_event(mut p,mut f,.KeyDown,9)
+    page_event(mut p,mut f,.KeyDown,35)
+    page_paint(p,mut f,100000000,124.0)
+    assert f.focus == last && f.access.actionable(last)
+    assert f.tab_order().len() == 1 && f.tab_order()[0] == last
+    assert f.hit(108.0,14.0) == last && p.strip.selected == 1 && p.selects == 0
+    page_event(mut p,mut f,.KeyDown,37)
+    page_event(mut p,mut f,.KeyDown,37)
+    page_paint(p,mut f,200000000,124.0)
+    assert f.focus == page_key(f,4) && p.strip.selected == 1
+}
+
+test "vertical tabs without wrapping stop at enabled edges and still support Home and End" {
+    let p = pages(false)
+    let f = page_frame()
+    p.strip.layout = .Vertical(210.0)
+    p.strip.wrap = false
+    for i in [1u64,3,4,5] { p.strip.items[i].disabled = true }
+    page_paint(p,mut f,1,190.0)
+    page_event(mut p,mut f,.KeyDown,9)
+    page_event(mut p,mut f,.KeyDown,38)
+    assert p.strip.selected == 1 && p.selects == 0
+    page_event(mut p,mut f,.KeyDown,40)
+    page_event(mut p,mut f,.KeyDown,40)
+    assert p.strip.selected == 3 && p.selects == 1
+    page_event(mut p,mut f,.KeyDown,36)
+    assert p.strip.selected == 1
+    page_event(mut p,mut f,.KeyDown,35)
+    assert p.strip.selected == 3
+}
+
+test "tab paging uses ten positions and searches back from a disabled end" {
+    let p = pages(false)
+    for id in 7..15 { p.strip.items.push(.{ key:id,label:"Page $id" }) }
+    p.strip.items[10].disabled = true
+    p.strip.items[13].disabled = true
+    let f = page_frame()
+    page_paint(p,mut f)
+    page_event(mut p,mut f,.KeyDown,9)
+    page_event(mut p,mut f,.KeyDown,34)
+    assert p.strip.selected == 12
+    page_event(mut p,mut f,.KeyDown,34)
+    assert p.strip.selected == 13
+    page_event(mut p,mut f,.KeyDown,33)
+    assert p.strip.selected == 3
+}
+
+test "tab dot descriptions follow status and explicit descriptions override the default" {
+    let p = pages(false)
+    let f = page_frame()
+    let t = WidgetTheme.dark()
+    p.strip.items[0].pinned = true
+    p.strip.items[0].mark = 0x221144ff
+    for status in [TabItemStatus.Attention,.Unread,.Failed] {
+        let (color,spoken) = match status {
+            .Attention => (t.warning,"Needs attention")
+            .Unread => (t.accent,"Unread")
+            .Failed => (t.danger,"Failed")
+            .Busy | .Saved => (0u32,"")
+        }
+        p.strip.items[0].status = .Some(status)
+        page_paint(p,mut f,f.time_ns+1)
+        assert f.access.description(page_key(f,1)) == .Some(spoken.clone())
+        assert std.text.from_utf8_lossy(f.access.strings.view_of()).contains("Overview\u{0}$spoken\u{0}")
+        assert f.scene.commands.any({ c => c is .Box { color:ink,rect,.. } &&
+            ink == color && rect == Rect.new(23.0,3.0,6.0,6.0) })
+    }
+    p.strip.items[0].description = .Some("Custom tab summary")
+    page_paint(p,mut f,f.time_ns+1)
+    let names = std.text.from_utf8_lossy(f.access.strings.view_of())
+    assert f.access.description(page_key(f,1)) == .Some("Custom tab summary")
+    assert names.contains("Overview\u{0}Custom tab summary\u{0}") && !names.contains("Failed")
+    p.strip.items[0].description = .Some("")
+    page_paint(p,mut f,f.time_ns+1)
+    assert f.access.description(page_key(f,1)).is_none()
+    assert std.text.from_utf8_lossy(f.access.strings.view_of()).contains("Overview\u{0}\u{0}")
+}
+
+test "switching tab panels isolates identically named descendants and restores their keys" {
+    let p = pages(false)
+    let f = page_frame()
+    let original = 0u64
+    for id in [1u64,3,1] {
+        p.strip.selected = id
+        f.begin(.{ width:360.0,height:200.0 })
+        let body = el().named("save").press("Save",PageCommand.Other)
+        assert f.show_actions<PageCommand>(p.strip.panel(move body))
+        f.commit()
+        let panel = if id == 1 { "Documents-panel-0" } else { "Documents-panel-2" }
+        let active = f.path([panel,"save"])
+        assert active != 0 && f.access.actionable(active)
+        if original == 0 { original = active }
+        if id == 3 {
+            assert active != original && !f.access.contains(original)
+            assert f.action<PageCommand>(.{ kind:.Activate,data:.{ key:original } }).is_none()
+        } else { assert active == original }
+    }
+}
+
+test "busy and saved replace compact avatars and remain decorative under reduced motion" {
+    let p = pages(false)
+    let f = page_frame()
+    f.set_reduced_motion(true)
+    let avatar = el().size(16.0,16.0).fill(0x1255aaff)
+    p.strip.items[0] = Tab { key:1,label:"Notes",pinned:true }.avatar(move avatar)
+    for status in [TabItemStatus.Busy,.Saved] {
+        p.strip.items[0].status = .Some(status)
+        page_paint(p,mut f,f.time_ns+1)
+        let first = page_key(f,1)
+        assert f.hit(18.0,14.0) == first && !f.animating()
+        assert !f.scene.commands.any({ c => c is .Box { color,.. } && color == 0x1255aaff })
+        assert !f.access.contains(f.path(["Documents","items","1","tab","busy"]))
+        if status == .Busy {
+            assert f.access.description(first) == .Some("Working")
+            let dots = 0u64
+            for c in f.scene.commands {
+                if c is .Box { rect,.. } && rect.w == 1.75 && rect.h == 1.75 {
+                    assert rect.x >= 11.0 && rect.right() <= 25.0 && rect.y >= 7.0 && rect.bottom() <= 21.0
+                    dots += 1
+                }
+            }
+            assert dots == 25
+        } else {
+            assert f.access.description(first) == .Some("Saved")
+            assert f.scene.commands.any({ c => c is .Premium { kind,rect,.. } &&
+                kind == 4 && rect.center().x == 18.0 && rect.center().y == 14.0 })
+        }
+    }
+    p.strip.items[0].status = .None
+    page_paint(p,mut f,f.time_ns+1)
+    assert f.access.description(page_key(f,1)).is_none()
+    assert f.scene.commands.any({ c => c is .Box { color,.. } && color == 0x1255aaff })
+}

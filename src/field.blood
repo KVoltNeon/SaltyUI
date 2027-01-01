@@ -23,6 +23,8 @@ pub struct Field {
     priv masked: bool = false
     priv preedit: str = ""
     priv preedit_cursor: u64 = std.u64.MAX
+    priv preedit_end: u64 = 0
+    priv clauses: Vec<ImeClause> = []
     priv routed: u64 = 0
     priv rows: u64 = 0
     priv max_rows: u64 = 0
@@ -32,25 +34,54 @@ pub struct Field {
     // A soft break has one byte offset but two possible caret positions.
     priv upstream: Option<u64> = .None
     priv goal_x: Option<f32> = .None
+    priv press: RowClick = .{}
+    priv clicks: u64 = 1
+    priv origin_first: u64 = 0
+    priv origin_last: u64 = 0
 }
 
-priv fn single_line(text: str) -> str {
-    normalize_text(text).replace("\n", " ").replace("\t", " ").replace("\u{0}", "")
-        .replace("\u{2028}", " ").replace("\u{2029}", " ")
+// Rune 4db55851 rune-edit/src/replace.rs sanitize_with (MIT, see NOTICE.md).
+priv fn field_break(text: str, i: u64) -> u64 {
+    let byte = text.byte(i)
+    if byte == '\r' || byte == '\n' { return 1 }
+    if byte == 0xe2 { return hard_break_bytes(text,i) }
+    0
+}
+
+// A preedit cursor after a break needs the following byte to decide whether
+// the break contributes a space. Only emit bytes before the requested limit.
+priv fn single_line(text: str, limit: u64) -> str {
+    let value = ""
+    let start = 0u64
+    let i = 0u64
+    while i < limit {
+        let step = field_break(text,i)
+        if step == 0 { i += 1; continue }
+        if start < i { value.push(text[start..i]) }
+        i += step
+        start = i
+        if i < text.len() && !value.is_empty() && !value.ends_with(" ") && text.byte(i) != ' ' &&
+            field_break(text,i) == 0 {
+            value.push(" ")
+        }
+    }
+    if start < limit { value.push(text[start..limit]) }
+    // Native accessibility string tables reserve NUL for termination.
+    value.replace("\u{0}","")
 }
 
 priv fn field_text(text: str, multiline: bool) -> str {
-    if !multiline { return single_line(text) }
-    normalize_text(text).replace("\u{0}","").replace("\u{2028}","\n").replace("\u{2029}","\n")
+    if !multiline { return single_line(text,text.len()) }
+    text.replace("\r\n","\n").replace("\u{0}","").replace("\u{2028}","\n").replace("\u{2029}","\n")
 }
 
 priv fn make_field(key: u64, value: str, rows: u64, max_rows: u64, return_inserts_newline: bool) -> Field {
-    let document = Document.new(field_text(value,rows > 0))
+    let document = source_document(field_text(value,rows > 0))
     document.select(document.text().len(), false)
     Field { key, document: move document, rows, max_rows, return_inserts_newline }
 }
 
-/// A single-line editor. Line breaks and tabs become spaces.
+/// A single-line editor. Interior line breaks separate words. Tabs survive.
 pub fn Field.new(key: u64, value: str = "") -> Field {
     make_field(key,value,0,0,false)
 }
@@ -91,27 +122,33 @@ priv fn editor_focus(f: Frame, key: u64) -> bool {
 // A search popup can receive its first composition before it has a hit box.
 priv fn field_input(mut field: Field, e: Event, f: Frame) -> bool {
     if e.kind == .Composition {
+        field.ime_preedit(e.text)
         field.routed = f.composing_field
-        field.preedit = field_text(e.text,field.rows > 0)
-        field.preedit_cursor = field.preedit.len()
-        // The packet addresses the original preedit. Normalizing CRLF or
-        // stripping NUL can change the byte offset before the cursor.
-        if e.data.key > 0 && e.data.key <= e.text.len() {
+        // A native packet carries a single grapheme cursor in the original
+        // text. A clause-aware host can supply scalar ranges to ime_preedit.
+        if field.composing() && e.data.key > 0 && e.data.key <= e.text.len() {
             let at = safe_edge(e.text,e.data.key-1,false)
-            let prefix = field_text(e.text[..at].clone(),field.rows > 0)
-            field.preedit_cursor = safe_edge(field.preedit,prefix.len(),false)
+            let offset = preedit_offset(e.text,at,field.rows > 0)
+            field.preedit_cursor = safe_edge(field.preedit,offset,false)
         }
         return true
     }
     if e.kind == .Text || e.kind == .Paste {
-        field.preedit = ""
+        let typed = e.kind == .Text && field.preedit.is_empty()
+        field.cancel_composition()
         field.upstream = .None
         let value = field_text(e.text,field.rows > 0)
-        if !value.is_empty() { field.document.replace(value) }
+        // The insertion is already sanitized. Document.replace would also
+        // turn lone CR into LF, changing the bytes reported by Frame.change.
+        if !value.is_empty() {
+            let first = field.document.first()
+            let last = field.document.last()
+            document_replace_span(mut field.document,first,last,value,typed)
+        }
         return true
     }
     if e.kind == .KeyDown && live_preedit(field,f) {
-        if e.data.key == 27 { field.preedit = "" }
+        if e.data.key == 27 { field.cancel_composition() }
         return true
     }
     false
@@ -149,9 +186,113 @@ priv fn select_editor_text(mut field: Field, e: Event, f: Frame) -> bool {
     true
 }
 
+// Rune 4db55851 runtime/selection/click.rs and selectable/units.rs
+// (MIT, see NOTICE.md). Count downs, not asynchronously measured hits.
+priv fn field_press(mut field: Field, e: Event) {
+    if e.shift() || e.time_ns == 0 {
+        field.press = .{}
+        field.clicks = 1
+        return
+    }
+    let repeat = field.press.key == field.key && within_click(field.press,e)
+    field.clicks = if repeat { std.num.min(3,field.clicks+1) } else { 1 }
+    field.press = .{ key:field.key,at:e.time_ns,point:.{ x:e.data.x,y:e.data.y } }
+}
+
+// Rune rune-text/src/segmenter.rs word_ends. Only join punctuation
+// between letters or digits. Other punctuation and emoji stand alone.
+priv fn field_word_end(text: str, first: u64) -> u64 {
+    let last = next_edge(text,first)
+    if cluster_class(text,first,last) == 1 {
+        while last < text.len() {
+            let next = next_edge(text,last)
+            if cluster_class(text,last,next) != 1 { break }
+            last = next
+        }
+        return last
+    }
+    if !find_word(text,first) { return last }
+    let before = first
+    while last < text.len() {
+        if find_word(text,last) {
+            before = last
+            last = next_edge(text,last)
+            continue
+        }
+        let after = next_edge(text,last)
+        if after == text.len() { break }
+        let mark = std.text.decode_char_bounded(text,last,after).c
+        if mark == 39 || mark == 0x2019 {
+            if !std.text.is_alphabetic(std.text.decode_char_bounded(text,before,last).c) ||
+                !std.text.is_alphabetic(std.text.decode_char_bounded(text,after,text.len()).c) { break }
+        } else if mark == 46 || mark == 44 {
+            if text.byte(before) < '0' || text.byte(before) > '9' ||
+                text.byte(after) < '0' || text.byte(after) > '9' { break }
+        } else { break }
+        before = after
+        last = next_edge(text,after)
+    }
+    last
+}
+
+priv fn field_unit(d: Document, paragraph: bool, trailing: bool) -> (u64,u64) {
+    let text = d.text()
+    if text.is_empty() { return (0,0) }
+    let at = if d.caret() == text.len() { previous_edge(text,text.len()) } else { d.caret() }
+    if paragraph {
+        let first = at
+        while first > 0 && text.byte(first-1) != '\n' { first -= 1 }
+        let last = at
+        while last < text.len() && text.byte(last) != '\n' { last += 1 }
+        return (first,std.num.min(text.len(),last+1))
+    }
+    if at > 0 && field_break(text,at) > 0 && text.byte(at-1) != '\n' { at = previous_edge(text,at) }
+    let next = next_edge(text,at)
+    if field_break(text,at) > 0 { return (at,next) }
+    let first = d.start(d.current_line())
+    if first > at { first = d.start(d.current_line().saturating_sub(1)) }
+    let last = field_word_end(text,first)
+    while last <= at {
+        first = last
+        last = field_word_end(text,first)
+    }
+    if trailing && cluster_class(text,at,next) != 1 {
+        while last < text.len() && (text.byte(last) == ' ' || text.byte(last) == '\t') { last += 1 }
+    }
+    (first,last)
+}
+
+priv fn field_select_hit(mut field: Field, at: u64, e: Event) {
+    let drag = e.data.kind == 5
+    if field.clicks < 2 || (!drag && e.data.kind != 3) {
+        field.document.select(at,e.shift() || drag)
+        return
+    }
+    field.document.select(at,false)
+    let (first,last) = if field.masked { (0u64,field.document.text().len()) }
+        else { field_unit(field.document,field.clicks == 3,!drag && std.os.target() is .Windows) }
+    if !drag {
+        field.origin_first = first
+        field.origin_last = last
+    }
+    if first < field.origin_first {
+        field.document.select(field.origin_last,false)
+        field.document.select(first,true)
+    } else {
+        field.document.select(field.origin_first,false)
+        field.document.select(std.num.max(field.origin_last,last),true)
+    }
+}
+
 /// Return true for consumed input, including keys reserved by a live IME.
 /// Call before application shortcuts. Document handles history and clipboard.
 pub fn Field.handle(mut field: Field, e: Event, f: Frame, mut out: Commands) -> bool {
+    if e.kind is .Focus | .Blur | .Cancel { field.document.break_history_group() }
+    if e.kind is .Blur | .Cancel | .SelectText | .Text | .Paste | .Composition | .KeyDown ||
+        e.kind == .Down && f.pressed != field.key {
+        field.press = .{}
+        field.clicks = 1
+    }
     if e.kind == .SelectText { return select_editor_text(mut field,e,f) }
     if reserved_chord(e) { return false }
     let target = field_hit(f,field.key)
@@ -163,17 +304,30 @@ pub fn Field.handle(mut field: Field, e: Event, f: Frame, mut out: Commands) -> 
             return scroll_area(mut field,area,e.data.delta)
         }
     }
+    if e.kind == .DropText {
+        let .Some(i) = target else { return false }
+        if field.masked || field.read_only || field.spin || field.key == 0 || f.blurred ||
+            f.drop_target(e) != field.key || out.drop_hit.is_some() ||
+            field_text(e.text,field.rows > 0).is_empty() { return false }
+        let hit = f.fields[i]
+        if hit.area is .Some(area) && area.text != field_display(field) { return false }
+        if hit.rtl && hit.area.is_none() && hit.source != field_display(field) { return false }
+        out.send(.Focus(field.key))
+        out.drop_hit = .Some((out.items.len(),field.key))
+        request_field_hit(mut field,hit,e,mut out)
+        return true
+    }
     if e.kind == .Blur || e.kind == .Cancel || !editor_focus(f,field.key) {
-        field.preedit = ""
+        field.cancel_composition()
         field.document.cut_pending = false
         return false
     }
     if target.is_none() {
-        if !pending_editor(f,field.key) { field.preedit = ""; return false }
+        if !pending_editor(f,field.key) { field.cancel_composition(); return false }
         if !(e.kind is .KeyDown | .KeyUp | .Composition | .Text | .Paste | .Copied | .Error) { return false }
     }
     if field.read_only {
-        field.preedit = ""
+        field.cancel_composition()
         field.document.cut_pending = false
         if e.kind is .Composition | .Text | .Paste | .Copied { return true }
         let command = edit_command(e)
@@ -185,7 +339,7 @@ pub fn Field.handle(mut field: Field, e: Event, f: Frame, mut out: Commands) -> 
     if e.kind is .Composition | .Text | .Paste | .Copied | .KeyDown | .Down | .Hit | .Focus {
         field.detached = false
     }
-    if field.composing() && !live_preedit(field,f) { field.preedit = "" }
+    if field.composing() && !live_preedit(field,f) { field.cancel_composition() }
     if e.kind == .Hit {
         let byte = e.data.key
         if target is .Some(i) && f.fields[i].area is .Some(area) {
@@ -195,9 +349,16 @@ pub fn Field.handle(mut field: Field, e: Event, f: Frame, mut out: Commands) -> 
             }
             field.upstream = .Some(document_offset(field,row.last))
         }
+        // Only the queued drop hit carries text. Ordinary pointer-hit replies are empty.
+        if !e.text.is_empty() {
+            if field.masked || field.read_only || field.spin || target.is_none() ||
+                pointer_hit(f,e.data.x,e.data.y) != .Some(field.key) { return false }
+            let _ = field.finish_composition()
+            return field.insert_text_at(byte,e.text)
+        }
         let at = document_offset(field,byte)
-        field.preedit = ""
-        field.document.select(at,e.shift() || e.data.kind == 5)
+        field.cancel_composition()
+        field_select_hit(mut field,at,e)
         return true
     }
     if field_input(mut field,e,f) { return true }
@@ -209,17 +370,33 @@ pub fn Field.handle(mut field: Field, e: Event, f: Frame, mut out: Commands) -> 
             }
             if !field.return_inserts_newline && !e.shift() && !e.alt() { return e.key_repeat() }
             field.upstream = .None
-            field.document.replace("\n")
+            let first = field.document.first()
+            let last = field.document.last()
+            document_replace_span(mut field.document,first,last,"\n",true)
             return true
         }
         if e.data.key == 32 { return true }
+        // Rune move_line clamps Up at the first row and Down past the
+        // last row falls through to the document end.
+        if field.rows == 0 && !e.control() && !e.alt() && (e.data.key == 38 || e.data.key == 40) {
+            let end = field.document.text().len()
+            field.document.select(if e.data.key == 38 { 0 } else { end },e.shift())
+            return true
+        }
         if target is .Some(i) && f.fields[i].area is .Some(area) && navigate_area(mut field,area,f.metrics.cursors,e) { return true }
         if e.data.key == 8 && !e.control() && !e.alt() {
             field.upstream = .None
             erase_text(mut field.document,true,false,true)
             return true
         }
-        if !e.alt() && (e.data.key == 37 || e.data.key == 39) && target is .Some(i) {
+        if !e.alt() && (e.data.key == 37 || e.data.key == 39) {
+            // Rune rune-edit/src/input.rs move_h collapses an unextended
+            // selection before applying a word step, including in bidi runs.
+            let arrow = Event { kind:.KeyDown,data:e.data }
+            if e.control() && !e.shift() && field.document.first() != field.document.last() {
+                arrow.data.modifiers -= 2
+            }
+            let .Some(i) = target else { return field.document.edit(arrow,mut out) }
             let side = field.upstream
             field.upstream = .None
             // Several inputs can arrive before the next layout. An earlier
@@ -229,7 +406,7 @@ pub fn Field.handle(mut field: Field, e: Event, f: Frame, mut out: Commands) -> 
             let edge_rtl = rtl
             let first = 0u64
             if hit.area is .Some(area) {
-                if area.text != field.document.text() { return field.document.edit(e,mut out) }
+                if area.text != field.document.text() { return field.document.edit(arrow,mut out) }
                 let row = area.rows[area_index(area.rows,field.document.caret(),side)]
                 rtl = row.rtl
                 first = if row.visual { row.first } else { std.u64.MAX }
@@ -241,32 +418,27 @@ pub fn Field.handle(mut field: Field, e: Event, f: Frame, mut out: Commands) -> 
                 let forward = (e.data.key == 39) != rtl
                 let edge = if forward && at == row.last {
                     if at == area.text.len() { rtl == hit.rtl || field.goal_x.is_none() }
-                    else { area.text.byte(at) == '\n' }
-                } else { !forward && at == row.first && at > 0 && area.text.byte(at-1) == '\n' }
+                    else { field_break(area.text,at) > 0 }
+                } else { !forward && at == row.first && at > 0 && field_break(area.text,at-1) > 0 }
                 edge_rtl = if edge { area.rows[0].rtl } else { rtl }
             } else if rtl && hit.source != field.document.text() {
-                return field.document.edit(e,mut out)
+                return field.document.edit(arrow,mut out)
             }
             for line in f.metrics.cursors {
-                if line.first == first && visual_arrow(mut field,line,e,rtl) { return true }
+                if line.first == first && visual_arrow(mut field,line,arrow,rtl) { return true }
             }
-            if edge_rtl {
-                let data = e.data
-                data.key = if e.data.key == 37 { 39 } else { 37 }
-                return field.document.edit(Event { kind: .KeyDown, data },mut out)
-            }
+            if edge_rtl { arrow.data.key = if e.data.key == 37 { 39 } else { 37 } }
+            return field.document.edit(arrow,mut out)
         }
     }
     if (e.kind == .Down || e.kind == .Move) && f.pressed == field.key {
         let .Some(i) = target else { return false }
-        let hit = f.fields[i]
-        if hit.area is .Some(area) {
-            hit_area(mut field,area,e,hit.x,hit.size,mut out)
-            return true
+        if e.kind == .Down { field_press(mut field,e) }
+        else if (e.data.x-field.press.point.x).abs() > 4.0 || (e.data.y-field.press.point.y).abs() > 4.0 {
+            // Moving out of slop ends the press run, not the current unit drag.
+            field.press = .{}
         }
-        let value = if field.composing() { field_display(field).clone() } else { field.document.text().to_owned() }
-        out.send(.Hit { value: move value, x: e.data.x - hit.x,
-            size: hit.size, weight: 400, start: 0 })
+        request_field_hit(mut field,f.fields[i],e,mut out)
         return true
     }
     let handled = field.document.edit(e, mut out)
@@ -276,6 +448,16 @@ pub fn Field.handle(mut field: Field, e: Event, f: Frame, mut out: Commands) -> 
         field.upstream = .None
     }
     handled
+}
+
+priv fn request_field_hit(mut field: Field, hit: FieldHit, e: Event, mut out: Commands) {
+    if hit.area is .Some(area) {
+        hit_area(mut field,area,e,hit.x,hit.size,mut out)
+        return
+    }
+    let value = if field.composing() { field_display(field).clone() } else { field.document.text().to_owned() }
+    out.send(.Hit { value: move value, x: e.data.x - hit.x,
+        size: hit.size, weight: 400, start: 0 })
 }
 
 priv fn field_display(field: Field, show: bool = true) -> str {

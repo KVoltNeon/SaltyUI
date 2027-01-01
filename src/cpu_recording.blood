@@ -1,0 +1,122 @@
+namespace salty
+
+// Rune 4db55851, rune-cpu-boot/src/record.rs, blend.rs and
+// rune-paint/src/instance.rs. MIT copyright 2026 Anomaly, see NOTICE.md.
+// Keep the validated, little-endian payload intact. Its input need not be aligned.
+pub struct Recording {
+    priv data: Vec<u8>
+    priv width: u32
+    priv height: u32
+    priv count: u64
+    pub lcd: bool
+    pub clear: [f32;4]
+}
+
+priv fn recorded_quad(data: [u8], at: u64) -> [f32;4] {
+    let values: [f32;4] = [0.0f32;4]
+    for k in 0..4u64 { values[k] = std.f32.from_bits(std.bytes.load_u32_le(data,at+4*k)) }
+    values
+}
+
+/// Validate all counts and atlas bounds before copying any payload.
+pub fn Recording.decode(data: [u8]) -> Option<Recording> {
+    if data.len() < 44 || data.len() > 536870912 || std.bytes.load_u32_le(data,0) != 0x31424352 { return .None }
+    let width = std.bytes.load_u32_le(data,4)
+    let height = std.bytes.load_u32_le(data,8)
+    if width == 0 || width > 16384 || height == 0 || height > 16384 ||
+        width.to_u64()*height.to_u64()*4 > 268435456 { return .None }
+    let count = std.bytes.load_u32_le(data,32).to_u64()
+    if count > 1000000 || count*128 > data.len()-44 { return .None }
+    let at = 36+count*128
+    let pages = std.bytes.load_u32_le(data,at).to_u64()
+    if pages > 64 || pages*4194304 > data.len()-at-8 { return .None }
+    at += 4+pages*4194304
+    let images = std.bytes.load_u32_le(data,at).to_u64()
+    if images > 256 { return .None }
+    at += 4
+    for _ in 0..images {
+        if data.len()-at < 8 { return .None }
+        let w = std.bytes.load_u32_le(data,at).to_u64()
+        let h = std.bytes.load_u32_le(data,at+4).to_u64()
+        at += 8
+        // An emptied atlas page retains its width and slot.
+        if w > 16384 || h > 16384 || (w == 0 && h > 0) { return .None }
+        let bytes = w*h*4
+        if bytes > 268435456 || bytes > data.len()-at { return .None }
+        at += bytes
+    }
+    let owned = Vec.with_capacity<u8>(at)
+    for b in data[0..at] { owned.push(b) }
+    .Some(Recording { data:move owned,width,height,count,
+        lcd:(std.bytes.load_u32_le(data,28) & 1) != 0,clear:recorded_quad(data,12) })
+}
+
+pub fn Recording.size(r: Recording) -> (u32,u32) { (r.width,r.height) }
+
+/// Packed 128-byte Rune paint instances in recording order.
+pub fn Recording.instances(r: Recording) -> [u8] { r.data.view_of()[36..36+r.count*128] }
+
+priv fn recorded_bgra(color: [f32;4]) -> [u8;4] {
+    let result: [u8;4] = [0u8;4]
+    for i in 0..4u64 {
+        let c = if i == 3 { color[3] } else { color[2-i] }
+        if !c.is_nan() { result[i] = box_step(c*255.0).to_u8() }
+    }
+    result
+}
+
+priv fn recorded_solid(data: [u8], at: u64) -> bool {
+    // rune-cpu-boot/src/shade.rs, Kind::Rect: a nonpositive border
+    // width bypasses the border color and params.w, and softness floors
+    // at 0.5. Both zeroed instances and explicit 1.0 exponents occur.
+    let params = recorded_quad(data,at+64)
+    if !params[0].is_finite() || params[0] > 0.0 || params[1] != 0.0 ||
+        !params[2].is_finite() || params[2] > 0.5 { return false }
+    for offset in [16u64,80,112] {
+        for k in 0..4u64 {
+            if std.bytes.load_u32_le(data,at+offset+4*k) != 0 { return false }
+        }
+    }
+    for offset in [0u64,96] {
+        for v in recorded_quad(data,at+offset) {
+            if !v.is_finite() || v != v.floor() { return false }
+        }
+    }
+    true
+}
+
+/// Replay a clear and integer-aligned solid rectangle draws to tightly packed
+/// BGRA8. Unsupported operations or a short target leave all bytes untouched.
+pub fn Recording.paint(r: Recording, mut bgra: [u8]) -> bool {
+    let width = r.width.to_u64()
+    let height = r.height.to_u64()
+    if bgra.len() < width*height*4 { return false }
+    for i in 0..r.count {
+        if !recorded_solid(r.data,36+128*i) { return false }
+    }
+    let clear = recorded_bgra(r.clear)
+    for i in 0..(width*height) {
+        for k in 0..4u64 { bgra[4*i+k] = clear[k] }
+    }
+    for i in 0..r.count {
+        let at = 36+128*i
+        let rect = recorded_quad(r.data,at)
+        let clip = recorded_quad(r.data,at+96)
+        let x0 = std.num.clamp(std.num.max(rect[0],clip[0]),0.0,width.to_f32()).to_u64()
+        let y0 = std.num.clamp(std.num.max(rect[1],clip[1]),0.0,height.to_f32()).to_u64()
+        let x1 = std.num.clamp(std.num.min(rect[0]+rect[2],clip[2]),0.0,width.to_f32()).to_u64()
+        let y1 = std.num.clamp(std.num.min(rect[1]+rect[3],clip[3]),0.0,height.to_f32()).to_u64()
+        if x0 >= x1 || y0 >= y1 { continue }
+        let color = recorded_bgra(recorded_quad(r.data,at+32))
+        let keep = 1.0f32-color[3].to_f32()/255.0
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = (y*width+x)*4
+                for k in 0..4u64 {
+                    bgra[p+k] = box_step(color[k].to_f32()+bgra[p+k].to_f32()*keep).to_u8()
+                }
+            }
+        }
+    }
+    true
+}

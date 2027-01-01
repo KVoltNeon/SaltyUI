@@ -47,6 +47,69 @@ test "one Space activates the button without typing in the newly focused editor"
     assert app.commits == 2 && app.actions == 2
 }
 
+test "changing a captured deadline supersedes it while an identical set keeps its turn" {
+    let t = Timers.new()
+    t.set(1,1,10)
+    t.set(1,2,10)
+    t.set(1,3,11)
+    t.set(1,4,12)
+    assert t.poll(12) is .Some(a) && a.data.key == 1
+    t.set(1,2,10)
+    t.set(1,3,9)
+    assert t.poll(12) is .Some(b) && b.data.key == 2
+    assert t.poll(12) is .Some(c) && c.data.key == 4
+    assert t.poll(12) is .Some(d) && d.data.key == 3
+    assert t.poll(12).is_none()
+}
+
+test "a rearmed zero delay callback cannot overtake an already captured wake" {
+    let t = Timers.new()
+    t.set(1,1,10)
+    t.set(1,2,10)
+    t.set(1,3,11)
+    t.set(2,1,11)
+    assert t.poll(11) is .Some(a) && a.data.key == 1
+    t.set(1,1,10)
+    t.set(1,3,15)
+    t.cancel(2)
+    assert t.poll(11) is .Some(b) && b.data.key == 2
+    assert t.poll(11) is .Some(c) && c.data.key == 1
+    assert t.poll(14).is_none()
+    assert t.poll(15) is .Some(d) && d.data.key == 3
+    assert t.poll(15).is_none()
+}
+
+test "keyed wakes break ties within a window without taking another window's turn" {
+    let t = Timers.new()
+    t.set(2,9,10)
+    t.set(3,1,10)
+    t.set(2,5,10)
+    t.set(2,2,20)
+    t.set(2,2,10)
+    t.set(4,3,8)
+    assert t.poll(10) is .Some(first) && first.data.window == 4
+    assert t.poll(10) is .Some(a) && a.data.window == 2 && a.data.key == 2
+    assert t.poll(10) is .Some(b) && b.data.window == 3
+    assert t.poll(10) is .Some(c) && c.data.window == 2 && c.data.key == 5
+    assert t.poll(10) is .Some(d) && d.data.window == 2 && d.data.key == 9
+    assert t.poll(20).is_none()
+}
+
+test "closing a window preserves equal deadline order across the remaining windows" {
+    let t = Timers.new()
+    t.set(1,1,5)
+    t.set(2,1,10)
+    t.set(1,2,10)
+    t.set(3,1,10)
+    t.set(2,2,10)
+    t.cancel(1)
+    assert t.poll(9).is_none()
+    assert t.poll(10) is .Some(a) && a.data.window == 2 && a.data.key == 1
+    assert t.poll(10) is .Some(b) && b.data.window == 3
+    assert t.poll(10) is .Some(c) && c.data.window == 2 && c.data.key == 2
+    assert t.poll(10).is_none()
+}
+
 test "timers with equal deadlines precede a fresh reschedule" {
     let t = Timers.new()
     t.set(1, 5, 0)
@@ -268,4 +331,62 @@ test "queued button repeats can precede all their text echoes" {
     assert f.focus == 2 && app.actions == 1 && app.commits == 0
     let _ = dispatch(mut app,mut f,echo,mut out)
     assert app.commits == 1
+}
+
+test "window readiness is consumed once by paint or the one second fallback" {
+    let windows = WindowSet { frames: [] }
+    let _ = attach_window(mut windows,41,.{ title:"covered" },100)
+    let _ = attach_window(mut windows,42,.{ title:"visible" },200)
+    assert take_ready(mut windows.frames[1],300,true)
+    assert !take_ready(mut windows.frames[0],1000000099,false)
+    assert take_ready(mut windows.frames[0],1000000100,false)
+    assert !take_ready(mut windows.frames[0],1000000101,true)
+    assert !take_ready(mut windows.frames[1],1000000200,false)
+}
+
+test "window focus follows stable ids through detach and handle reuse" {
+    let windows = WindowSet { frames: [] }
+    let source = attach_window(mut windows,40,.{ title:"source" },0)
+    let old = attach_window(mut windows,41,.{ title:"closed" },0)
+    let target = attach_window(mut windows,42,.{ title:"sibling" },0)
+    detach_window(mut windows,1)
+    let _ = attach_window(mut windows,41,.{ title:"replacement" },0)
+    let app = TextProbe {}
+    for f in mut windows.frames {
+        app.view(mut f)
+        f.commit()
+        f.focus = 1
+    }
+    let cmd = Command.InWindow { index:target,action:.Focus(2) }
+    assert frame_command(mut windows.frames[0],cmd,.Quiet,.Down) == .Quiet
+    assert sibling_command(mut windows,source,old,.Focus(2)).is_none()
+    assert sibling_command(mut windows,source,target,.Focus(2)) == .Some(42)
+    assert windows.frames[0].focus == 1 && windows.frames[1].focus == 2 && windows.frames[2].focus == 1
+    assert sibling_command(mut windows,source,target,.Focus(0)) == .Some(42)
+    assert windows.frames[1].focus == 0
+    assert frame_command(mut windows.frames[1],cmd,.Quiet,.Down) == .Redraw
+    assert sibling_command(mut windows,target,target,.Focus(0)).is_none()
+    assert windows.frames[1].focus == 2
+}
+
+test "a sibling row reveal only queues scrolling in its target" {
+    let windows = WindowSet { frames: [] }
+    let source = attach_window(mut windows,40,.{ title:"source" },0)
+    let target = attach_window(mut windows,41,.{ title:"sibling" },0)
+    for f in mut windows.frames {
+        f.begin(.{ width:240.0,height:100.0 })
+        assert f.show(col().named("Notes").scroll()
+            .child(el().named("first").h(60.0).on_press(11,"First"))
+            .child(el().named("middle").h(60.0))
+            .child(el().named("last").h(60.0)))
+        f.commit()
+        f.focus = 11
+    }
+    let last = windows.frames[1].path(["Notes","last"])
+    assert last != 0
+    assert sibling_command(mut windows,source,target,.RevealRow(0)).is_none()
+    assert sibling_command(mut windows,source,target,.RevealRow(last)) == .Some(41)
+    assert windows.frames[0].scrolls[0].input.request == 0
+    assert windows.frames[1].scrolls[0].input.request == last
+    assert windows.frames[0].focus == 11 && windows.frames[1].focus == 11
 }

@@ -48,7 +48,7 @@ if expanded { destination.push(move tile) } else { source.push(move tile) }
 let _ = f.show(salty.el().child(move source).child(move destination))
 ```
 
-The key tracks one rectangle in window DIPs. Retargeting keeps the sampled position, size and spring velocity. Removing the key for a committed frame retires its motion. Reduced motion lands on the first paint. The destination still controls sibling order and clipping. If the tile starts outside a clipped destination it has no live target until it enters. Partially clipped actions use the visible rectangular intersection. For a completely visible journey, use an unclipped common surface. Group scaling and hover effects remain paint-only.
+The key tracks one rectangle in window DIPs. Retargeting keeps the sampled position and size. Each pair of edges projects its spring velocity onto the new path. An edge already at its new destination stops there. For custom window-space rectangles, pass `LayoutAnim.new(curve).screen()` to `animate_layout`. Removing the key for a committed frame retires its motion. Reduced motion lands on the first paint. The destination still controls sibling order and clipping. If the tile starts outside a clipped destination it has no live target until it enters. Partially clipped actions use the visible rectangular intersection. For a completely visible journey, use an unclipped common surface. Group scaling and hover effects remain paint-only.
 
 For a paragraph beside a fixed-width sibling, use `salty.control(salty.View.body("copy",caption)).grow()`. Layout measures its height at the assigned width after gaps, padding and sibling widths. A 280 DIP row with a 96 DIP sibling and no gap or padding gives the paragraph 184 DIPs. An explicit height still takes precedence over the measured height.
 
@@ -70,11 +70,17 @@ Prefer one ink that stays legible on both surfaces. For example, keep the accent
 
 ### Page changes
 
-Use `salty.master_detail(width,move list,move detail)` to show both panes. Pass the available content width in DIPs. The panes stack below 596 by default (240 sidebar, 16 gap and 340 minimum detail width). Pane layout snaps to its allocation, including in-flow descendants. Use page dissolves or control feedback for motion inside the panes. Keep the selected row in your model.
+Use `salty.master_detail(width,move list,move detail)` to show both panes. Pass the available content width in DIPs. The panes stack below 596 by default (240 sidebar, 16 gap and 340 minimum detail width). For a tall scrolling list, pass `240.0,340.0,16.0,112.0` after the detail to limit the stacked master to 112 DIPs. Short lists retain their measured height. Pane layout snaps to its allocation, including in-flow descendants. Use page dissolves or control feedback for motion inside the panes. Keep the selected row in your model.
 
 For one compact page at a time, store `salty.Navigation.new(1)` in that model. In a typed Open handler call `app.nav.push(2,"item","return")`. Give the invoking button `.identified("item")` and the destination Back button `.identified("return")`. On Back or an unhandled Escape call `app.nav.pop()`. It returns false at the root. Request a redraw after changing the stack.
 
-Build the current body from `app.nav.top()`, then call `let root = app.nav.page(mut f,88,move body)` before `f.show_actions`. Use one stable, unique host key per stack. The incoming page owns input throughout the dissolve. A held press ends at a route change, even when the new page reuses a control. Focus resolves once when the destination mounts. If the page or an enclosing page uses `.guarded()`, the request waits until the dissolve stops blocking input. Use a visible, enabled target on the first interactive paint. A missing target does not steal focus later.
+Save `app.nav.entries()` in root-to-top order. Restore the IDs with `salty.Navigation.with_entries(ids)` when starting a new host. An empty list returns `.None`. The snapshot excludes focus targets and page contents, so keep edits and selection in the app model.
+
+For an app-routed Back gesture, call `begin_swipe(width,now)` at the leading edge, then `update_swipe(offset,width,now)` with travel toward dismissal in DIPs. Use monotonic seconds. Call `end_swipe(.None,cancelled,now)` to use tracked velocity. A true result means the stack already popped. The app handles pointer capture and can use `salty.page_offsets(nav.swipe_progress(),width,nav.swipe_config(),rtl)` to position both layers during the drag.
+
+Use `app.nav.replace(3,"save")` to swap the top page and focus Save without adding a Back destination. To unwind several pages at once, call `app.nav.pop_to(2)` for the nearest matching route or `app.nav.pop_to_root()` for the first page. Both return the removed IDs in stack order, oldest first, and restore the surviving page's invoking control. A missing or already current destination leaves focus unchanged.
+
+Build the current body from `app.nav.top()`, then call `let root = app.nav.page(mut f,88,move body)` before `f.show_actions`. Use one stable, unique host key per stack. The incoming page owns input throughout the dissolve. A held press ends at a route change, even when the new page reuses a control. Focus resolves once when the destination mounts. If the page or an enclosing page uses `.guarded()`, the request waits until the dissolve stops blocking input. Use a visible, enabled target on the first interactive paint. A missing target does not steal focus later. When a row may disappear or become disabled, pass an initial focus ID as in `app.nav.page(mut f,88,move body,"next")`. A live invoking control takes priority over this fallback.
 
 A live toolbar or resize grip outside the page keeps keyboard focus, even if it paints after the page. When opening a row programmatically after resizing a pane, focus the invoking row first if the next page should take focus. See the [packaged examples](../tests/consumer/recipes.blood.in) for both behaviors and the [navigation tests](../tests/page_navigation_tests.blood) for interrupted Back and reduced motion.
 
@@ -95,7 +101,11 @@ let _ = f.show_actions<Intent>(move root)
 
 Change the selection on every Open. Push the detail route and handle Escape only in the compact branch. On a wide window the sidebar stays available. A button shared by both layouts keeps focus through its logical ID. If the focused Back button disappears, Tab enters the wide layout. Resize leaves the stack intact, so returning to compact width restores the previous compact route.
 
-For a collapsing header use `salty.AppBar.new(56.0,20.0)` for 56 collapsible DIPs above a 20 DIP pinned row. Pass the clamped offset to `bar.scroll(offset,restoring,keep_shown)` on scroll or focus changes. Set `restoring` for programmatic jumps or layout corrections. Keep `keep_shown` true on each update while focus stays inside the header. Call `bar.settle()` when scrolling ends and use `bar.height()` for the visible area. The app supplies these signals. Read the last committed offset with `f.scroll_info(f.path(["notes"]))`. The first 8 DIPs of downward travel and 4 DIPs of upward travel filter out minor reversals. At rest the header snaps closed at half collapse unless the offset is less than its collapsible height.
+For a collapsing header, `salty.AppBar.new(56.0,20.0)` puts 56 collapsible DIPs above a 20 DIP pinned row. Feed `bar.scroll(offset,restoring,keep_shown)` clamped offsets. Set `restoring` for programmatic jumps or layout corrections. Call `bar.settle()` after momentum ends. Use `bar.height()` for the visible area or `bar.offset_y()` for the collapsible region's translation. Defaults filter the first 8 DIPs of downward travel and 4 upward. At rest the header snaps closed at half collapse unless the offset is less than its collapsible height. The last three arguments to `AppBar.new` customize those thresholds.
+
+For a header directly inside a scrolling column, apply `.sticky_top_showing(bar.height())` to its full-height row. After a commit, call `bar.observe(f,f.path(["notes"]),f.path(["notes","header"]),source)` to sample the offset and focus of nested header controls. Use one bar per viewport. Pass `.None` at initial layout and the actual scroll source thereafter. Redraw when `collapse_changed` is present. The app still supplies the source and the end of scrolling.
+
+For separate headers, read the last committed viewport with `f.scroll_info(f.path(["notes"]))`. When the scroll source is known, use `bar.step(.Scroll { offset_y:info.offset,max_y:info.limit(),source:.Momentum })` for a coasting update. Only `.Direct` and `.Momentum` drive collapse. Other sources reset the baseline. Send `.FocusWithin(true)` on focus entry and `.FocusWithin(false)` on exit. An independent `.SetKeepShown(true)` override lasts until cleared. Use `bar.step(.Settle)` to receive an optional `snap_to` target followed by `collapse_changed` when the fraction changes. See the [app bar replays](../tests/page_navigation_tests.blood).
 
 Call `let pose = f.page_transition(host_key, revision, changed_ns)` every paint. Change the revision when replacing the page, including back navigation. It can be any u64. Each host owns one track per window. The first mount is settled. A change retargets travel, arrival opacity and outgoing opacity from the previous motion at the event timestamp. Pass a fourth argument such as `.{ offset: .{ x: 18.0, y: 0.0 } }` for horizontal movement. The `travel`, `enter` and `exit` curves can be customized separately.
 
@@ -125,7 +135,8 @@ pub fn tile(mut f: Frame, id: u64, destination: Rect, selected: bool) {
 ```
 
 - Use a stable item key through sorting or filtering and a distinct property ID for each transition. IDs below 1000 are reserved for stock controls. Each window has its own store. Scalar, color, rectangle, presence and timeline declarations have independent slots. Declare each slot once per paint and reuse its result.
-- The first scalar, rectangle or color is already at its destination. A change starts from the sampled pose at `f.time_ns`. A spring carries its velocity through interruption. Unchanged targets continue the existing trajectory. Rectangle channels animate x, y, width and height. Colors use premultiplied linear light. Scalar tracks can drive radii, scales or other continuous values.
+- The first scalar, rectangle or color is already at its destination. A change starts from the sampled pose at `f.time_ns`. A spring carries its velocity through interruption. Unchanged targets continue the existing trajectory. Rectangle channels animate the left, top, right and bottom edges independently. At rest the rectangle recovers its exact target dimensions. `Frame.animate_color` and `ColorTrack` use premultiplied OKLab. `mix_color` uses premultiplied linear light. Scalar tracks can drive radii, scales or other continuous values.
+- Use `f.animate_layout(key, property, destination, LayoutAnim.axes(x, y))` for separate horizontal and vertical curves. `LayoutAnim.new(curve).width_leads()` shortens the horizontal spring period to 78%. `.lead(fast, slow)` assigns curves by travel direction on each axis, comparing successive destination centers.
 - Pass the presented rectangle to paint, hit testing and accessibility. Change logical selection and focus immediately. The input handler can inspect `animated_rect`, `animated_value` and `animated_velocity` for the last committed frame. Omit the declaration for one committed frame to remove it. An offscreen row can reappear at its new destination without travelling across the viewport.
 - Use `f.presence(key, property, open, enter_ms = 160, exit_ms = 110)` for a reversible layer. Its value runs from zero to one. Register input and semantic children only while open, including the initial frame at zero. Draw while open or while progress is positive. Keep declaring the closed target until exit completes. The closed endpoint retires the track automatically.
 - Use `f.play(key, property, revision, clock, index = 0)` to drive the keyframes below. Supply a distinct key per item and increment the revision to restart. Initial mount starts playback. The index selects a stagger offset. A waiting timeline sleeps until its own start unless another track needs an earlier paint. An infinite loop deliberately requests frames until removed or reduced.
@@ -133,6 +144,8 @@ pub fn tile(mut f: Frame, id: u64, destination: Rect, selected: bool) {
 ## Clock, preference and lifetime
 
 Use `f.animate_since(key, property, target, curve, changed_ns)` for an input-driven transition. Store `e.time_ns` alongside a changed value. A wheel packet arriving four milliseconds before paint can already move the first frame. The input clock is bounded by the previous committed paint and the current paint. Zero starts now. The same target never restarts. Read `animated_value` for the displayed position and `animated_target` for the destination accepted at the last commit. The [Atlas wheel handler](../examples/atlas.blood) uses both to transfer from discrete scrolling to fractional input.
+
+To observe a scalar target change, pass a nonzero final token to `f.animate(key, property, target, curve, token)` or `f.animate_since(key, property, target, curve, changed_ns, token)`. The token belongs to that change. Mounting at the target and repeating a target leave it untouched. After commit, inspect `f.motion_events()` or drain with `f.take_motion_events()`. Each event carries the key, property, token and a `finished` flag. Retargeting, direct takeover and omission interrupt a running track. A discarded measurement produces no event. Each frame store retains the latest 1,024 events.
 
 For a scrolling surface, call `f.scroll_offset(key, property, target, changed_ns, direct)` on each paint with a clamped target in DIPs. Use its return value for painting and hit testing. The first declaration mounts at the target. A new discrete target takes a first step of one twelfth of the remaining distance, bounded to 1 through 8 DIPs and capped at the remaining distance. The rest follows a 180 ms ease-out from the input timestamp. A reversal begins at the last displayed position. Set `direct` to true for trackpad deltas or dragging. Direct input and reduced motion both snap immediately and cancel an unfinished tween, even when its target has not changed. The [clock tests](../tests/render/animation_tests.blood) exercise both 60 and 120 Hz.
 
@@ -142,7 +155,7 @@ For held poses, set `Timeline.steps` to the number of equal intervals in each tr
 
 The desktop runner and `Tape.run` pass the paint event's monotonic nanoseconds into the frame. `draw_at(app, mut f, packet, time_ns)` advances a synthetic clock. Plain `draw` holds it still. For custom hosts, call `begin_at`, declare targets, then `commit`. `animation_deadline()` returns the earliest pending wake and `take_animation_wake(now)` consumes it once. Invalidate the window on success. `animating()` reports whether committed tracks remain active or waiting, and `animation_count()` includes resting targets.
 
-The [pump](../src/effects.blood) merges the wake with application deadlines without reserving timer tokens. An intervening paint preserves an earlier pending wake while still active. A stall advances elapsed time in one step. Small wake jitter carries forward the prior cadence. A settled or removed animation schedules nothing. Closing drops the window's entire store.
+The [pump](../src/effects.blood) merges the wake with application deadlines without reserving timer tokens. An intervening input or timeline paint preserves the next refresh while continuous motion stays active. A late refresh keeps its cadence if the following tick is still in the future. A longer stall or a change of monitor frequency starts a fresh period at the next paint. A settled or removed animation schedules nothing. Closing drops the window's entire store.
 
 | Host | Motion preference read during paint | Nominal cadence |
 | --- | --- | --- |
@@ -150,7 +163,7 @@ The [pump](../src/effects.blood) merges the wake with application deadlines with
 | AppKit | `accessibilityDisplayShouldReduceMotion` on the next paint | Maximum screen frame rate on macOS 12+ |
 | GTK 3 | `gtk-enable-animations` on the next paint | Current GDK monitor refresh rate |
 
-The cadence is a scheduling hint. Unavailable rates or values outside 24 to 1000 Hz fall back to 60 Hz. It does not measure compositor presentation. Unknown preferences default to normal motion. Use `WindowSpec.reduced_motion`, send `.ReduceMotion(true)` from an event, or call `f.set_reduced_motion(true)` in a headless host. Passing false restores the host preference. A per-view override can set `f.reduced_motion = f.prefers_reduced_motion() || app.reduce` before declaring controls. Reduced tracks settle on this paint. Restart a reduced timeline by changing its revision. The Atlas workload flag also changes the scene and is independent of these controls.
+The cadence is a scheduling hint. Unavailable rates or values outside 15 to 1000 Hz fall back to 60 Hz (16,666,666 ns). A reported 60 Hz rounds to 16,666,667 ns. It does not measure compositor presentation. Unknown preferences default to normal motion. Use `WindowSpec.reduced_motion`, send `.ReduceMotion(true)` from an event, or call `f.set_reduced_motion(true)` in a headless host. Passing false restores the host preference. A per-view override can set `f.reduced_motion = f.prefers_reduced_motion() || app.reduce` before declaring controls. Reduced tracks settle on this paint. Restart a reduced timeline by changing its revision. The Atlas workload flag also changes the scene and is independent of these controls.
 
 The [managed animation tests](../tests/render/animation_tests.blood) cover two windows, rapid reversals, 60 and 120 Hz sample clocks, a 100 ms stall, removal, switch commands and checked state, staggered deadlines, reduced motion, replay and closing. Run `blood test tests/render/animation_tests.blood --engine native --release`. The allocation check covers 246 warmed paints of four declarations and excludes native presentation and widget construction. Native desktop preference changes and high-refresh hardware require separate checks.
 
@@ -179,6 +192,12 @@ For a standalone instance, call `to()` when the destination changes. Sample with
 - Both curves evaluate elapsed time from the last retarget. A spring settles when the sum of squared displacement and squared velocity divided by squared angular frequency is at most 0.00000001. The threshold is in the track's own units.
 - cancel(now_ns) freezes at the current value. finish() jumps to the target. Pass true as the last argument to to() for reduced motion. Invalid curve parameters snap to the target. Non-finite targets are ignored.
 
+## Sample a gesture release
+
+Record pointer positions with `VelocityTracker.add(time_ns, point)` and read `velocity()` in DIPs per second. For a scalar or up to four coordinates, use `add_lanes(time_ns, values)` and `velocity_lanes()`. Reset between drags. The tracker fits up to 20 valid samples in the last 100 ms and stops at gaps over 40 ms.
+
+For each axis, call `decay.release(position, speed, pixel_scale)` once. Pass elapsed seconds since release to `track.sample(seconds)` for position and speed. The track rounds the projected destination to single precision and settles at `track.duration`. A custom view requests another animation frame while it is moving. For analytic projection, `decay.sample(position, speed, seconds)` evaluates the continuous double-precision curve without snapping. See the [release tests](../tests/gesture_tests.blood) for the threshold and rounding cases.
+
 ## Choreograph a group
 
 [Timeline](../src/timeline.blood) converts elapsed nanoseconds into progress for any number of tracks. Build keyframes once. Keep the tracks in application state, then sample them with the same progress to synchronize position, size and color.
@@ -191,12 +210,12 @@ test "stagger a group and scrub its second item" {
     let lift = Keyframes.new(0.0)
     assert lift.key(0.5, 20.0, .Enter)
     assert lift.key(1.0, 12.0, .EaseInOut)
-    let ink = ColorTrack.new(0x244680ff)
-    assert ink.key(1.0, 0x92e8cdff, .EaseInOut)
+    let ink = ColorTrack.new(0x000000ff)
+    assert ink.key(1.0, 0xffffffff, .EaseInOut)
 
     let p = clock.at(550000000, 1).progress
     assert lift.sample(p) == 20.0
-    assert ink.sample(p) == mix_color(0x244680ff, 0x92e8cdff, 0.5)
+    assert ink.sample(p) == 0x636363ff
     assert clock.at(1550000000, 1).progress == p
     assert clock.at(50000000, 1).progress == 0.0
     assert !clock.at(0, 1, true).active
@@ -207,7 +226,7 @@ test "stagger a group and scrub its second item" {
 - `duration_ns` covers one traversal. `cycles` defaults to one, and zero repeats indefinitely. The zero-based `cycle` changes exactly at each internal boundary. `reverse` starts at progress one. `yoyo` flips direction on alternate cycles. The final sample stays at the last traversal's endpoint and reports `active = false`.
 - Passing `reduced = true` or setting duration to zero skips all delays and settles immediately. Infinite repeats settle at the first endpoint in this mode.
 - `Keyframes` and `ColorTrack` start at position zero. Append keys at strictly increasing positions through one. The easing ends at that key and defaults to linear. Duplicate or invalid positions and nonfinite scalar additions return false without mutation. Nonfinite scalar initialization becomes zero. Equal values at adjacent keys create a hold.
-- Sampling uses binary search and keeps the first or last value outside the keyed range. NaN selects the first value. Scalar overshoot is allowed within finite f32 limits. Colors clamp at segment endpoints and interpolate in premultiplied linear light before returning straight-alpha sRGB in `0xRRGGBBAA`. Use `mix_color` for two colors, or precompute a `ColorTrack` for repeated palette samples.
+- Sampling uses binary search and keeps the first or last value outside the keyed range. NaN selects the first value. Scalar overshoot is allowed within finite f32 limits. Color tracks preserve exact stops and interpolate in premultiplied OKLab. Easing can overshoot. The conversion to straight-alpha sRGB in `0xRRGGBBAA` uses the unclamped alpha to preserve hue and clamps output bytes.
 
 ### Custom curves and steps
 

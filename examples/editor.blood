@@ -2,6 +2,9 @@ namespace salty.editor
 
 priv struct Editor {
     priv doc: salty.Document
+    priv gutter: salty.GutterSelection = salty.GutterSelection.new()
+    priv text_drag: bool = false
+    priv gesture: Option<salty.GutterEvent> = .None
     priv scroll: f32 = 0.0
     priv note: str = "Ready"
     priv composing: str = ""
@@ -87,6 +90,12 @@ priv fn request(mut app: Editor, key: u64, mut out: salty.Commands) {
     }
 }
 
+priv fn hit_line(app: Editor, v: salty.Rect, y: f32) -> u64 {
+    let offset = salty.visible_rows(app.doc.lines(), ROW, app.scroll, v.h, 0).offset
+    let plan = salty.GutterPlan.uniform(app.doc.lines(), ROW)
+    plan.hit_source_line(y - v.y + offset, 0.0) ?? 0
+}
+
 impl salty.Application for Editor {
     fn view(app: Editor, mut f: salty.Frame) {
         let width = f.bounds.w
@@ -121,6 +130,34 @@ impl salty.Application for Editor {
     fn event(mut app: Editor, e: salty.Event, f: salty.Frame, mut out: salty.Commands) -> salty.Update {
         let key = e.data.key
         let v = area(f)
+        if e.kind == .Down || e.kind == .Up && key == 1 || e.kind == .Cancel || e.kind == .Blur {
+            app.text_drag = false
+        }
+        if app.gesture is .Some(previous) {
+            let g = previous
+            let escape = e.kind == .KeyDown && key == 27
+            if e.kind == .Move || e.kind == .Up && key == 1 {
+                let line = hit_line(app, v, e.data.y)
+                if e.kind == .Move && line == g.line { return .Quiet }
+                g.line = line
+                if e.kind == .Move {
+                    g.phase = .Move
+                    app.gesture = .Some(g)
+                } else {
+                    g.phase = .Up
+                    app.gesture = .None
+                }
+                app.gutter.step(mut app.doc, g)
+                return .Redraw
+            }
+            if e.kind == .Cancel || e.kind == .Blur || e.kind == .Down ||
+                e.kind == .Opened || e.kind == .Text || e.kind == .KeyDown || e.kind == .Paste || e.kind == .Copied {
+                g.phase = .Cancel
+                app.gutter.step(mut app.doc, g)
+                app.gesture = .None
+                if escape || e.kind == .Cancel { return .Redraw }
+            }
+        }
         if e.kind == .Close && app.changed && !app.confirm {
             app.confirm = true
             app.note = "Unsaved changes. Close again to discard."
@@ -150,9 +187,15 @@ impl salty.Application for Editor {
             let _ = app.doc.edit(salty.Event { kind: .KeyDown, data: packet }, mut out)
             return .Redraw
         }
-        if (e.kind == .Down || (e.kind == .Move && f.pressed == 10)) && v.contains(e.data.x, e.data.y) {
-            let offset = salty.visible_rows(app.doc.lines(), ROW, app.scroll, v.h, 0).offset
-            let index = std.num.min(((e.data.y - v.y + offset) / ROW).to_u64(), app.doc.lines() - 1)
+        if (e.kind == .Down || (e.kind == .Move && app.text_drag && f.pressed == 10)) && v.contains(e.data.x, e.data.y) {
+            let index = hit_line(app, v, e.data.y)
+            if e.kind == .Down && key == 1 && e.data.x < 57.0 {
+                let g = salty.GutterEvent { phase: .Down, anchor_line: index, line: index, mods: e.data.modifiers.to_u64() }
+                app.gutter.step(mut app.doc, g)
+                app.gesture = .Some(g)
+                return .Redraw
+            }
+            if e.kind == .Down && key == 1 { app.text_drag = true }
             out.send(.Hit { value: app.doc.line(index).to_owned(), x: e.data.x - 80.0, size: 16.0, weight: 400, start: app.doc.start(index) })
             return .Quiet
         }

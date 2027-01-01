@@ -1,0 +1,753 @@
+namespace salty
+
+// Rune Headless 4db55851 node_graph/{camera,geometry,state,interaction,types,ports,edges}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+pub fn node_el_key(graph_key: str, node_id: str) -> str { "${graph_key}:node:$node_id" }
+pub fn port_el_key(graph_key: str, node_id: str, port_id: str) -> str { "${graph_key}:port:${node_id}:$port_id" }
+pub fn edge_el_key(graph_key: str, edge_id: str) -> str { "${graph_key}:edge:$edge_id" }
+pub fn edge_label_el_key(graph_key: str, edge_id: str) -> str { "${graph_key}:edge-label:$edge_id" }
+
+/// Committed world geometry. A child position is relative to its parent.
+pub struct GraphNode {
+    pub id: str
+    pub title: str
+    pub position: Point
+    pub size: Point = .{ x:196.0,y:96.0 }
+    pub parent: Option<str> = .None
+    pub selectable: bool = true
+    pub draggable: bool = true
+    pub ports: Vec<PortSpec> = []
+}
+
+pub fn GraphNode.new(id: str, title: str, position: Point) -> GraphNode {
+    GraphNode { id:id.clone(),title:title.clone(),
+        position:graph_finite_point(position) }
+}
+
+pub fn GraphNode.size(move node: GraphNode, width: f32, height: f32) -> GraphNode {
+    node.size.x = if width.is_finite() { std.num.max(width,24.0) } else { 196.0 }
+    node.size.y = if height.is_finite() { std.num.max(height,24.0) } else { 96.0 }
+    move node
+}
+
+pub fn GraphNode.parent(move node: GraphNode, parent: str) -> GraphNode {
+    node.parent = .Some(parent.clone())
+    move node
+}
+
+@derive(Copy)
+pub struct ViewportSnapshot { pub view: ZoomPanView }
+
+/// Pan and zoom through camera. All screen points are relative to the pane.
+pub struct NodeGraphState {
+    pub camera: ZoomPan
+    priv nodes: Vec<GraphNode> = []
+    priv index: Map<str,u64>
+    priv selected_edges: Set<str>
+    priv selected: Set<u64>
+    priv grid: Option<Point> = .None
+    priv edges: Vec<GraphEdge> = []
+    priv next_edge_seq: u64 = 1
+    priv rules: ConnectionRules = .{}
+    priv self_loops: bool = false
+    priv port_radius: f32 = 22.0
+    priv port_space: HitSpace = .World
+}
+
+pub fn NodeGraphState.new() -> NodeGraphState {
+    NodeGraphState { camera:ZoomPan.new(Rect.new(0.0,0.0,0.0,0.0),1.0,1.0,.Unbounded),
+        index:Map.new(),selected:Set.new(),selected_edges:Set.new() }
+}
+
+pub fn NodeGraphState.measure_viewport(mut g: NodeGraphState, viewport: Point, padding: f32,
+    min_scale: f32, max_scale: f32) -> (f32,Point) {
+    g.camera.viewport = Rect.new(0.0,0.0,viewport.x,viewport.y)
+    g.camera.content = .{ x:1.0,y:1.0 }
+    g.camera.bounds = .Unbounded
+    g.camera.grows = false
+    g.camera.padding = if padding > 0.0 { padding } else { 0.0 }
+    g.camera.min_scale = min_scale
+    g.camera.max_scale = max_scale
+    g.camera.resolved()
+}
+
+pub fn NodeGraphState.scale(g: NodeGraphState) -> f32 { g.camera.resolved().0 }
+pub fn NodeGraphState.viewport_snapshot(g: NodeGraphState) -> ViewportSnapshot { .{ view:g.camera.view } }
+pub fn NodeGraphState.restore_viewport(mut g: NodeGraphState, snapshot: ViewportSnapshot) { g.camera.view = snapshot.view }
+pub fn NodeGraphState.screen_to_world(g: NodeGraphState, at: Point) -> Point { g.camera.screen_to_world(at) }
+pub fn NodeGraphState.world_to_screen(g: NodeGraphState, at: Point) -> Point { g.camera.world_to_screen(at) }
+
+/// Replacement preserves draw order and selection.
+pub fn NodeGraphState.add_node(mut g: NodeGraphState, move node: GraphNode) {
+    if g.index.lookup(node.id) is .Some(i) { g.nodes[i] = move node; return }
+    g.index.insert(node.id.clone(),g.nodes.len())
+    g.nodes.push(move node)
+}
+
+pub fn NodeGraphState.is_node_selected(g: NodeGraphState, id: str) -> bool {
+    let .Some(i) = g.index.lookup(id) else { return false }
+    g.selected.contains(i)
+}
+
+pub fn NodeGraphState.clear_selection(mut g: NodeGraphState) -> bool {
+    if g.selected.is_empty() && g.selected_edges.is_empty() { return false }
+    g.selected_edges.clear()
+    g.selected.clear()
+    true
+}
+
+pub fn NodeGraphState.select_node(mut g: NodeGraphState, id: str, additive: bool) -> bool {
+    let .Some(i) = g.index.lookup(id) else { return false }
+    if !g.nodes[i].selectable { return false }
+    if additive {
+        if g.selected.remove(i) { return true }
+    } else {
+        if g.selected_edges.is_empty() && g.selected.len() == 1 && g.selected.contains(i) { return false }
+        g.selected_edges.clear()
+        g.selected.clear()
+    }
+    g.selected.insert(i)
+}
+
+priv fn graph_position(g: NodeGraphState, index: u64) -> Point {
+    let i = index
+    let p = g.nodes[i].position
+    // Match Rune's hop bound for missing parents and cyclic input.
+    for _ in 0..g.nodes.len() {
+        let .Some(parent) = g.nodes[i].parent else { break }
+        let .Some(next) = g.index.lookup(parent) else { break }
+        i = next
+        p.x += g.nodes[i].position.x
+        p.y += g.nodes[i].position.y
+    }
+    p
+}
+
+pub fn NodeGraphState.world_position(g: NodeGraphState, id: str) -> Option<Point> {
+    let .Some(i) = g.index.lookup(id) else { return .None }
+    .Some(graph_position(g,i))
+}
+
+priv fn graph_rect(g: NodeGraphState, i: u64) -> Rect {
+    let p = graph_position(g,i)
+    Rect.new(p.x,p.y,g.nodes[i].size.x,g.nodes[i].size.y)
+}
+
+priv fn graph_extent(g: NodeGraphState, selection: bool) -> Option<Rect> {
+    let x = std.f32.INFINITY
+    let y = std.f32.INFINITY
+    let right = -std.f32.INFINITY
+    let bottom = -std.f32.INFINITY
+    for i in 0..g.nodes.len() {
+        if selection && !g.selected.contains(i) { continue }
+        let r = graph_rect(g,i)
+        if !r.x.is_finite() || !r.y.is_finite() || !r.right().is_finite() || !r.bottom().is_finite() { continue }
+        x = std.num.min(x,r.x)
+        y = std.num.min(y,r.y)
+        right = std.num.max(right,r.right())
+        bottom = std.num.max(bottom,r.bottom())
+    }
+    if !x.is_finite() { return .None }
+    .Some(Rect.new(x,y,std.num.clamp(right-x,1.0,std.f32.MAX),std.num.clamp(bottom-y,1.0,std.f32.MAX)))
+}
+
+pub fn NodeGraphState.graph_bounds(g: NodeGraphState) -> Option<Rect> { graph_extent(g,false) }
+pub fn NodeGraphState.selection_bounds(g: NodeGraphState) -> Option<Rect> {
+    if g.selected.is_empty() { return .None }
+    graph_extent(g,true)
+}
+
+pub fn NodeGraphState.fit_graph(mut g: NodeGraphState) {
+    if g.graph_bounds() is .Some(r) { g.camera.fit(.Some(r)) }
+    else { g.camera.view = .Held { scale:1.0,pan:.{ x:0.0,y:0.0 } } }
+}
+
+pub fn NodeGraphState.fit_selection(mut g: NodeGraphState) {
+    if g.selection_bounds() is .Some(r) { g.camera.fit(.Some(r)) }
+    else { g.fit_graph() }
+}
+
+pub fn NodeGraphState.visible_world_rect(g: NodeGraphState, viewport: Point, overscan: f32) -> Rect {
+    let a = g.screen_to_world(.{ x:0.0,y:0.0 })
+    let b = g.screen_to_world(viewport)
+    let pad = std.num.max(0.0,canvas_finite(overscan))
+    let x = std.num.min(a.x,b.x)-pad
+    let y = std.num.min(a.y,b.y)-pad
+    Rect.new(x,y,std.num.max(0.0,std.num.max(a.x,b.x)+pad-x),std.num.max(0.0,std.num.max(a.y,b.y)+pad-y))
+}
+
+/// Graph culling includes nodes touching the viewport boundary.
+pub fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.x <= b.right() && a.right() >= b.x && a.y <= b.bottom() && a.bottom() >= b.y
+}
+
+pub fn NodeGraphState.visible_node_ids(g: NodeGraphState, viewport: Point, overscan: f32) -> Vec<str> {
+    let visible = g.visible_world_rect(viewport,overscan)
+    let ids: Vec<str> = []
+    for i in 0..g.nodes.len() {
+        if rects_intersect(graph_rect(g,i),visible) { ids.push(g.nodes[i].id.clone()) }
+    }
+    move ids
+}
+
+priv fn graph_snap_axis(value: f32, step: f32) -> f32 {
+    if step.is_finite() && step > 0.0 { (value/step).round()*step+0.0 } else { value+0.0 }
+}
+
+pub fn snap_point_xy(point: Point, spacing: Option<Point>) -> Point {
+    let .Some(s) = spacing else { return .{ x:point.x+0.0,y:point.y+0.0 } }
+    .{ x:graph_snap_axis(point.x,s.x),y:graph_snap_axis(point.y,s.y) }
+}
+
+pub fn snap_point(point: Point, spacing: Option<f32>) -> Point {
+    let .Some(s) = spacing else { return snap_point_xy(point,.None) }
+    snap_point_xy(point,.Some(Point { x:s,y:s }))
+}
+
+/// Marquee corners can be dragged in either direction.
+pub fn normalize_rect(a: Point, b: Point) -> Rect {
+    let x = std.num.min(a.x,b.x)
+    let y = std.num.min(a.y,b.y)
+    Rect.new(x,y,std.num.max(0.0,std.num.max(a.x,b.x)-x),std.num.max(0.0,std.num.max(a.y,b.y)-y))
+}
+
+/// Additive marquee selection keeps existing hits, unlike additive clicks.
+pub fn NodeGraphState.select_in_rect(mut g: NodeGraphState, world_rect: Rect, additive: bool) -> bool {
+    let changed = !additive && !g.selected_edges.is_empty()
+    if changed { g.selected_edges.clear() }
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].selectable && rects_intersect(graph_rect(g,i),world_rect) {
+            if g.selected.insert(i) { changed = true }
+        } else if !additive && g.selected.remove(i) { changed = true }
+    }
+    changed
+}
+
+pub fn NodeGraphState.select_all(mut g: NodeGraphState) -> bool {
+    let changed = false
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].selectable && g.selected.insert(i) { changed = true }
+    }
+    for edge in g.edges {
+        if edge.selectable && g.selected_edges.insert(edge.id.clone()) { changed = true }
+    }
+    changed
+}
+
+@derive(Copy, Eq)
+pub enum ChangePhase { Begin, Update, Commit, Cancel }
+
+pub struct NodeMove {
+    pub id: str
+    pub from: Point
+    pub to: Point
+}
+
+pub enum NodeGraphChange {
+    MoveNodes { phase: ChangePhase, moves: Vec<NodeMove> }
+    Connect { edge: GraphEdge }
+    RemoveNodes { ids: Vec<str>, removed_edges: Vec<str> }
+    RemoveEdges { ids: Vec<str> }
+    SelectionChanged { nodes: Vec<str>, edges: Vec<str> }
+}
+
+pub fn NodeGraphState.set_snap_grid_xy(mut g: NodeGraphState, spacing: Option<Point>) {
+    g.grid = .None
+    let .Some(s) = spacing else { return }
+    let x = if s.x.is_finite() && s.x > 0.0 { s.x } else { 0.0 }
+    let y = if s.y.is_finite() && s.y > 0.0 { s.y } else { 0.0 }
+    if x > 0.0 || y > 0.0 { g.grid = .Some(Point { x,y }) }
+}
+
+pub fn NodeGraphState.set_snap_grid(mut g: NodeGraphState, spacing: Option<f32>) {
+    if spacing is .Some(s) { g.set_snap_grid_xy(.Some(Point { x:s,y:s })) }
+    else { g.grid = .None }
+}
+
+pub fn NodeGraphState.snap_grid_xy(g: NodeGraphState) -> Option<Point> { g.grid }
+
+pub fn NodeGraphState.snap_grid(g: NodeGraphState) -> Option<f32> {
+    let .Some(s) = g.grid else { return .None }
+    if s.x == s.y { .Some(s.x) } else { .None }
+}
+
+priv fn graph_finite_point(p: Point) -> Point {
+    .{ x:canvas_finite(p.x)+0.0,y:canvas_finite(p.y)+0.0 }
+}
+
+/// Direct moves snap in local space. Selection nudges anchor in world space.
+pub fn NodeGraphState.move_node(mut g: NodeGraphState, id: str, position: Point, snap: bool) -> Option<NodeMove> {
+    let .Some(i) = g.index.lookup(id) else { return .None }
+    let from = g.nodes[i].position
+    let target = graph_finite_point(position)
+    let to = if snap { snap_point_xy(target,g.grid) } else { target }
+    if from.x == to.x && from.y == to.y { return .None }
+    g.nodes[i].position = to
+    .Some(NodeMove { id:id.clone(),from,to })
+}
+
+priv fn graph_has_moving_ancestor(g: NodeGraphState, index: u64) -> bool {
+    let i = index
+    for _ in 0..g.nodes.len() {
+        let .Some(parent) = g.nodes[i].parent else { break }
+        let .Some(next) = g.index.lookup(parent) else { break }
+        if g.selected.contains(next) && g.nodes[next].draggable { return true }
+        i = next
+    }
+    false
+}
+
+pub fn NodeGraphState.apply_change(mut g: NodeGraphState, change: NodeGraphChange) {
+    match change {
+        .Connect { edge } => g.add_edge(edge.clone())
+        .RemoveNodes { ids,.. } => { let _ = g.remove_nodes(ids) }
+        .RemoveEdges { ids } => { let _ = g.remove_edges(ids) }
+        .SelectionChanged { nodes,edges } => {
+            let _ = g.clear_selection()
+            for id in nodes { if g.index.lookup(id) is .Some(i) { let _ = g.selected.insert(i) } }
+            for id in edges { let _ = g.selected_edges.insert(id.clone()) }
+        }
+        .MoveNodes { phase,moves } => {
+            if phase == .Begin { return }
+            for m in moves {
+                if g.index.lookup(m.id) is .Some(i) {
+                    g.nodes[i].position = graph_finite_point(if phase == .Cancel { m.from } else { m.to })
+                }
+            }
+        }
+    }
+}
+
+/// Keep relative offsets by snapping only the first movable root in draw order.
+pub fn NodeGraphState.nudge_selection(mut g: NodeGraphState, delta: Point) -> Option<NodeGraphChange> {
+    if g.selected.is_empty() { return .None }
+    let d = graph_finite_point(delta)
+    let moves: Vec<NodeMove> = []
+    for i in 0..g.nodes.len() {
+        if !g.selected.contains(i) || !g.nodes[i].draggable || graph_has_moving_ancestor(g,i) { continue }
+        if moves.is_empty() {
+            let origin = graph_position(g,i)
+            let target = snap_point_xy(.{ x:origin.x+d.x,y:origin.y+d.y },g.grid)
+            d.x = target.x-origin.x+0.0
+            d.y = target.y-origin.y+0.0
+            if d.x == 0.0 && d.y == 0.0 { return .None }
+        }
+        let from = g.nodes[i].position
+        moves.push(NodeMove { id:g.nodes[i].id.clone(),from,to:.{ x:from.x+d.x+0.0,y:from.y+d.y+0.0 } })
+    }
+    if moves.is_empty() { return .None }
+    let change = NodeGraphChange.MoveNodes { phase:.Commit,moves:move moves }
+    g.apply_change(change)
+    .Some(move change)
+}
+
+// Rune Headless node_graph/types.rs, validation.rs and state.rs.
+@derive(Copy, Eq)
+pub enum PortDirection { Input, Output }
+@derive(Copy, Eq)
+pub enum PortSide { Left, Right, Top, Bottom }
+@derive(Copy, Eq)
+pub enum PortTone { Neutral, Accent, Success, Warning, Danger, Info }
+@derive(Copy, Eq)
+pub enum EdgeStyle { Bezier, Straight, Step }
+
+pub struct PortSpec {
+    pub id: str
+    pub label: str
+    pub direction: PortDirection
+    pub side: PortSide
+    pub data_type: Option<str> = .None
+    pub max_connections: Option<u64> = .None
+    pub offset: Option<f32> = .None
+    pub tone: PortTone
+}
+
+pub fn PortSpec.input(id: str, label: str) -> PortSpec {
+    PortSpec { id:id.clone(),label:label.clone(),direction:.Input,side:.Left,tone:.Neutral }
+}
+
+pub fn PortSpec.output(id: str, label: str) -> PortSpec {
+    PortSpec { id:id.clone(),label:label.clone(),direction:.Output,side:.Right,tone:.Accent }
+}
+
+pub fn PortSpec.data_type(move p: PortSpec, tag: str) -> PortSpec {
+    p.data_type = if tag.is_empty() { .None } else { .Some(tag.clone()) }
+    move p
+}
+
+pub fn PortSpec.max_connections(move p: PortSpec, limit: u64) -> PortSpec {
+    p.max_connections = .Some(limit)
+    move p
+}
+
+pub fn GraphNode.port(move node: GraphNode, move spec: PortSpec) -> GraphNode {
+    for i in 0..node.ports.len() {
+        if node.ports[i].id == spec.id { node.ports[i] = move spec; return move node }
+    }
+    node.ports.push(move spec)
+    move node
+}
+
+@derive(Eq)
+pub struct PortEndpoint { pub node: str, pub port: str }
+
+pub fn PortEndpoint.new(node: str, port: str) -> PortEndpoint {
+    PortEndpoint { node:node.clone(),port:port.clone() }
+}
+
+pub struct GraphEdge {
+    pub id: str
+    pub from: PortEndpoint
+    pub to: PortEndpoint
+    pub style: EdgeStyle = .Bezier
+    pub label: Option<str> = .None
+    pub tone: PortTone = .Neutral
+    pub color: Option<u32> = .None
+    pub selectable: bool = true
+}
+
+@derive(Copy)
+pub struct ConnectionRules {
+    pub allow_cycles: bool = false
+    pub allow_parallel_edges: bool = false
+}
+
+pub struct ConnectionRequest { pub from: PortEndpoint, pub to: PortEndpoint }
+
+@derive(Eq)
+pub enum ConnectionError {
+    MissingNode(str)
+    MissingPort(PortEndpoint)
+    SelfLoop
+    SameDirection(PortDirection)
+    TypeMismatch { from: str, to: str }
+    DuplicateEdge
+    PortFull { endpoint: PortEndpoint, limit: u64 }
+    WouldCreateCycle
+}
+
+pub fn NodeGraphState.edges(g: NodeGraphState) -> [GraphEdge] { g.edges.view_of() }
+pub fn NodeGraphState.connection_rules(g: NodeGraphState) -> ConnectionRules { g.rules }
+pub fn NodeGraphState.set_allow_cycles(mut g: NodeGraphState, on: bool) { g.rules.allow_cycles = on }
+pub fn NodeGraphState.set_allow_parallel_edges(mut g: NodeGraphState, on: bool) { g.rules.allow_parallel_edges = on }
+pub fn NodeGraphState.set_allow_self_loops(mut g: NodeGraphState, on: bool) { g.self_loops = on }
+pub fn NodeGraphState.allow_self_loops(g: NodeGraphState) -> bool { g.self_loops }
+
+pub fn connection_count(edges: [GraphEdge], endpoint: PortEndpoint) -> u64 {
+    let count = 0u64
+    for edge in edges { if edge.from == endpoint || edge.to == endpoint { count += 1 } }
+    count
+}
+
+/// Build linked adjacency lists once per query. Index traversal also handles
+/// self loops and parallel edges without recursion through a long chain.
+priv fn graph_cycle(g: NodeGraphState, from: str, to: str, reachable: bool) -> bool {
+    let index: Map<str,u64> = Map.new()
+    let count = 0u64
+    for edge in g.edges {
+        if index.lookup(edge.from.node).is_none() { index.insert(edge.from.node.clone(),count); count += 1 }
+        if index.lookup(edge.to.node).is_none() { index.insert(edge.to.node.clone(),count); count += 1 }
+    }
+    let goal = index.lookup(from)
+    let start = index.lookup(to)
+    if reachable && (goal.is_none() || start.is_none()) { return false }
+    let heads: Vec<u64> = []
+    let degrees: Vec<u64> = []
+    let next: Vec<u64> = []
+    let targets: Vec<u64> = []
+    for _ in 0..count { heads.push(0); degrees.push(0) }
+    for edge in g.edges {
+        let .Some(a) = index.lookup(edge.from.node) else { continue }
+        let .Some(b) = index.lookup(edge.to.node) else { continue }
+        next.push(heads[a])
+        targets.push(b)
+        heads[a] = targets.len()
+        degrees[b] += 1
+    }
+    let queue: Vec<u64> = []
+    if reachable && start is .Some(root) {
+        queue.push(root)
+        degrees[root] = 0
+    } else {
+        for i in 0..degrees.len() { if degrees[i] == 0 { queue.push(i) } }
+    }
+    let cursor = 0u64
+    while cursor < queue.len() {
+        let i = queue[cursor]
+        if reachable && goal == .Some(i) { return true }
+        cursor += 1
+        let link = heads[i]
+        while link > 0 {
+            let j = targets[link-1]
+            link = next[link-1]
+            if degrees[j] == 0 { continue }
+            if reachable { degrees[j] = 0 } else { degrees[j] -= 1 }
+            if degrees[j] == 0 { queue.push(j) }
+        }
+    }
+    !reachable && cursor < count
+}
+
+pub fn NodeGraphState.would_create_cycle(g: NodeGraphState, from: str, to: str) -> bool {
+    if from == to { return true }
+    if g.edges.is_empty() { return false }
+    graph_cycle(g,from,to,true)
+}
+
+pub fn NodeGraphState.has_cycle(g: NodeGraphState) -> bool {
+    !g.edges.is_empty() && graph_cycle(g,"","",false)
+}
+
+priv fn graph_port_index(node: GraphNode, id: str) -> Option<u64> {
+    for i in 0..node.ports.len() { if node.ports[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn graph_check_wire(g: NodeGraphState, from: PortEndpoint, output: PortSpec,
+    to: PortEndpoint, input: PortSpec) -> Result<ConnectionRequest,ConnectionError> {
+    if output.data_type is .Some(a) {
+        if input.data_type is .Some(b) {
+            if a != b { return .Err(.TypeMismatch { from:a.clone(),to:b.clone() }) }
+        }
+    }
+    if !g.rules.allow_parallel_edges {
+        for e in g.edges { if e.from == from && e.to == to { return .Err(.DuplicateEdge) } }
+    }
+    if output.max_connections is .Some(limit) {
+        if connection_count(g.edges,from) >= limit { return .Err(.PortFull { endpoint:from.clone(),limit }) }
+    }
+    if input.max_connections is .Some(limit) {
+        if connection_count(g.edges,to) >= limit { return .Err(.PortFull { endpoint:to.clone(),limit }) }
+    }
+    if from.node != to.node && !g.rules.allow_cycles && g.would_create_cycle(from.node,to.node) {
+        return .Err(.WouldCreateCycle)
+    }
+    .Ok(ConnectionRequest { from:from.clone(),to:to.clone() })
+}
+
+pub fn NodeGraphState.validate_connection(g: NodeGraphState, a: PortEndpoint, b: PortEndpoint) -> Result<ConnectionRequest,ConnectionError> {
+    let .Some(i) = g.index.lookup(a.node) else { return .Err(.MissingNode(a.node.clone())) }
+    let .Some(p) = graph_port_index(g.nodes[i],a.port) else { return .Err(.MissingPort(a.clone())) }
+    let .Some(j) = g.index.lookup(b.node) else { return .Err(.MissingNode(b.node.clone())) }
+    let .Some(q) = graph_port_index(g.nodes[j],b.port) else { return .Err(.MissingPort(b.clone())) }
+    if i == j && !g.self_loops { return .Err(.SelfLoop) }
+    let direction = g.nodes[i].ports[p].direction
+    if direction == g.nodes[j].ports[q].direction { return .Err(.SameDirection(direction)) }
+    if direction == .Output { return graph_check_wire(g,a,g.nodes[i].ports[p],b,g.nodes[j].ports[q]) }
+    graph_check_wire(g,b,g.nodes[j].ports[q],a,g.nodes[i].ports[p])
+}
+
+pub fn NodeGraphState.connect(mut g: NodeGraphState, a: PortEndpoint, b: PortEndpoint) -> Result<GraphEdge,ConnectionError> {
+    match g.validate_connection(a,b) {
+        .Err(reason) => .Err(reason.clone())
+        .Ok(req) => {
+            let .Some(i) = g.index.lookup(req.from.node) else { return .Err(.MissingNode(req.from.node.clone())) }
+            let .Some(p) = graph_port_index(g.nodes[i],req.from.port) else { return .Err(.MissingPort(req.from.clone())) }
+            let id = "e-${g.next_edge_seq}"
+            while graph_edge_index(g,id).is_some() {
+                g.next_edge_seq = if g.next_edge_seq == std.u64.MAX { 1 } else { g.next_edge_seq+1 }
+                id = "e-${g.next_edge_seq}"
+            }
+            g.next_edge_seq = if g.next_edge_seq == std.u64.MAX { 1 } else { g.next_edge_seq+1 }
+            let edge = GraphEdge { id:move id,from:req.from.clone(),to:req.to.clone(),tone:g.nodes[i].ports[p].tone }
+            g.edges.push(edge.clone())
+            .Ok(move edge)
+        }
+    }
+}
+
+pub fn GraphEdge.new(id: str, from: PortEndpoint, to: PortEndpoint) -> GraphEdge {
+    GraphEdge { id:id.clone(),from:from.clone(),to:to.clone() }
+}
+
+priv fn graph_edge_index(g: NodeGraphState, id: str) -> Option<u64> {
+    for i in 0..g.edges.len() { if g.edges[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Replay bypasses connection validation, preserving the original edge ID.
+pub fn NodeGraphState.add_edge(mut g: NodeGraphState, move edge: GraphEdge) {
+    if graph_edge_index(g,edge.id) is .Some(i) { g.edges[i] = move edge; return }
+    g.edges.push(move edge)
+}
+
+pub fn NodeGraphState.is_edge_selected(g: NodeGraphState, id: str) -> bool { g.selected_edges.contains(id) }
+
+pub fn NodeGraphState.select_edge(mut g: NodeGraphState, id: str, additive: bool) -> bool {
+    let .Some(i) = graph_edge_index(g,id) else { return false }
+    if !g.edges[i].selectable { return false }
+    if additive {
+        if g.selected_edges.remove(id) { return true }
+    } else {
+        if g.selected.is_empty() && g.selected_edges.len() == 1 && g.selected_edges.contains(id) { return false }
+        let _ = g.clear_selection()
+    }
+    g.selected_edges.insert(id.clone())
+}
+
+pub fn NodeGraphState.remove_edge(mut g: NodeGraphState, id: str) -> Option<GraphEdge> {
+    let .Some(i) = graph_edge_index(g,id) else { return .None }
+    let _ = g.selected_edges.remove(id)
+    for j in i+1..g.edges.len() { g.edges.swap(j-1,j) }
+    try g.edges.pop()
+}
+
+pub fn NodeGraphState.remove_edges(mut g: NodeGraphState, ids: [str]) -> Vec<str> {
+    let removed: Vec<str> = []
+    for id in ids { if g.remove_edge(id).is_some() { removed.push(id.clone()) } }
+    move removed
+}
+
+/// Detach incident edges once. Promote direct children to the removed
+/// node's parent, preserving their world coordinates and sibling order.
+pub fn NodeGraphState.remove_node(mut g: NodeGraphState, id: str) -> Option<(GraphNode,Vec<str>)> {
+    let .Some(i) = g.index.lookup(id) else { return .None }
+    let _ = g.index.remove(id)
+    let _ = g.selected.remove(i)
+    for j in i+1..g.nodes.len() {
+        g.nodes.swap(j-1,j)
+        g.index.insert(g.nodes[j-1].id.clone(),j-1)
+        if g.selected.remove(j) { let _ = g.selected.insert(j-1) }
+    }
+    let removed: Option<GraphNode> = try g.nodes.pop()
+    let .Some(node) = removed else { return .None }
+    for j in 0..g.nodes.len() {
+        if g.nodes[j].parent is .Some(parent) && parent == id {
+            g.nodes[j].position.x += node.position.x
+            g.nodes[j].position.y += node.position.y
+            g.nodes[j].parent = node.parent.clone()
+        }
+    }
+    let ids: Vec<str> = []
+    for e in g.edges { if e.from.node == id || e.to.node == id { ids.push(e.id.clone()) } }
+    let edges = g.remove_edges(ids)
+    .Some((move node,move edges))
+}
+
+pub fn NodeGraphState.remove_nodes(mut g: NodeGraphState, ids: [str]) -> (Vec<str>,Vec<str>) {
+    let removed: Vec<str> = []
+    let incident: Vec<str> = []
+    for id in ids {
+        if g.remove_node(id) is .Some(result) {
+            removed.push(id.clone())
+            for edge in result.1 { incident.push(edge.clone()) }
+        }
+    }
+    (move removed,move incident)
+}
+
+pub fn NodeGraphState.delete_selection(mut g: NodeGraphState) -> Vec<NodeGraphChange> {
+    let changes: Vec<NodeGraphChange> = []
+    if g.selected.is_empty() && g.selected_edges.is_empty() { return [] }
+    let nodes = g.selected_nodes()
+    let edges = g.selected_edges()
+    let (ids,removed_edges) = g.remove_nodes(nodes)
+    if !ids.is_empty() { changes.push(.RemoveNodes { ids:move ids,removed_edges:move removed_edges }) }
+    let remaining = g.remove_edges(edges)
+    if !remaining.is_empty() { changes.push(.RemoveEdges { ids:move remaining }) }
+    if !changes.is_empty() { changes.push(.SelectionChanged { nodes:[],edges:[] }) }
+    move changes
+}
+
+pub fn NodeGraphState.nodes(g: NodeGraphState) -> [GraphNode] { g.nodes.view_of() }
+
+pub fn NodeGraphState.selected_nodes(g: NodeGraphState) -> Vec<str> {
+    let ids = Vec.with_capacity<str>(g.selected.len())
+    for i in 0..g.nodes.len() { if g.selected.contains(i) { ids.push(g.nodes[i].id.clone()) } }
+    ids.sort()
+    move ids
+}
+
+pub fn NodeGraphState.selected_edges(g: NodeGraphState) -> Vec<str> {
+    let ids = Vec.with_capacity<str>(g.selected_edges.len())
+    for e in g.edges { if g.selected_edges.contains(e.id) { ids.push(e.id.clone()) } }
+    ids.sort()
+    move ids
+}
+
+@derive(Copy, Eq)
+pub enum HitSpace { World, Screen }
+
+pub fn NodeGraphState.set_port_snap_radius_in(mut g: NodeGraphState, space: HitSpace, radius: f32) {
+    if radius.is_finite() && radius >= 0.0 {
+        g.port_space = space
+        g.port_radius = radius
+    }
+}
+
+pub fn NodeGraphState.set_port_snap_radius(mut g: NodeGraphState, radius: f32) { g.set_port_snap_radius_in(.World,radius) }
+pub fn NodeGraphState.port_snap_radius(g: NodeGraphState) -> f32 { g.port_radius }
+pub fn NodeGraphState.port_snap_radius_space(g: NodeGraphState) -> HitSpace { g.port_space }
+
+pub fn NodeGraphState.effective_port_snap_radius(g: NodeGraphState) -> f32 {
+    if g.port_space == .Screen { g.port_radius/std.num.max(g.scale(),std.f32.EPSILON) } else { g.port_radius }
+}
+
+/// Explicit anchors do not take a slot in the automatic distribution.
+pub fn port_local_anchor(node: GraphNode, port_id: str) -> Option<Point> {
+    let .Some(i) = graph_port_index(node,port_id) else { return .None }
+    let side = node.ports[i].side
+    let w = node.size.x
+    let h = node.size.y
+    let fraction = node.ports[i].offset ?? std.f32.NAN
+    if !fraction.is_finite() {
+        let count = 0u64
+        let slot = 0u64
+        for p in node.ports {
+            if p.side != side || (p.offset ?? std.f32.NAN).is_finite() { continue }
+            if p.id == port_id { slot = count }
+            count += 1
+        }
+        fraction = (slot.to_f32()+1.0)/(count.to_f32()+1.0)
+        if (side == .Left || side == .Right) && h >= 72.0 {
+            let top = 36.0/h
+            let span = std.num.max(1.0-top-10.0/h,0.15)
+            fraction = std.num.clamp(top+fraction*span,0.08,0.92)
+        }
+    } else { fraction = std.num.clamp(fraction,0.0,1.0) }
+    let anchor: Point = match side {
+        .Left => .{ x:0.0,y:h*fraction }
+        .Right => .{ x:w,y:h*fraction }
+        .Top => .{ x:w*fraction,y:0.0 }
+        .Bottom => .{ x:w*fraction,y:h }
+    }
+    .Some(anchor)
+}
+
+pub fn NodeGraphState.port_world_position(g: NodeGraphState, endpoint: PortEndpoint) -> Option<Point> {
+    let .Some(i) = g.index.lookup(endpoint.node) else { return .None }
+    let .Some(local) = port_local_anchor(g.nodes[i],endpoint.port) else { return .None }
+    let origin = graph_position(g,i)
+    .Some(Point { x:origin.x+local.x,y:origin.y+local.y })
+}
+
+/// Validate only the nearest target. A closer incompatible port still
+/// supplies feedback and must not silently redirect the wire elsewhere.
+pub fn NodeGraphState.nearest_port_target(g: NodeGraphState, from: PortEndpoint, world_point: Point,
+    extra_validator: fn(ConnectionRequest) -> bool) -> Option<(PortEndpoint,bool)> {
+    let radius = g.effective_port_snap_radius()
+    let best: Option<PortEndpoint> = .None
+    let distance = std.f32.INFINITY
+    for i in 0..g.nodes.len() {
+        if g.nodes[i].ports.is_empty() { continue }
+        let origin = graph_position(g,i)
+        for port in g.nodes[i].ports {
+            if g.nodes[i].id == from.node && port.id == from.port { continue }
+            let .Some(local) = port_local_anchor(g.nodes[i],port.id) else { continue }
+            let dx = (world_point.x-(origin.x+local.x)).to_f64()
+            let dy = (world_point.y-(origin.y+local.y)).to_f64()
+            let d = (dx*dx+dy*dy).sqrt().to_f32()
+            if d <= radius && d < distance {
+                best = .Some(PortEndpoint.new(g.nodes[i].id,port.id))
+                distance = d
+            }
+        }
+    }
+    let .Some(target) = best else { return .None }
+    let valid = match g.validate_connection(from,target) {
+        .Ok(request) => extra_validator(request)
+        .Err(_) => false
+    }
+    .Some((move target,valid))
+}

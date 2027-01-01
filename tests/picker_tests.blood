@@ -966,6 +966,7 @@ test "Page keys advance a viewport and skip disabled destinations without commit
     assert app.picker.active() == 110 && f.access.actionable(110)
     assert app.picker.selected == 100 && app.actions == 0 && app.leaks == 0 && f.focus == 4
     app.picker.close()
+    app.picker.list_page_size = 2
     f.begin(picker_packet())
     f.focus = 2
     assert f.selection_list(app.picker,Rect.new(0.0,0.0,200.0,82.0),"Choices")
@@ -1119,4 +1120,117 @@ test "a searchable choice uses one trailing check without a cursor stripe" {
         }
     }
     assert marks == 1
+}
+
+test "popup section rows use their own heights and cannot receive selection" {
+    let app = PickerProbe { picker: Picker.new(2,0) }
+    assert app.picker.section_header(10,"Recent")
+    assert app.picker.add(11,"Open file")
+    assert app.picker.add(12,"Locked",true)
+    assert app.picker.divider(13)
+    assert app.picker.section_header(14,"More")
+    assert app.picker.add(15,"Save")
+    assert !app.picker.add(13,"Duplicate")
+    app.picker.show()
+    let f = picker_frame()
+    f.set_reduced_motion(true)
+    draw(app,mut f,picker_packet())
+    assert app.picker.active() == 11
+    assert f.access.entry(10).is_none() && f.access.entry(13).is_none() && f.access.entry(14).is_none()
+    assert f.access.entry(11) is .Some(open) && f.access.entry(15) is .Some(save) && save.y-open.y == 93.0
+    let .Some(option) = f.access.entry(11) else { assert false; return }
+    let out = Commands.new()
+    // First header, divider, then second header. None may complete a choice.
+    let x = option.x+16.0
+    for y in [option.y-12.0,option.y+64.0,option.y+81.0] {
+        let _ = dispatch(mut app,mut f,.{kind:.Move,data:.{x,y}},mut out)
+        let _ = dispatch(mut app,mut f,.{kind:.Down,data:.{key:1,x,y}},mut out)
+        let _ = dispatch(mut app,mut f,.{kind:.Up,data:.{key:1,x,y}},mut out)
+        draw(app,mut f,picker_packet())
+        assert app.picker.open && app.actions == 0 && app.picker.active() == 11
+    }
+    picker_input(mut app,mut f,.KeyDown,40)
+    assert app.picker.active() == 15 && app.actions == 0
+    assert app.picker.remove(13)
+    draw(app,mut f,picker_packet())
+    assert f.access.entry(11) is .Some(first) && f.access.entry(15) is .Some(last) && last.y-first.y == 84.0
+    picker_input(mut app,mut f,.KeyDown,13)
+    assert app.picker.selected == 15 && app.actions == 1
+}
+
+test "sectioned viewport clips the final option and discards stale activation after scrolling" {
+    let p = Picker.new(1,0)
+    assert p.section_header(10,"Recent")
+    assert p.add(11,"Open")
+    assert p.divider(12)
+    assert p.add(13,"Save")
+    assert p.add(14,"Save as")
+    let f = picker_frame()
+    f.focus = 1
+    let box = Rect.new(5.0,10.0,200.0,82.0)
+    assert f.selection_list(p,box,"Files")
+    f.commit()
+    // First option starts after 24 points. The divider follows its 41 point slot.
+    assert f.hit(20.0,34.0) == 11 && f.hit(20.0,75.0) != 11
+    assert f.access.entry(13) is .Some(part) && part.y == 84.0 && part.height == 8.0
+    assert !f.access.contains(14)
+    assert p.handle_list(.{kind:.Activate,data:.{key:12}},f) == .Ignored
+    assert p.handle_list(.{kind:.Wheel,data:.{x:20.0,y:32.0,delta:-1.0}},f) == .Changed
+    f.begin(picker_packet())
+    assert f.selection_list(p,box,"Files")
+    f.commit()
+    assert !f.access.contains(11) && f.hit(20.0,10.0) == 13 && f.hit(20.0,51.0) == 14
+    assert p.handle_list(.{kind:.Activate,data:.{key:11}},f) == .Ignored
+    assert p.handle_list(.{kind:.Activate,data:.{key:14}},f) == .Chosen(14)
+}
+
+test "popup explicit row height follows the key and nonfinite overrides restore defaults" {
+    let p = Picker.new(1,0)
+    assert p.section_header(10,"Recent")
+    assert p.add(11,"Open")
+    assert p.divider(12)
+    assert p.add(13,"Save")
+    assert !p.set_row_height(99,45.0)
+    assert p.set_row_height(11,66.0)
+    assert p.set_row_height(12,-5.0)
+    let f = picker_frame()
+    let box = Rect.new(0.0,0.0,200.0,180.0)
+    assert f.selection_list(p,box,"Files")
+    f.commit()
+    assert f.hit(20.0,89.0) == 11 && f.hit(20.0,90.0) == 13
+    assert p.reorder([10u64,13,12,11])
+    assert p.set_row_height(12,std.f32.NAN)
+    f.begin(picker_packet())
+    assert f.selection_list(p,box,"Files")
+    f.commit()
+    assert f.access.entry(11) is .Some(tall) && tall.y == 74.0 && tall.height == 66.0
+    assert p.set_row_height(11,std.f32.NAN)
+    f.begin(picker_packet())
+    assert f.selection_list(p,box,"Files")
+    f.commit()
+    assert f.access.entry(11) is .Some(normal) && normal.height == 41.0
+}
+
+test "an open sectioned picker rejects a collapsed target before repaint and refits on append" {
+    let app = PickerProbe { picker: Picker.new(2,0) }
+    assert app.picker.section_header(10,"Recent")
+    assert app.picker.add(11,"Open")
+    assert app.picker.add(12,"Export")
+    assert app.picker.add(13,"Save")
+    app.picker.show()
+    let f = picker_frame()
+    f.set_reduced_motion(true)
+    draw(app,mut f,picker_packet())
+    assert f.access.entry(12).is_some()
+    assert app.picker.set_row_height(12,0.0)
+    let out = Commands.new()
+    assert app.picker.handle(.{kind:.Activate,data:.{key:12}},f,mut out) == .Ignored
+    assert app.picker.selected == 0 && app.picker.open
+    draw(app,mut f,picker_packet())
+    assert !f.access.contains(12)
+    assert f.access.entry(11) is .Some(open) && f.access.entry(13) is .Some(save) && save.y-open.y == 30.0
+    assert app.picker.reorder([10u64,13,12,11])
+    assert app.picker.add(14,"Close")
+    draw(app,mut f,picker_packet())
+    assert f.access.entry(13) is .Some(first) && f.access.entry(14) is .Some(last) && last.y-first.y == 60.0
 }

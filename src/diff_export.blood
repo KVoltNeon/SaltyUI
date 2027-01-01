@@ -1,0 +1,120 @@
+namespace salty
+
+// Rune Headless 4db55851 diff/model.rs and diff/parse.rs, MIT copyright 2026 Anomaly, see NOTICE.md.
+priv fn diff_push_header(mut out: str, h: DiffHunk) {
+    out.push("@@ -${h.old_start}")
+    if h.old_count != 1 { out.push(",${h.old_count}") }
+    out.push(" +${h.new_start}")
+    if h.new_count != 1 { out.push(",${h.new_count}") }
+    out.push(" @@")
+    if !h.section.is_empty() {
+        out.push(" ")
+        out.push(h.section)
+    }
+}
+
+pub fn DiffHunk.header(hunk: DiffHunk) -> str {
+    let out = ""
+    diff_push_header(mut out,hunk)
+    move out
+}
+
+priv fn diff_escape_byte(b: u8) -> bool {
+    b < 32 || b == 127 || b == 34 || b == 92
+}
+
+priv fn diff_push_path(mut out: str, prefix: str, path: str, force: bool) {
+    let quote = force || diff_trim_left(path) != 0 || diff_trim_right(path) != path.len()
+    if !quote {
+        for i in 0..path.len() {
+            if diff_escape_byte(path.byte(i)) { quote = true; break }
+        }
+    }
+    if quote { out.push("\"") }
+    out.push(prefix)
+    if !quote { out.push(path); return }
+    let start = 0u64
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if !diff_escape_byte(b) { continue }
+        out.push(path[start..i])
+        match b {
+            92 => out.push("\\\\")
+            34 => out.push("\\\"")
+            10 => out.push("\\n")
+            13 => out.push("\\r")
+            9 => out.push("\\t")
+            _ => {
+                let n = b.to_u32()
+                out.push("\\")
+                std.text.push_char(mut out,std.text.Char(48+n/64))
+                std.text.push_char(mut out,std.text.Char(48+n/8%8))
+                std.text.push_char(mut out,std.text.Char(48+n%8))
+            }
+        }
+        start = i+1
+    }
+    out.push(path[start..])
+    out.push("\"")
+}
+
+pub fn FileDiff.patch(file: FileDiff) -> str {
+    let old = diff_path_or(file.old_path,file.new_path)
+    let new = file.path()
+    let out = "diff --git "
+    diff_push_path(mut out,"a/",old,old != new && old.contains(" b/"))
+    out.push(" ")
+    diff_push_path(mut out,"b/",new,false)
+    out.push("\n")
+    if file.status == .Added {
+        if file.new_mode is .Some(mode) { out.push("new file mode $mode\n") }
+        else { out.push("new file mode 100644\n") }
+    } else if file.status == .Deleted {
+        if file.old_mode is .Some(mode) { out.push("deleted file mode $mode\n") }
+        else { out.push("deleted file mode 100644\n") }
+    } else {
+        if file.old_mode is .Some(a) && file.new_mode is .Some(b) && a != b {
+            out.push("old mode $a\nnew mode $b\n")
+        }
+        if file.status is .Renamed | .Copied {
+            let verb = if file.status == .Renamed { "rename" } else { "copy" }
+            if file.similarity is .Some(s) { out.push("similarity index $s%\n") }
+            out.push("$verb from ")
+            diff_push_path(mut out,"",old,false)
+            out.push("\n$verb to ")
+            diff_push_path(mut out,"",new,false)
+            out.push("\n")
+        }
+    }
+    if file.binary {
+        out.push("Binary files ")
+        diff_push_path(mut out,"a/",old,false)
+        out.push(" and ")
+        diff_push_path(mut out,"b/",new,false)
+        out.push(" differ\n")
+        return move out
+    }
+    if file.hunks.is_empty() { return move out }
+    out.push("--- ")
+    if file.status == .Added { out.push("/dev/null") }
+    else { diff_push_path(mut out,"a/",old,false) }
+    out.push("\n+++ ")
+    if file.status == .Deleted { out.push("/dev/null") }
+    else { diff_push_path(mut out,"b/",new,false) }
+    out.push("\n")
+    for hunk in file.hunks {
+        diff_push_header(mut out,hunk)
+        out.push("\n")
+        for line in hunk.lines {
+            match line.kind {
+                .Context => out.push(" ")
+                .Added => out.push("+")
+                .Removed => out.push("-")
+            }
+            out.push(line.text)
+            out.push("\n")
+            if line.no_newline { out.push("\\ No newline at end of file\n") }
+        }
+    }
+    move out
+}

@@ -276,7 +276,8 @@ test "tabs share one stop, skip disabled items and slide from the current pill" 
         assert f.tab_panel(100 + selected, Rect.new(0.0, 48.0, 320.0, 120.0), "Active section")
         f.commit()
         assert f.tab_order().len() == 1 && f.tab_order()[0] == selected
-        assert f.focus == selected && f.access.len() == 4
+        assert f.focus == selected && f.access.len() == 5
+        assert f.access.find(1,.TabList).is_some()
         assert !f.access.actionable(11) && !f.access.contains(if selected == 10 { 112 } else { 110 })
         for node in f.access.entries {
             if node.key == selected { assert node.state == 9 }
@@ -391,4 +392,150 @@ test "word wrapping measures tokens, honors manual breaks and retains an oversiz
     assert lines.len() == 4 && lines[0] == "A B" && lines[1] == "A"
     assert lines[2].is_empty() && lines[3] == "Extended"
     assert f.wrap_text("A B", 29.0, 14.0).len() == 2
+}
+
+test "manual Unicode breaks keep empty rows and original UTF-8 offsets" {
+    let bounds = Rect.new(0.0,0.0,320.0,300.0)
+    let f = Frame.new(0,0,bounds)
+    let text = "A\u{85}ב\u{2028}\u{2029}B\r\n"
+    let lines = f.wrap_text(text,320.0,14.0)
+    assert lines.len() == 5 && lines[0] == "A" && lines[1] == "ב"
+    assert lines[2].is_empty() && lines[3] == "B" && lines[4].is_empty()
+    let fit = TextFit { bounds }
+    let rows = break_lines(mut f,text,bounds,.{ size:14.0,overflow:.Wrap },mut fit)
+    assert rows.len() == 5 && rows[1].first == 3 && rows[2].first == 8
+    assert rows[3].first == 11 && rows[4].first == text.len()
+    assert f.fit_text(bounds,text,.{ size:14.0,overflow:.Wrap }).lines == 5
+    let area = area_rows(mut f,text,80.0,14.0)
+    assert area.len() == 5 && area_index(area,5,.None) == 1 && area_index(area,8,.None) == 2
+    assert !same_area_paragraph(text,area[0],area[1])
+    assert same_area_paragraph(text,area[1],area[2])
+    assert !same_area_paragraph(text,area[2],area[3])
+    assert !same_area_paragraph(text,area[3],area[4])
+    assert f.wrap_text("A\u{a0}B\u{202f}C",1.0,14.0).len() == 1
+}
+
+test "paragraph direction ignores nested isolates and unmatched PDI before shaping" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,100.0))
+    assert editor_rtl(mut f,"12 \u{2066}a\u{2068}b\u{2069}c\u{2069}א",90.0,14.0)
+    assert editor_rtl(mut f,"\u{2069}سلام",90.0,14.0)
+    assert !editor_rtl(mut f,"\u{2067}א\u{2069}A",90.0,14.0)
+    assert !editor_rtl(mut f,"\u{2068}א",90.0,14.0)
+    assert editor_rtl(mut f,"\u{200f}A",90.0,14.0)
+    assert !editor_rtl(mut f,"\u{200e}א",90.0,14.0)
+    assert editor_rtl(mut f,"١۲\u{202f}\u{2066}x\u{2069}שלום",90.0,14.0)
+    assert editor_rtl(mut f,"\u{202a}\u{301}\u{202c}فارسی",90.0,14.0)
+    assert !editor_rtl(mut f,"١٢\u{2029}שלום",90.0,14.0)
+    assert editor_rtl(mut f,"١٢\u{2028}שלום",90.0,14.0)
+}
+
+test "zero width spaces allow wrapping without manufacturing spaces or splitting clusters" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,100.0))
+    let text = "A\u{200b}BCD"
+    f.set_label_width("A\u{200b}",14.0,400,10.0)
+    f.set_label_width("A\u{200b}B",14.0,400,20.0)
+    f.set_label_width("A\u{200b}BC",14.0,400,30.0)
+    f.set_label_width("BCD",14.0,400,24.0)
+    f.set_label_width(text,14.0,400,34.0)
+    let rows = area_rows(mut f,text,24.0,14.0)
+    assert rows.len() == 2 && rows[0].last == 4 && rows[1].first == 4
+    assert last_space_break("a \u{2060}b",0,2) == 0
+    assert last_space_break("a\u{200b} \u{2060}b",0,5) == 5
+    assert last_space_break("a \u{301}b",0,4) == 0
+}
+
+test "paragraph ranges distinguish UAX 9 separators from line breaks and preserve empty tails" {
+    assert paragraph_ranges("") == [(0u64,0u64)]
+    let text = "א\u{2028}b\r\n\u{85}c\u{2029}"
+    assert paragraph_ranges(text) == [(0u64,6u64),(8,8),(10,11),(14,14)]
+    assert paragraph_ranges("a\u{b}b\u{c}c\u{1c}d\u{1d}\u{1e}") == [(0u64,5u64),(6,7),(8,8),(9,9)]
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,80.0,100.0))
+    let lines = f.wrap_text("x \u{301}y z",1.0,14.0)
+    assert lines.len() == 2 && lines[0] == "x \u{301}y" && lines[1] == "z"
+}
+
+test "justified advances include unbreakable inner spaces and ignore exterior gaps" {
+    let p = Paragraph.new(4.0)
+    p.push_gap(2.0,1)
+    assert p.is_empty()
+    p.push_word(24.0,3.0,0)
+    p.push_gap(4.0,1)
+    p.push_word(20.0,2.5,1)
+    p.push_gap(4.0,1)
+    p.push_word(24.0,3.0,0)
+    p.push_gap(4.0,1)
+    p.push_word(24.0,3.0,0)
+    assert p.natural(0,3) == 76.0 && p.opportunities(0,3) == 3.0
+    let line = JustifiedLine { start:0,end:3,natural:p.natural(0,3),word_spacing:4.0/3.0 }
+    assert (line.set_width(p)-80.0).abs() < 0.000001
+    assert p.natural(1,99) == 76.0 && p.opportunities(1,2) == 1.0
+    assert p.natural(4,99) == 0.0 && p.opportunities(2,1) == 0.0
+    p.clear(5.0)
+    assert p.is_empty() && p.space() == 5.0
+    p.push_word(16.0,2.0,0)
+    p.push_word(24.0,3.0,1)
+    p.push_gap(2.0,1)
+    p.push_gap(3.0,2)
+    p.push_word(20.0,2.0,0)
+    assert p.natural(1,3) == 49.0 && p.opportunities(1,3) == 4.0
+}
+
+test "paragraph measures quotes and punctuation and counts Unicode scalars for tracking" {
+    let p = Paragraph.from_text(" \t“é!”  a\u{a0}b\n") { word => word.len().to_f64() }
+    assert p.len() == 2 && p.space() == 1.0
+    assert p.words[0].opening == 3.0 && p.words[0].hanging == 4.0
+    assert p.natural(0,2) == 14.0 && p.opportunities(0,2) == 1.0
+    let line = JustifiedLine { start:0,end:2,natural:14.0,tracking:0.5 }
+    assert line.set_width(p) == 18.0
+}
+
+test "inline advances keep touching chip edges on their own row at both scales" {
+    let style = PillStyle { margin_x:.Some(1.0),pad_x:.Some(2.0) }
+    let runs = rich_text_runs("AB",[],[InlinePill { start:0,end:1,style },.{ start:1,end:2,style }])
+    let font = TextStyle { size:14.0,weight:400,overflow:.Wrap }
+    for scale in [1.0f32,2.0] {
+        let bounds = Rect.new(0.0,0.0,21.0,120.0)
+        let f = Frame.new(0,0,bounds)
+        f.scale = scale
+        f.set_label_width("A",14.0,400,10.0)
+        f.set_label_width("B",14.0,400,10.0)
+        f.set_label_width("AB",14.0,400,20.0)
+        let boxes = runs.inline_boxes("AB",14.0,scale)
+        assert f.fit_text(bounds,"AB",font).lines == 1
+        let fit = f.fit_text(bounds,"AB",font,.{},boxes)
+        assert fit.intrinsic == 32.0 && fit.lines == 2 && !fit.shortened
+        let lines = break_lines(mut f,"AB",bounds,font,mut fit,false,boxes)
+        assert lines.len() == 2 && lines[0].metrics.width == 16.0 && lines[1].metrics.width == 16.0
+        assert lines[1].first == 1 && lines[1].text == "B"
+        let wide = f.fit_text(Rect.new(0.0,0.0,32.0,120.0),"AB",font,.{},boxes)
+        assert wide.lines == 1 && wide.bounds.w == 32.0
+    }
+}
+
+test "inline image hides placeholder bytes and preserves a single wrapping stop" {
+    let body = "a b"
+    let runs = rich_text_runs(body,[],[InlinePill { start:0,end:3,image_label:.Some("shape"),
+        image_metrics:.{ width:18.0,ascent:10.0,descent:4.0,rise:2.0 } }])
+    let boxes = runs.inline_boxes(body,14.0,2.0)
+    let bounds = Rect.new(0.0,0.0,18.0,100.0)
+    let f = Frame.new(0,0,bounds)
+    f.scale = 2.0
+    f.set_label_width(body,14.0,400,80.0)
+    let font = TextStyle { size:14.0,weight:400,overflow:.Wrap,vertical:.Start }
+    let fit = f.fit_text(bounds,body,font,.{},boxes)
+    assert fit.lines == 1 && !fit.shortened && fit.intrinsic == 18.0
+    assert fit.baseline == 12.0 && fit.bounds.h == 14.0
+    let narrow = f.fit_text(Rect.new(0.0,0.0,12.0,100.0),body,font,.{},boxes)
+    assert narrow.lines == 1 && narrow.shortened && narrow.intrinsic == 18.0
+}
+
+test "nonletters in RTL blocks use pinned bidi classes before native shaping" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,80.0))
+    for prefix in ["\u{5be}","\u{61b}","\u{710}","\u{7c0}","\u{8a0}","\u{fb1d}","\u{fefb}"] {
+        assert editor_rtl(mut f,prefix,40.0,14.0)
+    }
+    for prefix in ["\u{5bf}","\u{60c}","\u{711}","\u{7eb}","\u{8ca}","\u{fb1e}","\u{fd3e}"] {
+        assert !editor_rtl(mut f,prefix,40.0,14.0)
+        assert editor_rtl(mut f,"${prefix}א",40.0,14.0)
+    }
 }

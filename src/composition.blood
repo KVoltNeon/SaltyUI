@@ -50,6 +50,7 @@ pub struct Track {
     priv minimum: f64
     priv maximum: f64
     priv weight: f64
+    priv percentage: bool = false
 }
 
 pub fn Track.fixed(length: f32) -> Track {
@@ -58,6 +59,13 @@ pub fn Track.fixed(length: f32) -> Track {
 
 pub fn Track.fr(weight: f32) -> Track {
     Track.minmax(0.0, std.f32.MAX, weight)
+}
+
+/// Resolve a fraction of the full grid axis before deducting gaps and fixed tracks.
+pub fn Track.percent(part: f32) -> Track {
+    let track = Track.fixed(part)
+    track.percentage = true
+    track
 }
 
 pub fn Track.minmax(min_size: f32, max_size: f32, weight: f32 = 1.0) -> Track {
@@ -72,7 +80,8 @@ priv struct TrackSpan {
     priv size: f64 = -1.0
 }
 
-// Solve sum(clamp(unit * weight, min, max)) == available. At any trial
+// As in Rune's grid/finalize.rs, weights below one leave unused space.
+// Recompute the fraction after freezing constrained tracks. At any trial
 // unit we can safely freeze only bounds in the direction we must move.
 // A too-small unconstrained share may still grow when another track caps.
 priv fn distribute(mut spans: Vec<TrackSpan>, tracks: [Track], available: f64) {
@@ -84,7 +93,7 @@ priv fn distribute(mut spans: Vec<TrackSpan>, tracks: [Track], available: f64) {
             else { remaining -= spans[i].size }
         }
         if weight == 0.0 { break }
-        let unit = remaining / weight
+        let unit = remaining / std.num.max(1.0, weight)
         let used: f64 = 0.0
         for i in 0..tracks.len() {
             if spans[i].size < 0.0 {
@@ -97,7 +106,10 @@ priv fn distribute(mut spans: Vec<TrackSpan>, tracks: [Track], available: f64) {
             if spans[i].size >= 0.0 { continue }
             let t = tracks[i]
             let value = unit * t.weight
-            if (used > remaining && value <= t.minimum) || (used < remaining && value >= t.maximum) {
+            // A capped track consumes its actual size even when the other
+            // fractions leave slack. Recompute their shares from the remainder.
+            if ((used > remaining || weight < 1.0) && value < t.minimum) ||
+                (used < remaining && value > t.maximum) {
                 spans[i].size = std.num.clamp(value, t.minimum, t.maximum)
                 frozen = true
             }
@@ -114,23 +126,37 @@ priv fn distribute(mut spans: Vec<TrackSpan>, tracks: [Track], available: f64) {
     }
 }
 
-priv fn grid_axis(length: f32, tracks: [Track], gap: f32) -> Vec<TrackSpan> {
+priv fn grid_axis(length: f32, tracks: [Track], gap: f32, leading_auto: u64 = 0, trailing_auto: u64 = 0) -> Vec<TrackSpan> {
     let spans = Vec.filled<TrackSpan>(tracks.len(), .{})
     if tracks.len() == 0 { return spans }
     let minimum: f64 = 0.0
-    for t in tracks { minimum += t.minimum }
+    for i in 0..tracks.len() {
+        let t = tracks[i]
+        let base = if t.percentage { positive_size(t.minimum.to_f32()*length).to_f64() } else { t.minimum }
+        minimum += base
+        if t.weight == 0.0 || t.minimum == t.maximum { spans[i].size = base }
+    }
     let extent = length.to_f64()
     let gaps = (tracks.len() - 1).to_f64()
     let spacing = if gaps == 0.0 { 0.0 } else {
         std.num.min(positive_size(gap).to_f64(), std.num.max(0.0, extent - minimum) / gaps)
     }
     let available = extent - spacing * gaps
-    for i in 0..tracks.len() {
-        let t = tracks[i]
-        if minimum > extent { spans[i].size = extent * (t.minimum / minimum) }
-        else if t.weight == 0.0 || t.minimum == t.maximum { spans[i].size = t.minimum }
+    if minimum > extent {
+        for i in 0..tracks.len() {
+            let base = if spans[i].size < 0.0 { tracks[i].minimum } else { spans[i].size }
+            spans[i].size = extent * (base / minimum)
+        }
+    } else { distribute(mut spans, tracks, available) }
+    // Rune stretches empty automatic tracks only after flexible tracks grow.
+    if leading_auto + trailing_auto > 0 {
+        let free = available
+        for span in spans { free -= span.size }
+        let share = std.num.max(0.0,free)/(leading_auto+trailing_auto).to_f64()
+        for i in 0..leading_auto { spans[i].size = share }
+        let first = spans.len()-trailing_auto
+        for i in first..spans.len() { spans[i].size = share }
     }
-    if minimum <= extent { distribute(mut spans, tracks, available) }
     let cursor: f64 = 0.0
     for i in 0..spans.len() {
         spans[i].start = cursor
@@ -147,11 +173,32 @@ pub struct Grid {
     priv rows: Vec<TrackSpan>
 }
 
+// Rune grid/auto_place.rs indexes preceding tracks backward from the end of
+// the pattern. Trailing tracks start a new cycle after the explicit template.
+priv fn grid_template(length: f32, tracks: [Track], gap: f32, count: u64, pattern: [Track], before: u64) -> Vec<TrackSpan> {
+    let leading = std.num.min(4096u64,before)
+    let last = leading+std.num.min(4096u64-leading,tracks.len())
+    let total = std.num.max(last,std.num.min(4096u64,count))
+    if leading == 0 && total == tracks.len() { return grid_axis(length,tracks,gap) }
+    let expanded: Vec<Track> = []
+    for i in 0..total {
+        if i >= leading && i < last { expanded.push(tracks[i-leading]) }
+        else if pattern.len() == 0 { expanded.push(Track.fixed(0.0)) }
+        else if i < leading { expanded.push(pattern[pattern.len()-1-(leading-i-1)%pattern.len()]) }
+        else { expanded.push(pattern[(i-last)%pattern.len()]) }
+    }
+    if pattern.len() == 0 { return grid_axis(length,expanded,gap,leading,total-last) }
+    grid_axis(length,expanded,gap)
+}
+
+/// Counts include implicit tracks on both sides of the template. Leading tracks
+/// shift the first explicit cell. Rune limits each expanded axis to 4096 tracks.
 pub fn Grid.new(bounds: Rect, columns: [Track], rows: [Track],
-    column_gap: f32 = 0.0, row_gap: f32 = 0.0) -> Grid {
+    column_gap: f32 = 0.0, row_gap: f32 = 0.0, column_count: u64 = 0, row_count: u64 = 0,
+    auto_columns: [Track] = [], auto_rows: [Track] = [], leading_columns: u64 = 0, leading_rows: u64 = 0) -> Grid {
     let area = layout_box(bounds)
-    Grid { bounds: area, columns: grid_axis(area.w, columns, column_gap),
-        rows: grid_axis(area.h, rows, row_gap) }
+    Grid { bounds: area, columns: grid_template(area.w,columns,column_gap,column_count,auto_columns,leading_columns),
+        rows: grid_template(area.h,rows,row_gap,row_count,auto_rows,leading_rows) }
 }
 
 priv fn span_size(axis: Vec<TrackSpan>, first: u64, count: u64) -> f32 {
@@ -204,6 +251,14 @@ priv fn alignment_offset(slack: f64, alignment: Alignment) -> f64 {
 /// Every input keeps its index, including zero-sized children.
 pub fn wrap_rows(bounds: Rect, items: [WrapItem], column_gap: f32 = 0.0, row_gap: f32 = 0.0,
     justify: RowJustify = .Start, align: Alignment = .Start) -> WrappedRows {
+    let fixed: Vec<f32> = []
+    wrap_tracks(bounds,items,column_gap,row_gap,justify,align,fixed)
+}
+
+// Rune 4db55851 rune-el/src/el/layout/spacing.rs. Grow uses a zero
+// basis. Reserve gaps when breaking lines, then share each line's slack.
+priv fn wrap_tracks(bounds: Rect, items: [WrapItem], column_gap: f32, row_gap: f32,
+    justify: RowJustify, align: Alignment, shares: [f32]) -> WrappedRows {
     let area = layout_box(bounds)
     let boxes = Vec.filled<Rect>(items.len(), Rect.new(area.x, area.y, 0.0, 0.0))
     let limit = area.w.to_f64()
@@ -216,15 +271,18 @@ pub fn wrap_rows(bounds: Rect, items: [WrapItem], column_gap: f32 = 0.0, row_gap
         let count: u64 = 0
         let used: f64 = 0.0
         let tallest: f64 = 0.0
+        let weight = 0.0f64
         while end < items.len() {
-            let w = std.num.min(positive_size(items[end].width), area.w)
+            let share = if shares.is_empty() { 0.0 } else { positive_size(shares[end]) }
+            let w = if share > 0.0 { 0.0 } else { std.num.min(positive_size(items[end].width), area.w) }
             let h = positive_size(items[end].height)
-            if w <= 0.0 || h <= 0.0 { end += 1; continue }
+            if (share <= 0.0 && w <= 0.0) || h <= 0.0 { end += 1; continue }
             let next = used + w.to_f64() + if count > 0 { gap } else { 0.0 }
             if next > limit { break }
             boxes[end].w = w
             boxes[end].h = h
             tallest = std.num.max(tallest, h.to_f64())
+            weight += share.to_f64()
             used = next
             count += 1
             end += 1
@@ -232,7 +290,8 @@ pub fn wrap_rows(bounds: Rect, items: [WrapItem], column_gap: f32 = 0.0, row_gap
         if count == 0 { break }
         if rows > 0 { height += positive_size(row_gap).to_f64() }
         rows += 1
-        let spare = limit - used
+        let unit = (limit-used)/std.num.max(1.0,weight)
+        let spare = if weight >= 1.0 { 0.0 } else { limit-used-unit*weight }
         let x = area.x.to_f64() + match justify {
             .Start | .Between => 0.0
             .Center => spare * 0.5
@@ -242,6 +301,9 @@ pub fn wrap_rows(bounds: Rect, items: [WrapItem], column_gap: f32 = 0.0, row_gap
         for i in start..end {
             if boxes[i].h <= 0.0 { continue }
             boxes[i].x = x.to_f32()
+            if weight > 0.0 && shares[i] > 0.0 {
+                boxes[i].w = (unit*shares[i].to_f64()).to_f32()
+            }
             let y = area.y.to_f64() + height + alignment_offset(tallest - boxes[i].h.to_f64(), align)
             boxes[i].y = std.num.min(y, std.f32.MAX.to_f64()).to_f32()
             boxes[i].h = std.num.min(boxes[i].h, std.f32.MAX - std.num.max(0.0, boxes[i].y))

@@ -1,0 +1,266 @@
+namespace salty
+
+// Rune Notify 4db55851 tests.rs, MIT copyright 2026 Anomaly, see NOTICE.md.
+test "notification links resolve before adoption and match normalized shell URLs" {
+    let .Some(click) = click_from_url_with_scheme("opencode://notification/run-1?session=ses_1&server=sidecar","opencode") else { assert false; return }
+    assert click.id == "run-1"
+    assert click.get("session") == .Some("ses_1") && click.get("server") == .Some("sidecar")
+    assert click.action().is_none() && click.activation_token().is_none()
+    let .Some(mixed) = click_from_url_with_scheme("OpenCode://Notification/run-2/?k=v","OPENCODE") else { assert false; return }
+    assert mixed.id == "run-2" && mixed.get("k") == .Some("v")
+    let .Some(encoded) = click_from_url_with_scheme("opencode://notification/run%201%3A2","opencode") else { assert false; return }
+    assert encoded.id == "run 1:2" && encoded.info.is_empty()
+}
+
+test "notification links reject invalid and reserved schemes even if the caller expects them" {
+    for scheme in ["","   "," opencode","opencode ","open code","open\tcode","a","1bad","bad_","éa",
+        "about","blob","data","file","ftp","http","https","HTTPS","javascript","mailto","vbscript","ws","wss"] {
+        assert click_from_url_with_scheme("$scheme://notification/1",scheme).is_none()
+    }
+    assert click_from_url_with_scheme("evil://notification/1","opencode").is_none()
+    assert click_from_url_with_scheme("opencode://other/1","opencode").is_none()
+    assert click_from_url_with_scheme("opencode://notification","opencode").is_none()
+}
+
+test "notification links reject fragments extra path segments traversal and control IDs" {
+    for path in ["","?k=v","a/b","/1","1//",".","..","%2e","%2e%2e","a%2fb","a%2Fb","a\\b",
+        "a%5cb","1#frag","1?k=v#frag","1\u{0}","1%00","1%0a","%7F","%C2%9F","%+a"] {
+        assert click_from_url_with_scheme("opencode://notification/$path","opencode").is_none()
+    }
+}
+
+test "notification arguments retain duplicate pairs sorted by decoded key and value" {
+    let link = "  A+1.-://notification/%E2%9C%93/?z=2&z=1&%61=x=y&&bare&rune.action=reply&rune.input.box=a+b%26c&rune.activation_token=t%3F&bad=%FF%zz  "
+    let .Some(click) = click_from_url_with_scheme(link,"a+1.-") else { assert false; return }
+    assert click.id == "✓" && click.info.len() == 8
+    assert click.info[0].0 == "a" && click.info[0].1 == "x=y"
+    assert click.get("z") == .Some("1") && click.info[7].1 == "2"
+    assert click.get("bare") == .Some("") && click.get("bad") == .Some("�%zz")
+    assert click.action() == .Some("reply") && click.input("box") == .Some("a+b&c")
+    assert click.activation_token() == .Some("t?") && click.input("other").is_none()
+}
+
+test "notification permission distinguishes quiet delivery unknown statuses and fresh Windows senders" {
+    assert NotificationPermission.from_un_authorization_status(0) == .NotDetermined
+    assert NotificationPermission.from_un_authorization_status(1) == .Denied
+    assert NotificationPermission.from_un_authorization_status(2).is_allowed()
+    assert NotificationPermission.from_un_authorization_status(3) == .Provisional
+    assert NotificationPermission.from_un_authorization_status(3).is_allowed()
+    assert NotificationPermission.from_un_authorization_status(4) == .Allowed
+    assert NotificationPermission.from_un_authorization_status(-1) == .Unavailable
+    assert NotificationPermission.from_windows_setting(0) == .Allowed
+    for setting in [1i32,2i32,3i32,4i32] { assert NotificationPermission.from_windows_setting(setting) == .Denied }
+    assert NotificationPermission.from_windows_setting(5) == .Unavailable
+    assert NotificationPermission.from_windows_setting_error(0x80070490) == .Allowed
+    assert !NotificationPermission.from_windows_setting_error(0x80004005).is_allowed()
+}
+
+// Rune 4db55851 rune/src/taskbar/linux_tests.rs.
+test "Linux launcher clamps peer reports and saturates aggregated badge counts" {
+    let state = LauncherEntryState.from_wire(-99,250,false)
+    assert state.count == 0 && state.progress == .Error && state.urgent
+    let (count,rank,urgent) = state.to_wire()
+    assert count == 0 && rank == 3 && urgent
+    let big = LauncherEntryState { count:4294967295 }
+    let high = LauncherEntryState { count:std.i64.MAX }
+    assert big.merge(big).count == 8589934590 && high.merge(big).count == std.i64.MAX
+    assert LauncherEntryState.from_wire(-1,0,false).is_empty()
+    assert high.merge(state).urgent
+}
+
+test "Linux launcher prefers known progress and pauses over determinate values" {
+    let small = LauncherEntryState { progress:.Value(0.2) }
+    let large = LauncherEntryState { progress:.Value(0.6) }
+    let busy = LauncherEntryState.from_wire(0,1,false)
+    let paused = LauncherEntryState.from_wire(0,2,false)
+    assert small.merge(large) == large && large.merge(small) == large
+    assert busy.merge(small) == small && small.merge(busy) == small
+    assert large.merge(paused) == paused
+    let (count,rank,urgent) = small.to_wire()
+    assert count == 0 && rank == 1 && !urgent
+    let invalid = LauncherEntryState { progress:.Value(std.f32.NAN) }
+    let over = LauncherEntryState { progress:.Value(3.0) }
+    let (value,visible) = invalid.progress_fields()
+    assert value == 0.0 && visible
+    let (full,shown) = over.progress_fields()
+    assert full == 1.0 && shown
+}
+
+// Rune 4db55851, rune/src/native_menu/tests.rs and rune-host/src/app/shell_hooks.rs.
+test "jump list keeps launch arguments and skips empty categories" {
+    let list = JumpList.new().lead("old").lead("profile a")
+        .task(JumpItem.new("New Window","first").description("Open window"))
+        .category("Empty",[])
+        .category("Recent",[JumpItem.new("Project","first/project")])
+        .category("Recent",[JumpItem.new("Other","first/other")])
+    assert list.lead is .Some(arg) && arg == "profile a"
+    assert list.tasks.len() == 1 && list.tasks[0].argument == "first"
+    assert list.tasks[0].description == "Open window"
+    assert list.categories.len() == 2 && list.categories[0].0 == "Recent"
+    assert list.categories[0].1[0].argument == "first/project"
+    assert list.categories[1].1[0].title == "Other"
+    assert list.categories[1].1[0].description.is_empty()
+}
+
+// Rune 4db55851, rune/src/taskbar/linux_tests.rs.
+test "launcher IDs distinguish bare app IDs from explicit desktop filenames" {
+    assert launcher_app_uri("  ai.opencode.desktop ") is .Some(uri) && uri == "application://ai.opencode.desktop.desktop"
+    assert normalize_desktop_id_override("foo.desktop.desktop") is .Some(id) && id == "foo.desktop"
+    assert normalize_desktop_id_override("foo .desktop").is_none()
+    for bad in ["","   ",".desktop",".hidden","../escape","a..b","a/b","a\\b","bad id","bad\tid","bad\u{0}id","a\u{2003}b"] {
+        assert normalize_desktop_id(bad).is_none()
+        assert normalize_desktop_id_override(bad).is_none()
+        assert launcher_app_uri(bad).is_none()
+    }
+    assert resolve_desktop_id(.Some("app.desktop"),.Some("other.desktop"),.Some("base")) is .Some(a) && a == "app.desktop"
+    assert resolve_desktop_id(.Some("bad id"),.Some("other.desktop"),.Some("base")) is .Some(b) && b == "other"
+    assert resolve_desktop_id(.None,.Some(".."),.Some("base.desktop")) is .Some(c) && c == "base.desktop"
+}
+
+test "launcher updates include explicit resets for all five dock properties" {
+    let active = LauncherEntryState { count:2,progress:.Value(0.5),urgent:true }.encode_properties()
+    assert active[0].1 == .I64(2) && active[1].1 == .Bool(true)
+    assert active[2].1 == .F64(0.5) && active[3].1 == .Bool(true) && active[4].1 == .Bool(true)
+    let reset = LauncherEntryState { count:-1 }.encode_properties()
+    assert reset.len() == 5
+    assert reset[0].0 == "count" && reset[0].1 == .I64(0)
+    assert reset[1].0 == "count-visible" && reset[1].1 == .Bool(false)
+    assert reset[2].0 == "progress" && reset[2].1 == .F64(0.0)
+    assert reset[3].0 == "progress-visible" && reset[3].1 == .Bool(false)
+    assert reset[4].0 == "urgent" && reset[4].1 == .Bool(false)
+}
+
+test "dot badge preserves its description and progress without inventing a Linux count" {
+    let dot = Taskbar.new().badge(12,"12 unread").dot("Unread").progress(.Paused)
+    assert dot.shown_badge() is .Some(.Dot) && dot.badge_description() == "Unread"
+    let state = LauncherEntryState.from_taskbar(dot)
+    assert state.count == 0 && state.progress == .Paused && !state.urgent
+    let fields = state.encode_properties()
+    assert fields[1].1 == .Bool(false) && fields[3].1 == .Bool(true)
+    let failed = Taskbar.new().badge(12,"12 unread").progress(.Error)
+    let urgent = LauncherEntryState.from_taskbar(failed)
+    assert urgent.count == 12 && urgent.urgent
+    let clear = Taskbar.new().dot("Unread").badge(0,"ignored").progress(.Value(std.f32.NAN))
+    assert clear.shown_badge().is_none() && clear.badge_description().is_empty()
+    assert clear.shown_progress() == .Value(0.0)
+}
+
+test "taskbar equality compares normalized display fractions without merging busy and zero" {
+    assert TaskbarProgress.Value(std.f32.NAN) == .Value(0.0)
+    assert TaskbarProgress.Value(-0.0) == .Value(-1.0)
+    assert TaskbarProgress.Value(std.f32.INFINITY) == .Value(1.0)
+    assert TaskbarProgress.Value(0.0) != .Busy
+    assert TaskbarProgress.Value(0.4) != .Value(0.5)
+    let a = LauncherEntryState { progress:.Value(3.0) }
+    let b = LauncherEntryState { progress:.Value(1.0) }
+    assert a == b
+}
+
+// Rune 4db55851, rune-notify/src/tests.rs and linux_tests.rs.
+test "notification permission opts into sound and emits only backend transitions" {
+    let silent = PermissionOptions.new()
+    let audible = silent.sound(true)
+    assert !silent.has_sound() && audible.has_sound() && audible.sound(false) == silent
+    let status: Option<BackendStatus> = .None
+    assert apply_status_transition(mut status,.Unavailable) == .Some(.Unavailable)
+    assert apply_status_transition(mut status,.Unavailable).is_none()
+    assert apply_status_transition(mut status,.Ready) == .Some(.Allowed)
+    assert apply_status_transition(mut status,.Ready).is_none()
+    assert apply_status_transition(mut status,.Denied) == .Some(.Denied)
+    assert apply_status_transition(mut status,.Denied).is_none()
+    assert apply_status_transition(mut status,.Ready) == .Some(.Allowed)
+}
+
+test "Linux notification probe preserves explicit denial across portal fallback" {
+    for name in ["org.freedesktop.DBus.Error.AccessDenied","org.freedesktop.DBus.Error.InteractiveAuthorizationRequired",
+        "org.freedesktop.portal.Error.NotAllowed"] {
+        let kind = classify_dbus_error_name(name)
+        assert kind == .AccessDenied && status_from_error_kind(kind) == .Denied
+        assert portal_probe_fallback(kind) == .ReportDenied
+    }
+    let missing = classify_dbus_error_name("org.freedesktop.DBus.Error.Spawn.ServiceNotFound")
+    assert missing == .ServiceUnavailable && portal_probe_fallback(missing) == .TryFdo
+    assert status_from_error_kind(missing) == .Unavailable
+    assert classify_dbus_error_name("other.AccessDenied") == .Other
+    assert portal_probe_fallback(.Other) == .TryFdo
+    let bus = "org.freedesktop.Notifications"
+    assert classify_owner_change("other","","a",bus) == .Ignored
+    assert classify_owner_change(bus,"a","a",bus) == .Ignored
+    assert classify_owner_change(bus,"a","",bus) == .Lost
+    assert classify_owner_change(bus,"","a",bus) == .Acquired
+    assert classify_owner_change(bus,"a","b",bus) == .Replaced
+}
+
+// Rune 4db55851, rune-notify/src/linux_tests.rs.
+test "notification probe retry doubles to the cap and stops permanently on terminal outcomes" {
+    let retry = ProbeRetry.new()
+    for delay in [1u64,2u64,4u64,8u64,8u64] {
+        assert retry.on_outcome(.Transient) == .Some(delay*1000000000)
+    }
+    assert retry.on_outcome(.Transient).is_none()
+    let disabled = ProbeRetry.new(1,8,0)
+    assert disabled.on_outcome(.Transient).is_none()
+    let capped = ProbeRetry.new(10,4,2)
+    assert capped.on_outcome(.Transient) == .Some(4)
+    assert capped.on_outcome(.Transient) == .Some(4)
+    assert capped.on_outcome(.Transient).is_none()
+    for terminal in [ProbeOutcome.Denied,ProbeOutcome.ServiceUnavailable,ProbeOutcome.Ready] {
+        let active = ProbeRetry.new(1,8,5)
+        assert active.on_outcome(.Transient) == .Some(1)
+        assert active.on_outcome(terminal).is_none()
+        assert active.on_outcome(.Transient).is_none()
+    }
+}
+
+test "sandboxed notification fallback preserves timeouts and denial" {
+    assert ProbeOutcome.from_error_kind(.Other) == .Transient
+    assert ProbeOutcome.Transient.status() == .Unavailable
+    assert ProbeOutcome.from_error_kind(.AccessDenied).status() == .Denied
+    assert combine_sandboxed_probe(.Transient,.ServiceUnavailable) == .Transient
+    assert combine_sandboxed_probe(.Transient,.Denied) == .Denied
+    assert combine_sandboxed_probe(.Denied,.Transient) == .Denied
+    assert combine_sandboxed_probe(.Transient,.Ready) == .Ready
+    assert combine_sandboxed_probe(.ServiceUnavailable,.Transient) == .Transient
+    assert !should_ignore_fdo_owner(false,false)
+    assert should_ignore_fdo_owner(true,false) && should_ignore_fdo_owner(false,true)
+}
+
+test "portal button ids cannot collide with body clicks or activate app actions" {
+    assert portal_action_unwire("default").is_none()
+    for id in ["default","reply","app.open","rune.action.","rune.action.foo","rune.action.default",
+        "rune.action.app.open","rune.action.rune.action.foo"] {
+        let wire = portal_action_wire(id)
+        assert wire != "default" && !wire.starts_with("app.")
+        assert portal_action_unwire(wire) is .Some(decoded) && decoded == id
+    }
+    assert portal_action_wire("default") == "rune.action.default"
+    assert portal_action_wire("rune.action.foo") == "rune.action.rune.action.foo"
+}
+
+test "portal replacement refreshes recency and actions consume the original metadata once" {
+    let shown = PortalShown.with_cap(2)
+    shown.record_wire("a","a",.Some("one"),"Old",[("k","1")])
+    shown.record_wire("b","b",.None,"B",[("k","2")])
+    shown.record_wire("a","a",.Some("two"),"New",[("k","1b")])
+    shown.record_wire("c","c",.Some("two"),"C",[("k","3")])
+    let notes = shown.delivered()
+    assert notes.len() == 2 && notes[0].title == "New" && notes[1].id == "c"
+    assert shown.group_ids("one").is_empty() && shown.group_ids("two") == ["a","c"]
+    assert shown.take_click("b",.None,.None).info.is_empty()
+    let click = shown.take_click("a",portal_action_unwire("rune.action.default"),.Some("token"))
+    assert click.id == "a" && click.get("k") == .Some("1b")
+    assert click.action() == .Some("default") && click.activation_token() == .Some("token")
+    assert shown.take_click("a",.None,.None).info.is_empty()
+    shown.remove("c")
+    assert shown.delivered().is_empty()
+}
+
+test "untracked portal actions distinguish anonymous posts from literal reserved ids" {
+    let shown = PortalShown.with_cap(0)
+    shown.record_wire("rune-anon:1","",.None,"Anonymous",[("k","1")])
+    assert shown.delivered().is_empty()
+    assert shown.take_click("rune-anon:1",.None,.None).id.is_empty()
+    for id in ["rune-anon:1","rune-id:x","x"] {
+        assert shown.take_click(portal_id_wire(id),.None,.None).id == id
+    }
+}

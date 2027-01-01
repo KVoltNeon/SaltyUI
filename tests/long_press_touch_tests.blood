@@ -1,0 +1,224 @@
+namespace salty
+
+// Rune 4db55851, rune/src/runtime/input/{long_press,touch,touch_multi}_tests.rs
+// (MIT, 2026 Anomaly). Exercise the recognizer without a host event loop.
+priv fn hold_trial() -> HoldStart {
+    HoldStart { origin: .{ x: 60.0, y: 55.0 }, now: 0.0, event_time: 0.0 }
+}
+
+test "touch holds fire once and only consume release after firing" {
+    let h = LongPressHold.new()
+    assert h.step(.Start(hold_trial())).wake_at == .Some(0.5)
+    assert h.step(.Tick(0.25)).fire.is_none()
+    let fired = h.step(.Tick(0.5))
+    assert fired.fire.is_some() && fired.suppress_click
+    assert h.deadline().is_none()
+    assert h.step(.Tick(0.6)).fire.is_none()
+    assert h.step(.Release).suppress_click
+    let _ = h.step(.Start(hold_trial()))
+    assert !h.step(.Release).suppress_click
+    assert h.step(.Tick(1.0)).fire.is_none()
+    let _ = h.step(.Start(hold_trial()))
+    let _ = h.step(.Move(.{ x:75.0, y:55.0 }))
+    let _ = h.step(.Move(.{ x:60.0, y:55.0 }))
+    assert h.deadline().is_none()
+    assert h.step(.Tick(0.75)).fire.is_none()
+}
+
+test "touch uses radial slop while mouse and pen use per axis click slop" {
+    let h = LongPressHold.new()
+    let s = hold_trial()
+    let _ = h.step(.Start(s))
+    let _ = h.step(.Move(.{ x:68.0, y:55.0 }))
+    assert h.deadline().is_some()
+    let _ = h.step(.Move(.{ x:66.0, y:61.0 }))
+    assert h.deadline().is_none()
+    for kind in [HoldPointer.Mouse,.Pen] {
+        s.pointer = kind
+        let _ = h.step(.Start(s))
+        let _ = h.step(.Move(.{ x:64.0, y:59.0 }))
+        match h.step(.Tick(0.5)).fire {
+            .Some(p) => { assert p.x == 64.0 && p.y == 59.0 }
+            .None => { assert false }
+        }
+        let _ = h.step(.Start(s))
+        let _ = h.step(.Move(.{ x:65.0, y:55.0 }))
+        assert h.deadline().is_none()
+    }
+}
+
+test "explicit touch timer overrides browser menu and fences stale confirmations" {
+    let h = LongPressHold.new()
+    let s = hold_trial()
+    s.policy = .HostContextMenu
+    s.delay = 0.25
+    assert h.step(.Start(s)).wake_at == .Some(0.25)
+    assert h.step(.HostHold).fire.is_none()
+    assert h.step(.Tick(0.25)).confirm == .Some(1)
+    assert h.step(.Tick(0.3)).confirm.is_none()
+    assert h.step(.Cancel).cancel_confirm
+    assert h.step(.Confirm(1)).fire.is_none()
+    let _ = h.step(.Start(s))
+    assert h.step(.Tick(0.25)).confirm == .Some(2)
+    let replacement = h.step(.Start(s))
+    assert replacement.cancel_confirm && replacement.wake_at == .Some(0.25)
+    assert h.step(.Tick(0.25)).confirm == .Some(3)
+    assert h.step(.Confirm(2)).fire.is_none()
+    assert h.step(.Confirm(3)).fire.is_some()
+    assert h.step(.Confirm(3)).fire.is_none()
+}
+
+test "ordinary browser holds and fallback confirmation race without firing twice" {
+    let h = LongPressHold.new()
+    let s = hold_trial()
+    s.explicit_target = false
+    s.policy = .HostContextMenu
+    assert h.step(.Start(s)).wake_at == .Some(1.7)
+    assert h.step(.HostHold).fire.is_some()
+    assert h.step(.Tick(2.0)).confirm.is_none()
+    let _ = h.step(.Start(s))
+    assert h.step(.Tick(1.7)).confirm == .Some(2)
+    let host = h.step(.HostHold)
+    assert host.cancel_confirm && host.fire.is_some()
+    assert h.step(.Confirm(2)).fire.is_none()
+}
+
+test "web lag compensation excludes future and stalled input and direct timers" {
+    let h = LongPressHold.new()
+    let s = hold_trial()
+    s.now = 0.2
+    assert h.step(.Start(s)).wake_at == .Some(0.7)
+    s.policy = .ConfirmingTimer
+    assert h.step(.Start(s)).wake_at == .Some(0.5)
+    s.now = 0.7
+    assert h.step(.Start(s)).wake_at == .Some(1.2)
+    s.now = 0.2
+    s.event_time = 0.8
+    assert h.step(.Start(s)).wake_at == .Some(0.7)
+    s.now = 0.0
+    s.runtime_delay = 0.75
+    assert h.step(.Start(s)).wake_at == .Some(0.75)
+    s.runtime_delay = -1.0
+    assert h.step(.Start(s)).wake_at == .Some(0.5)
+    assert h.step(.Tick(0.5)).confirm.is_some()
+    assert h.step(.Move(.{ x:75.0, y:55.0 })).cancel_confirm
+    assert h.step(.Confirm(6)).fire.is_none()
+}
+
+test "a pen hold retains identity through anonymous pressure and foreign moves" {
+    let h = LongPressHold.new()
+    let s = hold_trial()
+    s.pointer = .Pen
+    s.pointer_id = 17
+    s.pressure = .Some(0.2)
+    let _ = h.step(.Start(s))
+    let _ = h.move_sample(s.origin,.{ pointer:.Pen,pressure:.Some(0.8) })
+    let _ = h.move_sample(s.origin,.{ pointer:.Pen,id:18,pressure:.Some(0.3) })
+    let _ = h.move_sample(s.origin,.{ pointer:.Mouse,id:17 })
+    assert h.step(.Tick(0.5)).sample is .Some(p) && p.pointer == .Pen && p.id == 17 && p.pressure == .Some(0.8)
+    assert h.step(.Release).sample.is_none()
+    let _ = h.step(.Start(hold_trial()))
+    assert h.step(.Tick(0.5)).sample is .Some(t) && t.pointer == .Touch && t.id == 0 && t.pressure.is_none()
+}
+
+test "sampled holds clamp pressure and cancel past the same slop" {
+    let h = LongPressHold.new()
+    let s = hold_trial()
+    s.pressure = .Some(2.0)
+    let _ = h.step(.Start(s))
+    assert h.step(.Tick(0.5)).sample is .Some(p) && p.pressure == .Some(1.0)
+    let _ = h.step(.Start(s))
+    let _ = h.move_sample(.{ x:69.0,y:55.0 },.{ pointer:.Touch,id:1 })
+    assert h.step(.Tick(0.5)).sample.is_none()
+}
+
+test "foreign touch moves cannot steal the position or cancel a pending confirmation" {
+    let h = LongPressHold.new()
+    let s = hold_trial()
+    s.pointer_id = 7
+    s.policy = .ConfirmingTimer
+    let _ = h.step(.Start(s))
+    assert h.step(.Tick(0.5)).confirm == .Some(1)
+    let _ = h.move_sample(.{ x:61.0,y:55.0 },.{ pointer:.Touch,id:7,pressure:.Some(0.4) })
+    assert !h.move_sample(.{ x:90.0,y:65.0 },.{ pointer:.Touch,id:8 }).cancel_confirm
+    let fired = h.step(.Confirm(1))
+    assert fired.fire is .Some(at) && at.x == 61.0 && at.y == 55.0
+    assert fired.sample is .Some(t) && t.id == 7 && t.pressure == .Some(0.4)
+}
+
+test "a secondary hold without a live handler leaves the tap available exactly once" {
+    let h = LongPressHold.new()
+    let s = hold_trial()
+    s.explicit_target = false
+    let _ = h.step(.Start(s))
+    assert h.step(.Tick(0.5),false).fire.is_none()
+    assert h.step(.Tick(0.6)).fire.is_none()
+    assert !h.step(.Release).suppress_click
+    s.policy = .HostContextMenu
+    let _ = h.step(.Start(s))
+    assert h.step(.Tick(1.7)).confirm == .Some(2)
+    let missed = h.step(.HostHold,false)
+    assert missed.cancel_confirm && missed.fire.is_none() && !missed.suppress_click
+    assert h.step(.Confirm(2)).fire.is_none()
+    assert !h.step(.Release).suppress_click
+}
+
+test "a distinct second touch cancels the timer or pending browser confirmation" {
+    for confirming in [false,true] {
+        let h = LongPressHold.new()
+        let s = hold_trial()
+        s.pointer_id = 9
+        s.policy = .ConfirmingTimer
+        let _ = h.step(.Start(s))
+        assert !h.step(.SecondDown(9)).cancel_confirm && h.deadline().is_some()
+        if confirming { assert h.step(.Tick(0.5)).confirm == .Some(1) }
+        assert h.step(.SecondDown(10)).cancel_confirm == confirming
+        assert h.deadline().is_none() && h.step(.Tick(1.0)).confirm.is_none()
+        assert h.step(.Confirm(1)).fire.is_none()
+    }
+}
+
+test "a removed or disabled target cannot recover its old hold after remount" {
+    for removed in [false,true] {
+        let box = Rect.new(0.0,0.0,120.0,110.0)
+        let f = Frame.new(0,0,box)
+        f.focused = true
+        assert f.control_target(7,box,"Hold")
+        f.commit()
+        let h = LongPressHold.new()
+        let s = hold_trial()
+        s.target = 7
+        s.policy = .ConfirmingTimer
+        let _ = h.step(.Start(s))
+        assert !h.sync(f).cancel_confirm && h.step(.Tick(0.5)).confirm == .Some(1)
+        f.begin(.{ width:120.0,height:110.0 })
+        if !removed { assert f.control_target(7,box,"Hold",.Button,.{ disabled:true }) }
+        f.commit()
+        assert h.sync(f).cancel_confirm
+        f.begin(.{ width:120.0,height:110.0 })
+        assert f.control_target(7,box,"Hold")
+        f.commit()
+        assert !h.sync(f).cancel_confirm && h.step(.Confirm(1)).fire.is_none()
+    }
+}
+
+test "a staging frame cannot revoke a pen hold but committed blur does" {
+    let box = Rect.new(0.0,0.0,120.0,110.0)
+    let f = Frame.new(0,0,box)
+    f.focused = true
+    assert f.control_target(7,box,"Hold")
+    f.commit()
+    let h = LongPressHold.new()
+    let s = hold_trial()
+    s.pointer = .Pen
+    s.target = 7
+    let _ = h.step(.Start(s))
+    f.begin(.{ width:120.0,height:110.0 })
+    let _ = h.sync(f)
+    assert h.deadline().is_some()
+    assert f.control_target(7,box,"Hold")
+    f.commit()
+    f.focused = false
+    let _ = h.sync(f)
+    assert h.deadline().is_none() && h.step(.Tick(0.5)).fire.is_none()
+}

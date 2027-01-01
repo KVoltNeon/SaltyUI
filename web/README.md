@@ -30,7 +30,9 @@ state word is opaque to JavaScript. BLOOD owns the switch state, frame, hit test
 dispatch, accessibility snapshot and display list. [Canvas](canvas.mjs) supplies
 the drawing and snapshot callbacks. Slices are decoded synchronously
 and discarded before returning to BLOOD. The DOM exposes the switch label and checked
-state and supports keyboard focus. Size changes update the backing pixels and scale.
+state and supports keyboard focus. The canvas watches CSS size changes and display scale changes. Browsers without
+a resize observer use window resize events. Pointer moves use coalesced samples
+when available and measure the canvas origin once per DOM event.
 
 The 0.0.26 release build of Lights imports only frame begin/end, box, label and
 accessibility publication. The build also generates a separate test module,

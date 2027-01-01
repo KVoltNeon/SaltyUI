@@ -46,6 +46,8 @@ test "a disabled or transparent composed group yields popup ownership but two li
 priv struct PanelStudy {
     priv open: bool = true
     priv pass_through: bool = false
+    priv close_on_escape: bool = true
+    priv focus_return: bool = true
     priv disabled: bool = false
     priv binding: u64 = 1
     priv presses: u64 = 0
@@ -76,7 +78,8 @@ impl Application for PanelStudy {
             }
         } else {
             assert f.popover_actions<u64>(["open"],app.open,"Tools",move body,.{},
-                .{ width:176.0,pass_through:app.pass_through })
+                .{ width:176.0,pass_through:app.pass_through,close_on_escape:app.close_on_escape,
+                    focus_return:app.focus_return })
         }
     }
     fn event(mut app: PanelStudy, e: Event, f: Frame, mut _out: Commands) -> Update {
@@ -156,6 +159,33 @@ test "a fitted popover uses the larger side when neither side can hold the reque
         if side is .Left | .Right {
             assert layer.bounds == Rect.new(100.0,8.0,151.0,164.0)
         } else { assert layer.bounds == Rect.new(8.0,48.0,240.0,123.0) }
+    }
+}
+
+test "popover rectangle placement refits on resize and retains the trigger" {
+    let f = panel_frame()
+    for width in [260.0f32,960.0f32] {
+        let compact = width == 260.0
+        f.begin(.{ width,height:if compact { 180.0 } else { 600.0 } })
+        assert f.show_actions<u64>(col().pad(16.0).child(button("open","Open",1u64).size(80.0,28.0)))
+        assert f.popover_actions<u64>(["open"],true,"Tools",el().h(40.0),.{},
+            .{ width:80.0,padding:0.0,align:.Start,anchor_rect:.Some(Rect.new(120.0,150.0,20.0,10.0)) })
+        f.commit()
+        let .Some(layer) = f.popup else { assert false; return }
+        assert layer.bounds == Rect.new(120.0,if compact { 106.0 } else { 164.0 },80.0,40.0)
+        assert layer.restore == layer.trigger && layer.trigger == f.path(["open"])
+    }
+}
+
+test "negative explicit anchor sizes collapse to the same window point as zero sizes" {
+    for length in [-20.0f32,0.0] {
+        let f = panel_frame()
+        f.begin(panel_packet())
+        assert f.show_actions<u64>(col().pad(16.0).child(button("open","Open",1u64).size(80.0,28.0)))
+        assert f.popover_actions<u64>(["open"],true,"Tools",el().h(40.0),.{},
+            .{ width:80.0,padding:0.0,anchor_rect:.Some(Rect.new(120.0,60.0,length,length)) })
+        f.commit()
+        assert f.popup is .Some(layer) && layer.bounds == Rect.new(80.0,64.0,80.0,40.0)
     }
 }
 
@@ -409,20 +439,23 @@ test "ignored Escape on an open modeless popover switches to keyboard focus and 
     assert df.focus == trigger && df.pointer_focus == 0
 }
 
-test "an Escape from a pressed popover child returns a pointer cue to its trigger" {
-    let app = PanelStudy {}
-    let f = panel_frame()
-    let out = Commands.new()
-    draw_at(app,mut f,panel_packet(),0)
-    let open = f.path(["open"])
-    let apply = f.path(["open","apply"])
-    let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,41.0,73.0),mut out)
-    let _ = dispatch(mut app,mut f,preview_event(.Up,100,1,41.0,73.0),mut out)
-    draw_at(app,mut f,panel_packet(),100000000)
-    assert app.open && app.presses == 3 && f.focus == apply && f.pointer_focus == apply
-    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,150,27),mut out)
-    draw_at(app,mut f,panel_packet(),150000000)
-    assert !app.open && f.focus == open && f.pointer_focus == open
+test "Escape returns a pressed popover child cue only when focus return is enabled" {
+    for focus_return in [true,false] {
+        let app = PanelStudy { focus_return }
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,panel_packet(),0)
+        let open = f.path(["open"])
+        let apply = f.path(["open","apply"])
+        let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,41.0,73.0),mut out)
+        let _ = dispatch(mut app,mut f,preview_event(.Up,100,1,41.0,73.0),mut out)
+        draw_at(app,mut f,panel_packet(),100000000)
+        assert app.open && app.presses == 3 && f.focus == apply && f.pointer_focus == apply
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,150,27),mut out)
+        draw_at(app,mut f,panel_packet(),150000000)
+        let expected = if focus_return { open } else { 0u64 }
+        assert !app.open && f.focus == expected && f.pointer_focus == expected
+    }
 }
 
 test "an open dialog keeps the modal shield when the viewport leaves no room for content" {
@@ -484,6 +517,85 @@ test "a disabled overlay return drops focus instead of selecting a neighboring a
         assert f.focus == 0 && f.pointer_focus == 0 && !f.access.focused
         let _ = dispatch(mut app,mut f,preview_event(.KeyDown,100,13),mut out)
         assert app.presses == 0
+    }
+}
+
+test "popover Escape policy can change while focused without forcing focus return" {
+    for pass in [false,true] {
+        let app = PanelStudy { pass_through:pass,close_on_escape:false,focus_return:false }
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,panel_packet(),0)
+        let apply = f.path(["open","apply"])
+        assert f.request_focus(apply)
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27 } },mut out)
+        assert app.open
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyUp,data:.{ key:27 } },mut out)
+        app.close_on_escape = true
+        draw_at(app,mut f,panel_packet(),50000000)
+        assert f.has_focus(apply)
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27 } },mut out)
+        draw_at(app,mut f,panel_packet(),100000000)
+        assert !app.open && f.focus == 0 && !f.access.focused
+    }
+}
+
+test "popover dismissal ignores navigation and auxiliary buttons in both modes" {
+    for pass in [true,false] {
+        for key in [1u64,2,3,6,8,9] {
+            let app = PanelStudy { pass_through:pass }
+            let f = panel_frame()
+            let out = Commands.new()
+            draw_at(app,mut f,panel_packet(),0)
+            let point = Packet { key,x:230.0,y:150.0 }
+            let _ = dispatch(mut app,mut f,.{ kind:.Down,data:point },mut out)
+            draw_at(app,mut f,panel_packet(),50000000)
+            let _ = dispatch(mut app,mut f,.{ kind:.Up,data:point },mut out)
+            assert app.open == (key > 3 || key == 3 && !pass)
+            assert app.presses == 0 && f.pressed == 0
+        }
+    }
+}
+
+test "a pass-through press on the popover trigger toggles it only once" {
+    let app = PanelStudy { pass_through:true }
+    let f = panel_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,panel_packet(),0)
+    let point = Packet { key:1,x:40.0,y:28.0 }
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:point },mut out)
+    assert app.open && f.pressed == f.path(["open"])
+    draw_at(app,mut f,panel_packet(),50000000)
+    let _ = dispatch(mut app,mut f,.{ kind:.Up,data:point },mut out)
+    assert !app.open && app.presses == 0
+}
+
+priv fn paint_popover_scroll(mut f: Frame, style: PopoverStyle) {
+    f.begin(panel_packet())
+    let pane = col().named("page").grow().scroll().child(el().named("content").h(500.0))
+    assert f.show_actions<u64>(col().child(button("open","Open",1u64).size(80.0,28.0)).child(move pane))
+    assert f.popover_actions<u64>(["open"],true,"Tools",el().h(40.0),.{},style)
+    f.commit()
+}
+
+test "popover bounds contain wheel input while outside wheels follow the scrim policy" {
+    for pass in [false,true] {
+        let style = PopoverStyle { width:120.0,pass_through:pass }
+        let f = panel_frame()
+        let app = PanelStudy { pass_through:pass }
+        let out = Commands.new()
+        f.set_reduced_motion(true)
+        paint_popover_scroll(mut f,style)
+        let page = f.path(["page"])
+        let .Some(layer) = f.popup else { assert false; return }
+        let center = layer.bounds.center()
+        let _ = dispatch(mut app,mut f,.{ kind:.Wheel,data:.{ x:center.x,y:center.y,delta:-1.0 } },mut out)
+        paint_popover_scroll(mut f,style)
+        assert f.scroll_info(page) is .Some(info) && info.offset == 0.0 && info.limit() > 0.0
+        let _ = dispatch(mut app,mut f,.{ kind:.Wheel,data:.{ x:230.0,y:140.0,delta:-1.0 } },mut out)
+        paint_popover_scroll(mut f,style)
+        assert f.scroll_info(page) is .Some(info) && info.offset == (if pass { 80.0 } else { 0.0 })
+        assert app.open && f.popup_trigger() == layer.trigger
     }
 }
 
@@ -1061,6 +1173,8 @@ test "hover card pending wake cannot reopen after blur, cancellation or trigger 
 
 priv struct SheetStudy {
     priv panel: Sheet
+    priv locked: bool = false
+    priv outside: Option<bool> = .None
     priv count: u64 = 0
     priv alert: bool = false
     priv long: bool = false
@@ -1075,7 +1189,7 @@ impl Application for SheetStudy {
         if app.long { body.push(el().h(580.0)) }
         body.push(button("done","Done",3u64).h(28.0))
         assert f.sheet_actions<u64>(["inspect"],app.panel,"Details",move body,3u64,WidgetTheme.dark(),
-            .{ alert:app.alert })
+            .{ alert:app.alert,close_disabled:app.locked,outside_dismiss:app.outside })
     }
     fn event(mut app: SheetStudy, e: Event, f: Frame, mut _out: Commands) -> Update {
         if app.panel.handle(e,f,["inspect"]) { return .Redraw }
@@ -1121,6 +1235,69 @@ test "sheet and desktop dialog restore focus with the cue from the last navigati
             }
             assert ring == (step == 1)
         }
+    }
+}
+
+test "sheet detents clamp fractions before the keyboard and top clearance" {
+    let s = Sheet.new(true)
+    let bounds = Rect.new(0.0,0.0,360.0,400.0)
+    s.medium_fraction = 0.25
+    s.large_fraction = 0.75
+    s.safe_top = 24.0
+    s.top_margin = 16.0
+    s.keyboard_inset = 80.0
+    let (low,high) = sheet_heights(s,bounds)
+    assert low == 100.0 && high == 280.0
+    s.medium_fraction = -1.0
+    s.large_fraction = 0.12
+    let (small,other) = sheet_heights(s,bounds)
+    assert (small-60.0).abs() < 0.001 && other == small
+    s.medium_fraction = std.f32.NAN
+    s.large_fraction = std.f32.INFINITY
+    s.top_margin = std.f32.NAN
+    let (fallback,limit) = sheet_heights(s,bounds)
+    assert fallback == 200.0 && limit == 284.0
+}
+
+test "sheet release honors custom snap, travel and flick boundaries" {
+    let s = Sheet.new(true)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,400.0))
+    s.snap_velocity = 200.0
+    s.dismiss_velocity = 400.0
+    s.dismiss_fraction = 0.25
+    let drag = SheetDrag { key:1,y:200.0,height:200.0,bottom:400.0,time:0,dy:50.0 }
+    sheet_release(mut s,drag,f,0,true)
+    assert s.open && !s.large
+    sheet_release(mut s,drag,f,0,false)
+    assert !s.open
+    s.open = true
+    drag.dy = 10.0
+    drag.sampled = true
+    drag.velocity = -200.0
+    sheet_release(mut s,drag,f,0,false)
+    assert s.open && s.large
+    s.large = false
+    drag.velocity = 400.0
+    sheet_release(mut s,drag,f,0,false)
+    assert !s.open
+}
+test "sheet detents resize the focused panel on compact and wide viewports" {
+    for width in [360.0f32,780.0] {
+        let f = panel_frame()
+        let out = Commands.new()
+        let app = SheetStudy { panel:Sheet.new(true) }
+        app.panel.desktop = .Sheet
+        app.panel.medium_fraction = 0.40
+        app.panel.large_fraction = 0.75
+        f.set_reduced_motion(true)
+        draw_at(app,mut f,sheet_packet(width),0)
+        let grip = f.path(["inspect","grabber"])
+        assert f.popup is .Some(layer) && layer.bounds == Rect.new(0.0,252.0,width,168.0)
+        assert f.access.find(grip,.Button,.{ collapsed:true,focused:true }).is_some()
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,100,32),mut out)
+        draw_at(app,mut f,sheet_packet(width),100000000)
+        assert f.popup is .Some(layer) && layer.bounds == Rect.new(0.0,105.0,width,315.0)
+        assert f.access.find(grip,.Button,.{ expanded:true,focused:true }).is_some()
     }
 }
 
@@ -1633,4 +1810,160 @@ test "a brief stationary lift preserves raw drawer velocity while a full pause e
         drawer_event(mut app,mut f,.Up,104.0,120+delay)
         assert app.open == (delay == 110)
     }
+}
+
+test "single sheet detents keep drag dismissal but omit unavailable resize actions" {
+    for large in [false,true] {
+        let app = SheetStudy { panel:Sheet.new(true,large) }
+        app.panel.allow_large = large
+        app.panel.allow_medium = !large
+        app.panel.large_fraction = 1.0
+        app.panel.top_margin = 4.0
+        let f = panel_frame()
+        let out = Commands.new()
+        f.set_reduced_motion(true)
+        draw_at(app,mut f,sheet_packet(),0)
+        let grip = f.path(["inspect","grabber"])
+        let h = if large { 416.0f32 } else { 210.0f32 }
+        assert f.access.find(grip,.Button,.{ focused:true }).is_some()
+        assert f.popup is .Some(layer) && layer.bounds.h == h
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,100,32),mut out)
+        draw_at(app,mut f,sheet_packet(),100000000)
+        assert app.panel.large == large && f.popup is .Some(layer) && layer.bounds.h == h
+        let drag = SheetDrag { key:grip,y:420.0-h,height:h,bottom:420.0,time:0,
+            dy:10.0,sampled:true,velocity:600.0 }
+        sheet_release(mut app.panel,drag,f,0,false)
+        assert !app.panel.open
+    }
+}
+
+test "hover card can ignore body hover without changing the close deadline" {
+    let app = preview_study()
+    app.card.interactive = false
+    let f = panel_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,panel_packet(),0)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,100,0,34.0,30.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Timeout,400,71),mut out)
+    draw_at(app,mut f,panel_packet(),400000000)
+    assert app.card.open && f.hit(50.0,66.0) == f.path(["inspect","apply"])
+    let _ = dispatch(mut app,mut f,preview_event(.Move,500,0,50.0,46.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,650,0,50.0,66.0),mut out)
+    assert app.card.open && app.card.due == .Some(700000000)
+    let _ = dispatch(mut app,mut f,preview_event(.Timeout,700,71),mut out)
+    assert !app.card.open && app.presses == 0
+}
+
+test "hover card press dismissal preserves trigger action and cancels pending wakes" {
+    for visible in [false,true] {
+        let app = preview_study()
+        app.card.dismiss_on_press = true
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,panel_packet(),0)
+        let _ = dispatch(mut app,mut f,preview_event(.Move,100,0,34.0,30.0),mut out)
+        if visible {
+            let _ = dispatch(mut app,mut f,preview_event(.Timeout,400,71),mut out)
+            draw_at(app,mut f,panel_packet(),400000000)
+        }
+        assert app.card.open == visible
+        let at = if visible { 500u64 } else { 200u64 }
+        let _ = dispatch(mut app,mut f,preview_event(.Down,at,1,34.0,30.0),mut out)
+        let _ = dispatch(mut app,mut f,preview_event(.Up,at+10,1,34.0,30.0),mut out)
+        assert !app.card.open && app.card.due.is_none() && app.presses == 1
+        let _ = dispatch(mut app,mut f,preview_event(.Timeout,800,71),mut out)
+        assert !app.card.open
+    }
+}
+
+test "locked sheets resist dismissal while the grip remains usable" {
+    for mode in [SheetDesktop.Sheet,SheetDesktop.Dialog,SheetDesktop.Popover] {
+        let f = panel_frame()
+        let app = SheetStudy { panel:Sheet.new(true),locked:true }
+        let out = Commands.new()
+        app.panel.desktop = mode
+        let width = if mode == .Sheet { 360.0f32 } else { 780.0f32 }
+        f.set_reduced_motion(true)
+        draw_at(app,mut f,sheet_packet(width),0)
+        let key = f.path(["inspect"])
+        assert f.popup is .Some(layer) && layer.close_disabled
+        assert !f.dismiss_popup(key,preview_event(.KeyDown,1,27))
+        assert !f.dismiss_popup(key,preview_event(.Down,2,1,2.0,2.0))
+        if mode == .Sheet {
+            let _ = dispatch(mut app,mut f,preview_event(.Down,10,1,180.0,222.0),mut out)
+            let _ = dispatch(mut app,mut f,preview_event(.Move,40,0,180.0,350.0),mut out)
+            let _ = dispatch(mut app,mut f,preview_event(.Up,50,1,180.0,350.0),mut out)
+            assert app.panel.open && !app.panel.large
+            let grip = f.path(["inspect","grabber"])
+            let _ = dispatch(mut app,mut f,preview_event(.Activate,60,grip),mut out)
+            assert app.panel.large
+            app.locked = false
+            app.outside = .Some(false)
+            draw_at(app,mut f,sheet_packet(width),70000000)
+            assert !f.dismiss_popup(key,preview_event(.Down,80,1,2.0,2.0))
+            assert f.dismiss_popup(key,preview_event(.KeyDown,90,27))
+        }
+    }
+}
+
+test "hover card respects the Escape policy while opening and while visible" {
+    let app = preview_study()
+    app.card.style.close_on_escape = false
+    let f = panel_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,panel_packet(),0)
+    let _ = dispatch(mut app,mut f,preview_event(.Move,100,0,34.0,30.0),mut out)
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,150,27),mut out)
+    assert app.card.due == .Some(400000000)
+    let _ = dispatch(mut app,mut f,preview_event(.Timeout,400,71),mut out)
+    draw_at(app,mut f,panel_packet(),400000000)
+    assert app.card.open && f.popup is .Some(layer) && !layer.close_on_escape
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,450,27),mut out)
+    assert app.card.open
+    app.card.style.close_on_escape = true
+    draw_at(app,mut f,panel_packet(),500000000)
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,550,27),mut out)
+    assert !app.card.open
+}
+
+// Width cases from Rune Kit integration/hover_card.rs at 4db55851.
+test "hover card fits content within custom limits and fixed width overrides both" {
+    for (body_w,fixed,expected) in [(40.0f32,0.0f32,120.0f32),(400.0,0.0,180.0),
+        (400.0,140.0,140.0),(40.0,440.0,440.0),(40.0,900.0,900.0)] {
+        let f = panel_frame()
+        f.set_reduced_motion(true)
+        let card = HoverCard.new(71)
+        card.open = true
+        if fixed == 0.0 {
+            card.min_width = 120.0
+            card.max_width = 180.0
+        }
+        card.style.width = fixed
+        f.begin(.{ width:1200.0,height:400.0 })
+        assert f.show_actions<u64>(col().pad(16.0).child(button("inspect","Inspect",1u64).size(60.0,24.0)))
+        assert f.hover_card_actions<u64>(["inspect"],card,"Preview",el().size(body_w,24.0))
+        f.commit()
+        assert f.popup is .Some(layer) && (layer.bounds.w-expected).abs() < 0.5
+    }
+}
+
+test "hover card describes its trigger only while mounted and opted in" {
+    let app = preview_study(true)
+    let f = panel_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,panel_packet(),0)
+    let key = f.path(["inspect"])
+    assert key != 0 && f.access.description(key).is_none()
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,100,9),mut out)
+    draw_at(app,mut f,panel_packet(),100000000)
+    assert f.focus == key && f.access.description(key) == .Some("Preview")
+    app.card.described_by = false
+    draw_at(app,mut f,panel_packet(),200000000)
+    assert app.card.open && f.access.description(key).is_none()
+    app.card.described_by = true
+    draw_at(app,mut f,panel_packet(),300000000)
+    assert f.access.description(key) == .Some("Preview")
+    let _ = dispatch(mut app,mut f,preview_event(.KeyDown,320,27),mut out)
+    draw_at(app,mut f,panel_packet(),330000000)
+    assert !app.card.open && f.focus == key && f.access.description(key).is_none()
 }

@@ -1,0 +1,136 @@
+namespace salty
+
+priv struct PointerCancelStudy {
+    priv cancellations: u64 = 0
+    priv activated: u64 = 0
+}
+
+impl Application for PointerCancelStudy {
+    fn view(_app: PointerCancelStudy, mut f: Frame) {
+        let _ = f.button(11,Rect.new(0.0,0.0,80.0,40.0),"First")
+        let _ = f.button(12,Rect.new(f.bounds.w-80.0,0.0,80.0,40.0),"Last")
+    }
+
+    fn event(mut app: PointerCancelStudy, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if e.kind == .Cancel {
+            assert f.pressed == 0 && f.hover == 0
+            app.cancellations += 1
+        }
+        if e.kind == .Activate { app.activated = e.data.key }
+        .Quiet
+    }
+}
+
+test "pointer cancellation clears stationary hover before callbacks and across layout" {
+    let app = PointerCancelStudy {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,60.0))
+    let out = Commands.new()
+    for width in [180.0f32,640.0] {
+        let size = Packet { width,height:60.0 }
+        draw(app,mut f,size)
+        let point = Packet { x:width-40.0,y:20.0 }
+        let _ = dispatch(mut app,mut f,.{ kind:.Move,data:point },mut out)
+        assert f.hover == 12
+        assert dispatch(mut app,mut f,.{ kind:.Cancel,data:.{} },mut out) == .Redraw
+        draw(app,mut f,size)
+        assert f.hover == 0 && f.hit(point.x,point.y) == 12
+        assert dispatch(mut app,mut f,.{ kind:.Cancel,data:.{} },mut out) == .Quiet
+    }
+}
+
+test "a lost primary release ends the previous capture before targeting the next press" {
+    let app = PointerCancelStudy {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,60.0))
+    let out = Commands.new()
+    draw(app,mut f,.{ width:180.0,height:60.0 })
+    let last = Packet { key:1,x:140.0,y:20.0 }
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:.{ key:1,x:40.0,y:20.0 } },mut out)
+    assert f.pressed == 11 && app.cancellations == 0
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:last },mut out)
+    assert app.cancellations == 1 && f.pressed == 12 && f.hover == 12
+    let _ = dispatch(mut app,mut f,.{ kind:.Up,data:last },mut out)
+    assert f.pressed == 0 && app.activated == 12
+}
+
+test "release at the last point after leave neither clicks nor revives hover" {
+    let app = PointerCancelStudy {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,60.0))
+    let size = Packet { width:180.0,height:60.0 }
+    let out = Commands.new()
+    draw(app,mut f,size)
+    let point = Packet { key:1,x:40.0,y:20.0 }
+    for reenter in [false,true] {
+        let _ = dispatch(mut app,mut f,.{ kind:.Down,data:point },mut out)
+        let _ = dispatch(mut app,mut f,.{ kind:.Leave,data:.{} },mut out)
+        assert f.hover == 0 && f.pressed == 11
+        if reenter { let _ = dispatch(mut app,mut f,.{ kind:.Move,data:point },mut out) }
+        let _ = dispatch(mut app,mut f,.{ kind:.Up,data:point },mut out)
+        draw(app,mut f,size)
+        assert f.pressed == 0 && app.cancellations == 0
+        if reenter { assert f.hover == 11 && app.activated == 11 }
+        else { assert f.hover == 0 && app.activated == 0 }
+    }
+}
+
+test "a blocked secondary press leaves primary capture intact and rechecks hover on release" {
+    let app = PointerCancelStudy {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,60.0))
+    let out = Commands.new()
+    f.begin(.{ width:180.0,height:60.0 })
+    app.view(mut f)
+    block_pointer(mut f,Rect.new(100.0,0.0,80.0,40.0))
+    f.commit()
+    let point = Packet { key:1,x:40.0,y:20.0 }
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:point },mut out)
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:.{ key:2,x:140.0,y:20.0 } },mut out)
+    assert f.hover == 0 && f.pressed == 11 && f.focus == 11
+    let _ = dispatch(mut app,mut f,.{ kind:.Up,data:.{ key:2,x:40.0,y:20.0 } },mut out)
+    assert f.hover == 11 && f.pressed == 11 && app.activated == 0
+    let _ = dispatch(mut app,mut f,.{ kind:.Up,data:point },mut out)
+    assert f.pressed == 0 && app.activated == 11
+}
+
+test "outside release cannot acquire a hover when the window grows under it" {
+    let app = PointerCancelStudy {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,60.0))
+    let out = Commands.new()
+    let wide = Packet { width:640.0,height:60.0 }
+    let outside = Packet { key:1,x:600.0,y:20.0 }
+    draw(app,mut f,.{ width:180.0,height:60.0 })
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:.{ key:1,x:140.0,y:20.0 } },mut out)
+    let _ = dispatch(mut app,mut f,.{ kind:.Up,data:outside },mut out)
+    assert f.pressed == 0 && app.activated == 0
+    draw(app,mut f,wide)
+    assert f.hit(600.0,20.0) == 12 && f.hover == 0
+    let _ = dispatch(mut app,mut f,.{ kind:.Move,data:outside },mut out)
+    assert f.hover == 12
+}
+
+test "captured motion outside the window does not count as pointer reentry" {
+    let app = PointerCancelStudy {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,60.0))
+    let out = Commands.new()
+    let size = Packet { width:180.0,height:60.0 }
+    draw(app,mut f,size)
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:.{ key:1,x:40.0,y:20.0 } },mut out)
+    let _ = dispatch(mut app,mut f,.{ kind:.Leave,data:.{} },mut out)
+    let _ = dispatch(mut app,mut f,.{ kind:.Move,data:.{ x:220.0,y:20.0 } },mut out)
+    assert f.pressed == 11 && f.hover == 0
+    let _ = dispatch(mut app,mut f,.{ kind:.Up,data:.{ key:1,x:140.0,y:20.0 } },mut out)
+    draw(app,mut f,size)
+    assert f.pressed == 0 && f.hover == 0 && app.activated == 0
+}
+
+test "raw surfaces respect covering shields and the same rounded clips as pointer hits" {
+    let box = Rect.new(0.0,0.0,100.0,100.0)
+    let f = Frame.new(0,0,box)
+    let clips = [ElMask { box,radius:50.0 }]
+    block_pointer(mut f,box,.None,[],false,11)
+    block_pointer(mut f,box,.None,clips,false,12)
+    assert raw_surface(f,2.0,2.0) == 11 && raw_surface(f,50.0,50.0) == 12
+    block_pointer(mut f,box,.None,clips)
+    assert raw_surface(f,2.0,2.0) == 11 && pointer_hit(f,2.0,2.0) == .Some(0)
+    assert raw_surface(f,50.0,50.0) == 0 && pointer_hit(f,50.0,50.0).is_none()
+    block_pointer(mut f,Rect.new(40.0,40.0,20.0,20.0),.None,[],false,13)
+    assert raw_surface(f,50.0,50.0) == 13 && raw_surface(f,60.0,50.0) == 0
+}

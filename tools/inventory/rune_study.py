@@ -17,6 +17,7 @@ ORIGINS = {
     "[K]": "crates/rune-kit-core/src/", "[H]": "crates/rune-headless/src/",
     "[E]": "crates/rune-el/src/", "[A]": "crates/rune-host/src/",
 }
+LOCAL_LINK = re.compile(r"\]\(([^)#]+)(?:#[^)]*)?\)")
 # Split the dense modules in the two published API indexes. A parent reference
 # cannot silently cover its children. Keep the outer .rs file as its own key.
 SPLIT = set("""
@@ -46,7 +47,7 @@ def matrix(text):
         for field in (local, evidence):
             if state == "missing" and field == "-":
                 continue
-            paths = re.findall(r"\]\(([^)#]+)(?:#[^)]*)?\)", field)
+            paths = LOCAL_LINK.findall(field)
             if not paths:
                 raise ValueError(f"Expected local evidence for {name}")
             for path in paths:
@@ -92,7 +93,7 @@ def scope(files, indexes):
     return required, packages, entries
 
 
-def check(rows, files, required):
+def check(rows, files, required, *, urls=True):
     refs = {ref for sources, _, _ in rows.values() for ref in sources}
     unresolved = required - refs
     if unresolved:
@@ -109,16 +110,47 @@ def check(rows, files, required):
         if path not in files and path not in folders:
             raise ValueError(f"Missing pinned source {ref}")
         kind = "blob" if path in files else "tree"
-        paths[ref] = f"{REPO}/{kind}/{PIN['rev']}/{path}"
+        paths[ref] = f"{REPO}/{kind}/{PIN['rev']}/{path}" if urls else path
     return paths
+
+
+def focus(rows, paths, files, term, limit):
+    """Search capability names and source keys without matching unrelated evidence prose."""
+    query = term.casefold()
+    matches = [(name, refs, state, line) for name, (refs, state, line) in rows.items()
+               if query in name.casefold() or any(query in ref.casefold() for ref in refs)]
+    if not matches:
+        raise ValueError(f"No capability or module matches {term!r}. Try --find for full text.")
+    for name, refs, state, line in matches[:limit]:
+        _, _, _, code, tests, gap = (cell.strip() for cell in line.strip("|").split("|"))
+        print(f"{name} ({state}) | {gap}")
+        for ref in refs:
+            path = paths[ref]
+            # A file can have both child modules and adjacent tests.
+            stem = path.removesuffix(".rs")
+            children = sorted(p[len(stem)+1:] for p in files if p.startswith(stem + "/")
+                              and p.endswith(".rs") and "/" not in p[len(stem)+1:])
+            adjacent = stem + "_tests.rs"
+            print(f"  Rune: {path}" + (f" {adjacent}" if adjacent in files else ""))
+            if children:
+                print(f"    {stem}/", *children[:8], end=" ...\n" if len(children) > 8 else "\n")
+        local = [str((MATRIX.parent / p).resolve().relative_to(ROOT))
+                 for p in LOCAL_LINK.findall(code + tests)]
+        print("  Local:", " ".join(dict.fromkeys(local)) or "no linked implementation or test")
+    if len(matches) > limit:
+        print(f"Showing {limit}/{len(matches)}. Narrow the term or raise --limit.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rune", type=Path, default=ROOT.parent / "SaltyUI-references/rune-study")
-    parser.add_argument("--find", help="Show matching rows and resolved upstream URLs")
-    parser.add_argument("--limit", type=int, default=10)
+    search = parser.add_mutually_exclusive_group()
+    search.add_argument("--find", help="Show matching rows and resolved upstream URLs")
+    search.add_argument("--focus", help="Show gaps and paths by capability name or Rune module")
+    parser.add_argument("--limit", type=int, help="maximum matches (focus 3, find 10)")
     args = parser.parse_args()
+    if args.limit is not None and args.limit < 0:
+        parser.error("--limit must be nonnegative")
 
     def git(*command):
         return subprocess.check_output(["git", "-C", args.rune, *command]).decode("utf8")
@@ -128,15 +160,18 @@ def main():
     indexes = {p: git("show", f"{rev}:{p}") for p in ("docs/api-index.md", "docs/kit-api-index.md")}
     rows = matrix(MATRIX.read_text(encoding="utf8"))
     required, packages, entries = scope(files, indexes)
-    paths = check(rows, files, required)
+    paths = check(rows, files, required, urls=not args.focus)
+    states = Counter(state for _, state, _ in rows.values())
+    if args.focus:
+        print(f"Rune {rev[:8]} | {states['missing']} missing, {states['partial']} partial")
+        return focus(rows, paths, files, args.focus, 3 if args.limit is None else args.limit)
     print(f"Rune {rev}: {packages} packages, {len(required) - packages} indexed source families")
     for index, count in entries.items():
         print(f"{index}: {count} entries")
-    states = Counter(state for _, state, _ in rows.values())
     print(f"{len(rows)} capabilities: {states['partial']} partial, {states['missing']} missing")
     if args.find:
         matches = [(refs, line) for refs, _, line in rows.values() if args.find.casefold() in line.casefold()]
-        for refs, line in matches[:max(0, args.limit)]:
+        for refs, line in matches[:10 if args.limit is None else args.limit]:
             print(line)
             for ref in refs:
                 print(f"  {paths[ref]}")

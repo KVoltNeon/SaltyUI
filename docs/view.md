@@ -105,11 +105,23 @@ The desktop host measures labels after the pure view requests their widths. If w
 
 `f.wrap_text(text, width, size, weight)` returns lines for a read-only caption. It measures words independently, collapses spaces and tabs, and preserves explicit line endings. An oversized word stays intact. Clip long strings at the destination. This helper does not implement language-specific line breaking, paragraph shaping or a wrapped editor.
 
+## Sidebar width
+
+Keep [PaneState](../src/pane.blood) in application state. For example, `PaneState.new(248.0).with_width(saved).range(160.0,640.0)` restores a saved width while retaining 248 points for `reset_width()`. Persist `width()` and `is_open()` separately. Use `shown_width()` for layout and omit closed controls from focus traversal.
+
+Use `split_view(width, sidebar, move list, move content, inspector, move details, 380.0)` to reserve 380 points for the main content. When space runs short, the inspector disappears first, then the sidebar. Widening the view restores open panes. Each suppressed or closed side leaves an eight-point inset by default.
+
+Call `peek()` on a closed sidebar to float it over the content. Supply a background on the sidebar itself. Call `end_peek()` on Escape, pointer exit or window blur. Calling `toggle()` during a peek docks the pane.
+
+Pass the proposed width in points to `drag_to`. Dragging below half the minimum closes the pane and keeps its last width. Dragging back to the threshold reopens it. Optional `snap` and `detents` affect dragging only. The application still supplies the grip and routes events.
+
+After resizing a docked pane, call `apply_main_min_resize(mut sidebar, mut inspector, width, 380.0, inspector_visible)` with the inspector visibility from before the resize. A true result means cancellation should reopen the inspector. Pass `sidebar_peek:true` to float the sidebar when space runs short and leave the inspector in place.
+
 ## Tabs and selection
 
 Declare a stable strip ID, a list of `salty.Tab { key, label, disabled }` and an enabled selected ID. Paint with `f.tabs(strip, bounds, tabs, selected, theme)`. Call `salty.tab_change(f, e, tabs, selected)` before application shortcuts, store the returned selection and redraw. [Workspace](../examples/workspace.blood) uses `.All` to synchronize its inspectors.
 
-One enabled tab participates in Tab traversal. Left and Right wrap, Home and End choose the first and last enabled items. The [strip](../src/tabs.blood) exposes buttons with selected state and moves a single rounded background between selected tabs. Call `f.tab_panel(key, bounds, label)` for a separate read-only panel name. Mount only the selected content. Dedicated native tab roles and programmatic relationships between tabs and panels remain open.
+One enabled tab participates in Tab traversal. Left and Right wrap. Home and End choose the first and last enabled items. Page Up and Page Down move ten positions and stop at the ends. The [strip](../src/tabs.blood) exposes tabs with selected state and moves a single rounded background between selected tabs. Call `f.tab_panel(key, bounds, label)` for a named tab panel. Mount only the selected content. Pass a final label argument to `f.tabs` to name the tab list. Programmatic relationships between tabs and panels remain open.
 
 Text controls use single-line native shaping. [Document](../src/document.blood) retains a logical grapheme column during vertical navigation. The [multiline editor](ime.md) also uses the measured horizontal position when both rows have shaped cursor stops. The Core Text and Canvas selection paths draw one horizontal span, so a selection crossing multiple visual runs can highlight the wrong characters.
 

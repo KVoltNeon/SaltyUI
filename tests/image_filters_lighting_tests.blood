@@ -1,0 +1,296 @@
+namespace salty
+
+// Adapted from Rune 4db55851, rune/src/render/layers/motion_blur_tests.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+priv fn shutter_shift(x: f32) -> Transform2D { Transform2D { xx:0.0,yy:0.0,tx:x } }
+
+test "motion blur caps displacement and sample costs and skips tiny motion" {
+    let r = Rect.new(0.0,0.0,100.0,40.0)
+    let p = r.center()
+    let .Some(d) = LayerMotionBlurDraw.new(r,p,shutter_shift(5000.0),48.0,false) else { assert false; return }
+    assert (d.velocity_at(p).x-48.0).abs() < 0.0001 && d.tap_count_at(p) == 48
+    assert (d.smear_bounds().x+24.0).abs() < 0.0001 && d.smear_bounds().y == 0.0
+    let .Some(cap) = LayerMotionBlurDraw.new(r,p,shutter_shift(10000.0),999.0,false) else { assert false; return }
+    assert (cap.velocity_at(p).x-128.0).abs() < 0.001 && cap.tap_count_at(p) == 64
+    assert LayerMotionBlurDraw.new(r,p,shutter_shift(0.125),64.0,false) is .None
+    assert LayerMotionBlurDraw.new(r,p,shutter_shift(std.f32.NAN),64.0,false) is .None
+    assert LayerMotionBlurDraw.new(r,p,shutter_shift(5.0),std.f32.INFINITY,false) is .None
+    let .Some(edge) = LayerMotionBlurDraw.new(r,p,shutter_shift(0.25),64.0,false) else { assert false; return }
+    assert edge.tap_count_at(p) == 3
+}
+
+test "motion blur composes affine fields and moves the pivot with the layer" {
+    let r = Rect.new(50.0,50.0,100.0,40.0)
+    let p = r.center()
+    let spin = Transform2D { xx:0.0,xy:-0.4,yx:0.4,yy:0.0 }
+    let .Some(rot) = LayerMotionBlurDraw.new(r,p,spin,64.0,false) else { assert false; return }
+    assert rot.tap_count_at(p) == 1 && rot.tap_count_at(.{ x:150.0,y:70.0 }) == 20
+    assert rot.velocity_at(.{ x:150.0,y:70.0 }).y == 20.0
+    assert rot.velocity_at(.{ x:100.0,y:50.0 }).x == 8.0
+    rot.translate(10.0,5.0)
+    assert rot.tap_count_at(.{ x:110.0,y:75.0 }) == 1
+    assert rot.smear_bounds() == Rect.new(56.0,45.0,108.0,60.0)
+    let .Some(zoom) = LayerMotionBlurDraw.new(r,p,.{ xx:0.2,yy:0.2 },64.0,false) else { assert false; return }
+    let v = zoom.velocity_at(.{ x:150.0,y:90.0 })
+    assert zoom.tap_count_at(p) == 1 && v.x == 10.0 && v.y == 4.0
+    let q = Point { x:120.0,y:70.0 }
+    let net = LayerMotionBlurDraw.compose_fields(p,shutter_shift(24.0),q,shutter_shift(-24.0))
+    assert LayerMotionBlurDraw.new(Rect.new(70.0,50.0,100.0,40.0),q,net,64.0,false) is .None
+    assert LayerMotionBlurDraw.compose_fields(p,spin,q,shutter_shift(0.0)).ty == 8.0
+}
+
+test "motion blur shutter coverage preserves box energy and tapers smooth trails" {
+    let r = Rect.new(50.0,50.0,100.0,40.0)
+    let p = r.center()
+    let .Some(d) = LayerMotionBlurDraw.new(r,p,shutter_shift(20.0),64.0,false) else { assert false; return }
+    let .Some(s) = LayerMotionBlurDraw.new(r,p,shutter_shift(20.0),64.0,true) else { assert false; return }
+    assert d.smear_bounds() == Rect.new(40.0,50.0,120.0,40.0)
+    assert d.eval_box_coverage(p) == 1.0 && s.eval_box_coverage(p) == 1.0
+    for x in [50.0f32,150.0] { assert (d.eval_box_coverage(.{ x,y:70.0 })-0.5).abs() <= 0.06 }
+    for x in [39.0f32,161.0] { assert d.eval_box_coverage(.{ x,y:70.0 }) == 0.0 }
+    let integral = 0.0f32
+    for x in 35..165 { integral += d.eval_box_coverage(.{ x:x.to_f32()+0.5,y:70.0 }) }
+    assert (integral-100.0).abs() <= 1.5
+    let trail = Point { x:42.5,y:70.0 }
+    assert s.eval_box_coverage(trail) < d.eval_box_coverage(trail)
+}
+
+// rune-cpu-boot/src/software_fx/filters.rs. A 1.5 px shutter samples at
+// offsets +0.5, 0, -0.5. Missing neighbours contribute transparent black.
+test "CPU motion blur samples the original premultiplied layer with decal edges" {
+    let r = Rect.new(0.0,0.0,2.0,1.0)
+    for smooth in [false,true] {
+        let .Some(d) = LayerMotionBlurDraw.new(r,r.center(),shutter_shift(1.5),8.0,smooth) else { assert false; return }
+        let pixels: Vec<[f32;4]> = [[0.5,0.0,0.0,0.5],[0.0,1.0,0.0,1.0]]
+        d.apply_motion_blur_f32(mut pixels,3,1,r.center())
+        assert pixels.len() == 2 && pixels[0][0] == 0.5 && pixels[1][1] == 1.0
+        d.apply_motion_blur_f32(mut pixels,2,1,r.center())
+        let side = if smooth { 1.0f32/12.0 } else { 1.0f32/6.0 }
+        let center = 1.0f32-2.0*side
+        assert (pixels[0][0]-0.5*center).abs() < 0.00001
+        assert (pixels[0][1]-side).abs() < 0.00001 && (pixels[0][3]-0.5).abs() < 0.00001
+        assert (pixels[1][0]-0.5*side).abs() < 0.00001
+        assert (pixels[1][1]-center).abs() < 0.00001
+        assert (pixels[1][3]-center-0.5*side).abs() < 0.00001
+    }
+}
+
+test "CPU motion blur uses screen space velocity and layer local samples" {
+    let origin = Point { x:20.0,y:30.0 }
+    let pivot = Point { x:20.5,y:30.5 }
+    let .Some(d) = LayerMotionBlurDraw.new(Rect.new(20.0,30.0,1.0,2.0),pivot,
+        .{ xx:0.0,yy:3.0 },8.0,false) else { assert false; return }
+    let pixels: Vec<[f32;4]> = [[0.0,0.0,1.0,1.0],[0.0,0.0,0.0,0.0]]
+    d.apply_motion_blur_f32(mut pixels,1,2,origin)
+    assert pixels[0][2] == 1.0 && pixels[0][3] == 1.0
+    assert (pixels[1][2]-1.0/3.0).abs() < 0.00001
+}
+
+// rune-ref/src/blend.rs, transparent_backdrops_preserve_the_source_in_every_mode.
+test "reference separable blending preserves transparent inputs and handles partial alpha" {
+    let src: [f32;4] = [0.12,0.24,0.06,0.3]
+    for mode in [Separable.Multiply,Separable.Screen,Separable.Overlay,Separable.SoftLight] {
+        let over = mode.composite(src,[0.0f32;4])
+        let under = mode.composite([0.0f32;4],src)
+        for i in 0..4u64 { assert over[i] == src[i] && under[i] == src[i] }
+    }
+    let s: [f32;4] = [0.5,0.5,0.0,0.5]
+    let b: [f32;4] = [0.125,0.32,0.25,0.5]
+    let soft = Separable.SoftLight.composite(s,b)
+    assert soft[3] == 0.75 && soft[0] == 0.4375 && soft[2] == 0.1875
+    assert (soft[1]-0.61).abs() < 0.00001
+    assert Separable.Multiply.composite(s,b)[0] == 0.375
+    assert Separable.Screen.composite(s,b)[0] == 0.5625
+    let overlay = Separable.Overlay.composite(s,b)
+    assert overlay[0] == 0.4375 && (overlay[1]-0.66).abs() < 0.00001
+}
+
+test "scroll fade clamps active edges and evaluates translated inward distances" {
+    let zero = ScrollFadeBlurEdge {}
+    let bad = ScrollFadeBlurEdge { strip_width_px:std.f32.NAN,sigma_edge_px:8.0 }
+    let tiny = ScrollFadeBlurEdge { strip_width_px:8.0,sigma_edge_px:0.001 }
+    let large = ScrollFadeBlurEdge { strip_width_px:8.0,sigma_edge_px:1000.0 }
+    let clip: [f32;4] = [0.0,0.0,24.0,16.0]
+    assert LayerScrollFadeBlurDraw.new(clip,[zero,bad,tiny,zero]) is .None
+    assert LayerScrollFadeBlurDraw.new([4.0,0.0,4.0,16.0],[large;4]) is .None
+    let .Some(d) = LayerScrollFadeBlurDraw.new(clip,[large;4]) else { assert false; return }
+    d.translate(5.0,10.0)
+    let p = Point { x:9.0,y:24.0 }
+    assert d.eval_sigma(0,p) == 16.0 && d.eval_sigma(1,p) == 0.0
+    assert d.eval_sigma(2,p) == 0.0 && d.eval_sigma(3,p) == 36.0
+    assert d.eval_sigma(4,p) == 0.0 && d.eval_sigma(2,.{ x:30.0,y:24.0 }) == 64.0
+}
+
+// rune-cpu-boot/src/software_fx_tests.rs, red/blue scroll seam before
+// compositing the separately exempt sticky foreground.
+test "CPU scroll fade blurs the top seam while keeping the interior sharp" {
+    let zero = ScrollFadeBlurEdge {}
+    let top = ScrollFadeBlurEdge { strip_width_px:20.0,sigma_edge_px:6.0 }
+    let .Some(d) = LayerScrollFadeBlurDraw.new([0.0,0.0,64.0,64.0],[zero,top,zero,zero]) else { assert false; return }
+    let pixels: Vec<[f32;4]> = []
+    for _ in 0..64u64 {
+        for x in 0..64u64 {
+            if x < 32 { pixels.push([1.0,0.0,0.0,1.0]) }
+            else { pixels.push([0.0,0.0,1.0,1.0]) }
+        }
+    }
+    d.apply_scroll_fade_blur_f32(mut pixels,64,64,.{ x:0.0,y:0.0 })
+    let seam = pixels[64+31]
+    assert seam[0]*255.0 > 40.0 && seam[2]*255.0 > 40.0
+    assert (seam[3]-1.0).abs() < 0.00001 && (pixels[0][3]-1.0).abs() < 0.00001
+    assert pixels[40*64+31][0] == 1.0 && pixels[40*64+31][2] == 0.0
+}
+
+test "CPU scroll fade assigns overlapping strips to the nearest vertical edge before sides" {
+    let strong = ScrollFadeBlurEdge { strip_width_px:8.0,sigma_edge_px:3.0 }
+    let weak = ScrollFadeBlurEdge { strip_width_px:8.0,sigma_edge_px:0.01 }
+    let .Some(d) = LayerScrollFadeBlurDraw.new([7.0,12.0,9.0,14.0],
+        [strong,weak,strong,strong]) else { assert false; return }
+    let a: [f32;4] = [1.0,0.0,0.0,1.0]
+    let b: [f32;4] = [0.0,0.0,1.0,1.0]
+    let pixels: Vec<[f32;4]> = [a,b,a,b]
+    let origin = Point { x:7.0,y:12.0 }
+    d.apply_scroll_fade_blur_f32(mut pixels,2,3,origin)
+    assert pixels[2][0] == 1.0 && pixels[2][2] == 0.0
+    d.apply_scroll_fade_blur_f32(mut pixels,2,2,origin)
+    assert pixels[0][0] == 1.0 && pixels[0][2] == 0.0
+    assert pixels[2][0] > 0.5 && pixels[2][2] > 0.25
+    assert (pixels[3][3]-1.0).abs() < 0.00001
+}
+
+test "CPU side fade samples the cross axis but excludes pixels beyond the clip" {
+    let strong = ScrollFadeBlurEdge { strip_width_px:1.0,sigma_edge_px:4.0 }
+    let zero = ScrollFadeBlurEdge {}
+    let .Some(d) = LayerScrollFadeBlurDraw.new([1.0,0.0,3.0,2.0],
+        [strong,zero,zero,zero]) else { assert false; return }
+    let green: [f32;4] = [0.0,1.0,0.0,1.0]
+    let red: [f32;4] = [1.0,0.0,0.0,1.0]
+    let blue: [f32;4] = [0.0,0.0,1.0,1.0]
+    let pixels: Vec<[f32;4]> = [green,red,red,green,blue,blue]
+    d.apply_scroll_fade_blur_f32(mut pixels,3,2,.{ x:0.0,y:0.0 })
+    assert pixels[0][1] == 1.0 && pixels[1][1] == 0.0 && pixels[4][1] == 0.0
+    assert pixels[1][2] > 0.25 && pixels[4][0] > 0.25
+    assert pixels[2][0] == 1.0 && pixels[5][2] == 1.0
+}
+
+// Rune 4db55851, rune-light/src/resolve_tests.rs and composite.wgsl.
+test "lighting scales the shoulder for float targets and preserves alpha on SDR fallback" {
+    let surface: [f32;4] = [0.8,1.0,3.0,0.25]
+    let text: [f32;4] = [0.0f32;4]
+    let air: [f32;3] = [0.0f32;3]
+    for bad in [std.f32.NAN,std.f32.INFINITY,-1.0,0.5,1.0] {
+        assert OutputResolve.headroom(bad).mode is .Sdr
+    }
+    let extended = OutputResolve.headroom(2.0).with_alpha(.Premultiplied)
+    let high = extended.composite(surface,text,air,1.0,true)
+    assert high[0] == 0.8 && high[1] == 1.0 && high[2] > 1.9 && high[2] < 2.0
+    assert high[3] == 0.25
+    let low = extended.composite(surface,text,air,1.0,false)
+    assert low[0] == 0.8 && (low[1]-0.9264241).abs() < 0.00001 && low[2] <= 1.0
+    assert low[3] == 0.25 && OutputResolve.linear().effective_for(false).mode is .Sdr
+    let linear = OutputResolve.linear().composite(surface,text,air,2.0,true)
+    assert linear[2] == 6.0 && linear[3] == 1.0
+}
+
+test "lighting keeps atmospheric glow additive and combines text coverage separately" {
+    let resolve = OutputResolve.linear().with_alpha(.Premultiplied)
+    let glow = resolve.composite([0.0f32;4],[0.0f32;4],[2.0,0.0,0.0],1.0,true)
+    assert glow[0] == 2.0 && glow[3] == 0.0
+    let mix = resolve.composite([0.25,0.0,0.0,0.25],[0.0,0.5,0.0,0.5],[0.0,0.0,1.0],1.0,true)
+    assert mix[0] == 0.125 && mix[1] == 0.5 && (mix[2]-0.7).abs() < 0.00001
+    assert mix[3] == 0.625
+}
+
+// rune-cpu-boot/src/software_fx_tests.rs, linear_blend_encodes_bgra8_unorm_srgb.
+test "CPU fallback blends linear RGBA into sRGB BGRA and preserves incomplete tails" {
+    let row: [u8;10] = [0,0,0,255,255,0,0,255,11,22]
+    over_row_linear(mut row,[0.5,0.5,0.5,0.5])
+    assert row[0] == 188 && row[1] == 188 && row[2] == 188 && row[3] == 255
+    assert row[4] == 255 && row[5] == 188 && row[6] == 188 && row[7] == 255
+    over_row_linear(mut row,[0.25,0.0,0.0,1.0])
+    assert row[0] == 0 && row[1] == 0 && row[2] == 137 && row[3] == 255
+    assert row[6] == 137 && row[8] == 11 && row[9] == 22
+}
+
+test "CPU fallback preserves zero coverage glow and sanitizes nonfinite input" {
+    let row: [u8;4] = [0,0,0,0]
+    over_row_linear(mut row,[std.f32.INFINITY,0.25,std.f32.NAN,0.0])
+    assert row[0] == 0 && row[1] == 137 && row[2] == 0 && row[3] == 0
+    over_row_linear(mut row,[0.0,0.0,0.0,0.5])
+    assert row[1] == 99 && row[3] == 128
+    over_row_linear(mut row,[0.0f32;4])
+    assert row[1] == 99 && row[3] == 128
+}
+
+// Rune 4db55851, rune-light/src/poly_tests.rs.
+test "analytic light blockers distinguish circles annuli and invalid rings" {
+    let center = Point { x:50.0,y:50.0 }
+    let disc = Prim.circle(50.0,50.0,15.0).raised(6.0)
+    assert Prim.field([disc],center)[0] == -15.0
+    assert Prim.field([disc],.{ x:70.0,y:50.0 })[0] == 5.0
+    let ring = Prim.ring(50.0,50.0,10.0,20.0).raised(12.0)
+    assert Prim.field([ring],center)[0] == 10.0
+    assert Prim.field([ring],.{ x:65.0,y:50.0 })[0] == -5.0
+    assert Prim.field([ring],.{ x:75.0,y:50.0 })[0] == 5.0
+    let solid = Prim.ring(50.0,50.0,0.0,15.0).raised(6.0)
+    assert Prim.field([solid],center)[0] == -15.0
+    let empty = Prim.ring(50.0,50.0,20.0,10.0).raised(6.0)
+    assert Prim.field([empty],center)[0] == 10000.0
+}
+
+test "lighting scene distance evaluates elevation before choosing the closest slab" {
+    let flat = Prim.rect(0.0,0.0,40.0,40.0)
+    let low = Prim.rect(8.0,8.0,4.0,4.0).on(1.0).raised(4.0)
+    let high = Prim.rect(0.0,0.0,20.0,20.0).floating(20.0,24.0)
+    let nearest = Prim.field([flat,low,high],.{ x:10.0,y:10.0 })
+    assert nearest[0] == -10.0 && nearest[1] == 20.0 && nearest[2] == 24.0
+    assert Prim.scene_sd([flat,low,high],[10.0,10.0,3.0]) == -2.0
+    assert Prim.scene_sd([low],[15.0,10.0,9.0]) == 5.0
+    assert Prim.scene_sd([low.raised(0.0)],[10.0,10.0,1.0]) == 10000.0
+}
+
+// rune-light/src/cpu_tests.rs, coinciding_and_non_finite_queries_stay_finite.
+test "light visibility traces raised blockers and handles invalid rays" {
+    let wall = Prim.rect(10.0,-5.0,10.0,10.0).floating(-5.0,5.0)
+    let origin: [f32;3] = [0.0f32;3]
+    let light = Light.point(40.0,0.0,0.0).radius(0.5)
+    assert light.estimate([wall],origin) == 0.0
+    assert light.estimate([wall.raised(0.0)],origin) == 1.0
+    assert light.estimate([wall],[40.0,0.0,0.0]) == 1.0
+    assert light.softness(std.f32.NAN).estimate([wall],origin) == 1.0
+    assert light.estimate([wall],[0.0,std.f32.INFINITY,0.0]) == 1.0
+    assert Light.point(40.0,0.0,40.0).estimate([wall],origin) == 1.0
+}
+
+// Rune 4db55851, rune-light/src/poly_tests.rs.
+test "light polygon buffers skip bad edges and missing ranges never cast" {
+    let b = PolygonBuffer.new()
+    let a = Point { x:10.0,y:10.0 }
+    let c = Point { x:30.0,y:10.0 }
+    let d = Point { x:30.0,y:30.0 }
+    let e = Point { x:10.0,y:30.0 }
+    let center = Point { x:20.0,y:20.0 }
+    let cw = b.push_polygon([a,a,c,d,e,a]).raised(8.0)
+    let ccw = b.push_polygon([a,e,d,c]).raised(8.0)
+    assert b.len() == 8 && Prim.field([cw],center)[0] == 10000.0
+    assert Prim.field([cw],center,b.edges())[0] == -10.0
+    assert Prim.field([ccw],center,b.edges())[0] == -10.0
+    assert Prim.field([ccw],.{ x:33.0,y:34.0 },b.edges())[0] == 5.0
+    let bad = b.push_polygon([a,c,Point { x:std.f32.NAN,y:5.0 }]).raised(10.0)
+    assert b.len() == 8 && Prim.field([bad],center,b.edges())[0] == 10000.0
+    b.clear()
+    assert b.is_empty() && Prim.field([ccw],center,b.edges())[0] == 10000.0
+}
+
+test "even odd light contours admit a lamp through the hole but block it beyond the frame" {
+    let b = PolygonBuffer.new()
+    let outer: Vec<Point> = [.{ x:0.0,y:0.0 },.{ x:40.0,y:0.0 },.{ x:40.0,y:40.0 },.{ x:0.0,y:40.0 }]
+    let hole: Vec<Point> = [.{ x:10.0,y:10.0 },.{ x:30.0,y:10.0 },.{ x:30.0,y:30.0 },.{ x:10.0,y:30.0 }]
+    let frame = b.push_contours([move outer,move hole]).raised(20.0)
+    assert Prim.field([frame],.{ x:20.0,y:20.0 },b.edges())[0] == 10.0
+    assert Prim.scene_sd([frame],[5.0,20.0,10.0],b.edges()) == -5.0
+    let lamp = Light.point(20.0,20.0,10.0).radius(1.0)
+    assert lamp.estimate([frame],[25.0,20.0,0.5],b.edges()) == 1.0
+    assert lamp.estimate([frame],[60.0,20.0,0.5],b.edges()) == 0.0
+}

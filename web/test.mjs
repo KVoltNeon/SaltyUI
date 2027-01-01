@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
-import { createHost, paintPremium } from "./canvas.mjs";
+import { createHost, paintPremium, observeCanvasSize, bindPointer, bindFocus } from "./canvas.mjs";
 
 const bytes = readFileSync(new URL("./out/lights.wasm", import.meta.url));
 const imports = WebAssembly.Module.imports(new WebAssembly.Module(bytes));
@@ -43,6 +43,9 @@ host.step(3, 1, 0, 160, 118);
 host.step(16);
 host.step(4, 1, 0, 160, 118);
 assert.equal(node.checked, true);
+host.step(10, 1);
+assert.equal(node.focused, true);
+host.step(11);
 host.step(10);
 host.step(7, 9);
 assert.equal(node.focused, true);
@@ -60,6 +63,14 @@ assert.equal(node.x, 216);
 assert.equal(node.y, 154);
 host.step(3, 1, 0, 160, 118);
 host.step(4, 1, 0, 160, 118);
+assert.equal(node.checked, false);
+// Touch release activates once at the new scale and clears the pressed state.
+host.step(3, 1, 0, 240, 167);
+host.step(0x10004, 1, 0, 240, 167);
+assert.equal(node.checked, true);
+host.step(4, 1, 0, 240, 167);
+assert.equal(node.checked, true);
+host.step(14, 1);
 assert.equal(node.checked, false);
 const before = host.memoryBytes();
 for (let i = 0; i < 10000; i++) host.step(14, 1);
@@ -198,3 +209,161 @@ buffer.setFloat32(0, Infinity, true);
 assert.throws(() => draw(5, ramp), /gradient point/);
 assert.equal(depth, 0);
 console.log("Canvas gradients, vectors and rejected paint commands passed.");
+
+{
+    const win = new EventTarget();
+    let notify, query, disconnected = false;
+    win.ResizeObserver = class {
+        constructor(callback) { notify = callback; }
+        observe(element, options) { if (options) throw new TypeError("unsupported box"); }
+        disconnect() { disconnected = true; }
+    };
+    win.matchMedia = () => query = new EventTarget();
+    const rect = { width: 320, height: 200 };
+    const element = { ownerDocument: { defaultView: win }, getBoundingClientRect: () => rect };
+    const sizes = [];
+    const detach = observeCanvasSize(element, { resize: (...args) => sizes.push(args) });
+    notify([{ contentRect: rect }]);
+    assert.deepEqual(sizes, [[320, 200, 1]]);
+    rect.width = 801;
+    notify([{ contentRect: rect }]);
+    assert.equal(element.width, 801);
+    const previous = query;
+    win.devicePixelRatio = 1.5;
+    previous.dispatchEvent(new Event("change"));
+    assert.notEqual(query, previous);
+    assert.deepEqual(sizes.at(-1), [801, 200, 1.5]);
+    assert.equal(element.width, 1202);
+    notify([{ contentRect: rect, devicePixelContentBoxSize: [{ inlineSize: 1201, blockSize: 300 }] }]);
+    assert.equal(element.width, 1201);
+    detach();
+    assert.ok(disconnected);
+    rect.width = 400;
+    win.dispatchEvent(new Event("resize"));
+    notify([{ contentRect: rect }]);
+    assert.equal(sizes.length, 4);
+}
+
+{
+    let reads = 0;
+    const element = {
+        clientLeft: 2, clientTop: 1,
+        getBoundingClientRect() { reads++; return { left: 8.5, top: 4 }; }
+    };
+    const packets = [];
+    const target = { step: (...packet) => packets.push(packet) };
+    bindPointer(element, target, e => e.mods || 0, () => {});
+    const event = { isPrimary: true, pointerId: 2, button: -1, clientX: 24, clientY: 50 };
+    element.onpointermove(event);
+    event.getCoalescedEvents = () => [];
+    element.onpointermove(event);
+    event.getCoalescedEvents = () => [{ clientX: 11, clientY: 7 }, { clientX: 21, clientY: 8 }];
+    element.onpointermove({ ...event, mods: 3 });
+    event.button = 0;
+    event.preventDefault = () => {};
+    element.setPointerCapture = () => {};
+    element.onpointerdown(event);
+    element.onpointerup(event);
+    assert.equal(reads, 5);
+    assert.deepEqual(packets, [
+        [5, 2, 0, 13.5, 45], [5, 2, 0, 13.5, 45],
+        [5, 2, 3, 0.5, 2], [5, 2, 3, 10.5, 3], [3, 1, 0, 13.5, 45], [4, 1, 0, 13.5, 45]
+    ]);
+}
+
+{
+    const packets = [];
+    const canvas = {
+        clientLeft: 1, clientTop: 2,
+        getBoundingClientRect: () => ({ left: 10, top: 20 }),
+        setPointerCapture() {}
+    };
+    bindPointer(canvas, { step: (...args) => packets.push(args) }, () => 1, () => {});
+    const touch = {
+        pointerId: -7, pointerType: "touch", isPrimary: true, button: 0,
+        clientX: 24, clientY: 50, preventDefault() {},
+        getCoalescedEvents() { throw Error("only moves can be coalesced"); }
+    };
+    const mouse = { ...touch, pointerType: "mouse", pointerId: 1 };
+    canvas.onpointerdown(touch);
+    canvas.onpointercancel(mouse);
+    canvas.onpointerup(mouse);
+    canvas.onpointercancel({ ...touch, clientX: 15 });
+    canvas.onlostpointercapture(touch);
+    canvas.onpointermove({ ...touch, button: -1 });
+    canvas.onpointerup(touch);
+    assert.deepEqual(packets, [[3, 1, 1, 13, 28], [16, 1, 1, 4, 28]]);
+    canvas.onpointerdown(mouse);
+    canvas.onlostpointercapture(mouse);
+    canvas.onpointerup(mouse);
+    canvas.onpointerdown(touch);
+    canvas.onpointerup(touch);
+    canvas.onlostpointercapture(touch);
+    assert.deepEqual(packets.slice(2).map(p => p[0]), [3, 16, 3, 0x10004]);
+    canvas.setPointerCapture = () => { throw Error("inactive pointer"); };
+    canvas.onpointerdown(mouse);
+    canvas.onpointerleave(mouse);
+    canvas.onpointerup(mouse);
+    assert.deepEqual(packets.slice(-3).map(p => p[0]), [3, 16, 17]);
+}
+
+{
+    const win = new EventTarget();
+    const doc = Object.assign(new EventTarget(), { defaultView: win, hasFocus: () => true });
+    const control = { ownerDocument: doc };
+    const events = [];
+    const host = { step: (...args) => events.push(args) };
+    const canvas = {
+        clientLeft: 0, clientTop: 0,
+        getBoundingClientRect: () => ({ left: 0, top: 0 }),
+        setPointerCapture(id) { this.capture = id; },
+        hasPointerCapture(id) { return this.capture === id; },
+        releasePointerCapture(id) {
+            this.capture = null;
+            this.onlostpointercapture({ pointerId: id });
+        }
+    };
+    let disposed = 0;
+    const pointer = bindPointer(canvas, host, () => 0, () => {});
+    bindFocus(control, host, pointer, () => 1n, () => disposed++);
+    doc.activeElement = control;
+    control.onfocus();
+    const press = { pointerId: 4, isPrimary: true, button: 0, clientX: 8, clientY: 10, preventDefault() {} };
+    canvas.onpointerdown(press);
+    win.dispatchEvent(new Event("blur"));
+    control.onblur();
+    canvas.onpointerup(press);
+    assert.equal(canvas.capture, null);
+    assert.deepEqual(events, [[10, 1], [3, 1, 0, 8, 10], [11]]);
+    win.dispatchEvent(new Event("focus"));
+    win.dispatchEvent(Object.assign(new Event("pagehide"), { persisted: true }));
+    assert.equal(disposed, 0);
+    win.dispatchEvent(new Event("pageshow"));
+    win.dispatchEvent(new Event("focus"));
+    doc.dispatchEvent(new Event("visibilitychange"));
+    assert.deepEqual(events.slice(3), [[10, 1], [11]]);
+    doc.hidden = true;
+    win.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+    assert.deepEqual(events.slice(3), [[10, 1], [11]]);
+    doc.hidden = false;
+    doc.dispatchEvent(new Event("visibilitychange"));
+    win.dispatchEvent(new Event("pagehide"));
+    win.dispatchEvent(new Event("focus"));
+    assert.deepEqual(events.slice(3), [[10, 1], [11], [10, 1], [11]]);
+    assert.equal(disposed, 1);
+    assert.equal(canvas.onpointerdown, null);
+    assert.equal(control.onfocus, null);
+}
+
+// A focus callback during semantic publication must see the completed activation.
+{
+    const checked = [];
+    const nested = await createHost(bytes, canvas, ([node]) => {
+        checked.push(node.checked);
+        if (checked.length === 2) nested.step(11);
+    });
+    nested.resize(320, 200);
+    nested.step(14, 1);
+    nested.step(10, 1);
+    assert.deepEqual(checked, [false, true, true, true]);
+}

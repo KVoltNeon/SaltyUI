@@ -55,6 +55,27 @@ test "templates skip malformed braces and use first argument" {
     assert c.format("title",[("name","A"),("name","B")]) == "{{}} {{ bad } A +  A {{open"
 }
 
+// Rune 4db55851 rune-i18n/src/i18n_tests.rs.
+test "signed plural counts select by magnitude and allow a display override" {
+    let c = I18n.new([.{id:"en",tag:"en",messages:[
+        ("temp.one","one:{{count}} {{unit}}"),("temp.other","other:{{count}} {{unit}}")
+    ]}])
+    assert c.plural_format_i64("temp",-1,[("unit","°C")]) == "one:-1 °C"
+    assert c.plural_format_i64("temp",-2,[("unit","°C")]) == "other:-2 °C"
+    assert c.plural_format_i64("temp",std.i64.MIN,[("unit","°C")]) == "other:-9223372036854775808 °C"
+    assert c.plural_format_i64("temp",-1234,[("count","−1,234"),("unit","°C")]) == "other:−1,234 °C"
+    assert c.plural_i64("temp",-1) == c.plural("temp",1)
+    assert LocaleFormats.new("ru").plural_i64(-22) == .Few
+    let other = I18n.new([
+        .{id:"ru",tag:"ru",messages:[("temp.many","ru-many:{{count}}")]},
+        .{id:"ar",tag:"ar",rtl:true,messages:[("temp.two","ar-two:{{count}}"),("temp.few","ar-few:{{count}}")]}
+    ])
+    assert other.plural_format_i64("temp",std.i64.MIN) == "ru-many:-9223372036854775808"
+    assert other.set_locale(1)
+    assert other.plural_format_i64("temp",-2) == "ar-two:-2"
+    assert other.plural_format_i64("temp",std.i64.MIN) == "ar-few:-9223372036854775808"
+}
+
 test "list context depends on both language and initial sound" {
     let es = LocaleFormats.new("es-MX")
     assert es.list(["agua","hielo"]) == "agua y hielo"
@@ -84,4 +105,87 @@ test "decimal formats preserve grouping overrides scripts and half-expand ties" 
     assert en.decimal(-0.00009,2) == "-0"
     assert en.decimal(-110.125,2) == "-110.13"
     assert en.decimal(9.999,2) == "10"
+}
+
+// Rune 4db55851 rune-i18n/src/cldr_tests.rs, extended likely subtags.
+test "language negotiation respects regional scripts and inferred regions" {
+    assert negotiate(["ccp"],["ccp-Cakm-BD"]) == .Some(0)
+    assert negotiate(["ccp-Cakm-BD"],["ccp"]) == .Some(0)
+    assert negotiate(["atj"],["atj-Latn-US","atj-Latn-CA"]) == .Some(1)
+    assert negotiate(["hak-TW"],["hak-Hans","hak-Hant-TW"]) == .Some(1)
+    assert negotiate(["hak-Hans-TW"],["hak-Hant","hak-Hans"]) == .Some(1)
+    assert negotiate(["el"],["el-Latn","el-Grek"]) == .Some(1)
+    assert negotiate(["mn-Mong"],["mn-Mong-MN","mn-CN"]) == .Some(1)
+    assert negotiate(["az-RU"],["az-Latn","az-Cyrl"]) == .Some(1)
+    assert negotiate(["nn-Latn"],["no-Cyrl","nb"]) == .Some(1)
+}
+
+// From Rune 4db55851 rune-i18n/src/{decimal,i18n_tests,cldr_tests}.rs.
+test "decimal catalog counts retain explicit precision across locale changes" {
+    let c = I18n.new([
+        .{id:"en",tag:"en",messages:[("t.one","one:{{count}}"),("t.other","other:{{count}}")]},
+        .{id:"fr",tag:"fr"}, .{id:"ru",tag:"ru"}, .{id:"ar",tag:"ar"}
+    ])
+    let .Some(one) = Decimal.try_from_str("1") else { assert false; return }
+    let .Some(zeroed) = Decimal.try_from_str("1.0") else { assert false; return }
+    let .Some(half) = Decimal.try_from_str("-001.50") else { assert false; return }
+    assert c.plural_format_decimal("t",one) == "one:1"
+    assert c.plural_format_decimal("t",zeroed) == "other:1.0"
+    assert c.plural_format_decimal("t",half) == "other:-001.50"
+    assert c.set_locale(1)
+    assert c.plural_format_decimal("t",half,[("count","-1,5")]) == "one:-1,5"
+    assert c.set_locale(2)
+    assert c.plural_category_decimal(one) == .One && c.plural_category_decimal(zeroed) == .Other
+    assert c.set_locale(3)
+    assert c.plural_category_decimal(zeroed) == .One && c.plural_category_decimal(half) == .Other
+    assert LocaleFormats.new("sl").plural_decimal(zeroed) == .Few
+    assert LocaleFormats.new("cs").plural_decimal(half) == .Many
+    assert LocaleFormats.new("lt").plural_decimal(half) == .Many
+}
+
+test "decimal exponent normalization keeps zero scale and bounds malformed input" {
+    for (value,expected) in [("-9000E-10","-0.0000009"),("100e-2","1"),(".5","0.5"),
+        ("+0.00e3","+0.00"),("12.30e+1","123"),("001.20","001.20"),("1e3","1000")] {
+        let .Some(d) = Decimal.try_from_str(value) else { assert false; return }
+        assert d.as_str() == expected
+    }
+    for value in [""," ","+","1.","1.2.3","1e","1e-","1e1001","1e-1001","1,0"] {
+        assert Decimal.try_from_str(value).is_none()
+    }
+    let .Some(huge) = Decimal.try_from_str("1234567890123456789012345621") else { assert false; return }
+    assert LocaleFormats.new("ru").plural_decimal(huge) == .One
+}
+
+test "decimal display preserves sign marks, leading zeros and fractional precision" {
+    let .Some(value) = Decimal.try_from_str("+00123.400") else { assert false; return }
+    let c = I18n.new([.{id:"fr",tag:"fr"},.{id:"ar",tag:"ar-EG"}])
+    assert c.format_decimal(value) == "+00\u{202f}123,400"
+    c.invalidate()
+    assert c.locale_revision() == 1 && c.locale() == 0
+    assert c.set_locale(1) && c.locale_revision() == 2
+    assert c.format_decimal(value) == "\u{61c}+٠٠٬١٢٣٫٤٠٠"
+}
+
+test "undetermined language negotiation retains raw identity for tie breaks" {
+    assert negotiate(["und-TW"],["zh-Hans","zh-Hant"]) == .Some(1)
+    assert negotiate(["und-Hant"],["zh-Hant","und-Hant"]) == .Some(1)
+    assert negotiate(["und-Hant-CN"],["zh-Hant","yue-Hant"]) == .Some(1)
+    assert negotiate(["und-Latn-US"],["de","en"]) == .Some(1)
+    assert negotiate(["en-Zzzz-ZZ"],["en-GB","en-US"]) == .Some(1)
+    assert negotiate(["und"],["en","zh"]).is_none()
+}
+
+// Rune cldr_tests.rs bcp47_rejects_malformed_tags_and_extracts_numsys.
+// Negotiation normalizes underscores before invoking the BCP 47 parser.
+test "negotiation rejects malformed extensions and treats variants as a set" {
+    for tag in ["en-","en--US","en-u","en-x","en-u-12","en-a-foo-a-bar","en-u-123456789",
+        "en-US-Latn","en-abcde-US","en-abcde-ABCDE"] {
+        assert negotiate([tag],["en"]).is_none()
+    }
+    assert negotiate(["en-x-a-b"],["en"]) == .Some(0)
+    assert negotiate(["en-abcde-1996"],["en","en-1996-abcde"]) == .Some(1)
+    assert LocaleFormats.new("en-u-ca-gregory-nu-THAI").integer(12) == "๑๒"
+    assert LocaleFormats.new("en-u-nu-latn-nu-arab").integer(12) == "12"
+    assert LocaleFormats.new("en-u-nu-thai-extra").integer(12) == "12"
+    assert LocaleFormats.new("en-x-nu-thai").integer(12) == "12"
 }

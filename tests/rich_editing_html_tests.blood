@@ -1,0 +1,127 @@
+namespace salty
+
+// Rune Edit 4db55851 html/serialize.rs, MIT copyright 2026 Anomaly, see NOTICE.md.
+test "Rich fragments keep a long spanning mark through short marks and trailing slices" {
+    let text = ""
+    let expected = ""
+    for i in 0..20 {
+        if i > 0 { text.push("\n") }
+        text.push("ab")
+        if i % 2 == 0 { expected.push("<p><strong><em>a</em></strong><strong>b</strong></p>") }
+        else { expected.push("<p><strong>ab</strong></p>") }
+    }
+    let edit = RichFragment.new(text)
+    edit.toggle_mark(0,text.len(),.Bold)
+    for i in 0..10u64 { edit.toggle_mark(i*6,i*6+1,.Italic) }
+    assert edit.to_html() == expected
+    let pair = "<p><strong><em>a</em></strong><strong>b</strong></p><p><strong>ab</strong></p>"
+    assert edit.selected_html_range(54,59) == pair
+    assert edit.selected_html_range(55,58) == "<p><strong>b</strong></p><p><strong>a</strong></p>"
+    assert edit.selected_html_range(0,5) == pair
+}
+
+test "Rich formatting merges partial coverage and strips filtered styles" {
+    let edit = RichFragment.new("abc")
+    edit.toggle_mark(1,2,.Italic)
+    edit.toggle_mark(0,2,.Bold)
+    edit.toggle_mark(1,3,.Bold)
+    assert edit.to_html() == "<p><strong>a</strong><strong><em>b</em></strong><strong>c</strong></p>"
+    edit.toggle_mark(0,3,.Bold)
+    assert edit.to_html() == "<p>a<em>b</em>c</p>"
+    edit.allow_marks([.Underline])
+    edit.toggle_mark(0,2,.Italic)
+    assert !edit.allows_mark(.Italic) && edit.to_html() == "<p>abc</p>"
+    edit.toggle_mark(1,2,.Underline)
+    assert edit.to_html() == "<p>a<u>b</u>c</p>"
+}
+
+test "Rich HTML orders tags and escapes text at UTF-8 boundaries" {
+    let edit = RichFragment.new("é&<>\"'")
+    edit.toggle_mark(0,7,.Code)
+    edit.toggle_mark(0,7,.Strike)
+    edit.toggle_mark(0,7,.Underline)
+    edit.toggle_mark(0,7,.Italic)
+    edit.toggle_mark(0,7,.Bold)
+    edit.toggle_mark(1,2,.Bold)
+    assert edit.to_html() == "<p><strong><em><u><s><code>é&amp;&lt;&gt;&quot;'</code></s></u></em></strong></p>"
+    assert edit.selected_html_range(0,1) == ""
+    assert edit.selected_html_range(2,2) == ""
+    let lines = RichFragment.new("a b\n\nx\ty\n")
+    assert lines.selected_html_range(1,99) == "<p style=\"white-space:pre-wrap\"> b</p><p></p><p style=\"white-space:pre-wrap\">x\ty</p><p></p>"
+}
+
+test "soft breaks keep whitespace and marks inside one clipped HTML paragraph" {
+    let edit = RichFragment.new("ab\n c\n\nd")
+    edit.set_soft_breaks([2,1,2,0,99])
+    assert edit.soft_breaks() == [1u64,2]
+    edit.toggle_mark(1,5,.Bold)
+    assert edit.to_html() == "<p style=\"white-space:pre-wrap\">a<strong>b</strong><br><strong> c</strong><br></p><p>d</p>"
+    assert edit.selected_html_range(4,7) == "<p><strong>c</strong><br></p>"
+    edit.set_soft_breaks([])
+    assert edit.selected_html_range(4,7) == "<p><strong>c</strong></p><p></p>"
+}
+
+test "setting and removing partial marks are idempotent across UTF-8 and overlapping runs" {
+    let edit = RichFragment.new("aébc")
+    edit.set_mark(0,4,.Bold)
+    edit.set_mark(1,5,.Italic)
+    edit.set_mark(0,4,.Bold)
+    assert edit.has_mark(0,4,.Bold) && !edit.has_mark(0,5,.Bold)
+    assert edit.has_mark(1,5,.Italic) && !edit.has_mark(2,4,.Italic)
+    edit.remove_mark(3,5,.Bold)
+    edit.remove_mark(3,5,.Bold)
+    assert edit.has_mark(0,3,.Bold) && !edit.has_mark(3,5,.Bold)
+    assert edit.to_html() == "<p><strong>a</strong><strong><em>é</em></strong><em>bc</em></p>"
+    edit.allow_marks([.Italic])
+    edit.set_mark(0,5,.Bold)
+    assert !edit.has_mark(0,5,.Bold) && edit.to_html() == "<p>a<em>ébc</em></p>"
+}
+
+test "HTML clips partial UTF-8 endpoints before grouping soft breaks and whitespace" {
+    let edit = RichFragment.new("xé\n ♥z")
+    edit.set_soft_breaks([1])
+    edit.set_mark(1,3,.Bold)
+    assert edit.selected_html_range(2,6) == "<p style=\"white-space:pre-wrap\"><strong>é</strong><br> </p>"
+    assert edit.selected_html_range(0,2) == "<p>x</p>"
+    assert edit.selected_html_range(6,7) == ""
+    assert edit.selected_html_range(7,100) == "<p>♥z</p>"
+    assert edit.selected_html_range(100,4) == ""
+}
+
+test "rich formatting shortcuts respect filtering and require the primary modifier alone" {
+    let edit = RichFragment.new("a\nb")
+    edit.set_soft_breaks([1])
+    assert edit.is_plain()
+    assert edit.format_chord(.{kind:.KeyDown,data:.{key:66,modifiers:2}}) is .Some(.Bold)
+    assert edit.format_chord(.{kind:.KeyDown,data:.{key:73,modifiers:2}}) is .Some(.Italic)
+    assert edit.format_chord(.{kind:.KeyDown,data:.{key:85,modifiers:2}}) is .Some(.Underline)
+    edit.set_mark(0,1,.Italic)
+    assert !edit.is_plain()
+    edit.allow_marks([.Bold])
+    assert edit.is_plain()
+    assert edit.format_chord(.{kind:.KeyDown,data:.{key:73,modifiers:2}}).is_none()
+    for modifiers in [0u32,1,3,6,18] {
+        assert edit.format_chord(.{kind:.KeyDown,data:.{key:66,modifiers}}).is_none()
+    }
+}
+
+test "caret inherits the preceding mark except at line starts and accepts empty pending style" {
+    let edit = RichFragment.new("xé\nz")
+    edit.set_mark(1,5,.Bold)
+    assert !edit.has_mark(1,1,.Bold) && !edit.has_mark(2,2,.Bold)
+    assert edit.has_mark(3,3,.Bold) && !edit.has_mark(4,4,.Bold)
+    assert edit.has_mark(5,5,.Bold)
+    let html = edit.to_html()
+    edit.toggle_mark(3,3,.Bold)
+    assert !edit.has_mark(3,3,.Bold) && edit.has_mark(1,3,.Bold)
+    edit.set_mark(3,3,.Italic)
+    assert edit.has_mark(3,3,.Italic) && !edit.has_mark(3,3,.Bold)
+    assert edit.to_html() == html
+    edit.allow_marks([.Bold])
+    assert !edit.has_mark(3,3,.Italic)
+    edit.clear_typing_style()
+    assert edit.has_mark(3,3,.Bold)
+    let empty = RichFragment.new("")
+    empty.toggle_mark(0,0,.Code)
+    assert empty.has_mark(0,0,.Code) && !empty.is_plain() && empty.to_html().is_empty()
+}

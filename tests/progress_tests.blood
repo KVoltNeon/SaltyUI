@@ -1,0 +1,106 @@
+namespace salty
+
+test "frame meter uses the kit rim and normalizes fractions like the El indicators" {
+    for width in [64.0f32,480.0f32] {
+        let box = Rect.new(0.0,0.0,width,32.0)
+        let f = Frame.new(0,0,box)
+        f.set_reduced_motion(true)
+        for part in [std.f32.NAN,-std.f32.INFINITY,0.375f32,std.f32.INFINITY] {
+            f.begin_at(.{ width,height: 32.0 },0)
+            assert f.progress(17,box,"Read",part)
+            f.commit()
+            let expected: f32 = if part >= 1.0 { 1.0 } else if part > 0.0 { 0.375 } else { 0.0 }
+            assert f.access.find(17,.ProgressBar,.{ indeterminate: false }).is_some()
+            assert f.scene.commands[0] is .Box { rect,.. } && rect.h == 8.0 && rect.y == 12.0
+            if expected == 0.0 { assert f.scene.len() == 2 }
+            else { assert f.scene.commands[2] is .Box { rect,.. } && rect.w == width*expected }
+            assert !f.animating()
+        }
+    }
+}
+
+test "progress circle chord counts respect the Rune sagitta tolerance and limits" {
+    assert progress_segments(6.0) == 32
+    assert progress_segments(12.0) == 35
+    assert progress_segments(48.0) == 69
+    assert progress_segments(512.0) == 128
+}
+
+test "progress circle follows the exact fractional endpoint and closes only at one" {
+    let box = Rect.new(0.0,0.0,48.0,48.0)
+    let f = Frame.new(0,0,box)
+    for part in [0.0f32,0.001f32,0.61f32,0.62f32,0.999f32,1.0f32] {
+        f.begin_at(.{ width: 48.0,height: 48.0 },0)
+        assert f.show(progress_circle("job","Read",part,48.0))
+        f.commit()
+        assert f.scene.len() == if part == 0.0 { 1 } else { 2 }
+        for cmd in f.scene.commands {
+            let .Premium { kind: 4,first,last,width,.. } = cmd else { assert false; continue }
+            let data = f.scene.bytes[first..last]
+            assert width == 6.0 && data[0] == 'M'
+            let x = std.f32.from_bits(std.bytes.load_u32_le(data,1))
+            let y = std.f32.from_bits(std.bytes.load_u32_le(data,5))
+            assert (x-24.0).abs() < 0.0001 && (y-6.0).abs() < 0.0001
+            if first == 0 || part == 1.0 {
+                assert data.len() == progress_segments(18.0)*9+1 && data[data.len()-1] == 'Z'
+            } else {
+                assert data.len()%9 == 0 && data[data.len()-9] == 'L'
+                let end_x = std.f32.from_bits(std.bytes.load_u32_le(data,data.len()-8))
+                let end_y = std.f32.from_bits(std.bytes.load_u32_le(data,data.len()-4))
+                let (s,c) = (part*6.283185307).sin_cos()
+                assert (end_x-(24.0+18.0*s)).abs() < 0.0001
+                assert (end_y-(24.0-18.0*c)).abs() < 0.0001
+            }
+        }
+    }
+}
+
+test "clipping only the painted track retires the frame meter spring" {
+    let box = Rect.new(0.0,0.0,160.0,32.0)
+    let packet = Packet { width: 160.0,height: 32.0 }
+    let f = Frame.new(0,0,box)
+    f.begin_at(packet,1000000)
+    assert f.progress(17,box,"Read",0.25)
+    f.commit()
+    f.begin_at(packet,2000000)
+    assert f.progress(17,box,"Read",0.75)
+    f.commit()
+    assert f.animating()
+    f.begin_at(packet,3000000)
+    assert f.progress(17,Rect.new(0.0,24.0,160.0,32.0),"Read",0.75)
+    f.commit()
+    assert f.access.find(17,.ProgressBar).is_some()
+    assert f.scene.len() == 0 && !f.animating() && f.animated_value(17,703).is_none()
+    f.begin_at(packet,4000000)
+    assert f.progress(17,box,"Read",0.75)
+    f.commit()
+    assert !f.animating() && f.animated_value(17,703) == .Some(0.75)
+}
+
+test "the quarter width slide starts on mount and uses the exact ease-in-out sweep" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    // Rune LoopSpec::slide(1.4,[-1,0],[4,0]) with cubic(0.42,0,0.58,1).
+    for (ms,x) in [(0u64,-40.0f32),(350,-14.1676),(700,60.0),(1050,134.1676),(1400,-40.0)] {
+        f.begin_at(.{ width: 160.0,height: 32.0 },173000000+ms*1000000)
+        assert f.show(row().child(progress("task","Read",.None).w(160.0)))
+        f.commit()
+        assert f.scene.is_balanced()
+        assert f.scene.commands.any({ cmd => cmd is .Box { rect,.. } &&
+            rect.w == 40.0 && (rect.x-x).abs() < 0.02 })
+    }
+}
+
+test "custom frame progress text follows the target while the width catches up" {
+    let box = Rect.new(0.0,0.0,160.0,32.0)
+    let f = Frame.new(0,0,box)
+    f.begin_at(.{ width: 160.0,height: 32.0 },1000000)
+    assert f.progress(17,box,"Read",0.25)
+    f.commit()
+    assert std.text.from_utf8_lossy(f.access.strings.view_of()) == "Read\u{0}25%\u{0}"
+    f.begin_at(.{ width: 160.0,height: 32.0 },2000000)
+    assert f.progress(17,box,"Read",0.75,.{},"3 of 4")
+    f.commit()
+    assert std.text.from_utf8_lossy(f.access.strings.view_of()) == "Read\u{0}3 of 4\u{0}"
+    assert f.animating() && !f.access.actionable(17)
+    assert f.animated_value(17,703) is .Some(part) && part < 0.75
+}

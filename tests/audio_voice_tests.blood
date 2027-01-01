@@ -1,0 +1,227 @@
+namespace salty
+
+// Rune Media AV 4db55851 voice/machine_tests.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+test "duplex voice starts once, keeps calls active in background and stops in order" {
+    let v = VoiceMachine {}
+    assert v.state() == .Stopped && v.step(.Stop).is_empty()
+    assert v.step(.DeviceChanged(0)).is_empty() && v.step(.InterruptionBegan).is_empty()
+    assert v.step(.Start) == [VoiceEffect.StartDevice]
+    assert v.state() == .Starting && v.step(.Start).is_empty()
+    assert v.step(.StartSucceeded) == [VoiceEffect.Emit(.Started)]
+    assert v.step(.SyncMute) == [VoiceEffect.ApplyMute]
+    assert v.step(.SyncEchoCancellation) == [VoiceEffect.ApplyEchoCancellation]
+    assert v.step(.EnterBackground).is_empty() && v.step(.EnterForeground).is_empty()
+    assert v.state() == .Running
+    assert v.step(.Stop) == [VoiceEffect.StopDevice,VoiceEffect.Emit(.Stopped)]
+    assert v.step(.SyncMute).is_empty() && v.step(.SyncEchoCancellation).is_empty()
+    assert v.step(.StartSucceeded).is_empty() && v.state() == .Stopped
+}
+
+priv fn running_voice() -> VoiceMachine {
+    let v = VoiceMachine {}
+    let _ = v.step(.Start)
+    let _ = v.step(.StartSucceeded)
+    v
+}
+
+test "voice device bursts postpone rebuild and reject early, stale and repeated timers" {
+    let v = running_voice()
+    assert v.step(.DeviceChanged(0)) == [VoiceEffect.WaitUntil(200000000)]
+    assert v.state() == .Rebuilding && v.settle_deadline() == .Some((1,200000000))
+    assert v.step(.SettleDue(1,100000000)).is_empty()
+    assert v.step(.DeviceChanged(100000000)) == [VoiceEffect.WaitUntil(300000000)]
+    assert v.settle_deadline() == .Some((2,300000000))
+    assert v.step(.SettleDue(1,300000000)).is_empty()
+    assert v.step(.StartSucceeded).is_empty() && v.step(.SyncMute).is_empty()
+    assert v.step(.SettleDue(2,300000000)) == [VoiceEffect.RebuildDevice]
+    assert v.settle_deadline().is_none() && v.step(.SettleDue(2,300000001)).is_empty()
+    assert v.step(.StartSucceeded) == [VoiceEffect.Emit(.DeviceChanged)]
+    assert v.state() == .Running
+}
+
+test "interruption resume emits before restart while denial leaves voice stopped" {
+    let v = running_voice()
+    assert v.step(.InterruptionBegan) == [VoiceEffect.StopDevice,VoiceEffect.Emit(.Interrupted)]
+    assert v.state() == .Interrupted && v.step(.InterruptionBegan).is_empty()
+    assert v.step(.InterruptionEnded(true)) == [VoiceEffect.Emit(.InterruptionEnded(true)),VoiceEffect.StartDevice]
+    assert v.state() == .Starting
+    assert v.step(.StartSucceeded) == [VoiceEffect.Emit(.Started)]
+    let _ = v.step(.InterruptionBegan)
+    assert v.step(.InterruptionEnded(false)) == [VoiceEffect.Emit(.InterruptionEnded(false))]
+    assert v.state() == .Stopped && v.step(.InterruptionEnded(true)).is_empty()
+}
+
+test "voice server reset rebuilds immediately, survives rerouting and disposes idle devices" {
+    let v = running_voice()
+    assert v.step(.MediaServerReset) == [VoiceEffect.RebuildDevice]
+    assert v.settle_deadline().is_none()
+    assert v.step(.StartSucceeded) == [VoiceEffect.Emit(.MediaServerReset)]
+    let _ = v.step(.MediaServerReset)
+    assert v.step(.DeviceChanged(30),10) == [VoiceEffect.WaitUntil(40)]
+    assert v.step(.SettleDue(3,41)) == [VoiceEffect.RebuildDevice]
+    assert v.step(.StartSucceeded) == [VoiceEffect.Emit(.MediaServerReset)]
+    let _ = v.step(.InterruptionBegan)
+    assert v.step(.MediaServerReset) == [VoiceEffect.DisposeDevice,VoiceEffect.Emit(.MediaServerReset)]
+    assert v.state() == .Stopped && v.step(.MediaServerReset) == [VoiceEffect.DisposeDevice]
+}
+
+test "voice failure carries the device reason and permits explicit retry or stop" {
+    let v = VoiceMachine {}
+    let _ = v.step(.Start)
+    assert v.step(.StartFailed("unavailable")) == [VoiceEffect.Emit(.Failed("unavailable"))]
+    assert v.state() == .Failed("unavailable")
+    assert v.step(.Start) == [VoiceEffect.StartDevice]
+    let _ = v.step(.DeviceChanged(1))
+    let _ = v.step(.StartFailed("lost"))
+    assert v.settle_deadline().is_none() && v.step(.Stop) == [VoiceEffect.Emit(.Stopped)]
+    let _ = v.step(.Start)
+    assert v.step(.Shutdown) == [VoiceEffect.DisposeDevice]
+    assert v.step(.StartSucceeded).is_empty() && v.state() == .Stopped
+}
+
+test "voice spec validates rate before channels and rounds PCM buffers up" {
+    let s = VoiceSpec {}
+    if s.validate() is .Ok(v) {
+        assert v.sample_rate == 48000 && v.channels == 1 && v.echo_cancellation && !v.muted
+        assert v.mic_frames == 24000 && v.speaker_frames == 96000
+    } else { assert false }
+    s.channels = 0
+    s.sample_rate = 7999
+    assert s.validate() is .Err(.InvalidSpec("sample rate 7999 Hz is outside 8000..=192000 Hz"))
+    s.sample_rate = 192001
+    assert s.validate() is .Err(.InvalidSpec(_))
+    s.sample_rate = 8000
+    assert s.validate() is .Err(.InvalidSpec("channel count 0 is outside 1..=2"))
+    s.channels = 3
+    assert s.validate() is .Err(.InvalidSpec(_))
+    s.channels = 2
+    s.mic_buffer_ns = 0
+    s.speaker_buffer_ns = 50000001
+    if s.validate() is .Ok(v) {
+        assert v.mic_frames == 400 && v.speaker_frames == 401
+    } else { assert false }
+    s.sample_rate = 192000
+    s.mic_buffer_ns = std.u64.MAX
+    s.speaker_buffer_ns = std.u64.MAX
+    if s.validate() is .Ok(v) {
+        assert v.mic_frames == 524288 && v.speaker_frames == 1920000
+    } else { assert false }
+}
+
+test "fake speaker wraps stereo frames, reports partial pushes and silences underrun" {
+    let spec = VoiceSpec { sample_rate:8000, channels:2, speaker_buffer_ns:50000000 }
+    let .Ok(s) = VoiceSpeaker.open_fake(spec) else { assert false; return }
+    assert s.capacity_frames() == 512 && s.free_frames() == 512
+    assert s.sample_rate() == 8000 && s.channels() == 2
+    let pair = [1.0f32,-1.0]
+    assert s.push(pair[..0]) is .Ok(0)
+    assert s.push(pair[..1]) is .Err(.Unaligned)
+    let fill = [0.5f32;1022]
+    assert s.push(fill) is .Ok(511)
+    let two = [0.25f32,-0.25,0.75,-0.75]
+    assert s.push(two) is .Ok(1)
+    assert s.push(pair) is .Err(.Full)
+    assert s.drain_speaker(mut fill) == 511
+    assert s.push(pair) is .Ok(1)
+    let dst = [9.0f32;7]
+    assert s.drain_speaker(mut dst) == 2
+    assert dst[0] == 0.25 && dst[1] == -0.25 && dst[2] == 1.0 && dst[3] == -1.0
+    assert dst[4] == 0.0 && dst[5] == 0.0 && dst[6] == 0.0
+    assert s.queued_frames() == 0 && s.played_frames() == 513
+    assert s.push(pair) is .Ok(1)
+    s.clear()
+    assert s.drain_speaker(mut dst) == 0 && s.played_frames() == 513
+    assert s.push(fill) is .Ok(511)
+    assert s.drain_speaker(mut fill) == 511
+    assert s.push(two) is .Ok(2)
+    assert s.drain_speaker(mut dst[..3]) == 1
+    assert dst[0] == 0.25 && dst[1] == -0.25 && dst[2] == 0.0
+    assert s.drain_speaker(mut dst) == 1
+    assert dst[0] == 0.75 && dst[1] == -0.75
+    s.close()
+    assert s.is_closed() && s.push(pair[..0]) is .Err(.Closed)
+}
+
+test "fake mic overflow keeps newest stereo frames and leaves incomplete output untouched" {
+    let spec = VoiceSpec { sample_rate:8000, channels:2, mic_buffer_ns:50000000 }
+    let .Ok(m) = VoiceMic.open_fake(spec) else { assert false; return }
+    assert m.capacity_frames() == 512 && m.channels() == 2
+    let input = [0.5f32;1027]
+    input[2] = -0.25
+    input[3] = 0.75
+    assert m.push_mic(input) == 512 && m.dropped_frames() == 1
+    let dst = [9.0f32;3]
+    assert m.read(mut dst) == 1
+    assert dst[0] == -0.25 && dst[1] == 0.75 && dst[2] == 9.0
+    assert m.clear() == 511 && m.available_frames() == 0
+    m.set_muted(true)
+    assert m.push_mic(input) == 513
+    assert m.dropped_frames() == 2 && m.available_frames() == 512
+    assert m.read(mut dst) == 1 && dst[0] == 0.0 && dst[1] == 0.0
+    m.close()
+    assert m.is_closed() && m.push_mic(input) == 0
+}
+
+test "memory recorder excludes pauses and finalizes interleaved stereo PCM16" {
+    let spec = VoiceSpec { sample_rate:8000, channels:2 }
+    let .Ok(r) = Recorder.to_memory(spec) else { assert false; return }
+    assert r.stop() is .Err("not recording")
+    r.start()
+    let samples = [1.5f32,-1.5,std.f32.NAN,0.5,0.25]
+    assert r.write_pcm(samples) is .Ok(2)
+    r.pause()
+    assert r.write_pcm(samples) is .Ok(0) && r.level().meter() == 0.0
+    r.resume()
+    r.start()
+    assert r.elapsed() == 2.0f64/8000.0
+    let .Ok(note) = r.stop() else { assert false; return }
+    assert note.duration == r.elapsed() && r.state() == .Stopped
+    let .Some(b) = note.bytes else { assert false; return }
+    assert b.len() == 52 && b[0] == 82 && b[4] == 44 && b[22] == 2
+    assert b[24] == 64 && b[25] == 31 && b[32] == 4 && b[34] == 16 && b[40] == 8
+    assert b[44] == 255 && b[45] == 127 && b[46] == 1 && b[47] == 128
+    assert b[48] == 0 && b[49] == 0 && b[50] == 0 && b[51] == 64
+    r.start()
+    assert r.elapsed() == 0.0
+    r.cancel()
+    assert r.state() == .Idle && r.stop() is .Err("not recording")
+}
+
+test "recorder raw silence is immediate while the meter decays" {
+    let .Ok(r) = Recorder.to_memory() else { assert false; return }
+    let loud = [1.0f32;480]
+    let quiet = [0.0f32;480]
+    r.start()
+    assert r.write_pcm(loud) is .Ok(480)
+    assert r.raw_level().meter() == 1.0 && r.level().rms_db() < -4.0
+    for _ in 0..20 { let _ = r.write_pcm(loud) }
+    assert r.write_pcm(quiet) is .Ok(480)
+    assert r.raw_level().peak_db() == -160.0 && r.level().rms_db() > -5.0
+    assert (r.level().peak_db()+0.2).abs() < 0.00001
+}
+
+test "recorder drains microphone frames across blocks and resets meters on pause" {
+    let .Ok(m) = VoiceMic.open_fake(VoiceSpec {}) else { assert false; return }
+    let .Ok(r) = Recorder.to_memory() else { assert false; return }
+    let loud = [1.0f32;4100]
+    r.start()
+    assert m.push_mic(loud) == 4100
+    assert r.drain_stream(mut m) is .Ok(4100) && m.available_frames() == 0
+    assert r.raw_level().meter() == 1.0
+    r.pause()
+    assert m.push_mic(loud) == 4100
+    assert r.drain_stream(mut m) is .Ok(0) && m.available_frames() == 0
+    r.resume()
+    assert r.level().meter() == 0.0 && r.raw_level().meter() == 0.0
+    m.set_muted(true)
+    assert m.push_mic(loud[..2]) == 2
+    assert r.drain_stream(mut m) is .Ok(2)
+    let .Ok(note) = r.stop() else { assert false; return }
+    let .Some(bytes) = note.bytes else { assert false; return }
+    assert bytes.len() == 8248 && bytes[8243] == 127 && bytes[8244] == 0 && bytes[8247] == 0
+    let .Ok(other) = VoiceMic.open_fake(VoiceSpec { channels:2 }) else { assert false; return }
+    r.start()
+    assert other.push_mic(loud[..2]) == 1
+    assert r.drain_stream(mut other) is .Err(_) && other.available_frames() == 1
+}

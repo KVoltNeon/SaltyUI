@@ -1,0 +1,598 @@
+namespace salty
+
+// Rune Notify 4db55851, protocol.rs, model.rs, permission.rs and windows.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+@derive(Copy, Eq)
+pub enum NotificationPermission {
+    Allowed
+    Provisional
+    NotDetermined
+    Denied
+    Unavailable
+}
+
+pub fn NotificationPermission.is_allowed(p: NotificationPermission) -> bool {
+    p == .Allowed || p == .Provisional
+}
+
+/// Map UNAuthorizationStatus, including ephemeral (4).
+pub fn NotificationPermission.from_un_authorization_status(status: i64) -> NotificationPermission {
+    match status {
+        0 => .NotDetermined
+        1 => .Denied
+        2 => .Allowed
+        3 => .Provisional
+        4 => .Allowed
+        _ => .Unavailable
+    }
+}
+
+/// Map the value of ToastNotifier.Setting on a successful read.
+pub fn NotificationPermission.from_windows_setting(setting: i32) -> NotificationPermission {
+    if setting == 0 { .Allowed }
+    else if setting >= 1 && setting <= 4 { .Denied }
+    else { .Unavailable }
+}
+
+/// A newly registered sender may have no settings key until its first delivery.
+pub fn NotificationPermission.from_windows_setting_error(hresult: u32) -> NotificationPermission {
+    if hresult == 0x80070490 { .Allowed } else { .Unavailable }
+}
+
+@derive(Eq)
+pub struct NotificationClick {
+    pub id: str
+    pub info: Vec<(str,str)> = []
+}
+
+pub fn NotificationClick.get(click: NotificationClick, key: str) -> Option<str> {
+    for pair in click.info {
+        if pair.0 == key { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+pub fn NotificationClick.action(click: NotificationClick) -> Option<str> { click.get("rune.action") }
+pub fn NotificationClick.input(click: NotificationClick, id: str) -> Option<str> { click.get("rune.input.$id") }
+pub fn NotificationClick.activation_token(click: NotificationClick) -> Option<str> { click.get("rune.activation_token") }
+
+priv fn notification_scheme_allowed(lower: str) -> bool {
+    if lower.len() < 2 { return false }
+    for i in 0..lower.len() {
+        let b = lower.byte(i)
+        if b >= 97 && b <= 122 { continue }
+        if i == 0 || !(b >= 48 && b <= 57 || b == 43 || b == 45 || b == 46) { return false }
+    }
+    for blocked in ["about","blob","data","file","ftp","http","https","javascript","mailto","vbscript","ws","wss"] {
+        if blocked == lower { return false }
+    }
+    true
+}
+
+priv fn notification_hex(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { return b-48 }
+    if b >= 65 && b <= 70 { return b-55 }
+    if b >= 97 && b <= 102 { return b-87 }
+    16
+}
+
+priv fn notification_decode(s: str) -> str {
+    let bytes: Vec<u8> = []
+    let i = 0u64
+    while i < s.len() {
+        if s.byte(i) == 37 && i+2 < s.len() {
+            // Rust u8::from_str_radix also accepts a leading plus.
+            let hi = if s.byte(i+1) == 43 { 0u8 } else { notification_hex(s.byte(i+1)) }
+            let lo = notification_hex(s.byte(i+2))
+            if hi < 16 && lo < 16 {
+                bytes.push(hi*16+lo)
+                i += 3
+                continue
+            }
+        }
+        bytes.push(s.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn notification_order(a: str, b: str) -> std.Ordering {
+    for i in 0..std.num.min(a.len(),b.len()) {
+        if a.byte(i) < b.byte(i) { return .Less }
+        if a.byte(i) > b.byte(i) { return .Greater }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn notification_args(query: str) -> Vec<(str,str)> {
+    let pairs: Vec<(str,str)> = []
+    for item in query.split("&") {
+        if item.is_empty() { continue }
+        let pair: Option<std.text.Pair> = try std.text.split_once(item,"=")
+        if pair is .Some(p) {
+            pairs.push((notification_decode(p.before),notification_decode(p.after)))
+        } else { pairs.push((notification_decode(item),"")) }
+    }
+    pairs.sort_by(|a: (str,str), b: (str,str)| -> std.Ordering {
+        if a.0 == b.0 { notification_order(a.1,b.1) } else { notification_order(a.0,b.0) }
+    })
+    move pairs
+}
+
+priv fn shell_trim_bounds(url: str) -> (u64,u64) {
+    let chars = std.text.chars(url)
+    let start = 0u64
+    while chars.next() is .Some(c) && std.text.is_whitespace(c) { start = chars.at }
+    let end = url.len()
+    while end > start {
+        let at = std.text.floor_char_boundary(url,end-1)
+        if !std.text.is_whitespace(std.text.decode_char_bounded(url,at,end).c) { break }
+        end = at
+    }
+    (start,end)
+}
+
+/// Parse a Windows toast link before identity adoption. Does not dispatch or register a handler.
+pub fn click_from_url_with_scheme(url: str, scheme: str) -> Option<NotificationClick> {
+    let lower = std.text.ascii_lower_str(scheme)
+    if !notification_scheme_allowed(lower) { return .None }
+    let (start,end) = shell_trim_bounds(url)
+    let head = "$lower://notification/"
+    // Compare ASCII bytes without cutting a malformed host at a UTF-8 boundary.
+    if end-start <= head.len() { return .None }
+    for i in 0..head.len() {
+        let b = url.byte(start+i)
+        if (if b >= 65 && b <= 90 { b+32 } else { b }) != head.byte(i) { return .None }
+    }
+    start += head.len()
+    let path_end = end
+    let query = end
+    for i in start..end {
+        let b = url.byte(i)
+        if b == 35 { return .None }
+        if b == 63 && path_end == end { path_end = i; query = i+1 }
+    }
+    if path_end > start && url.byte(path_end-1) == 47 { path_end -= 1 }
+    if path_end == start { return .None }
+    let id = notification_decode(url[start..path_end])
+    if id.is_empty() || id == "." || id == ".." { return .None }
+    for c in id.chars() {
+        if c == 47 || c == 92 || c < 32 || c >= 127 && c <= 159 { return .None }
+    }
+    .Some(NotificationClick { id:move id, info:notification_args(url[query..end]) })
+}
+
+// Rune Shell 4db55851 taskbar/linux.rs and Rune Host window/types/taskbar_types.rs.
+@derive(Copy)
+pub enum TaskbarProgress {
+    None
+    Busy
+    Value(f32)
+    Paused
+    Error
+}
+
+pub fn TaskbarProgress.normalized(p: TaskbarProgress) -> TaskbarProgress {
+    if p is .Value(v) {
+        if v.is_nan() || v <= 0.0 { return .Value(0.0) }
+        if v >= 1.0 { return .Value(1.0) }
+    }
+    p
+}
+
+// Compare what the shell displays, including NaN and out-of-range fractions.
+impl std.Eq for TaskbarProgress {
+    fn eq(a: TaskbarProgress, b: TaskbarProgress) -> bool {
+        match a.normalized() {
+            .None => b is .None
+            .Busy => b is .Busy
+            .Paused => b is .Paused
+            .Error => b is .Error
+            .Value(x) => b.normalized() is .Value(y) && x == y
+        }
+    }
+}
+
+priv fn launcher_rank(p: TaskbarProgress) -> u8 {
+    match p {
+        .None => 0
+        .Busy => 1
+        .Value(_) => 1
+        .Paused => 2
+        .Error => 3
+    }
+}
+
+/// One Linux desktop entry. Peer reports carry priority, local windows can supply a fraction.
+@derive(Copy, Eq)
+pub struct LauncherEntryState {
+    pub count: i64 = 0
+    pub progress: TaskbarProgress = .None
+    pub urgent: bool = false
+}
+
+pub fn LauncherEntryState.from_wire(count: i64, rank: u8, urgent: bool) -> LauncherEntryState {
+    let progress: TaskbarProgress = match rank {
+        0 => .None
+        1 => .Busy
+        2 => .Paused
+        _ => .Error
+    }
+    LauncherEntryState { count:std.num.max(count,0i64), progress, urgent:urgent || rank >= 3 }
+}
+
+pub fn LauncherEntryState.to_wire(s: LauncherEntryState) -> (i64,u8,bool) {
+    (std.num.max(s.count,0i64),launcher_rank(s.progress),s.urgent)
+}
+
+pub fn LauncherEntryState.is_empty(s: LauncherEntryState) -> bool {
+    s.count <= 0 && s.progress == .None && !s.urgent
+}
+
+pub fn LauncherEntryState.merge(s: LauncherEntryState, other: LauncherEntryState) -> LauncherEntryState {
+    let x = std.num.max(s.count,0i64)
+    let y = std.num.max(other.count,0i64)
+    let count = if x > std.i64.MAX-y { std.i64.MAX } else { x+y }
+    let a = s.progress.normalized()
+    let b = other.progress.normalized()
+    let progress = if launcher_rank(b) > launcher_rank(a) { b } else { a }
+    if b is .Value(v) {
+        if a == .Busy { progress = b }
+        if a is .Value(u) && v > u { progress = b }
+    }
+    LauncherEntryState { count, progress, urgent:s.urgent || other.urgent }
+}
+
+pub fn LauncherEntryState.progress_fields(s: LauncherEntryState) -> (f64,bool) {
+    match s.progress.normalized() {
+        .None => (0.0,false)
+        .Busy => (0.0,true)
+        .Value(v) => (v.to_f64(),true)
+        .Paused => (1.0,true)
+        .Error => (1.0,true)
+    }
+}
+
+// Rune 4db55851, crates/rune-host/src/app/shell_hooks.rs.
+@derive(Eq)
+pub struct JumpItem {
+    pub title: str
+    pub argument: str
+    pub description: str = ""
+}
+
+pub fn JumpItem.new(title: str, argument: str) -> JumpItem {
+    .{ title:title.clone(),argument:argument.clone() }
+}
+
+pub fn JumpItem.description(move item: JumpItem, description: str) -> JumpItem {
+    item.description = description.clone()
+    move item
+}
+
+@derive(Eq)
+pub struct JumpList {
+    pub tasks: Vec<JumpItem> = []
+    pub categories: Vec<(str,Vec<JumpItem>)> = []
+    pub lead: Option<str> = .None
+}
+
+pub fn JumpList.new() -> JumpList { .{} }
+
+pub fn JumpList.task(move list: JumpList, move item: JumpItem) -> JumpList {
+    list.tasks.push(move item)
+    move list
+}
+
+pub fn JumpList.lead(move list: JumpList, argument: str) -> JumpList {
+    list.lead = .Some(argument.clone())
+    move list
+}
+
+pub fn JumpList.category(move list: JumpList, name: str, move items: Vec<JumpItem>) -> JumpList {
+    if !items.is_empty() { list.categories.push((name.clone(),move items)) }
+    move list
+}
+
+// Rune 4db55851, rune-shell/src/taskbar/linux.rs.
+priv fn desktop_stem(raw: str, filename: bool) -> Option<str> {
+    let (start,end) = shell_trim_bounds(raw)
+    if filename && raw[start..end].ends_with(".desktop") { end -= 8 }
+    let id = raw[start..end]
+    if id.is_empty() || id.starts_with(".") || id.contains("..") { return .None }
+    for c in id.chars() {
+        if c == 47 || c == 92 || c < 32 || c >= 127 && c <= 159 || std.text.is_whitespace(c) {
+            return .None
+        }
+    }
+    .Some(id.clone())
+}
+
+/// Window and process IDs are bare names, even when they end in ".desktop".
+pub fn normalize_desktop_id(raw: str) -> Option<str> { desktop_stem(raw,false) }
+
+pub fn normalize_desktop_id_override(raw: str) -> Option<str> { desktop_stem(raw,true) }
+
+pub fn resolve_desktop_id(window_app_id: Option<str>, desktop_override: Option<str>,
+    process_app_id: Option<str>) -> Option<str> {
+    if window_app_id is .Some(raw) && normalize_desktop_id(raw) is .Some(id) { return .Some(move id) }
+    if desktop_override is .Some(raw) && normalize_desktop_id_override(raw) is .Some(id) { return .Some(move id) }
+    if process_app_id is .Some(raw) { return normalize_desktop_id(raw) }
+    .None
+}
+
+pub fn launcher_app_uri(desktop_id: str) -> Option<str> {
+    let .Some(id) = normalize_desktop_id(desktop_id) else { return .None }
+    .Some("application://${id}.desktop")
+}
+
+@derive(Copy, Eq)
+pub enum LauncherValue { I64(i64), Bool(bool), F64(f64) }
+
+/// Send all five properties even when clearing the dock entry.
+pub fn LauncherEntryState.encode_properties(s: LauncherEntryState) -> Vec<(str,LauncherValue)> {
+    let count = std.num.max(s.count,0i64)
+    let (fraction,visible) = s.progress_fields()
+    [("count",LauncherValue.I64(count)),("count-visible",LauncherValue.Bool(count > 0)),
+     ("progress",LauncherValue.F64(fraction)),("progress-visible",LauncherValue.Bool(visible)),
+     ("urgent",LauncherValue.Bool(s.urgent))]
+}
+
+// Rune 4db55851, rune-host/src/window/types/taskbar_types.rs.
+@derive(Copy, Eq)
+pub enum AppBadge { Count(u32), Dot }
+
+pub struct Taskbar {
+    priv progress: TaskbarProgress = .None
+    priv badge: Option<(AppBadge,str)> = .None
+}
+
+pub fn Taskbar.new() -> Taskbar { .{} }
+
+pub fn Taskbar.progress(move bar: Taskbar, progress: TaskbarProgress) -> Taskbar {
+    bar.progress = progress.normalized()
+    move bar
+}
+
+pub fn Taskbar.badge(move bar: Taskbar, count: u32, description: str) -> Taskbar {
+    bar.badge = if count == 0 { .None } else { .Some((AppBadge.Count(count),description.clone())) }
+    move bar
+}
+
+pub fn Taskbar.dot(move bar: Taskbar, description: str) -> Taskbar {
+    bar.badge = .Some((AppBadge.Dot,description.clone()))
+    move bar
+}
+
+pub fn Taskbar.shown_progress(bar: Taskbar) -> TaskbarProgress { bar.progress }
+
+pub fn Taskbar.shown_badge(bar: Taskbar) -> Option<AppBadge> {
+    if bar.badge is .Some(b) { .Some(b.0) } else { .None }
+}
+
+pub fn Taskbar.count(bar: Taskbar) -> u32 {
+    if bar.shown_badge() is .Some(.Count(n)) { n } else { 0 }
+}
+
+pub fn Taskbar.badge_description(bar: Taskbar) -> view str {
+    if bar.badge is .Some(b) { b.1 } else { "" }
+}
+
+pub fn LauncherEntryState.from_taskbar(bar: Taskbar) -> LauncherEntryState {
+    let progress = bar.shown_progress()
+    .{ count:bar.count().to_i64(),progress,urgent:progress == .Error }
+}
+
+// Rune 4db55851, rune-notify/src/permission.rs and linux_format.rs.
+@derive(Copy, Eq)
+pub struct PermissionOptions {
+    priv sound: bool = false
+}
+
+pub fn PermissionOptions.new() -> PermissionOptions { .{} }
+pub fn PermissionOptions.sound(move options: PermissionOptions, sound: bool) -> PermissionOptions {
+    options.sound = sound
+    move options
+}
+pub fn PermissionOptions.has_sound(options: PermissionOptions) -> bool { options.sound }
+
+@derive(Copy, Eq)
+pub enum BackendStatus { Ready, Denied, Unavailable }
+
+pub fn BackendStatus.permission(status: BackendStatus) -> NotificationPermission {
+    match status {
+        .Ready => .Allowed
+        .Denied => .Denied
+        .Unavailable => .Unavailable
+    }
+}
+
+pub fn BackendStatus.is_available(status: BackendStatus) -> bool { status == .Ready }
+
+pub fn apply_status_transition(mut slot: Option<BackendStatus>, next: BackendStatus) -> Option<NotificationPermission> {
+    if slot == .Some(next) { return .None }
+    slot = .Some(next)
+    .Some(next.permission())
+}
+
+@derive(Copy, Eq)
+pub enum DbusErrorKind { AccessDenied, ServiceUnavailable, Other }
+
+pub fn classify_dbus_error_name(name: str) -> DbusErrorKind {
+    if name == "org.freedesktop.portal.Error.NotAllowed" { return .AccessDenied }
+    let prefix = "org.freedesktop.DBus.Error."
+    if !name.starts_with(prefix) { return .Other }
+    let reason = name[prefix.len()..]
+    if reason == "AccessDenied" || reason == "InteractiveAuthorizationRequired" { return .AccessDenied }
+    for absent in ["ServiceUnknown","NameHasNoOwner","UnknownInterface","UnknownMethod","UnknownObject",
+        "Spawn.ExecFailed","Spawn.ForkFailed","Spawn.ChildExited","Spawn.ChildSignaled","Spawn.Failed","Spawn.ServiceNotFound"] {
+        if reason == absent { return .ServiceUnavailable }
+    }
+    .Other
+}
+
+pub fn status_from_error_kind(kind: DbusErrorKind) -> BackendStatus {
+    if kind == .AccessDenied { .Denied } else { .Unavailable }
+}
+
+@derive(Copy, Eq)
+pub enum PortalProbeFallback { ReportDenied, TryFdo }
+
+pub fn portal_probe_fallback(kind: DbusErrorKind) -> PortalProbeFallback {
+    if kind == .AccessDenied { .ReportDenied } else { .TryFdo }
+}
+
+@derive(Copy, Eq)
+pub enum OwnerChange { Ignored, Lost, Acquired, Replaced }
+
+pub fn classify_owner_change(name: str, old_owner: str, new_owner: str, expected: str) -> OwnerChange {
+    if name != expected || old_owner == new_owner { return .Ignored }
+    if new_owner.is_empty() { .Lost } else if old_owner.is_empty() { .Acquired } else { .Replaced }
+}
+
+// Rune 4db55851, rune-notify/src/linux_format.rs. Durations are nanoseconds.
+@derive(Copy, Eq)
+pub enum ProbeOutcome { Ready, Denied, ServiceUnavailable, Transient }
+
+pub fn ProbeOutcome.from_error_kind(kind: DbusErrorKind) -> ProbeOutcome {
+    match kind {
+        .AccessDenied => .Denied
+        .ServiceUnavailable => .ServiceUnavailable
+        .Other => .Transient
+    }
+}
+
+pub fn ProbeOutcome.status(outcome: ProbeOutcome) -> BackendStatus {
+    match outcome {
+        .Ready => .Ready
+        .Denied => .Denied
+        .ServiceUnavailable => .Unavailable
+        .Transient => .Unavailable
+    }
+}
+
+pub fn combine_sandboxed_probe(portal: ProbeOutcome, fdo: ProbeOutcome) -> ProbeOutcome {
+    if portal == .Ready || fdo == .Ready { return .Ready }
+    if portal == .Denied || fdo == .Denied { return .Denied }
+    if portal == .Transient && fdo == .ServiceUnavailable { return .Transient }
+    fdo
+}
+
+pub fn should_ignore_fdo_owner(portal_active: bool, portal_denied: bool) -> bool {
+    portal_active || portal_denied
+}
+
+@derive(Copy, Eq)
+pub struct ProbeRetry {
+    priv attempts: u32 = 0
+    priv max_attempts: u32
+    priv next_delay_ns: u64
+    priv max_delay_ns: u64
+}
+
+pub fn ProbeRetry.new(initial_ns: u64 = 1000000000, max_ns: u64 = 8000000000, max_attempts: u32 = 5) -> ProbeRetry {
+    .{ next_delay_ns:initial_ns,max_delay_ns:max_ns,max_attempts }
+}
+
+pub fn ProbeRetry.on_outcome(mut retry: ProbeRetry, outcome: ProbeOutcome) -> Option<u64> {
+    if outcome != .Transient || retry.attempts >= retry.max_attempts {
+        retry.attempts = retry.max_attempts
+        return .None
+    }
+    let delay = std.num.min(retry.next_delay_ns,retry.max_delay_ns)
+    retry.attempts += 1
+    retry.next_delay_ns = std.num.min(delay.saturating_mul(2),retry.max_delay_ns)
+    .Some(delay)
+}
+
+// Rune 4db55851, rune-notify/src/linux_format.rs.
+// Keep system body clicks and app activation names distinct from user actions.
+pub fn portal_action_wire(id: str) -> str {
+    if id == "default" || id.starts_with("app.") || id.starts_with("rune.action.") {
+        return "rune.action.$id"
+    }
+    id.clone()
+}
+
+pub fn portal_action_unwire(wire: str) -> Option<str> {
+    if wire == "default" { return .None }
+    let prefix = "rune.action."
+    if wire.starts_with(prefix) { return .Some(wire[prefix.len()..].clone()) }
+    .Some(wire.clone())
+}
+
+pub fn portal_id_wire(id: str) -> str {
+    if id.starts_with("rune-anon:") || id.starts_with("rune-id:") { return "rune-id:$id" }
+    id.clone()
+}
+
+pub fn portal_id_unwire(wire: str) -> str {
+    if wire.starts_with("rune-anon:") { return "" }
+    let prefix = "rune-id:"
+    if wire.starts_with(prefix) { return wire[prefix.len()..].clone() }
+    wire.clone()
+}
+
+@derive(Eq)
+pub struct DeliveredNotification {
+    pub id: str
+    pub group: Option<str>
+    pub title: str
+}
+
+priv struct PortalShownEntry {
+    wire_id: str
+    note: DeliveredNotification
+    info: Vec<(str,str)>
+}
+
+/// The portal has no notification-closed signal. Refresh replacements and evict oldest first.
+pub struct PortalShown {
+    priv entries: Vec<PortalShownEntry> = []
+    priv cap: u64
+}
+
+pub fn PortalShown.new() -> PortalShown { PortalShown.with_cap(256) }
+pub fn PortalShown.with_cap(cap: u64) -> PortalShown { .{ cap } }
+
+pub fn PortalShown.remove(mut shown: PortalShown, wire_id: str) {
+    if shown.entries.find_index({ e => e.wire_id == wire_id }) is .Some(i) {
+        let _ = shown.entries.try_remove(i)
+    }
+}
+
+pub fn PortalShown.record_wire(mut shown: PortalShown, wire_id: str, id: str, move group: Option<str>,
+    title: str, move info: Vec<(str,str)>) {
+    if shown.cap == 0 { return }
+    shown.remove(wire_id)
+    if shown.entries.len() >= shown.cap { let _ = shown.entries.try_remove(0) }
+    let note = DeliveredNotification { id:id.clone(),group:move group,title:title.clone() }
+    shown.entries.push(PortalShownEntry { wire_id:wire_id.clone(),note:move note,info:move info })
+}
+
+pub fn PortalShown.group_ids(shown: PortalShown, group: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for e in shown.entries {
+        if e.note.group is .Some(name) && name == group { ids.push(e.wire_id.clone()) }
+    }
+    move ids
+}
+
+pub fn PortalShown.delivered(shown: PortalShown) -> Vec<DeliveredNotification> {
+    let notes: Vec<DeliveredNotification> = []
+    for e in shown.entries { notes.push(e.note.clone()) }
+    move notes
+}
+
+pub fn PortalShown.take_click(mut shown: PortalShown, wire_id: str, action: Option<str>, token: Option<str>) -> NotificationClick {
+    let click = NotificationClick { id:portal_id_unwire(wire_id) }
+    if shown.entries.find_index({ e => e.wire_id == wire_id }) is .Some(i) &&
+        shown.entries.try_remove(i) is .Some(e) {
+        click.id = e.note.id.clone()
+        std.mem.swap(mut click.info,mut e.info)
+    }
+    if action is .Some(key) { click.info.push(("rune.action",key.clone())) }
+    if token is .Some(value) { click.info.push(("rune.activation_token",value.clone())) }
+    move click
+}

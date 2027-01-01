@@ -37,9 +37,9 @@ impl Application for SplitProbe {
 }
 
 priv fn split_event(mut app: SplitProbe, mut f: Frame, kind: Kind, key: u64, x: f32 = 0.0, y: f32 = 0.0,
-    modifiers: u32 = 0) {
+    modifiers: u32 = 0, delta: f32 = 0.0) {
     let out = Commands.new()
-    let _ = dispatch(mut app,mut f,.{ kind,data:.{ key,x,y,modifiers } },mut out)
+    let _ = dispatch(mut app,mut f,.{ kind,data:.{ key,x,y,modifiers,delta } },mut out)
     let next = f.time_ns+50000000
     let p = Packet { width:f.bounds.w,height:f.bounds.h }
     draw_at(app,mut f,p,next)
@@ -616,4 +616,101 @@ test "lost capture reversal and repeated grip press preserve the pre-drag prefer
         let expected = if cancel { 0.9f32 } else { 0.75f32 }
         assert (high.outer-expected).abs() < 0.00001 && hf.pressed == 0
     }
+}
+
+test "split divider consumes space independently of grip padding" {
+    for width in [205.0f32,805.0f32] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,200.0))
+        let model = SplitPane { divider_width:5.0,handle_size:15.0 }
+        let panes = model.element("split","Columns",width,el(),el(),ResizePane.Columns)
+        f.begin(.{ width,height:200.0 })
+        assert f.show(move panes)
+        f.commit()
+        let start = (width-5.0)*0.5-5.0
+        assert f.target_bounds(f.path(["split","grip"])) == .Some(Rect.new(start,0.0,15.0,200.0))
+    }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,300.0,210.0))
+    let model = SplitPane { vertical:true,divider_width:10.0,handle_size:4.0 }
+    let panes = model.element("split","Rows",210.0,el(),el(),ResizePane.Rows)
+    f.begin(.{ width:300.0,height:210.0 })
+    assert f.show(move panes)
+    f.commit()
+    assert f.target_bounds(f.path(["split","grip"])) == .Some(Rect.new(0.0,100.0,300.0,10.0))
+}
+
+test "changes only minimums keep the requested layout until the first key edit" {
+    for width in [251.0f32,601.0f32] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,200.0))
+        let model = SplitPane { ratio:0.1,min_first:160.0,min_second:160.0,min_applies:.Changes }
+        let panes = model.element("split","Columns",width,el(),el(),ResizePane.Columns)
+        f.begin(.{ width,height:200.0 })
+        assert f.show(move panes)
+        f.commit()
+        let key = f.path(["split","grip"])
+        assert f.target_bounds(key) == .Some(Rect.new((width-1.0)*0.1-2.5,0.0,6.0,200.0))
+        assert f.request_focus(key) || f.focus == key
+        let expected = if width == 251.0 { 0.5f32 } else { 160.0f32/600.0 }
+        assert f.slider_change(key,.{ kind:.KeyDown,data:.{ key:39 } },0.1) == .Some(expected)
+    }
+}
+
+test "resize before the first pointer move keeps the press time span and limits" {
+    let app = SplitProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+    draw(app,mut f,.{ width:601.0,height:401.0 })
+    split_event(mut app,mut f,.Down,1,240.0,25.0)
+    draw(app,mut f,.{ width:1201.0,height:401.0 })
+    split_event(mut app,mut f,.Move,0,300.0,25.0)
+    assert (app.outer-0.5).abs() < 0.00001
+    split_event(mut app,mut f,.Move,0,600.0,25.0)
+    assert app.outer == 0.75
+    split_event(mut app,mut f,.KeyDown,27)
+    assert app.outer == 0.4 && f.pressed == 0
+}
+
+test "split limits round in ratio space and survive overflow of finite minimums" {
+    let target = split_target(SplitPane { ratio:1.0,min_second:1.0 },3.0)
+    assert target.high == 1.0f32-1.0f32/3.0f32 && target.ratio == target.high
+    let tight = split_target(SplitPane { ratio:0.2,min_first:std.f32.MAX,min_second:std.f32.MAX },600.0)
+    assert tight.low == 0.5 && tight.high == 0.5 && tight.ratio == 0.5
+}
+
+test "split key steps use the configured fine and coarse increments" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,501.0,200.0))
+    let model = SplitPane { fine_step:0.04,coarse_step:0.25 }
+    let panes = model.element("split","Columns",501.0,el(),el(),ResizePane.Columns)
+    f.begin(.{ width:501.0,height:200.0 })
+    assert f.show(move panes)
+    f.commit()
+    let key = f.path(["split","grip"])
+    assert f.request_focus(key) || f.focus == key
+    assert f.access.range(key) is .Some(meta) && meta.step == 0.04
+    assert f.slider_change(key,.{ kind:.Adjust,data:.{ key,delta:1.0 } },0.5) == .Some(0.54)
+    assert f.slider_change(key,.{ kind:.KeyDown,data:.{ key:39 } },0.5) == .Some(0.54)
+    assert f.slider_change(key,.{ kind:.KeyDown,data:.{ key:37,modifiers:1 } },0.5) == .Some(0.25)
+    let invalid = split_target(SplitPane { fine_step:std.f32.NAN,coarse_step:-1.0 },500.0)
+    assert invalid.fine == 0.02 && invalid.coarse == invalid.fine
+}
+
+test "nested split assistive adjustments address only the enabled grip without focus" {
+    let app = SplitProbe {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,601.0,401.0))
+    draw(app,mut f,.{ width:601.0,height:401.0 })
+    let outer = f.path(["outer","grip"])
+    let inner = f.path(["outer","inner","grip"])
+    let focus = f.focus
+    let .Some(meta) = f.access.range(outer) else { assert false; return }
+    assert meta.min == 0.2 && meta.max == 0.75 && meta.current == 0.4 && meta.step == 0.02
+    split_event(mut app,mut f,.Adjust,inner,0.0,0.0,0,1.0)
+    assert app.outer == 0.4 && (app.inner-0.52).abs() < 0.00001 && f.focus == focus
+    split_event(mut app,mut f,.Adjust,outer,1.0)
+    assert app.outer == 0.75
+    split_event(mut app,mut f,.Adjust,outer,std.f32.NAN)
+    split_event(mut app,mut f,.Adjust,outer,0.35,0.0,0,2.0)
+    assert app.outer == 0.75
+    app.locked = true
+    draw(app,mut f,.{ width:601.0,height:401.0 })
+    assert f.access.range(outer).is_none() && f.access.range(inner).is_some()
+    split_event(mut app,mut f,.Adjust,outer,0.35)
+    assert app.outer == 0.75 && f.focus == focus
 }

@@ -1,0 +1,884 @@
+namespace salty
+
+// Rune Kit Core 4db55851 timeline/math.rs and timeline/types.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+// Timeline frame numbers and signed edit deltas use i64.
+
+/// Round a continuous position to a nonnegative whole frame.
+pub fn quantize_frame(frame: f64) -> i64 {
+    if frame.is_nan() || frame <= 0.0 { return 0 }
+    let rounded = frame.round()
+    if rounded >= std.i64.MAX.to_f64() { std.i64.MAX } else { rounded.to_i64() }
+}
+
+/// Round a signed edit delta. Nonfinite inputs leave the clip in place.
+pub fn quantize_delta(delta: f64) -> i64 {
+    if !delta.is_finite() { return 0 }
+    let rounded = delta.round()
+    if rounded >= std.i64.MAX.to_f64() { return std.i64.MAX }
+    if rounded <= std.i64.MIN.to_f64() { return std.i64.MIN }
+    rounded.to_i64()
+}
+
+pub fn format_frame_delta(delta: i64) -> str {
+    if delta > 0 { "Δ +${delta}f" } else { "Δ ${delta}f" }
+}
+
+priv fn sanitize_fps_rate(fps: f64) -> i64 {
+    if !fps.is_finite() || fps < 1.0 { 24 } else { quantize_frame(fps) }
+}
+
+priv fn timecode_part(value: i64) -> str {
+    if value < 10 { "0$value" } else { "$value" }
+}
+
+/// Display HH:MM:SS:FF using the nearest whole frame rate.
+pub fn format_timecode(frame: i64, fps: f64) -> str {
+    let f = std.num.max(frame,0)
+    let rate = sanitize_fps_rate(fps)
+    let seconds = f/rate
+    let hh = timecode_part(seconds/3600)
+    let mm = timecode_part(seconds/60%60)
+    let ss = timecode_part(seconds%60)
+    let ff = timecode_part(f%rate)
+    "$hh:$mm:$ss:$ff"
+}
+
+/// Horizontal coordinates are local to the lane in logical points.
+pub fn frame_to_x(frame: f64, scroll_frame: f64, px_per_frame: f64) -> f32 {
+    if !frame.is_finite() || !scroll_frame.is_finite() || !px_per_frame.is_finite() { return 0.0 }
+    ((frame-scroll_frame)*px_per_frame).to_f32()
+}
+
+pub fn x_to_frame_f64(x: f32, scroll_frame: f64, px_per_frame: f64) -> f64 {
+    if !scroll_frame.is_finite() { return 0.0 }
+    let frame = scroll_frame
+    if x.is_finite() && px_per_frame.is_finite() && px_per_frame > 0.0 {
+        frame += x.to_f64()/px_per_frame
+    }
+    std.num.clamp(frame,0.0,std.i64.MAX.to_f64())
+}
+
+pub fn x_to_frame(x: f32, scroll_frame: f64, px_per_frame: f64) -> i64 {
+    quantize_frame(x_to_frame_f64(x,scroll_frame,px_per_frame))
+}
+
+/// Inclusive bounds rounded outwards, with overscan on both sides.
+pub fn visible_frame_range(scroll_frame: f64, px_per_frame: f64, viewport_width: f32, overscan_px: f32) -> (i64,i64) {
+    if !scroll_frame.is_finite() || !px_per_frame.is_finite() || px_per_frame <= 0.0 || !viewport_width.is_finite() {
+        return (0,0)
+    }
+    let width = std.num.max(viewport_width,0.0).to_f64()
+    let pad = if overscan_px.is_finite() { std.num.max(overscan_px,0.0).to_f64() } else { 0.0 }
+    let start = quantize_frame((scroll_frame-pad/px_per_frame).floor())
+    let end = quantize_frame((scroll_frame+(width+pad)/px_per_frame).ceil())
+    (start,std.num.max(start,end))
+}
+
+/// Return the new scroll frame and points per frame, keeping the cursor anchored until frame zero.
+pub fn zoom_around_x(scroll_frame: f64, px_per_frame: f64, factor: f64, anchor_x: f32,
+    min_px_per_frame: f64, max_px_per_frame: f64) -> (f64,f64) {
+    let low = if min_px_per_frame.is_finite() && min_px_per_frame > 0.0 { min_px_per_frame } else { 0.01 }
+    let high = if max_px_per_frame.is_finite() && max_px_per_frame >= low { max_px_per_frame } else { low }
+    let scale = if px_per_frame.is_finite() { std.num.clamp(px_per_frame,low,high) } else { low }
+    let scroll = if scroll_frame.is_finite() { std.num.max(scroll_frame,0.0) } else { 0.0 }
+    if !factor.is_finite() || factor <= 0.0 { return (scroll,scale) }
+    let x = if anchor_x.is_finite() { anchor_x.to_f64() } else { 0.0 }
+    let next = std.num.clamp(scale*factor,low,high)
+    let offset = scroll+x/scale-x/next
+    (if offset > 0.0 { offset } else { 0.0 },next)
+}
+
+@derive(Copy)
+pub struct RulerTick {
+    pub frame: i64
+    pub x: f32
+    pub major: bool
+}
+
+/// Select a whole-frame label interval at least 72 points wide.
+pub fn ruler_major_step_frames(px_per_frame: f64, fps: f64) -> i64 {
+    if !px_per_frame.is_finite() || px_per_frame <= 0.0 { return 1 }
+    let rate = sanitize_fps_rate(fps)
+    for step in [1i64,2,5,10,std.num.max(rate/2,1)] {
+        if step.to_f64()*px_per_frame >= 72.0 { return step }
+    }
+    for seconds in [1i64,2,5,10,15,30,60,120,300,600,1800,3600,7200] {
+        let step = rate.saturating_mul(seconds)
+        if step.to_f64()*px_per_frame >= 72.0 { return step }
+    }
+    let needed = (72.0/px_per_frame).ceil()
+    let hour = rate.saturating_mul(3600).to_f64()
+    quantize_frame(std.num.max((needed/hour).ceil(),1.0)*hour)
+}
+
+/// Prefer exact subdivisions that leave at least ten points between ticks.
+pub fn ruler_minor_step_frames(major_step: i64, px_per_frame: f64) -> i64 {
+    if major_step <= 1 || !px_per_frame.is_finite() || px_per_frame <= 0.0 { return std.num.max(major_step,1) }
+    for d in [10i64,8,6,5,4,3,2] {
+        let step = major_step/d
+        if major_step%d == 0 && step.to_f64()*px_per_frame >= 10.0 { return step }
+    }
+    std.num.min(major_step,quantize_frame((10.0/px_per_frame).ceil()))
+}
+
+/// Generate at most 512 ticks with two points of overscan.
+pub fn compute_ruler_ticks(scroll_frame: f64, px_per_frame: f64, viewport_width: f32, fps: f64) -> Vec<RulerTick> {
+    if !px_per_frame.is_finite() || px_per_frame <= 0.0 || !viewport_width.is_finite() || viewport_width <= 0.0 { return [] }
+    let major = ruler_major_step_frames(px_per_frame,fps)
+    let minor = ruler_minor_step_frames(major,px_per_frame)
+    let (start,end) = visible_frame_range(scroll_frame,px_per_frame,viewport_width,2.0)
+    let ticks: Vec<RulerTick> = []
+    let frame = start/minor*minor
+    while frame <= end && ticks.len() < 512 {
+        let x = frame_to_x(frame.to_f64(),scroll_frame,px_per_frame)
+        if x >= -2.0 && x <= viewport_width+2.0 {
+            ticks.push(RulerTick { frame,x,major:frame%major == 0 })
+        }
+        if frame > std.i64.MAX-minor { break }
+        frame += minor
+    }
+    move ticks
+}
+
+@derive(Eq)
+pub enum SnapSource { ClipStart(str), ClipEnd(str), Marker(str), Playhead, Grid }
+
+@derive(Eq)
+pub struct SnapCandidate {
+    pub frame: i64
+    pub source: SnapSource
+}
+
+pub struct SnapMatch {
+    pub frame: i64
+    pub source: SnapSource
+    pub distance_px: f32
+}
+
+priv fn snap_priority(source: SnapSource) -> u8 {
+    match source {
+        .Playhead => 0
+        .Marker(_) => 1
+        .ClipStart(_) | .ClipEnd(_) => 2
+        .Grid => 3
+    }
+}
+
+/// Each edge pairs its raw position with the original whole frame. The result contains
+/// the signed edit delta and nearest target within the screen-space threshold.
+pub fn find_best_snap(edges: [(f64,i64)], candidates: [SnapCandidate], px_per_frame: f64,
+    threshold_px: f32, alt_bypass: bool) -> Option<(i64,SnapMatch)> {
+    if alt_bypass || !threshold_px.is_finite() || threshold_px <= 0.0 || !px_per_frame.is_finite() ||
+        px_per_frame <= 0.0 || candidates.is_empty() { return .None }
+    let best: Option<(i64,SnapMatch)> = .None
+    let distance = std.f64.INFINITY
+    let priority = std.u8.MAX
+    for (raw,original) in edges {
+        if !raw.is_finite() { continue }
+        for candidate in candidates {
+            let d = (candidate.frame.to_f64()-raw).abs()*px_per_frame
+            if d > threshold_px.to_f64() { continue }
+            let rank = snap_priority(candidate.source)
+            if d < distance-1e-6 || ((d-distance).abs() <= 1e-6 && rank < priority) {
+                let delta = candidate.frame.saturating_sub(original)
+                best = .Some((delta,SnapMatch { frame:candidate.frame, source:candidate.source.clone(), distance_px:d.to_f32() }))
+                distance = d
+                priority = rank
+            }
+        }
+    }
+    move best
+}
+
+// Rune Kit Core timeline/{types,state,state/viewport,interaction}.rs.
+@derive(Copy, Eq)
+pub enum ClipTone { Neutral, Accent, Success, Warning, Danger, Info }
+
+pub struct TimelineTrack {
+    pub id: str
+    pub name: str
+    pub height: f32 = 44.0
+    pub locked: bool = false
+    pub muted: bool = false
+    pub solo: bool = false
+    pub allow_overlap: bool = false
+    pub tone: ClipTone = .Neutral
+}
+
+pub fn TimelineTrack.new(id: str, name: str) -> TimelineTrack {
+    TimelineTrack { id:id.clone(),name:name.clone() }
+}
+
+pub struct TimelineClip {
+    pub id: str
+    pub track_id: str
+    pub label: str
+    pub start: i64
+    pub duration: i64
+    pub source_in: i64 = 0
+    pub source_length: Option<i64> = .None
+    pub min_duration: i64 = 1
+    pub locked: bool = false
+    pub tone: ClipTone = .Accent
+    pub color: Option<u32> = .None
+}
+
+pub fn TimelineClip.new(id: str, track_id: str, start: i64, duration: i64) -> TimelineClip {
+    TimelineClip { id:id.clone(),track_id:track_id.clone(),label:id.clone(),
+        start:std.num.max(start,0),duration:std.num.max(duration,1) }
+}
+
+/// Exclusive boundary, including clips at the last representable frame.
+pub fn TimelineClip.end(clip: TimelineClip) -> i64 { clip.start.saturating_add(clip.duration) }
+
+pub struct TimelineMarker {
+    pub id: str
+    pub frame: i64
+    pub label: str
+    pub tone: ClipTone = .Warning
+}
+
+pub fn TimelineMarker.new(id: str, frame: i64) -> TimelineMarker {
+    TimelineMarker { id:id.clone(),label:id.clone(),frame:std.num.max(frame,0) }
+}
+
+@derive(Copy)
+pub struct SnapConfig {
+    pub enabled: bool = true
+    pub threshold_px: f32 = 10.0
+    pub snap_to_clips: bool = true
+    pub snap_to_markers: bool = true
+    pub snap_to_playhead: bool = true
+    pub snap_to_grid: bool = true
+}
+
+pub struct TimelineState {
+    priv tracks: Vec<TimelineTrack> = []
+    priv clips: Vec<TimelineClip> = []
+    priv markers: Vec<TimelineMarker> = []
+    priv track_index: Map<str,u64>
+    priv clip_index: Map<str,u64>
+    priv playhead: i64 = 0
+    pub snap: SnapConfig = .{}
+    pub fps: f64 = 24.0
+    pub scroll_frame: f64 = 0.0
+    pub px_per_frame: f64 = 8.0
+    pub viewport_width: f32 = 800.0
+    pub viewport_height: f32 = 320.0
+    pub scroll_y: f32 = 0.0
+    pub trim_handle_px: f32 = 6.0
+    priv hovered: Option<u64> = .None
+    priv selected: Set<str>
+    pub ripple_scope: RippleScope = .ActiveTrack
+    priv next_tx_id: u64 = 1
+    priv drag: Option<ClipDrag> = .None
+}
+
+pub fn TimelineState.new() -> TimelineState {
+    TimelineState { track_index:Map.new(),clip_index:Map.new(),selected:Set.new() }
+}
+
+pub fn TimelineState.tracks(t: TimelineState) -> [TimelineTrack] { t.tracks.view_of() }
+pub fn TimelineState.clips(t: TimelineState) -> [TimelineClip] { t.clips.view_of() }
+pub fn TimelineState.markers(t: TimelineState) -> [TimelineMarker] { t.markers.view_of() }
+pub fn TimelineState.playhead(t: TimelineState) -> i64 { t.playhead }
+pub fn TimelineState.set_playhead(mut t: TimelineState, frame: i64) { t.playhead = std.num.max(frame,0) }
+
+pub fn TimelineState.add_track(mut t: TimelineState, move track: TimelineTrack) {
+    if t.track_index.lookup(track.id) is .Some(i) { t.tracks[i] = move track; return }
+    t.track_index.insert(track.id.clone(),t.tracks.len())
+    t.tracks.push(move track)
+}
+
+pub fn TimelineState.add_clip(mut t: TimelineState, move clip: TimelineClip) {
+    if t.clip_index.lookup(clip.id) is .Some(i) { t.clips[i] = move clip; return }
+    t.clip_index.insert(clip.id.clone(),t.clips.len())
+    t.clips.push(move clip)
+}
+
+pub fn TimelineState.add_marker(mut t: TimelineState, move marker: TimelineMarker) {
+    for i in 0..t.markers.len() {
+        if t.markers[i].id == marker.id { t.markers[i] = move marker; return }
+    }
+    t.markers.push(move marker)
+}
+
+pub fn TimelineState.visible_ruler_ticks(t: TimelineState) -> Vec<RulerTick> {
+    compute_ruler_ticks(t.scroll_frame,t.px_per_frame,t.viewport_width,t.fps)
+}
+
+/// Preserve insertion order for same-priority ties. The global enable flag
+/// gates drag matching, while collection consults only the source filters.
+pub fn TimelineState.collect_snap_candidates(t: TimelineState, exclude_clip: str) -> Vec<SnapCandidate> {
+    let capacity = 0u64
+    if t.snap.snap_to_playhead { capacity += 1 }
+    if t.snap.snap_to_markers { capacity += t.markers.len() }
+    if t.snap.snap_to_clips { capacity += t.clips.len()*2 }
+    let targets = Vec.with_capacity<SnapCandidate>(capacity)
+    if t.snap.snap_to_playhead { targets.push(SnapCandidate { frame:t.playhead,source:.Playhead }) }
+    if t.snap.snap_to_markers {
+        for marker in t.markers {
+            targets.push(SnapCandidate { frame:marker.frame,source:.Marker(marker.id.clone()) })
+        }
+    }
+    if t.snap.snap_to_clips {
+        for clip in t.clips {
+            if clip.id == exclude_clip { continue }
+            targets.push(SnapCandidate { frame:clip.start,source:.ClipStart(clip.id.clone()) })
+            targets.push(SnapCandidate { frame:clip.end(),source:.ClipEnd(clip.id.clone()) })
+        }
+    }
+    if t.snap.snap_to_grid {
+        for tick in t.visible_ruler_ticks() {
+            if tick.major { targets.push(SnapCandidate { frame:tick.frame,source:.Grid }) }
+        }
+    }
+    move targets
+}
+
+// Rune Kit Core timeline/interaction.rs and interval_index_tests.rs.
+@derive(Eq)
+pub enum TimelineHit {
+    ClipTrimStart { track_id: str, clip_id: str, frame: i64 }
+    ClipTrimEnd { track_id: str, clip_id: str, frame: i64 }
+    ClipBody { track_id: str, clip_id: str, frame: i64 }
+    TrackEmpty { track_id: str, frame: i64 }
+    Empty { frame: i64 }
+}
+
+pub fn TimelineHit.frame(hit: TimelineHit) -> i64 {
+    match hit {
+        .ClipTrimStart { frame,.. } => frame
+        .ClipTrimEnd { frame,.. } => frame
+        .ClipBody { frame,.. } => frame
+        .TrackEmpty { frame,.. } => frame
+        .Empty { frame } => frame
+    }
+}
+
+priv fn timeline_track_at(t: TimelineState, y: f32) -> Option<u64> {
+    let offset = if t.scroll_y.is_finite() { std.num.max(t.scroll_y,0.0) } else { 0.0 }
+    let content = offset+y
+    if !content.is_finite() || content < 0.0 { return .None }
+    let cursor = 0.0f32
+    for i in 0..t.tracks.len() {
+        cursor += timeline_track_height(t.tracks[i].height)
+        if content < cursor { return .Some(i) }
+    }
+    .None
+}
+
+priv enum TimelinePart { Start, Body, End }
+
+/// Prefer the topmost interior over any exterior trim target. Keep clip
+/// indices so pointer motion over the same clip does not clone identifiers.
+priv fn timeline_clip_at(t: TimelineState, track: u64, x: f32) -> Option<(u64,TimelinePart)> {
+    let exterior: Option<(u64,TimelinePart)> = .None
+    let i = t.clips.len()
+    while i > 0 {
+        i -= 1
+        if t.clips[i].track_id != t.tracks[track].id { continue }
+        let left = frame_to_x(t.clips[i].start.to_f64(),t.scroll_frame,t.px_per_frame)
+        let right = frame_to_x(t.clips[i].end().to_f64(),t.scroll_frame,t.px_per_frame)
+        if x < left-2.0 || x > right+2.0 { continue }
+        let width = std.num.max(right-left,0.0)
+        if x >= left && x <= right {
+            let handle = std.num.min(t.trim_handle_px,width/3.0)
+            if width >= 6.0 && x-left <= handle { return .Some((i,.Start)) }
+            if width >= 6.0 && right-x <= handle { return .Some((i,.End)) }
+            return .Some((i,.Body))
+        }
+        if exterior.is_none() && width >= 6.0 {
+            exterior = .Some((i,if x < left { TimelinePart.Start } else { TimelinePart.End }))
+        }
+    }
+    move exterior
+}
+
+pub fn TimelineState.hit_test(t: TimelineState, lane_x: f32, lane_y: f32) -> TimelineHit {
+    let frame = x_to_frame(lane_x,t.scroll_frame,t.px_per_frame)
+    let .Some(track) = timeline_track_at(t,lane_y) else { return .Empty { frame } }
+    let track_id = t.tracks[track].id.clone()
+    let .Some((i,part)) = timeline_clip_at(t,track,lane_x) else { return .TrackEmpty { track_id:move track_id,frame } }
+    let clip_id = t.clips[i].id.clone()
+    match part {
+        .Start => .ClipTrimStart { track_id:move track_id,clip_id:move clip_id,frame }
+        .End => .ClipTrimEnd { track_id:move track_id,clip_id:move clip_id,frame }
+        .Body => .ClipBody { track_id:move track_id,clip_id:move clip_id,frame }
+    }
+}
+
+pub fn TimelineState.clear_hover(mut t: TimelineState) -> bool {
+    if t.hovered.is_none() { return false }
+    t.hovered = .None
+    true
+}
+
+pub fn TimelineState.update_hover(mut t: TimelineState, lane_x: f32, lane_y: f32) -> bool {
+    let .Some(track) = timeline_track_at(t,lane_y) else { return t.clear_hover() }
+    let .Some((i,_)) = timeline_clip_at(t,track,lane_x) else { return t.clear_hover() }
+    if t.hovered == .Some(i) { return false }
+    t.hovered = .Some(i)
+    true
+}
+
+pub fn TimelineState.hovered_clip(t: TimelineState) -> Option<str> {
+    let .Some(i) = t.hovered else { return .None }
+    .Some(t.clips[i].id.clone())
+}
+
+// Rune Kit Core timeline/state/viewport.rs and paint.rs.
+priv fn timeline_track_height(h: f32) -> f32 {
+    if h.is_finite() { std.num.max(h,16.0) } else { 44.0 }
+}
+
+pub fn TimelineState.set_viewport_size(mut t: TimelineState, size: Point) {
+    t.viewport_width = if size.x.is_finite() { std.num.max(1.0,size.x) } else { 1.0 }
+    t.viewport_height = if size.y.is_finite() { std.num.max(1.0,size.y) } else { 1.0 }
+}
+
+pub fn TimelineState.total_tracks_height(t: TimelineState) -> f32 {
+    let height = 0.0f32
+    for track in t.tracks { height += timeline_track_height(track.height) }
+    height
+}
+
+pub fn TimelineState.set_scroll_y(mut t: TimelineState, y: f32) {
+    if !y.is_finite() {
+        if !t.scroll_y.is_finite() { t.scroll_y = 0.0 }
+        return
+    }
+    let limit = std.num.clamp(t.total_tracks_height()-t.viewport_height,0.0,std.f32.MAX)
+    let next = std.num.clamp(y,0.0,limit)
+    if !t.scroll_y.is_finite() || (next-t.scroll_y).abs() > 0.0001 { t.scroll_y = next }
+}
+
+/// Bands touching either viewport edge count. Emit in clip insertion order,
+/// including clips added before their track, once the track is available.
+pub fn TimelineState.visible_clip_ids(t: TimelineState, overscan_px: f32) -> Vec<str> {
+    if t.clips.is_empty() || t.tracks.is_empty() || !t.viewport_height.is_finite() || t.viewport_height <= 0.0 { return [] }
+    let y = if t.scroll_y.is_finite() { -std.num.max(t.scroll_y,0.0) } else { 0.0 }
+    let first = 0u64
+    let past = 0u64
+    for track in t.tracks {
+        if y > t.viewport_height { break }
+        y += timeline_track_height(track.height)
+        past += 1
+        if y < 0.0 { first = past }
+    }
+    if first == past { return [] }
+    let (start,end) = visible_frame_range(t.scroll_frame,t.px_per_frame,t.viewport_width,overscan_px)
+    let ids: Vec<str> = []
+    for clip in t.clips {
+        if clip.start > end || clip.end() < start { continue }
+        let .Some(i) = t.track_index.lookup(clip.track_id) else { continue }
+        if i >= first && i < past { ids.push(clip.id.clone()) }
+    }
+    move ids
+}
+
+// Headless timeline/transaction.rs and interaction.rs. Preview is read-only
+// with respect to clips. Commit validates the effective delta again.
+@derive(Copy, Eq)
+pub enum RippleScope { ActiveTrack, AllUnlockedTracks }
+
+pub enum TimelineDragKind {
+    Move { clip_id: str, target_track_id: str }
+    TrimStart { clip_id: str, ripple: bool }
+    TrimEnd { clip_id: str, ripple: bool }
+}
+
+pub fn TimelineDragKind.clip_id(kind: TimelineDragKind) -> str {
+    match kind {
+        .Move { clip_id,.. } => clip_id.clone()
+        .TrimStart { clip_id,.. } => clip_id.clone()
+        .TrimEnd { clip_id,.. } => clip_id.clone()
+    }
+}
+
+pub fn TimelineDragKind.is_ripple(kind: TimelineDragKind) -> bool {
+    match kind {
+        .Move { .. } => false
+        .TrimStart { ripple,.. } => ripple
+        .TrimEnd { ripple,.. } => ripple
+    }
+}
+
+@derive(Eq)
+pub enum TimelineRejectReason {
+    TrackLocked { track_id: str }
+    ClipLocked { clip_id: str }
+    OverlapConflict { clip_id: str, blocking_clip_id: str }
+    NegativeFrame { clip_id: str, attempted_start: i64 }
+    BelowMinDuration { clip_id: str, min_duration: i64, attempted_duration: i64 }
+    BeyondSourceMedia { clip_id: str, attempted_in: i64, attempted_end: i64, source_length: i64 }
+    TargetTrackMissing { track_id: str }
+    ClipMissing { clip_id: str }
+    Cancelled
+    Custom(str)
+}
+
+pub struct ClipSnapshot {
+    pub clip_id: str
+    pub track_id: str
+    pub start: i64
+    pub duration: i64
+    pub source_in: i64
+}
+
+pub fn TimelineClip.snapshot(c: TimelineClip) -> ClipSnapshot {
+    ClipSnapshot { clip_id:c.id.clone(),track_id:c.track_id.clone(),start:c.start,duration:c.duration,source_in:c.source_in }
+}
+
+@derive(Eq)
+pub struct ClipDiff {
+    pub clip_id: str
+    pub before_track_id: str
+    pub after_track_id: str
+    pub before_start: i64
+    pub after_start: i64
+    pub before_duration: i64
+    pub after_duration: i64
+    pub before_source_in: i64
+    pub after_source_in: i64
+    pub is_ripple: bool
+}
+
+pub fn ClipDiff.is_noop(d: ClipDiff) -> bool {
+    d.before_track_id == d.after_track_id && d.before_start == d.after_start &&
+        d.before_duration == d.after_duration && d.before_source_in == d.after_source_in
+}
+
+priv fn clip_diff(c: TimelineClip, ripple: bool) -> ClipDiff {
+    ClipDiff { clip_id:c.id.clone(),before_track_id:c.track_id.clone(),after_track_id:c.track_id.clone(),
+        before_start:c.start,after_start:c.start,before_duration:c.duration,after_duration:c.duration,
+        before_source_in:c.source_in,after_source_in:c.source_in,is_ripple:ripple }
+}
+
+pub struct TimelineDragPreview {
+    pub kind: TimelineDragKind
+    pub raw_delta: i64
+    pub delta: i64
+    pub snap: Option<SnapMatch> = .None
+    pub alt_bypass: bool
+    pub primary_diff: ClipDiff
+    pub ripple_diffs: Vec<ClipDiff> = []
+    pub rejection: Option<TimelineRejectReason> = .None
+}
+
+pub fn TimelineDragPreview.is_valid(p: TimelineDragPreview) -> bool { p.rejection.is_none() }
+pub fn TimelineDragPreview.delta_readout(p: TimelineDragPreview) -> str { format_frame_delta(p.delta) }
+
+pub enum TimelineDragTransaction {
+    Begin { id: u64, kind: TimelineDragKind, anchor_frame: i64, snapshot: Vec<ClipSnapshot> }
+    Preview { id: u64, preview: TimelineDragPreview }
+    Commit { id: u64, kind: TimelineDragKind, delta: i64, diffs: Vec<ClipDiff> }
+    Reject { id: u64, kind: TimelineDragKind, reason: TimelineRejectReason, restored: Vec<ClipSnapshot> }
+}
+
+priv struct ClipDrag {
+    priv id: u64
+    priv primary: u64
+    priv kind: TimelineDragKind
+    priv snapshot: Vec<ClipSnapshot>
+    priv preview: Option<TimelineDragPreview> = .None
+    priv validated_by_custom: bool = false
+}
+
+priv fn timeline_downstream(t: TimelineState, c: TimelineClip, primary: TimelineClip) -> bool {
+    if c.id == primary.id || c.start < primary.end() { return false }
+    if t.ripple_scope == .ActiveTrack { return c.track_id == primary.track_id }
+    let .Some(i) = t.track_index.lookup(c.track_id) else { return false }
+    !t.tracks[i].locked
+}
+
+pub fn TimelineState.begin_drag(mut t: TimelineState, kind: TimelineDragKind,
+    anchor_frame: i64) -> Result<TimelineDragTransaction,TimelineRejectReason> {
+    let clip_id = kind.clip_id()
+    let .Some(i) = t.clip_index.lookup(clip_id) else { return .Err(.ClipMissing { clip_id:move clip_id }) }
+    let snapshot: Vec<ClipSnapshot> = [t.clips[i].snapshot()]
+    if kind.is_ripple() {
+        for c in t.clips { if timeline_downstream(t,c,t.clips[i]) { snapshot.push(c.snapshot()) } }
+    }
+    let id = t.next_tx_id
+    t.next_tx_id = if id == std.u64.MAX { 1 } else { id+1 }
+    t.drag = .Some(ClipDrag { id,primary:i,kind:kind.clone(),snapshot:snapshot.clone() })
+    .Ok(TimelineDragTransaction.Begin { id,kind:kind.clone(),anchor_frame,snapshot:move snapshot })
+}
+
+priv fn timeline_track_lock(t: TimelineState, id: str) -> Option<TimelineRejectReason> {
+    let .Some(i) = t.track_index.lookup(id) else { return .Some(.TargetTrackMissing { track_id:id.clone() }) }
+    if t.tracks[i].locked { return .Some(.TrackLocked { track_id:id.clone() }) }
+    .None
+}
+
+priv fn timeline_validate_primary(t: TimelineState, c: TimelineClip, d: ClipDiff, kind: TimelineDragKind) -> Option<TimelineRejectReason> {
+    if c.locked { return .Some(.ClipLocked { clip_id:c.id.clone() }) }
+    if timeline_track_lock(t,c.track_id) is .Some(reason) { return .Some(reason.clone()) }
+    if kind is .Move { .. } {
+        if timeline_track_lock(t,d.after_track_id) is .Some(reason) { return .Some(reason.clone()) }
+    }
+    if d.after_start < 0 { return .Some(.NegativeFrame { clip_id:c.id.clone(),attempted_start:d.after_start }) }
+    if kind is .Move { .. } { return .None }
+    if d.after_duration < c.min_duration {
+        return .Some(.BelowMinDuration { clip_id:c.id.clone(),min_duration:c.min_duration,attempted_duration:d.after_duration })
+    }
+    let end = d.after_source_in.saturating_add(d.after_duration)
+    let length = c.source_length ?? c.source_in.saturating_add(c.duration)
+    if d.after_source_in < 0 || (c.source_length.is_some() && end > length) {
+        return .Some(.BeyondSourceMedia { clip_id:c.id.clone(),attempted_in:d.after_source_in,attempted_end:end,source_length:length })
+    }
+    .None
+}
+
+priv fn timeline_ripple_order(a: ClipDiff, b: ClipDiff) -> std.Ordering {
+    if a.before_start < b.before_start { return .Less }
+    if a.before_start > b.before_start { return .Greater }
+    for i in 0..std.num.min(a.clip_id.len(),b.clip_id.len()) {
+        if a.clip_id.byte(i) < b.clip_id.byte(i) { return .Less }
+        if a.clip_id.byte(i) > b.clip_id.byte(i) { return .Greater }
+    }
+    if a.clip_id.len() < b.clip_id.len() { .Less } else if a.clip_id.len() > b.clip_id.len() { .Greater } else { .Equal }
+}
+
+priv struct ClipInterval {
+    priv track: u64
+    priv start: i64
+    priv end: i64
+    priv index: u64
+}
+
+priv fn timeline_overlap(t: TimelineState, p: TimelineDragPreview) -> Option<TimelineRejectReason> {
+    let affected: Set<u64> = Set.new()
+    let overrides: Map<str,i64> = Map.new()
+    if t.track_index.lookup(p.primary_diff.after_track_id) is .Some(i) { let _ = affected.insert(i) }
+    for d in p.ripple_diffs {
+        if t.track_index.lookup(d.after_track_id) is .Some(i) { let _ = affected.insert(i) }
+        overrides.insert(d.clip_id.clone(),d.after_start)
+    }
+    let spans: Vec<ClipInterval> = []
+    for i in 0..t.clips.len() {
+        let primary = t.clips[i].id == p.primary_diff.clip_id
+        let ti = if primary { t.track_index.lookup(p.primary_diff.after_track_id) } else { t.track_index.lookup(t.clips[i].track_id) }
+        let .Some(track) = ti else { continue }
+        if !affected.contains(track) || t.tracks[track].allow_overlap { continue }
+        let start = if primary { p.primary_diff.after_start } else { overrides.lookup(t.clips[i].id) ?? t.clips[i].start }
+        let duration = if primary { p.primary_diff.after_duration } else { t.clips[i].duration }
+        spans.push(ClipInterval { track,start,end:start.saturating_add(duration),index:i })
+    }
+    spans.sort_by(|a: ClipInterval,b: ClipInterval| -> std.Ordering {
+        if a.track != b.track { return if a.track < b.track { .Less } else { .Greater } }
+        if a.start != b.start { return if a.start < b.start { .Less } else { .Greater } }
+        if a.end != b.end { return if a.end < b.end { .Less } else { .Greater } }
+        if a.index < b.index { .Less } else if a.index > b.index { .Greater } else { .Equal }
+    })
+    for i in 1..spans.len() {
+        if spans[i-1].track != spans[i].track || spans[i].start >= spans[i-1].end { continue }
+        let a = spans[i-1].index
+        let b = spans[i].index
+        if t.clips[a].id == p.primary_diff.clip_id {
+            return .Some(.OverlapConflict { clip_id:t.clips[a].id.clone(),blocking_clip_id:t.clips[b].id.clone() })
+        }
+        return .Some(.OverlapConflict { clip_id:t.clips[b].id.clone(),blocking_clip_id:t.clips[a].id.clone() })
+    }
+    .None
+}
+
+priv fn timeline_evaluate(t: TimelineState, c: TimelineClip, kind: TimelineDragKind, delta: i64) -> TimelineDragPreview {
+    let d = clip_diff(c,false)
+    let shift = delta
+    match kind {
+        .Move { target_track_id,.. } => {
+            d.after_track_id = target_track_id.clone()
+            d.after_start = c.start.saturating_add(delta)
+        }
+        .TrimStart { ripple,.. } => {
+            if !ripple { d.after_start = c.start.saturating_add(delta) }
+            d.after_source_in = c.source_in.saturating_add(delta)
+            d.after_duration = c.duration.saturating_sub(delta)
+            shift = if delta == std.i64.MIN { std.i64.MAX } else { -delta }
+        }
+        .TrimEnd { .. } => { d.after_duration = c.duration.saturating_add(delta) }
+    }
+    let rejection = timeline_validate_primary(t,c,d,kind)
+    let p = TimelineDragPreview { kind:kind.clone(),raw_delta:delta,delta,alt_bypass:false,primary_diff:move d,rejection:move rejection }
+    if kind.is_ripple() && delta != 0 {
+        for other in t.clips {
+            if !timeline_downstream(t,other,c) { continue }
+            let r = clip_diff(other,true)
+            r.after_start = other.start.saturating_add(shift)
+            if p.rejection.is_none() {
+                if other.locked { p.rejection = .Some(.ClipLocked { clip_id:other.id.clone() }) }
+                else if r.after_start < 0 { p.rejection = .Some(.NegativeFrame { clip_id:other.id.clone(),attempted_start:r.after_start }) }
+            }
+            p.ripple_diffs.push(move r)
+        }
+        p.ripple_diffs.sort_by(|a: ClipDiff,b: ClipDiff| -> std.Ordering { timeline_ripple_order(a,b) })
+    }
+    if p.rejection.is_none() { p.rejection = timeline_overlap(t,p) }
+    move p
+}
+
+priv fn timeline_drag_snap(t: TimelineState, c: TimelineClip, kind: TimelineDragKind, raw: f64) -> Option<(i64,SnapMatch)> {
+    if !t.snap.enabled || !raw.is_finite() { return .None }
+    let candidates = t.collect_snap_candidates(c.id)
+    let start = (c.start.to_f64()+raw,c.start)
+    let end = (c.end().to_f64()+raw,c.end())
+    match kind {
+        .Move { .. } => find_best_snap([start,end],candidates,t.px_per_frame,t.snap.threshold_px,false)
+        .TrimStart { .. } => find_best_snap([start],candidates,t.px_per_frame,t.snap.threshold_px,false)
+        .TrimEnd { .. } => find_best_snap([end],candidates,t.px_per_frame,t.snap.threshold_px,false)
+    }
+}
+
+pub fn TimelineState.preview_drag(mut t: TimelineState, raw_delta_f64: f64, target_track_id: Option<str>,
+    alt_bypass: bool, validator: Option<fn(TimelineDragPreview) -> Result<(),str>> = .None) -> Option<TimelineDragTransaction> {
+    let .Some(drag) = t.drag.take() else { return .None }
+    let id = drag.id
+    if target_track_id is .Some(target) && drag.kind is .Move { clip_id,.. } {
+        drag.kind = .Move { clip_id:clip_id.clone(),target_track_id:target.clone() }
+    }
+    let raw = quantize_delta(raw_delta_f64)
+    let snap: Option<(i64,SnapMatch)> = if alt_bypass { .None } else {
+        timeline_drag_snap(t,t.clips[drag.primary],drag.kind,raw_delta_f64)
+    }
+    let delta = raw
+    if snap is .Some(hit) { delta = hit.0 }
+    let preview = timeline_evaluate(t,t.clips[drag.primary],drag.kind,delta)
+    preview.raw_delta = raw
+    preview.alt_bypass = alt_bypass
+    if snap is .Some(hit) { preview.snap = .Some(hit.1.clone()) }
+    if preview.is_valid() && validator is .Some(validate) {
+        if validate(preview) is .Err(message) { preview.rejection = .Some(.Custom(message.clone())) }
+    }
+    drag.validated_by_custom = validator.is_some() && preview.is_valid()
+    drag.preview = .Some(preview.clone())
+    t.drag = .Some(move drag)
+    .Some(TimelineDragTransaction.Preview { id,preview:move preview })
+}
+
+pub fn TimelineState.reject_drag(mut t: TimelineState, reason: TimelineRejectReason) -> Option<TimelineDragTransaction> {
+    let .Some(drag) = t.drag.take() else { return .None }
+    .Some(TimelineDragTransaction.Reject { id:drag.id,kind:drag.kind.clone(),reason:reason.clone(),restored:drag.snapshot.clone() })
+}
+
+priv fn timeline_same_diffs(a: TimelineDragPreview, b: TimelineDragPreview) -> bool {
+    if a.primary_diff != b.primary_diff || a.ripple_diffs.len() != b.ripple_diffs.len() { return false }
+    for i in 0..a.ripple_diffs.len() { if a.ripple_diffs[i] != b.ripple_diffs[i] { return false } }
+    true
+}
+
+pub fn TimelineState.commit_drag(mut t: TimelineState) -> Option<TimelineDragTransaction> {
+    let .Some(drag) = t.drag.take() else { return .None }
+    let .Some(p) = drag.preview else {
+        return .Some(TimelineDragTransaction.Reject { id:drag.id,kind:drag.kind.clone(),reason:.Cancelled,restored:drag.snapshot.clone() })
+    }
+    if p.rejection is .Some(reason) {
+        return .Some(TimelineDragTransaction.Reject { id:drag.id,kind:drag.kind.clone(),reason:reason.clone(),restored:drag.snapshot.clone() })
+    }
+    let valid = timeline_evaluate(t,t.clips[drag.primary],drag.kind,p.delta)
+    if valid.rejection is .Some(reason) {
+        return .Some(TimelineDragTransaction.Reject { id:drag.id,kind:drag.kind.clone(),reason:reason.clone(),restored:drag.snapshot.clone() })
+    }
+    if drag.validated_by_custom && !timeline_same_diffs(valid,p) {
+        return .Some(TimelineDragTransaction.Reject { id:drag.id,kind:drag.kind.clone(),
+            reason:.Custom("drag preview changed after custom validation"),restored:drag.snapshot.clone() })
+    }
+    let diffs: Vec<ClipDiff> = []
+    if !valid.primary_diff.is_noop() { diffs.push(valid.primary_diff.clone()) }
+    for d in valid.ripple_diffs { if !d.is_noop() { diffs.push(d.clone()) } }
+    for d in diffs {
+        let .Some(i) = t.clip_index.lookup(d.clip_id) else { continue }
+        t.clips[i].track_id = d.after_track_id.clone()
+        t.clips[i].start = d.after_start
+        t.clips[i].duration = d.after_duration
+        t.clips[i].source_in = d.after_source_in
+    }
+    .Some(TimelineDragTransaction.Commit { id:drag.id,kind:drag.kind.clone(),delta:p.delta,diffs:move diffs })
+}
+
+/// Remap insertion-order indices after removal. A drag follows its clip ID
+/// across unrelated removals and ends immediately if its primary disappears.
+priv fn timeline_reindex(mut t: TimelineState) {
+    t.clip_index.clear()
+    for i in 0..t.clips.len() { t.clip_index.insert(t.clips[i].id.clone(),i) }
+    if t.drag.take() is .Some(drag) {
+        if t.clip_index.lookup(drag.kind.clip_id()) is .Some(i) {
+            drag.primary = i
+            t.drag = .Some(move drag)
+        }
+    }
+}
+
+pub fn TimelineState.remove_clip(mut t: TimelineState, id: str) -> Option<TimelineClip> {
+    let .Some(i) = t.clip_index.lookup(id) else { return .None }
+    let _ = t.selected.remove(id)
+    if t.hovered is .Some(h) {
+        if h == i { t.hovered = .None }
+        else if h > i { t.hovered = .Some(h-1) }
+    }
+    for j in i+1..t.clips.len() { t.clips.swap(j-1,j) }
+    let removed: Option<TimelineClip> = try t.clips.pop()
+    timeline_reindex(mut t)
+    move removed
+}
+
+pub fn TimelineState.remove_track(mut t: TimelineState, id: str) -> Option<TimelineTrack> {
+    let .Some(i) = t.track_index.lookup(id) else { return .None }
+    let _ = t.track_index.remove(id)
+    for j in i+1..t.tracks.len() {
+        t.tracks.swap(j-1,j)
+        t.track_index.insert(t.tracks[j-1].id.clone(),j-1)
+    }
+    let removed: Option<TimelineTrack> = try t.tracks.pop()
+    let hovered = t.hovered_clip()
+    let write = 0u64
+    for read in 0..t.clips.len() {
+        if t.clips[read].track_id == id { let _ = t.selected.remove(t.clips[read].id); continue }
+        if read != write { t.clips.swap(read,write) }
+        write += 1
+    }
+    t.clips.truncate(write)
+    timeline_reindex(mut t)
+    if hovered is .Some(key) { t.hovered = t.clip_index.lookup(key) }
+    let max_y = std.num.clamp(t.total_tracks_height()-t.viewport_height,0.0,std.f32.MAX)
+    t.scroll_y = if t.scroll_y.is_finite() { std.num.clamp(t.scroll_y,0.0,max_y) } else { 0.0 }
+    move removed
+}
+
+pub fn TimelineState.is_clip_selected(t: TimelineState, id: str) -> bool { t.selected.contains(id) }
+
+pub fn TimelineState.selected_clips(t: TimelineState) -> Vec<str> {
+    let ids = Vec.with_capacity<str>(t.selected.len())
+    for c in t.clips { if t.selected.contains(c.id) { ids.push(c.id.clone()) } }
+    ids.sort()
+    move ids
+}
+
+pub fn TimelineState.select_clip(mut t: TimelineState, id: str, additive: bool) -> bool {
+    if t.clip_index.lookup(id).is_none() { return false }
+    if additive {
+        if t.selected.remove(id) { return true }
+    } else {
+        if t.selected.len() == 1 && t.selected.contains(id) { return false }
+        t.selected.clear()
+    }
+    t.selected.insert(id.clone())
+}
+
+pub fn TimelineState.clear_selection(mut t: TimelineState) -> bool {
+    if t.selected.is_empty() { return false }
+    t.selected.clear()
+    true
+}
+
+pub fn ClipSnapshot.end(c: ClipSnapshot) -> i64 { c.start.saturating_add(c.duration) }
+pub fn ClipDiff.after_end(d: ClipDiff) -> i64 { d.after_start.saturating_add(d.after_duration) }
+
+pub fn TimelineDragPreview.all_diffs(p: TimelineDragPreview) -> Vec<ClipDiff> {
+    let diffs = Vec.with_capacity<ClipDiff>(1+p.ripple_diffs.len())
+    diffs.push(p.primary_diff.clone())
+    for d in p.ripple_diffs { diffs.push(d.clone()) }
+    move diffs
+}

@@ -4,13 +4,19 @@ namespace salty
 // and rune-headless/{navigation_stack,app_bar} (MIT, Anomaly 2026, see NOTICE.md).
 
 /// Use the allocated content width. At exact fit the panes remain adjacent.
+/// A positive finite stacked_master_max_height clips only the stacked master.
 pub fn master_detail(width: f32, move master: El, move detail: El,
-    sidebar: f32 = 240.0, minimum: f32 = 340.0, gap: f32 = 16.0) -> El {
+    sidebar: f32 = 240.0, minimum: f32 = 340.0, gap: f32 = 16.0,
+    stacked_master_max_height: f32 = 0.0) -> El {
     let left = if sidebar.is_finite() { positive_size(sidebar) } else { 240.0 }
     let space = if gap.is_finite() { positive_size(gap) } else { 16.0 }
     let right = if minimum.is_finite() { positive_size(minimum) } else { 340.0 }
     let threshold = std.num.min(left.to_f64()+space.to_f64()+right.to_f64(),std.f32.MAX.to_f64()).to_f32()
     let panes = if positive_size(width) > 0.0 && width < threshold {
+        if stacked_master_max_height.is_finite() && stacked_master_max_height > 0.0 {
+            master.height_cap = stacked_master_max_height
+            master.mask = true
+        }
         col().child(master.w(-1.0).grow(0.0)).child(detail.w(-1.0))
     } else {
         row().child(master.w(left).grow(0.0)).child(detail.w(-1.0).grow())
@@ -24,39 +30,239 @@ pub fn master_detail(width: f32, move master: El, move detail: El,
 
 priv struct ReturnPage { priv id: u64, priv focus: str }
 
+/// Back gesture thresholds in DIPs, DIPs per second and fractions of page width.
+@derive(Copy)
+pub struct NavigationSwipeConfig {
+    pub edge_width: f32 = 24.0
+    pub commit_progress: f32 = 0.35
+    pub commit_velocity: f32 = 300.0
+    pub min_flick_progress: f32 = 0.05
+    pub underlay_parallax: f32 = 0.30
+    pub max_scrim_opacity: f32 = 0.14
+}
+
+priv fn nav_fraction(value: f32, fallback: f32) -> f32 {
+    if value.is_finite() { std.num.clamp(value,0.0,1.0) } else { fallback }
+}
+
+/// Clamp progress and opacity fractions and replace nonfinite settings with defaults.
+pub fn NavigationSwipeConfig.sanitized(cfg: NavigationSwipeConfig) -> NavigationSwipeConfig {
+    NavigationSwipeConfig {
+        edge_width: if cfg.edge_width.is_finite() { positive_size(cfg.edge_width) } else { 24.0 },
+        commit_progress: nav_fraction(cfg.commit_progress,0.35),
+        commit_velocity: if cfg.commit_velocity.is_finite() { positive_size(cfg.commit_velocity) } else { 300.0 },
+        min_flick_progress: nav_fraction(cfg.min_flick_progress,0.05),
+        underlay_parallax: nav_fraction(cfg.underlay_parallax,0.30),
+        max_scrim_opacity: nav_fraction(cfg.max_scrim_opacity,0.14)
+    }
+}
+
+/// Decide a pop from fractional travel and release velocity in DIPs per second.
+pub fn NavigationSwipeConfig.should_commit(cfg: NavigationSwipeConfig, progress: f32, velocity: f32) -> bool {
+    let c = cfg.sanitized()
+    let p = nav_fraction(progress,0.0)
+    let v = if velocity.is_finite() { velocity } else { 0.0 }
+    if c.commit_velocity > 0.0 && v <= -c.commit_velocity { return false }
+    p >= c.commit_progress || (c.commit_velocity > 0.0 && p >= c.min_flick_progress && v >= c.commit_velocity)
+}
+
+/// Page translations in DIPs and the opacity of the dimming layer below the top page.
+@derive(Copy)
+pub struct NavigationOffsets {
+    pub top_x: f32
+    pub underlay_x: f32
+    pub scrim_opacity: f32
+}
+
+/// Horizontal translations and underlay opacity for a pop gesture.
+pub fn page_offsets(progress: f32, width: f32, config: NavigationSwipeConfig, rtl: bool) -> NavigationOffsets {
+    let c = config.sanitized()
+    let p = nav_fraction(progress,0.0)
+    let w = positive_size(width)
+    let directed_width = if rtl { -w } else { w }
+    NavigationOffsets { top_x: directed_width*p+0.0, underlay_x: -directed_width*c.underlay_parallax*(1.0-p)+0.0,
+        scrim_opacity: c.max_scrim_opacity*(1.0-p)+0.0 }
+}
+
+@derive(Copy)
+priv struct NavSwipe {
+    priv width: f32 = 0.0
+    priv offset: f32 = 0.0
+    priv velocity: f32 = 0.0
+    priv sampled: bool = false
+    priv last_move: f64 = 0.0
+    priv last_time: f64 = 0.0
+}
+
+/// Most recent change to the active route, independent of gesture tracking.
+@derive(Copy, Eq)
+pub enum NavigationDirection { Push, Pop, Replace }
+
 /// App-owned route history. Keep the same host across page changes.
 pub struct Navigation {
     priv current: u64
     priv history: Vec<ReturnPage> = []
+    priv swipe: NavSwipe = .{}
+    priv config: NavigationSwipeConfig = .{}
+    priv direction: Option<NavigationDirection> = .None
     priv version: u64 = 0
     priv target: str = ""
 }
 
 /// Start on the root page with no return destinations.
 pub fn Navigation.new(root: u64) -> Navigation { Navigation { current: root } }
+
+/// Restore ordered route IDs without replaying pushes or requesting focus.
+pub fn Navigation.with_entries(ids: [u64]) -> Option<Navigation> {
+    if ids.is_empty() { return .None }
+    let last = ids.len()-1
+    let nav = Navigation.new(ids[last])
+    for i in 0..last { nav.history.push(.{ id: ids[i],focus: "" }) }
+    .Some(move nav)
+}
+
+/// Snapshot the current routes in root-to-top order, including duplicates.
+pub fn Navigation.entries(nav: Navigation) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for page in nav.history { ids.push(page.id) }
+    ids.push(nav.current)
+    move ids
+}
+
 /// ID of the page to build on this paint.
 pub fn Navigation.top(nav: Navigation) -> u64 { nav.current }
 /// Count the current page and every page reachable by going back.
 pub fn Navigation.depth(nav: Navigation) -> u64 { nav.history.len()+1 }
+/// Last successful stack mutation. Restored history starts with no direction.
+pub fn Navigation.last_direction(nav: Navigation) -> Option<NavigationDirection> { nav.direction }
+/// One increment per route change, including one for a multi-page return.
+pub fn Navigation.focus_generation(nav: Navigation) -> u64 { nav.version }
+/// Original destination, including when the root itself has been replaced.
+pub fn Navigation.root(nav: Navigation) -> u64 {
+    if nav.history.is_empty() { nav.current } else { nav.history[0].id }
+}
+/// Whether Back can return to a previous page.
+pub fn Navigation.can_pop(nav: Navigation) -> bool { !nav.history.is_empty() }
+/// Page immediately below the top, if any.
+pub fn Navigation.previous(nav: Navigation) -> Option<u64> {
+    if nav.history.is_empty() { .None } else { .Some(nav.history[nav.history.len()-1].id) }
+}
+
+/// Swap the current page without adding a Back destination.
+pub fn Navigation.replace(mut nav: Navigation, id: u64, target: str = "") -> u64 {
+    let prior = nav.current
+    nav.swipe = .{}
+    nav.current = id
+    nav.direction = .Some(.Replace)
+    nav.version = nav.version.wrapping_add(1)
+    nav.target = target.clone()
+    prior
+}
 
 /// Save the invoking control and request focus on the destination after mounting.
 pub fn Navigation.push(mut nav: Navigation, id: u64, origin: str, target: str) {
     nav.history.push(.{ id: nav.current,focus: origin.clone() })
-    nav.current = id
-    nav.version += 1
-    nav.target = target.clone()
+    let _ = nav.replace(id,target)
+    nav.direction = .Some(.Push)
 }
 
 /// Let an enclosing handler process Back when already at the root.
 pub fn Navigation.pop(mut nav: Navigation) -> bool {
     let prior: Option<ReturnPage> = try nav.history.pop()
     if prior is .Some(previous) {
+        nav.swipe = .{}
         nav.current = previous.id
-        nav.version += 1
+        nav.direction = .Some(.Pop)
+        nav.version = nav.version.wrapping_add(1)
         nav.target = previous.focus.clone()
         return true
     }
     false
+}
+
+/// Set and sanitize thresholds and layer geometry for leading-edge navigation.
+pub fn Navigation.set_swipe_config(mut nav: Navigation, config: NavigationSwipeConfig) {
+    nav.config = config.sanitized()
+}
+/// Read the active thresholds and layer settings.
+pub fn Navigation.swipe_config(nav: Navigation) -> NavigationSwipeConfig { nav.config }
+/// Whether a leading-edge Back gesture is in progress.
+pub fn Navigation.is_swiping(nav: Navigation) -> bool { nav.swipe.width > 0.0 }
+/// Travel toward dismissal in DIPs, or zero when idle.
+pub fn Navigation.swipe_offset(nav: Navigation) -> f32 { nav.swipe.offset }
+/// Filtered travel velocity in DIPs per second during a swipe.
+pub fn Navigation.swipe_velocity(nav: Navigation) -> f32 { nav.swipe.velocity }
+/// Fraction of the current width traversed during a swipe, or zero when idle.
+pub fn Navigation.swipe_progress(nav: Navigation) -> f32 {
+    if nav.is_swiping() { nav.swipe.offset/nav.swipe.width } else { 0.0 }
+}
+
+/// Start a leading-edge gesture. Supply monotonic seconds throughout the gesture.
+pub fn Navigation.begin_swipe(mut nav: Navigation, width: f32, now: f64) -> bool {
+    if !nav.can_pop() { return false }
+    let t = if now.is_finite() { now } else { 0.0 }
+    nav.swipe = .{ width: if positive_size(width) > 0.0 { width } else { 1.0 },last_move: t,last_time: t }
+    true
+}
+
+/// Offset is travel toward dismissal, positive in either reading direction.
+pub fn Navigation.update_swipe(mut nav: Navigation, offset: f32, width: f32, now: f64) {
+    if !nav.is_swiping() || !now.is_finite() || now < nav.swipe.last_time { return }
+    let dt = now-nav.swipe.last_time
+    if positive_size(width) > 0.0 { nav.swipe.width = width }
+    let x = std.num.clamp(if offset.is_finite() { offset } else { nav.swipe.offset },0.0,nav.swipe.width)
+    let delta = x-nav.swipe.offset
+    if delta.abs() >= 0.0001 {
+        if dt >= 0.0001 {
+            let speed = delta/dt.to_f32()
+            nav.swipe.velocity = if nav.swipe.sampled { nav.swipe.velocity*(1.0-0.65)+speed*0.65 } else { speed }
+            nav.swipe.sampled = true
+        }
+        nav.swipe.last_move = now
+    } else if now-nav.swipe.last_move > 0.12 {
+        nav.swipe.velocity = 0.0
+        nav.swipe.sampled = false
+    }
+    nav.swipe.offset = x
+    nav.swipe.last_time = now
+}
+
+/// Commit at most one Back. Without explicit velocity a pause expires a flick.
+pub fn Navigation.end_swipe(mut nav: Navigation, velocity: Option<f32>, cancelled: bool, now: f64) -> bool {
+    if !nav.is_swiping() { return false }
+    let t = if now.is_finite() { now } else { 0.0 }
+    let v = velocity ?? (if t-nav.swipe.last_move > 0.12 { 0.0 } else { nav.swipe.velocity })
+    let commit = !cancelled && nav.config.should_commit(nav.swipe_progress(),v)
+    nav.swipe = .{}
+    commit && nav.pop()
+}
+
+// Preserve removal order and restore only the surviving page's invoker.
+priv fn return_to_page(mut nav: Navigation, index: u64) -> Vec<u64> {
+    let removed: Vec<u64> = []
+    if index >= nav.history.len() { return move removed }
+    let first = index+1
+    for i in first..nav.history.len() { removed.push(nav.history[i].id) }
+    removed.push(nav.current)
+    nav.history.truncate(index+1)
+    let _ = nav.pop()
+    move removed
+}
+
+/// Remove every page above the root, oldest first.
+pub fn Navigation.pop_to_root(mut nav: Navigation) -> Vec<u64> {
+    return_to_page(mut nav,0)
+}
+
+/// Return to the nearest match. Missing IDs and the current page are inert.
+pub fn Navigation.pop_to(mut nav: Navigation, id: u64) -> Vec<u64> {
+    if nav.current == id { return [] }
+    let i = nav.history.len()
+    while i > 0 {
+        i -= 1
+        if nav.history[i].id == id { return return_to_page(mut nav,i) }
+    }
+    []
 }
 
 @derive(Copy)
@@ -73,13 +279,40 @@ priv struct NavFocus {
     priv pointer: bool = false
 }
 
-/// Call before showing the tree. Resolve the logical focus ID only on route
-/// changes, so a later repaint respects Tab and pointer focus.
-pub fn Navigation.page(nav: Navigation, mut f: Frame, host: u64, move body: El) -> El {
+// A return target may have disappeared or become disabled while its page
+// was offscreen. Check only on navigation when there is a second candidate.
+// Leave geometry, clipping, focus ownership and guarded pages to paint.
+priv fn nav_view_target(v: View, id: str, depth: u64) -> bool {
+    if depth > 96 || v.style.disabled || v.kind is .Reveal(false) { return false }
+    if v.logical == id && accepts_action(v) { return true }
+    for child in v.children {
+        if nav_view_target(child,id,depth+1) { return true }
+    }
+    false
+}
+
+priv fn nav_body_target(e: El, id: str, depth: u64) -> bool {
+    if depth > 96 || !e.open || e.inactive || e.alpha <= 0.0 { return false }
+    if e.logical == id && e.has_press { return true }
+    if e.widget is .Some(v) && nav_view_target(v,id,0) { return true }
+    for child in e.children {
+        if nav_body_target(child,id,depth+1) { return true }
+    }
+    false
+}
+
+/// Call before showing the tree. On a route change, use initial_focus when
+/// the specified destination or returning control is absent or disabled.
+/// A later repaint respects Tab and pointer focus.
+pub fn Navigation.page(nav: Navigation, mut f: Frame, host: u64, move body: El, initial_focus: str = "") -> El {
     let token = "?nav/$host"
     let last = if f.saved_keys is .Some(keys) { keys.lookup(token) } else { f.ids.keys.lookup(token) }
-    if nav.version != 0 && last != .Some(nav.version) && !nav.target.is_empty() {
-        f.nav_focus.push(NavFocus { host, target: nav.target.clone() })
+    if nav.direction.is_some() && last != .Some(nav.version) {
+        let fallback = has_name(initial_focus) && initial_focus != nav.target &&
+            (!has_name(nav.target) || !nav_body_target(body,nav.target,0))
+        if fallback || has_name(nav.target) {
+            f.nav_focus.push(NavFocus { host, target: if fallback { initial_focus.clone() } else { nav.target.clone() } })
+        }
     }
     f.ids.live.insert(move token,nav.version)
     let screen = page(host,nav.version,move body)
@@ -158,42 +391,177 @@ priv fn end_page_focus(mut f: Frame, host: u64, first_target: u64) {
     }
 }
 
-/// Header with a permanently visible row and a scroll-driven collapsible region.
+/// Choose a fully collapsible header, a reserved lower row or an always visible bar.
+@derive(Copy, Eq)
+pub enum AppBarMode { EnterAlways, CollapseToPinnedRow, Pinned }
+
+/// Active mode, DIP dimensions and thresholds after input normalization.
+@derive(Copy)
+pub struct AppBarConfig {
+    pub mode: AppBarMode = .EnterAlways
+    pub collapsible_height: f32 = 56.0
+    pub pinned_height: f32 = 0.0
+    pub hide_threshold: f32 = 8.0
+    pub show_threshold: f32 = 4.0
+    pub snap_threshold: f32 = 0.5
+}
+
+/// Header with an optional pinned row and a scroll-driven collapsible region.
 pub struct AppBar {
     priv extent: f32
     priv pinned: f32
+    priv mode: AppBarMode
+    priv hide: f32
+    priv show: f32
+    priv snap: f32
+    priv focused: bool = false
+    priv keep: bool = false
     priv last: Option<f32> = .None
     priv pending: f32 = 0.0
     priv hidden: f32 = 0.0
 }
 
 /// Reserve pinned DIPs below a collapsible region of the given height.
-pub fn AppBar.new(height: f32 = 56.0, pinned: f32 = 0.0) -> AppBar {
+pub fn AppBar.new(height: f32 = 56.0, pinned: f32 = 0.0, hide_threshold: f32 = 8.0,
+    show_threshold: f32 = 4.0, snap_threshold: f32 = 0.5) -> AppBar {
     let extent = if height.is_finite() { positive_size(height) } else { 56.0 }
-    AppBar { extent,pinned: positive_size(pinned) }
+    let mode = if positive_size(pinned) > 0.0 { AppBarMode.CollapseToPinnedRow } else { AppBarMode.EnterAlways }
+    AppBar { extent,pinned: positive_size(pinned),mode,
+        hide: if hide_threshold.is_finite() { positive_size(hide_threshold) } else { 8.0 },
+        show: if show_threshold.is_finite() { positive_size(show_threshold) } else { 4.0 },
+        snap: if snap_threshold.is_finite() { std.num.clamp(snap_threshold,0.0,1.0) } else { 0.5 } }
+}
+
+/// Read the effective thresholds and row dimensions, including the current mode.
+pub fn AppBar.config(bar: AppBar) -> AppBarConfig {
+    AppBarConfig { mode:bar.mode,collapsible_height:bar.extent,pinned_height:bar.pinned,
+        hide_threshold:bar.hide,show_threshold:bar.show,snap_threshold:bar.snap }
+}
+
+/// Report whether focus, a visibility override or pinned mode prevents collapse.
+pub fn AppBar.is_forced_shown(bar: AppBar) -> bool { bar.focused || bar.keep || bar.mode == .Pinned }
+
+priv fn reveal_bar(mut bar: AppBar) { bar.hidden = 0.0; bar.pending = 0.0 }
+
+/// Reveal the header when a descendant gains focus and release that override on exit.
+pub fn AppBar.focus_within(mut bar: AppBar, within: bool) {
+    bar.focused = within
+    if within { reveal_bar(mut bar) }
+}
+
+/// Hold the header open independently of focus until this override is cleared.
+pub fn AppBar.set_keep_shown(mut bar: AppBar, keep: bool) {
+    bar.keep = keep
+    if keep { reveal_bar(mut bar) }
+}
+
+/// Switch scroll behavior without losing the baseline. Pinned mode reveals both rows.
+pub fn AppBar.set_mode(mut bar: AppBar, mode: AppBarMode) {
+    bar.mode = mode
+    if mode == .Pinned { reveal_bar(mut bar) }
+}
+
+/// Return the hidden fraction of the collapsible region, from zero to one.
+pub fn AppBar.collapse_fraction(bar: AppBar) -> f32 {
+    if bar.extent > 0.0 { bar.hidden/bar.extent } else { 0.0 }
+}
+
+/// Return the vertical translation of the collapsing row in DIPs, zero when expanded.
+pub fn AppBar.offset_y(bar: AppBar) -> f32 {
+    -bar.collapse_fraction()*bar.extent
 }
 
 /// Visible header height in DIPs, including its pinned portion.
-pub fn AppBar.height(bar: AppBar) -> f32 { bar.pinned+(bar.extent-bar.hidden) }
+pub fn AppBar.height(bar: AppBar) -> f32 {
+    let row = if bar.mode == .EnterAlways { 0.0 } else { bar.pinned }
+    row+(bar.extent-bar.hidden)
+}
 
-/// Feed clamped viewport offsets. A restore updates only the baseline.
+/// Feed direct or momentum offsets with an optional viewport limit. A restore updates only the baseline.
 /// Keep the header shown during focus within it or an accessibility override.
-pub fn AppBar.scroll(mut bar: AppBar, offset: f32, restore: bool = false, keep_shown: bool = false) {
-    if keep_shown { bar.hidden = 0.0; bar.pending = 0.0 }
+pub fn AppBar.scroll(mut bar: AppBar, offset: f32, restore: bool = false, keep_shown: bool = false,
+    max_y: f32 = std.f32.MAX) {
+    if keep_shown { reveal_bar(mut bar) }
     if !offset.is_finite() { return }
-    let y = positive_size(offset)
+    let y = if max_y.is_finite() { std.num.min(positive_size(offset),positive_size(max_y)) } else { positive_size(offset) }
     let delta = y-(bar.last ?? y)
     bar.last = .Some(y)
-    if keep_shown || restore { bar.pending = 0.0; return }
+    if keep_shown || restore || bar.is_forced_shown() || bar.extent == 0.0 { bar.pending = 0.0; return }
     if delta == 0.0 { return }
     if (delta > 0.0) != (bar.pending > 0.0) { bar.pending = 0.0 }
-    let travel = bar.pending+delta
-    bar.pending = std.num.clamp(travel,-4.0,8.0)
-    bar.hidden = std.num.clamp(bar.hidden+(travel-bar.pending),0.0,std.num.min(y,bar.extent))
+    // Once moving, apply the raw delta. Adding and subtracting a large
+    // threshold here would discard small momentum increments.
+    let threshold = if delta > 0.0 { bar.hide } else { bar.show }
+    let moving = if delta > 0.0 { bar.hidden > 0.0 && bar.pending >= threshold }
+        else { bar.hidden < bar.extent && -bar.pending >= threshold }
+    let applied = delta
+    if !moving {
+        let prior = bar.pending.abs()
+        bar.pending += delta
+        let excess = std.num.max(0.0,bar.pending.abs()-std.num.max(threshold,prior))
+        applied = if delta > 0.0 { excess } else { -excess }
+    }
+    bar.hidden = std.num.clamp(bar.hidden+applied,0.0,std.num.min(y,bar.extent))
 }
 
 /// Snap after scrolling ends, keeping the header visible near the start.
 pub fn AppBar.settle(mut bar: AppBar) {
     bar.pending = 0.0
-    bar.hidden = if (bar.last ?? 0.0) >= bar.extent && bar.hidden >= bar.extent*0.5 { bar.extent } else { 0.0 }
+    if bar.is_forced_shown() { return }
+    bar.hidden = if (bar.last ?? 0.0) >= bar.extent && bar.collapse_fraction() >= bar.snap { bar.extent } else { 0.0 }
+}
+
+/// Share the viewport's source classification with PullToRefresh.
+@derive(Copy)
+pub enum AppBarEvent {
+    Scroll { offset_y: f32, max_y: f32, source: PullSource }
+    Settle, FocusWithin(bool), SetKeepShown(bool), SetMode(AppBarMode)
+}
+
+/// Apply the optional snap target before publishing the changed fraction.
+@derive(Copy)
+pub struct AppBarEffects {
+    pub snap_to: Option<f32> = .None
+    pub collapse_changed: Option<f32> = .None
+}
+
+/// Apply a scroll, settle, focus or mode event and report changes to the collapse fraction.
+pub fn AppBar.step(mut bar: AppBar, event: AppBarEvent) -> AppBarEffects {
+    let before = bar.collapse_fraction()
+    match event {
+        .Scroll { offset_y, max_y, source } => {
+            bar.scroll(offset_y,source != .Direct && source != .Momentum,false,max_y)
+        }
+        .Settle => { bar.settle() }
+        .FocusWithin(within) => { bar.focus_within(within) }
+        .SetKeepShown(keep) => { bar.set_keep_shown(keep) }
+        .SetMode(mode) => { bar.set_mode(mode) }
+    }
+    let after = bar.collapse_fraction()
+    let effects = AppBarEffects {}
+    if (after-before).abs() > std.f32.EPSILON {
+        effects.collapse_changed = .Some(after)
+        if event is .Settle { effects.snap_to = .Some(after) }
+    }
+    move effects
+}
+
+/// Observe a committed scrolling column and its direct header row. Descendant
+/// controls share that row's identity even when a sticky header paints last.
+/// Use one bar per viewport and send Settle after the final motion sample.
+pub fn AppBar.observe(mut bar: AppBar, f: Frame, viewport: u64, header: u64, source: PullSource) -> AppBarEffects {
+    for pane in f.scrolls {
+        if pane.key != viewport || !pane.active { continue }
+        let within = header != 0 && f.focused && f.focus != 0 && pane.stops.any({ stop =>
+            stop.key == f.focus && stop.row < pane.keys.len() && pane.keys[stop.row] == header
+        })
+        let focus = bar.step(.FocusWithin(within))
+        let update = bar.step(.Scroll { offset_y:pane.info.offset,max_y:pane.info.limit(),source })
+        if focus.collapse_changed.is_some() { return focus }
+        return update
+    }
+    // A remounted viewport starts with a fresh baseline, like a restore.
+    bar.last = .None
+    bar.pending = 0.0
+    bar.step(.FocusWithin(false))
 }

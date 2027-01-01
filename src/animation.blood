@@ -28,10 +28,13 @@ priv fn Properties.find<T>(p: Properties<T>, key: u64, id: u64) -> Option<u64> {
 }
 
 @derive(Copy)
-priv struct BoxMotion { priv x: Motion, priv y: Motion, priv w: Motion, priv h: Motion }
+priv struct BoxMotion { priv x: Motion, priv y: Motion, priv right: Motion, priv bottom: Motion, priv width: f32, priv height: f32 }
 
 priv fn BoxMotion.rect(m: BoxMotion) -> Rect {
-    Rect.new(m.x.value(), m.y.value(), std.num.max(0.0, m.w.value()), std.num.max(0.0, m.h.value()))
+    // Keep exact resting sizes even when a large origin loses low bits on addition.
+    let w = if m.x.active() || m.right.active() { m.right.value()-m.x.value() } else { m.width }
+    let h = if m.y.active() || m.bottom.active() { m.bottom.value()-m.y.value() } else { m.height }
+    Rect.new(m.x.value(), m.y.value(), std.num.max(0.0,w), std.num.max(0.0,h))
 }
 
 @derive(Copy)
@@ -63,7 +66,29 @@ priv struct CaptionMotion {
     priv progress: Motion
 }
 
+// Rune 4db55851, rune-motion/store/lanes.rs and rune-el/runtime/anim_completion.rs.
+// Completion tokens belong to a target change and survive repeated declarations.
+@derive(Copy)
+pub struct MotionEvent {
+    pub key: u64
+    pub property: u64
+    pub token: u64
+    pub finished: bool = false
+}
+
+@derive(Copy)
+priv struct ScalarCompletion {
+    priv event: MotionEvent
+    priv target: f32
+    priv slot: u64
+    priv cancelled: bool = false
+}
+
 priv struct FrameAnimation {
+    priv completions: Vec<ScalarCompletion> = []
+    priv pending_completions: Vec<ScalarCompletion> = []
+    priv events: Vec<MotionEvent> = []
+    priv events_head: u64 = 0
     priv scalars: Properties<Motion> = .{}
     priv boxes: Properties<BoxMotion> = .{}
     priv colors: Properties<TintMotion> = .{}
@@ -76,8 +101,10 @@ priv struct FrameAnimation {
     priv pending_text: std.bytes.Bytes
     priv interval: u64 = 16666667
     priv painted_ns: u64 = 0
+    priv presented_ns: Option<u64> = .None
     priv due: Option<u64> = .None
     priv served: Option<u64> = .None
+    priv refresh_due: Option<u64> = .None
     priv playing: bool = false
     priv waiting: Option<u64> = .None
 }
@@ -87,6 +114,9 @@ priv fn new_animation() -> FrameAnimation {
 }
 
 priv fn begin_animation(mut a: FrameAnimation) {
+    // Discard takeovers from an abandoned measurement pass.
+    for c in mut a.completions { c.cancelled = false }
+    a.pending_completions.clear()
     a.scalars.next.clear()
     a.boxes.next.clear()
     a.colors.next.clear()
@@ -100,9 +130,115 @@ priv fn begin_animation(mut a: FrameAnimation) {
     a.waiting = .None
 }
 
+/// Borrow the retained scalar completions without consuming them.
+pub fn Frame.motion_events(f: Frame) -> [MotionEvent] {
+    f.animation.events.view_of()[f.animation.events_head..]
+}
+
+// Rune runtime/motion/completion.rs advances a head on overflow and
+// compacts once per 1024 evictions, keeping the borrowed view contiguous.
+priv fn compact_motion_events(mut a: FrameAnimation) {
+    if a.events_head == 0 { return }
+    let count = a.events.len() - a.events_head
+    for i in 0..count { a.events[i] = a.events[i+a.events_head] }
+    a.events.truncate(count)
+    a.events_head = 0
+}
+
+/// Drain scalar completion events in commit order. Only the latest 1024 are retained.
+pub fn Frame.take_motion_events(mut f: Frame) -> Vec<MotionEvent> {
+    compact_motion_events(mut f.animation)
+    let events: Vec<MotionEvent> = []
+    std.mem.swap(mut events,mut f.animation.events)
+    move events
+}
+
+priv fn record_motion_event(mut a: FrameAnimation, e: MotionEvent) {
+    if a.events.len() - a.events_head == 1024 {
+        a.events_head += 1
+        if a.events_head == 1024 { compact_motion_events(mut a) }
+    }
+    a.events.push(e)
+}
+
+// Rune store/lanes.rs activate keeps the active slot across a retarget.
+// Pending tokens are in declaration order, sorted by their new scalar slot.
+priv fn replacement_completion(mut a: FrameAnimation, slot: u64) -> Option<ScalarCompletion> {
+    let low = 0u64
+    let high = a.pending_completions.len()
+    while low < high {
+        let mid = low + (high-low)/2
+        let pending = a.pending_completions[mid]
+        if pending.slot == slot {
+            a.pending_completions[mid].event.token = 0
+            return .Some(pending)
+        }
+        if pending.slot < slot { low = mid+1 } else { high = mid }
+    }
+    .None
+}
+
+// Publish only on commit, so a discarded measurement cannot cancel a track.
+// Replacements and removals cancel tokens before the store ticks.
+priv fn commit_completions(mut a: FrameAnimation) {
+    let kept = 0u64
+    for i in 0..a.completions.len() {
+        let c = a.completions[i]
+        let e = c.event
+        if c.slot >= a.scalars.live.len() || a.scalars.live[c.slot].key != e.key ||
+            a.scalars.live[c.slot].id != e.property {
+            c.slot = a.scalars.live.find_index { item => item.key == e.key && item.id == e.property } ?? a.scalars.live.len()
+        }
+        if !c.cancelled && c.slot < a.scalars.live.len() && a.scalars.live[c.slot].value.target == c.target {
+            a.completions[kept] = c
+            kept += 1
+        } else {
+            record_motion_event(mut a,e)
+            if c.slot < a.scalars.live.len() && replacement_completion(mut a,c.slot) is .Some(replacement) {
+                a.completions[kept] = replacement
+                kept += 1
+            }
+        }
+    }
+    a.completions.truncate(kept)
+    for pending in a.pending_completions {
+        if pending.event.token != 0 { a.completions.push(pending) }
+    }
+
+    // Rune AnimationStore.tick rechecks the same slot after deactivate
+    // swaps in the last active track. Simultaneous settlers follow that order.
+    let i = 0u64
+    while i < a.completions.len() {
+        let c = a.completions[i]
+        if a.scalars.live[c.slot].value.active() {
+            i += 1
+            continue
+        }
+        let e = c.event
+        e.finished = true
+        record_motion_event(mut a,e)
+        let last = a.completions.len()-1
+        a.completions[i] = a.completions[last]
+        let _ = a.completions.try_pop()
+    }
+}
+
+// A timeline wake can arrive before the monitor but paint after it.
+// Advance by paint time (Rune compositor_clock::advance_phase_due).
+priv fn next_refresh_due(a: FrameAnimation, now: u64) -> Option<u64> {
+    let base = now
+    if a.refresh_due is .Some(due) {
+        if now < due { return .Some(due) }
+        if now-due < a.interval { base = due }
+    }
+    try { base.checked_add(a.interval)? }
+}
+
 priv fn commit_animation(mut a: FrameAnimation, now: u64) {
     a.painted_ns = now
+    a.presented_ns = .None
     a.scalars.commit()
+    if !a.completions.is_empty() || !a.pending_completions.is_empty() { commit_completions(mut a) }
     a.boxes.commit()
     a.colors.commit()
     a.layers.commit()
@@ -113,17 +249,11 @@ priv fn commit_animation(mut a: FrameAnimation, now: u64) {
     std.mem.swap(mut a.text,mut a.pending_text)
     let next = a.waiting
     if a.playing {
-        // Carry the cadence across sub-frame host jitter. After a stall
-        // sample real elapsed time and resume without a burst of catch-up paints.
-        let base = now
-        if a.served is .Some(due) && due <= now && now - due < a.interval / 2 { base = due }
-        let wake = base.saturating_add(a.interval)
-        next = .Some(std.num.min(wake, next ?? wake))
-    }
+        let refresh = next_refresh_due(a,now)
+        a.refresh_due = refresh
+        if refresh is .Some(wake) { next = .Some(std.num.min(wake,next ?? wake)) }
+    } else { a.refresh_due = .None }
     a.served = .None
-    if a.playing && a.due is .Some(earlier) && now < earlier && next is .Some(later) && earlier < later {
-        next = .Some(earlier)
-    }
     a.due = next
 }
 
@@ -138,8 +268,16 @@ pub fn Frame.prefers_reduced_motion(f: Frame) -> bool { f.force_reduced || f.des
 
 /// Supply a nominal monitor frequency. Unknown or invalid rates use 60 Hz.
 pub fn Frame.set_refresh_rate(mut f: Frame, hz: u32) {
-    let rate = if hz >= 24 && hz <= 1000 { hz.to_u64() } else { 60u64 }
-    f.animation.interval = (1000000000 + rate / 2) / rate
+    // Rune 4db55851 compositor_clock::period_from_hz rounds measured
+    // periods but uses integer division for the fallback period.
+    let rate = hz.to_u64()
+    let interval = if hz >= 15 && hz <= 1000 {
+        (1000000000 + rate / 2) / rate
+    } else { 16666666u64 }
+    if interval != f.animation.interval {
+        f.animation.interval = interval
+        f.animation.refresh_due = .None
+    }
 }
 
 /// Deadline for the next paint. No token from the application's timer space.
@@ -171,28 +309,60 @@ pub fn Frame.take_animation_wake(mut f: Frame, time_ns: u64) -> bool {
     true
 }
 
-priv fn Frame.sample_motion(mut f: Frame, m: Motion, target: f32, curve: Curve, changed_ns: u64 = 0) -> Motion {
-    let value = f.motion_at(m,target,curve,changed_ns)
+priv fn Frame.sample_motion(mut f: Frame, m: Motion, target: f32, curve: Curve, changed_ns: u64 = 0,
+    presence: bool = false) -> Motion {
+    let value = f.motion_at(m,target,curve,changed_ns,presence)
     if value.active() { f.animation.playing = true }
     value
 }
 
-priv fn Frame.motion_at(f: Frame, m: Motion, target: f32, curve: Curve, changed_ns: u64) -> Motion {
+// Rune 4db55851, rune-host/src/frame/clock.rs and runtime_pods::frame_clock.
+/// Report the completion of the committed paint once, in the same time domain
+/// as begin_at. Custom loops without presentation feedback keep scripted time.
+pub fn Frame.presented(mut f: Frame, done_ns: u64) {
+    if f.animation.presented_ns.is_none() && f.revision != 0 {
+        f.animation.presented_ns = .Some(std.num.max(f.animation.painted_ns,done_ns))
+    }
+}
+
+priv fn Frame.adjusted_motion(f: Frame, m: Motion) -> Motion {
     let value = m
+    // Advance old motion by at most MAX_GAP. Only newly committed tracks
+    // also hold their first pose for the presentation overrun. Shift both
+    // timestamps on the local copy so measurement retries stay idempotent.
+    if value.active() && f.animation.presented_ns is .Some(done) {
+        let gap = f.time_ns.saturating_sub(f.animation.painted_ns)
+        let late = if value.pending_present { done.saturating_sub(f.animation.painted_ns) } else { 0u64 }
+        let advance = std.num.min(gap,250000000u64).saturating_sub(late)
+        let skip = std.num.min(gap-advance,f.time_ns.saturating_sub(value.latest))
+        value.start += skip
+        value.latest += skip
+    }
+    value.pending_present = false
+    value
+}
+
+priv fn Frame.motion_epoch(f: Frame, changed_ns: u64) -> u64 {
+    if changed_ns == 0 { f.time_ns } else { std.num.clamp(changed_ns,f.animation.painted_ns,f.time_ns) }
+}
+
+priv fn Frame.motion_at(f: Frame, m: Motion, target: f32, curve: Curve, changed_ns: u64, presence: bool = false) -> Motion {
+    let value = f.adjusted_motion(m)
     if target.is_finite() && target != value.target {
-        let start = if changed_ns == 0 { f.time_ns }
-            else { std.num.clamp(changed_ns,f.animation.painted_ns,f.time_ns) }
+        let start = f.motion_epoch(changed_ns)
         value.to(target, curve, start, f.reduced_motion)
-        if start < f.time_ns && value.active() { let _ = value.tick(f.time_ns) }
+        value.pending_present = true
+        if start < f.time_ns && value.active() { let _ = tick_motion(mut value,f.time_ns,presence) }
     } else if value.active() {
-        if f.reduced_motion { value.finish() } else { let _ = value.tick(f.time_ns) }
+        if f.reduced_motion { value.finish() } else { let _ = tick_motion(mut value,f.time_ns,presence) }
     }
     value
 }
 
 /// Declare once per paint. Mounts at target, then keeps spring velocity on retarget.
-pub fn Frame.animate(mut f: Frame, key: u64, property: u64, target: f32, curve: Curve) -> f32 {
-    f.animate_since(key,property,target,curve,0)
+/// A nonzero completion token reports settlement or interruption via take_motion_events.
+pub fn Frame.animate(mut f: Frame, key: u64, property: u64, target: f32, curve: Curve, completion: u64 = 0) -> f32 {
+    f.animate_since(key,property,target,curve,0,completion)
 }
 
 // A stock change committed on this paint shows one step. Rune's headless
@@ -208,7 +378,13 @@ priv fn control_start(f: Frame, changed_ns: u64 = 0) -> u64 {
 
 /// Use the input timestamp for a retarget between the last and current paint.
 /// Zero means this paint. Repeated targets and initial mounts ignore the timestamp.
-pub fn Frame.animate_since(mut f: Frame, key: u64, property: u64, target: f32, curve: Curve, changed_ns: u64) -> f32 {
+pub fn Frame.animate_since(mut f: Frame, key: u64, property: u64, target: f32, curve: Curve, changed_ns: u64,
+    completion: u64 = 0) -> f32 {
+    if completion != 0 && target.is_finite() && f.animation.scalars.find(key,property) is .Some(i) &&
+        f.animation.scalars.live[i].value.target != target {
+        let slot = f.animation.scalars.next.len()
+        f.animation.pending_completions.push(.{ event: .{ key, property, token: completion }, target, slot })
+    }
     animate_scalar(mut f,key,property,target,curve,changed_ns)
 }
 
@@ -216,16 +392,21 @@ pub fn Frame.animate_since(mut f: Frame, key: u64, property: u64, target: f32, c
 // Paint retries sample from the same committed position and velocity.
 priv fn animate_scalar(mut f: Frame, key: u64, property: u64, target: f32, curve: Curve, changed_ns: u64,
     release_speed: f32 = 0.0, from: Option<f32> = .None) -> f32 {
+    scalar_motion(mut f,key,property,target,curve,changed_ns,release_speed,from).value()
+}
+
+priv fn scalar_motion(mut f: Frame, key: u64, property: u64, target: f32, curve: Curve, changed_ns: u64,
+    release_speed: f32 = 0.0, from: Option<f32> = .None, presence: bool = false) -> Motion {
     let m = Motion.new(target)
     if f.animation.scalars.find(key, property) is .Some(i) {
         let old = if from is .Some(x) { Motion.new(x) } else { f.animation.scalars.live[i].value }
         if release_speed != 0.0 && release_speed.is_finite() && !old.active() && old.target != target {
             old.sample.v = release_speed.to_f64()
         }
-        m = f.sample_motion(old, target, curve, changed_ns)
+        m = f.sample_motion(old, target, curve, changed_ns,presence)
     }
     f.animation.scalars.next.push(.{ key, id: property, value: m })
-    m.value()
+    m
 }
 
 // Rune 4db55851, runtime/paint/pixel_snap.rs. A moving edge glides from
@@ -239,23 +420,30 @@ priv struct GripGlide {
 }
 
 priv fn grip_correction(g: GripGlide, x: f32) -> f32 {
-    let left = std.num.clamp((x-g.rest)/g.span,-1.0,1.0)
+    let left = if g.span.abs() > 1.0/64.0 { std.num.clamp((x-g.rest)/g.span,-1.0,1.0) } else { 0.0 }
     let to = (g.rest+0.5).floor()-g.rest
     ((to+(g.from-to)*left)*64.0).round()/64.0
 }
 
-priv fn grip_paint_x(mut f: Frame, key: u64, line: u64, x: f32, delta: f32) -> f32 {
+priv fn grip_paint_x(mut f: Frame, key: u64, line: u64, x: f32, delta: f32,
+    origin: Option<f32> = .None) -> f32 {
     let scale = if f.scale.is_finite() && f.scale > 0.0 { f.scale } else { 1.0f32 }
+    // Start at the first sampled edge, even when both ends align.
+    // The spring itself keeps its full precision during this paint.
     let at = (x*scale*64.0).round()/64.0
     let rest = ((x+delta)*scale*64.0).round()/64.0
     if !at.is_finite() || !rest.is_finite() { return x }
     let snap = (at+0.5).floor()
-    if f.reduced_motion || (at-rest).abs() <= 1.0/64.0 { return snap/scale }
+    if f.reduced_motion || at == rest || (origin.is_none() && (at-rest).abs() <= 1.0/64.0) { return snap/scale }
     let g = GripGlide { rest,span:at-rest,from:snap-at }
     if f.animation.grips.find(key,line) is .Some(i) {
         let old = f.animation.grips.live[i].value
         if old.rest == rest { g = old }
-        else { g.from = grip_correction(old,at) }
+        // A spring can land between paints. A new target then starts
+        // snapped instead of inheriting the retired glide's correction.
+        else if origin.is_none() || ((origin ?? x)*scale*64.0).round()/64.0 != old.rest {
+            g.from = grip_correction(old,at)
+        }
     }
     f.animation.grips.next.push(.{ key,id:line,value:g })
     (at+grip_correction(g,at))/scale
@@ -269,9 +457,10 @@ priv fn reduced_row_progress(mut f: Frame, key: u64, id: u64, shown: bool, start
     let target: f32 = if shown { 1.0 } else { 0.0 }
     let m = Motion.new(target)
     if duration > 0.0 && f.animation.scalars.find(key,id) is .Some(i) {
-        m = f.animation.scalars.live[i].value
+        m = f.adjusted_motion(f.animation.scalars.live[i].value)
         if m.target != target {
             m.to(target,.Tween { seconds:std.num.min(0.18,duration),easing:.EaseInOut },start,false)
+            m.pending_present = true
         }
         if m.tick(f.time_ns) { f.animation.playing = true }
     }
@@ -286,6 +475,13 @@ priv fn reduced_row_progress(mut f: Frame, key: u64, id: u64, shown: bool, start
 /// Adaptive timing eases in and out over 100 to 200 ms based on device travel.
 pub fn Frame.scroll_offset(mut f: Frame, key: u64, property: u64, target: f32, changed_ns: u64,
     direct: bool = false, adaptive: bool = false) -> f32 {
+    // Rune store/raw.rs set_raw interrupts even when the drag lands on
+    // the old destination. Publish the cancellation only at commit.
+    if direct {
+        for c in mut f.animation.completions {
+            if c.event.key == key && c.event.property == property { c.cancelled = true }
+        }
+    }
     publish_scroll(mut f,key,property,scroll_motion(f,key,property,target,changed_ns,direct,adaptive))
 }
 
@@ -297,14 +493,21 @@ priv fn publish_scroll(mut f: Frame, key: u64, property: u64, m: Motion) -> f32 
 
 // Row construction can sample this paint without publishing an animation.
 priv fn scroll_motion(f: Frame, key: u64, property: u64, target: f32, changed_ns: u64,
-    direct: bool, adaptive: bool, from: Option<f32> = .None) -> Motion {
+    direct: bool, adaptive: bool, from: Option<f32> = .None,
+    glide: Option<Curve> = .None, carry_velocity: bool = false) -> Motion {
     let m = Motion.new(target)
     if f.animation.scalars.find(key,property) is .Some(i) {
         let old = f.animation.scalars.live[i].value
         if !target.is_finite() {
             m = Motion.new(old.value())
         } else if !direct && !f.reduced_motion {
-            if from is .Some(start) { old = Motion.new(start) }
+            if from is .Some(start) {
+                let speed = old.velocity()
+                old = Motion.new(start)
+                if carry_velocity { old.sample.v = speed.to_f64() }
+            }
+            // Explicit glides start at the displayed pose without the wheel kick.
+            if glide is .Some(track) { return f.motion_at(old,target,track,changed_ns) }
             let curve = Curve.Tween { seconds: 0.18, easing: .EaseOut }
             if target != old.target {
                 // Start at the last presented pose. In particular, never
@@ -343,6 +546,44 @@ pub fn Frame.animated_velocity(f: Frame, key: u64, property: u64) -> Option<f32>
     .Some(f.animation.scalars.live[i].value.velocity())
 }
 
+/// Rune 4db55851 rune-motion/src/scene.rs. Curves apply in the supplied coordinate space.
+@derive(Copy)
+pub struct LayoutAnim {
+    pub x: Curve
+    pub y: Curve
+    priv directional: Option<(Curve,Curve)> = .None
+    priv screen_path: bool = false
+}
+
+pub fn LayoutAnim.new(curve: Curve) -> LayoutAnim { LayoutAnim.axes(curve,curve) }
+pub fn LayoutAnim.axes(x: Curve, y: Curve) -> LayoutAnim { LayoutAnim { x,y } }
+
+pub fn LayoutAnim.width_leads(anim: LayoutAnim) -> LayoutAnim {
+    let out = anim
+    if anim.x is .Spring { seconds,bounce } && seconds.is_finite() && seconds > 0.0 &&
+        bounce > -1.0 && bounce < 1.0 {
+        let faster = std.num.max(0.000001,seconds*0.78)
+        if faster < 10000.0 { out.x = .Spring { seconds:faster,bounce } }
+    }
+    out
+}
+
+pub fn LayoutAnim.lead(anim: LayoutAnim, lead: Curve, trail: Curve) -> LayoutAnim {
+    LayoutAnim { x:anim.x,y:anim.y,directional:.Some((lead,trail)),screen_path:anim.screen_path }
+}
+
+/// Supply window-space rectangles. Project interrupted velocity onto the new path.
+pub fn LayoutAnim.screen(anim: LayoutAnim) -> LayoutAnim {
+    let out = anim
+    out.screen_path = true
+    out
+}
+
+pub fn Frame.animate_layout(mut f: Frame, key: u64, property: u64, target: Rect, anim: LayoutAnim,
+    changed_ns: u64 = 0) -> Rect {
+    sample_layout(mut f,key,property,target,anim,changed_ns,false)
+}
+
 /// Declare the layout target. Use the return value for paint, hit and semantics.
 pub fn Frame.animate_rect(mut f: Frame, key: u64, property: u64, target: Rect, curve: Curve) -> Rect {
     f.animate_rect_since(key,property,target,curve,0)
@@ -355,16 +596,71 @@ pub fn Frame.animate_rect_since(mut f: Frame, key: u64, property: u64, target: R
     sample_rect(mut f,key,property,target,curve,changed_ns,false)
 }
 
-priv fn sample_rect(mut f: Frame, key: u64, property: u64, target: Rect, curve: Curve,
+priv fn sample_rect(mut f: Frame, key: u64, property: u64, requested: Rect, curve: Curve,
     changed_ns: u64, snap: bool) -> Rect {
+    sample_layout(mut f,key,property,requested,LayoutAnim.new(curve),changed_ns,snap)
+}
+
+// Rune 4db55851 scene/travel.rs projects both edge velocities onto the
+// destination path. A newly stationary edge cannot coast past its anchor.
+priv fn project_path(f: Frame, near: Motion, far: Motion, first: f32, last: f32, changed_ns: u64) -> (Motion,Motion) {
+    let start = f.motion_epoch(changed_ns)
+    let a = f.adjusted_motion(near)
+    let b = f.adjusted_motion(far)
+    let _ = a.tick(start)
+    let _ = b.tick(start)
+    let da = first-a.value()
+    let db = last-b.value()
+    let distance = da*da+db*db
+    let speed = if distance < 0.000001 { 0.0f32 } else { (a.velocity()*da+b.velocity()*db)/distance }
+    let left = Motion.new(a.value())
+    let right = Motion.new(b.value())
+    if speed.is_finite() {
+        left.sample.v = (da*speed).to_f64()
+        right.sample.v = (db*speed).to_f64()
+    }
+    (left,right)
+}
+
+priv fn sample_layout(mut f: Frame, key: u64, property: u64, requested: Rect, anim: LayoutAnim,
+    changed_ns: u64, snap: bool) -> Rect {
+    let target = if finite_rect(requested) { requested }
+        else if !snap && f.animation.boxes.find(key,property) is .Some(i) {
+            let prior = f.animation.boxes.live[i].value
+            Rect.new(prior.x.target,prior.y.target,prior.width,prior.height)
+        } else { Rect.new(0.0,0.0,0.0,0.0) }
     let m = if !snap && f.animation.boxes.find(key, property) is .Some(i) {
         let old = f.animation.boxes.live[i].value
+        // Rune scene/layout.rs chooses direction from successive targets, even on interruption.
+        let left = anim.x
+        let right = anim.x
+        let top = anim.y
+        let bottom = anim.y
+        if anim.screen_path {
+            if !f.reduced_motion && (old.x.active() || old.right.active() || old.y.active() || old.bottom.active()) &&
+                (target.x != old.x.target || target.y != old.y.target ||
+                target.right() != old.right.target || target.bottom() != old.bottom.target) {
+                let (x,r) = project_path(f,old.x,old.right,target.x,target.right(),changed_ns)
+                let (y,b) = project_path(f,old.y,old.bottom,target.y,target.bottom(),changed_ns)
+                old.x = x
+                old.right = r
+                old.y = y
+                old.bottom = b
+            }
+        } else if anim.directional is .Some((lead,trail)) {
+            if target.x+target.right() > old.x.target+old.right.target { left = trail; right = lead }
+            else { left = lead; right = trail }
+            if target.y+target.bottom() > old.y.target+old.bottom.target { top = trail; bottom = lead }
+            else { top = lead; bottom = trail }
+        }
         BoxMotion {
-            x: f.sample_motion(old.x, target.x, curve, changed_ns), y: f.sample_motion(old.y, target.y, curve, changed_ns),
-            w: f.sample_motion(old.w, target.w, curve, changed_ns), h: f.sample_motion(old.h, target.h, curve, changed_ns)
+            x: f.sample_motion(old.x, target.x, left, changed_ns), y: f.sample_motion(old.y, target.y, top, changed_ns),
+            right: f.sample_motion(old.right, target.right(), right, changed_ns),
+            bottom: f.sample_motion(old.bottom, target.bottom(), bottom, changed_ns), width: target.w, height: target.h
         }
     } else {
-        BoxMotion { x: Motion.new(target.x), y: Motion.new(target.y), w: Motion.new(target.w), h: Motion.new(target.h) }
+        BoxMotion { x: Motion.new(target.x), y: Motion.new(target.y), right: Motion.new(target.right()),
+            bottom: Motion.new(target.bottom()), width: target.w, height: target.h }
     }
     f.animation.boxes.next.push(.{ key, id: property, value: m })
     m.rect()
@@ -375,9 +671,9 @@ pub fn Frame.animated_rect(f: Frame, key: u64, property: u64) -> Option<Rect> {
     .Some(f.animation.boxes.live[i].value.rect())
 }
 
-/// Transition in premultiplied linear light. Unchanged endpoints avoid transfer functions.
+/// Transition in premultiplied OKLab. Unchanged endpoints avoid transfer functions.
 pub fn Frame.animate_color(mut f: Frame, key: u64, property: u64, target: u32, curve: Curve) -> u32 {
-    palette_tint(mut f,key,property,target,curve,0)
+    palette_tint(mut f,key,property,target,curve,0,0,false,true)
 }
 
 // All four spring lanes share their curve. As in control_color, we can
@@ -391,9 +687,7 @@ priv fn tint_lanes(rgba: u32, perceptual: bool, neutral: Option<bool>) -> Linear
         return LinearColor { rgba,a,r:a*(if dark { 0.66 } else { 0.6 }),g:a*0.17*cos,b:a*0.17*sin }
     }
     if !perceptual { return linear_color(rgba) }
-    let a = (rgba & 255).to_f32()
-    let (l,m,s) = root_lms(rgba)
-    LinearColor { rgba,a,r:l*a,g:m*a,b:s*a }
+    perceptual_color(rgba)
 }
 
 // Rune rune-motion props.rs and layer.rs settle OKLab channels independently.
@@ -479,9 +773,9 @@ priv fn palette_sample(mut f: Frame, key: u64, property: u64, target: u32, curve
     f.animation.playing = true
     if m.neutral { return selection_color(m.r.value(),m.g.value(),m.b.value(),m.a.value()) }
     let alpha = m.a.value()
+    if perceptual { return (perceptual_rgba(m.r.value(),m.g.value(),m.b.value(),alpha),0) }
     if alpha < 0.5 { return (0,0) }
     let byte = std.num.min(alpha, 255.0).round().to_u32()
-    if perceptual { return (encode_lms(m.r.value()/alpha,m.g.value()/alpha,m.b.value()/alpha,byte),0) }
     ((encode_srgb(m.r.value() / alpha) << 24) | (encode_srgb(m.g.value() / alpha) << 16) |
         (encode_srgb(m.b.value() / alpha) << 8) | byte,0)
 }
@@ -506,7 +800,7 @@ pub fn Frame.presence(mut f: Frame, key: u64, property: u64, open: bool, enter_m
 // the new timestamp before deciding whether an opening still interrupts it.
 priv fn retired_presence(f: Frame, key: u64, property: u64) -> bool {
     let .Some(i) = f.animation.layers.find(key,property) else { return false }
-    let m = f.animation.layers.live[i].value
+    let m = f.adjusted_motion(f.animation.layers.live[i].value)
     if m.target != 0.0 { return false }
     let _ = m.tick(f.time_ns)
     m.value() < 1.0/255.0
@@ -610,10 +904,11 @@ priv fn press_motion(mut f: Frame, key: u64, down: bool) -> f32 {
         let previous = f.animation.scalars.live[i].value
         if previous.value() < 0.4 {
             let time = if f.feedback_ns == 0 { f.time_ns }
-                else { std.num.clamp(f.feedback_ns,f.animation.painted_ns,f.time_ns) }
+                else { control_start(f,f.feedback_ns) }
             let m = Motion.new(previous.value())
             m.sample.v = 48.0*(1.0-m.sample.x)
             m.to(0.0,.Spring { seconds: 0.26, bounce: 0.12 },time,false)
+            m.pending_present = true
             if m.tick(f.time_ns) { f.animation.playing = true }
             f.animation.scalars.next.push(.{ key, id: 616, value: m })
             return m.value()
@@ -661,6 +956,13 @@ pub fn Frame.changing_label(mut f: Frame, key: u64, rect: Rect, label: str, size
                 start = old.first
                 count = old.length
             }
+            if tracking == 0.0 && rolling_number(label).is_some() {
+                let source = f.animation.text.view_of()[start..start+count]
+                if rolling_number(std.text.from_utf8_slice(source) ?? "").is_some() {
+                    // Rune RollingText::SPRING uses omega = 10 / 0.5 seconds.
+                    curve = .Spring { seconds: 0.314159265, bounce: 0.0 }
+                }
+            }
             pose.progress = f.sample_motion(progress,1.0,curve)
         }
         if pose.progress.active() && count > 0 {
@@ -670,6 +972,11 @@ pub fn Frame.changing_label(mut f: Frame, key: u64, rect: Rect, label: str, size
             f.animation.pending_text.push_bytes(bytes)
             let last = std.text.from_utf8_slice(bytes) ?? ""
             let t = std.num.clamp(pose.progress.value(),0.0,1.0)
+            let elapsed = pose.progress.latest.saturating_sub(pose.progress.start).to_f32()/1000000000.0
+            if tracking == 0.0 && rolling_label(mut f,rect,last,label,size,color,weight,t,elapsed) {
+                f.animation.captions.next.push(.{ key,id: 0,value: pose })
+                return
+            }
             let distance = std.num.min(size*0.7,rect.h*0.35)*pose.direction
             f.scene.clip(rect)
             if t < 1.0 {

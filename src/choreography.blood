@@ -1,0 +1,83 @@
+namespace salty
+
+// Rune 4db55851, rune-motion/src/choreo.rs and cycle.rs.
+@derive(Copy)
+pub enum StaggerFrom { First, Last, Center, Index { item: u64 } }
+
+/// Seconds from the trigger. An even-sized group has a half-index center.
+@derive(Copy)
+pub struct Stagger {
+    pub gap: f32
+    pub from: StaggerFrom = .First
+    pub start: f32 = 0.0
+    pub ease: Option<Easing> = .None
+}
+
+pub fn Stagger.delay(s: Stagger, index: u64, count: u64) -> f32 {
+    let last = count.saturating_sub(1)
+    let origin = match s.from {
+        .First => 0.0f32
+        .Last => last.to_f32()
+        .Center => last.to_f32() / 2.0
+        .Index { item } => std.num.min(item,last).to_f32()
+    }
+    let distance = (index.to_f32()-origin).abs()
+    let extent = std.num.max(origin,last.to_f32()-origin)
+    if s.ease is .Some(e) && extent > 0.0 {
+        return s.start + e.eval(distance/extent)*extent*s.gap
+    }
+    s.start + distance*s.gap
+}
+
+/// A repeating wall-clock opacity curve. Stops are (loop fraction, opacity).
+/// Phase is subtracted in turns. Zero fps follows the display.
+pub struct Cycle {
+    pub period: f32
+    pub phase: f32 = 0.0
+    pub stops: Vec<(f32,f32)> = []
+    pub still: f32 = 1.0
+    pub fps: f32 = 0.0
+}
+
+pub fn Cycle.frame_interval(c: Cycle) -> Option<f64> {
+    if c.fps.is_finite() && c.fps > 0.0 { .Some(1.0 / std.num.max(c.fps,1.0).to_f64()) }
+    else { .None }
+}
+
+pub fn Cycle.sample(c: Cycle, seconds: f64, reduced: bool = false) -> f32 {
+    let fallback = if c.still.is_finite() { c.still } else { 1.0 }
+    if reduced || !seconds.is_finite() || !c.period.is_finite() || c.period <= 0.0 || !c.phase.is_finite() {
+        return fallback
+    }
+    let raw = seconds/c.period.to_f64()-c.phase.to_f64()
+    if !raw.is_finite() { return fallback }
+    let x = (raw-raw.floor()).to_f32()
+    for i in 0..c.stops.len() {
+        let (at,v) = c.stops[i]
+        if !(at >= x) { continue }
+        if !v.is_finite() { return fallback }
+        if i == 0 { return v }
+        let (a,u) = c.stops[i-1]
+        if !a.is_finite() || !at.is_finite() || !u.is_finite() { return fallback }
+        let width = std.num.max(at-a,0.000001)
+        if !width.is_finite() { return v }
+        let y = u+(v-u)*(x-a)/width
+        return if y.is_finite() { y } else { v }
+    }
+    if c.stops.len() == 0 { return 1.0 }
+    let last = c.stops[c.stops.len()-1].1
+    if last.is_finite() { last } else { fallback }
+}
+
+/// Sample against the frame clock. Paced cycles share the earliest pending
+/// wake with stepped timelines, even when several controls request different rates.
+pub fn Frame.cycle(mut f: Frame, c: Cycle) -> f32 {
+    if !f.reduced_motion {
+        if c.frame_interval() is .Some(seconds) {
+            let delta = std.num.max(1u64,(seconds*1000000000.0+0.5).to_u64())
+            let due = f.time_ns.saturating_add(delta)
+            if due > f.time_ns { f.animation.waiting = .Some(std.num.min(due,f.animation.waiting ?? due)) }
+        } else { f.request_animation_frame() }
+    }
+    c.sample(f.time_ns.to_f64()/1000000000.0,f.reduced_motion)
+}

@@ -233,15 +233,19 @@ test "matched transfers sample window coordinates, reverse with velocity, resize
     assert transfer_tile(mut f,0,true) == a
     let x = Motion.new(0.0)
     let side = Motion.new(40.0)
+    let right = Motion.new(40.0)
     let curve = Tempo.Settle.curve()
     x.to(100.0,curve,0,false)
     side.to(160.0,curve,0,false)
+    right.to(260.0,curve,0,false)
     for i in 1u64..11 {
         let now = i*8333333
         let r = transfer_tile(mut f,now,true)
         let _ = x.tick(now)
         let _ = side.tick(now)
-        assert (r.x-x.value()).abs() < 0.01 && (r.w-side.value()).abs() < 0.01 && r.w == r.h
+        let _ = right.tick(now)
+        assert r.x == x.value() && r.w == right.value()-x.value() && r.h == side.value()
+        assert (r.w-r.h).abs() < 0.001
         assert f.focus == 17 && f.hit(r.center().x,r.center().y) == 17 && f.access.len() == 1
         assert f.target_bounds(17) is .Some(box) && box == f.bounds.intersect(r)
         if i == 10 {
@@ -282,6 +286,19 @@ test "default transfer remains local and matched input follows the destination c
     assert r.x < 100.0 && r.right() > 100.0
     assert f.hit(99.9,4.0) == 0 && f.hit(100.1,4.0) == 17
     assert f.access.entry(17) is .Some(node) && node.x == 100.0
+    // Reverse at the same paint instant. The old clip must retire before
+    // the tile moves and the destination must not retain an invisible hit.
+    assert transfer_tile(mut f,60000000,false) == r
+    assert f.hit(99.9,4.0) == 17
+    assert f.access.entry(17) is .Some(home) && home.x == r.x
+    assert transfer_tile(mut f,60000000,true,160.0,true) == r
+    assert f.target_bounds(17).is_none() && !f.access.contains(17)
+    assert f.hit(99.9,4.0) == 0 && f.hit(100.1,4.0) == 0
+    f.set_reduced_motion(true)
+    let landed = transfer_tile(mut f,70000000,true,160.0,true)
+    assert landed == Rect.new(160.0,0.0,160.0,160.0)
+    assert f.target_bounds(17) is .Some(hit) && hit == landed
+    assert f.access.entry(17) is .Some(dest) && dest.x == 160.0 && dest.width == 160.0
 }
 
 test "growing control wraps at its assigned width before the following action is placed" {
@@ -610,4 +627,178 @@ test "stock perceptual tint honors premultiplied alpha and changing color spaces
         assert step != 2 || color != mix_color(a,b,0.5)
         now += 500000000
     }
+}
+
+test "frame color transitions use premultiplied OKLab with unequal alpha" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,40.0))
+    let curve = Curve.Tween { seconds:1.0,easing:.Linear }
+    for step in 0..4u64 {
+        f.begin_at(.{ width:100.0,height:40.0 },step*500000000)
+        let gray = f.animate_color(1,1,if step == 0 { 0x000000ff } else { 0xffffffff },curve)
+        let tint = f.animate_color(2,1,if step == 0 { 0x0000ff80 } else { 0xff0000ff },curve)
+        f.commit()
+        if step == 2 {
+            assert gray == 0x636363ff
+            assert tint == control_color(0x0000ff80,0xff0000ff,0.5)
+        }
+        if step == 3 { assert gray == 0xffffffff && tint == 0xff0000ff && !f.animating() }
+    }
+}
+
+test "interrupted rectangles hold stationary far edges and recover exact resting dimensions" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,200.0))
+    let curve = Tempo.Settle.curve()
+    for step in 0..12u64 {
+        f.begin_at(.{ width:320.0,height:200.0 },step*16666667)
+        let offset = if step%3 == 0 { 5.0f32 } else { 97.0f32 }
+        let goal = Rect.new(offset,offset,300.0-offset,180.0-offset)
+        let box = f.animate_rect(1,2,goal,curve)
+        f.commit()
+        assert box.w == 300.0-box.x && box.h == 180.0-box.y
+        assert !f.animation.boxes.live[0].value.right.active()
+        assert !f.animation.boxes.live[0].value.bottom.active()
+    }
+    f.set_reduced_motion(true)
+    f.begin_at(.{ width:320.0,height:200.0 },300000000)
+    let small = Rect.new(291.0,179.0,0.1,0.3)
+    assert f.animate_rect(1,2,small,curve) == small
+    f.commit()
+    f.begin_at(.{ width:320.0,height:200.0 },320000000)
+    assert f.animate_rect(1,2,Rect.new(0.0,0.0,std.f32.NAN,0.0),curve) == small
+    f.commit()
+    assert !f.animating()
+}
+
+test "ordinary keyed fill follows the perceptual path at the same progress as layout" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,120.0,40.0))
+    let _ = stock_tile(mut f,0,false,.Settle,false)
+    let _ = stock_tile(mut f,16666667,true,.Settle,false)
+    let (x,color) = stock_tile(mut f,66666667,true,.Settle,false)
+    assert x > 0.0 && x < 80.0
+    assert color == control_color(0x000000ff,0xffffffff,x/80.0)
+}
+
+test "layout axes and directional curves choose the leading edge independently" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,200.0))
+    let fast = Curve.Tween { seconds:0.5,easing:.Linear }
+    let slow = Curve.Tween { seconds:1.0,easing:.Linear }
+    let axes = LayoutAnim.axes(fast,slow)
+    let edges = LayoutAnim.new(slow).lead(fast,slow)
+    let from = Rect.new(0.0,100.0,40.0,40.0)
+    let to = Rect.new(80.0,20.0,40.0,40.0)
+    for step in 0..4u64 {
+        if step == 3 { f.set_reduced_motion(true) }
+        f.begin_at(.{ width:320.0,height:200.0 },step*250000000)
+        let target = if step == 0 { from } else { to }
+        let a = f.animate_layout(1,1000,target,axes)
+        let b = f.animate_layout(2,1000,target,edges)
+        f.commit()
+        if step <= 1 { assert a == from && b == from }
+        if step == 2 {
+            assert a == Rect.new(40.0,80.0,40.0,40.0)
+            assert b == Rect.new(20.0,60.0,60.0,60.0)
+        }
+        if step == 3 { assert a == to && b == to && !f.animating() }
+    }
+    let wide = LayoutAnim.new(Curve.Spring { seconds:1.0,bounce:0.1 }).width_leads()
+    assert wide.x is .Spring { seconds,bounce } && seconds == 0.78 && bounce == 0.1
+    assert wide.y is .Spring { seconds,bounce } && seconds == 1.0 && bounce == 0.1
+}
+
+test "a matched resize holds an unchanged edge through repeated interruptions" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,200.0))
+    let _ = transfer_tile(mut f,0,false)
+    let _ = transfer_tile(mut f,0,true,0.0)
+    let mid = transfer_tile(mut f,60000000,true,0.0)
+    assert mid.x == 0.0 && mid.w > 40.0 && mid.w < 160.0
+    assert transfer_tile(mut f,60000000,false) == mid
+    let next = transfer_tile(mut f,80000000,false)
+    assert next.x == 0.0 && next.w > 40.0
+    assert f.target_bounds(17) is .Some(hit) && hit == next
+    assert f.access.entry(17) is .Some(node) && node.x == next.x && node.width == next.w
+}
+
+test "perceptual spring overshoot preserves hue and interruption samples the live color" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,40.0))
+    let curve = Curve.Spring { seconds:0.5,bounce:0.7 }
+    let peak = 0u32
+    for step in 0..5u64 {
+        let time = if step < 2 { 0u64 } else if step < 4 { 250000000u64 } else { 300000000u64 }
+        let goal = if step == 0 { 0x0000ff00u32 } else if step < 3 { 0xf25940ffu32 } else { 0x12345680u32 }
+        f.begin_at(.{ width:100.0,height:40.0 },time)
+        let tint = f.animate_color(1,1000,goal,curve)
+        f.commit()
+        if step == 2 {
+            assert f.animation.colors.live[0].value.a.value() > 255.0
+            assert tint == 0xf25940ff
+            peak = tint
+        }
+        if step == 3 { assert tint == peak && f.animating() }
+        if step == 4 { assert tint != goal && tint != peak && f.animating() }
+    }
+}
+
+test "matched resize projects momentum onto a new path with a newly stationary edge" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,200.0))
+    let _ = transfer_tile(mut f,0,false)
+    let _ = transfer_tile(mut f,0,true)
+    let mid = transfer_tile(mut f,60000000,true)
+    assert mid.x > 0.0 && mid.x < 100.0 && mid.w < 160.0
+    assert transfer_tile(mut f,60000000,true,mid.x) == mid
+    let next = transfer_tile(mut f,80000000,true,mid.x)
+    assert next.x == mid.x && next.w > mid.w
+    let visible = f.bounds.intersect(next)
+    assert f.target_bounds(17) is .Some(hit) && hit == visible
+    assert f.access.entry(17) is .Some(node) && node.x == visible.x && node.width == visible.w
+}
+
+test "moving editor edges reveal the incoming row and retire that allowance on reversal" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,200.0))
+    let field = Field.multiline(10,"a\nb\nc",2,4,true)
+    let curve = Curve.Tween { seconds:1.0,easing:.Linear }
+    let small = Rect.new(0.0,12.0,200.0,48.0)
+    let large = Rect.new(0.0,32.0,200.0,80.0)
+    for step in 0..4u64 {
+        let now = if step < 2 { 0u64 } else { 500000000u64 }
+        f.begin_at(.{ width:320.0,height:200.0 },now)
+        let goal = if step == 0 || step == 3 { small } else { large }
+        let box = f.animate_rect(10,503,goal,curve)
+        if step >= 2 {
+            assert box.y == 22.0 && box.h == 64.0
+            let scroll = caret_scroll(f,field,48.0,16.0,box.h-16.0)
+            assert scroll == (if step == 2 { 1.0 } else { 16.0 })
+        }
+        f.commit()
+    }
+}
+
+test "screen travel projects both edges at input time on a delayed resize and reversal" {
+    let exact = Frame.new(0,0,Rect.new(0.0,0.0,320.0,200.0))
+    let late = Frame.new(1,1,Rect.new(0.0,0.0,320.0,200.0))
+    let packet = Packet { width:320.0,height:200.0 }
+    let path = LayoutAnim.new(Tempo.Settle.curve()).screen()
+    let from = Rect.new(14.0,110.0,40.0,30.0)
+    let to = Rect.new(120.0,8.0,160.0,120.0)
+    let turn = Rect.new(10.0,40.0,200.0,20.0)
+    for ms in [0u64,25,72,113,150,1400] {
+        let now = ms*1000000+1
+        let goal = if ms < 25 { from } else if ms < 113 { to } else { turn }
+        exact.begin_at(packet,now)
+        let pose = exact.animate_layout(8,1001,goal,path)
+        exact.commit()
+        if ms == 113 {
+            let m = exact.animation.boxes.live[0].value
+            let dx = turn.x-pose.x
+            let dr = turn.right()-pose.right()
+            assert m.x.velocity()*m.right.velocity() < 0.0
+            assert (m.x.velocity()/dx-m.right.velocity()/dr).abs() < 0.001
+        }
+        if ms == 25 || ms == 113 { continue }
+        late.begin_at(packet,now)
+        let changed = if ms >= 113 { 113000001u64 } else { 25000001u64 }
+        let delayed = late.animate_layout(8,1001,goal,path,changed)
+        late.commit()
+        assert delayed == pose
+    }
+    assert !late.animating() && !exact.animating()
 }

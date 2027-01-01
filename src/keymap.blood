@@ -54,6 +54,20 @@ pub fn Keymap.new(timeout_ns: u64) -> Keymap {
     Keymap { sequences: [], scopes: [], pending: [], timeout }
 }
 
+/// Snapshot for chord feedback. Later input or cancellation cannot change it.
+pub fn Keymap.pending_key_sequence(map: Keymap) -> Option<Vec<Keystroke>> {
+    if map.pending.is_empty() { .None } else { .Some(map.pending.clone()) }
+}
+
+/// Rune 4db55851 runtime/input/keymap.rs (MIT). An idle cancellation leaves
+/// paired Text suppression for an already dispatched shortcut intact.
+pub fn Keymap.cancel_pending_key_sequence(mut map: Keymap) -> bool {
+    if map.pending.is_empty() { return false }
+    map.pending.clear()
+    true
+}
+
+/// Reset both chord and paired Text state on a change of input ownership.
 pub fn Keymap.cancel(mut map: Keymap) {
     map.pending.clear()
     map.suppress_text = false
@@ -111,9 +125,12 @@ priv fn same_prefix(a: Vec<Keystroke>, b: Vec<Keystroke>) -> bool {
     true
 }
 
-/// Consume the longest completed prefix on mismatch, then retry its suffix.
-/// With no completed prefix replay one stroke and try again, preserving input order.
-priv fn Keymap.resolve(mut map: Keymap, flush: bool, mut results: Vec<KeyResult>, repeat: bool = false) {
+@derive(Copy, Eq)
+priv enum KeyRoute { Press, Event, Expire }
+
+/// Direct press retains overlapping sequences. Host events retry only the
+/// mismatching key after replaying the already buffered strokes.
+priv fn Keymap.resolve(mut map: Keymap, route: KeyRoute, mut results: Vec<KeyResult>, repeat: bool = false) {
     while !map.pending.is_empty() {
         let completed = KeyMatch {}
         let longer = KeyMatch {}
@@ -125,7 +142,7 @@ priv fn Keymap.resolve(mut map: Keymap, flush: bool, mut results: Vec<KeyResult>
                 if best.length > completed.length { completed = best }
             } else if outranks(best, longer) { longer = best }
         }
-        if !flush && longer.length > 0 && outranks(longer, completed) {
+        if route != .Expire && longer.length > 0 && outranks(longer, completed) {
             if !repeat {
                 map.due = map.now + std.num.min(map.timeout, std.u64.MAX - map.now)
                 return
@@ -136,6 +153,16 @@ priv fn Keymap.resolve(mut map: Keymap, flush: bool, mut results: Vec<KeyResult>
                 let _ = map.pending.try_pop()
                 return
             }
+        }
+        // Rune 4db55851 keymap/route.rs flush_buffered_keys (MIT).
+        // Never reinterpret a buffered suffix as a new host shortcut.
+        let count = map.pending.len()
+        if route == .Expire || route == .Event && count > 1 && completed.length < count {
+            let buffered = if route == .Expire { count } else { count - 1 }
+            if completed.length != 0 { results.push(.Action(completed.action)) }
+            for i in completed.length..buffered { results.push(.Replay(map.pending[i])) }
+            map.pending.drop_front(buffered)
+            continue
         }
         if completed.length != 0 {
             results.push(.Action(completed.action))
@@ -163,7 +190,7 @@ priv fn Keymap.expire(mut map: Keymap, now_ns: u64, mut results: Vec<KeyResult>)
     map.now = std.num.max(map.now, now_ns)
     if map.pending_deadline() is .Some(due) && due <= map.now {
         map.suppress_text = false
-        map.resolve(true, mut results)
+        map.resolve(.Expire, mut results)
     }
 }
 
@@ -177,7 +204,7 @@ pub fn Keymap.press(mut map: Keymap, tree: InputTree, focus: u64, stroke: Keystr
     let results: Vec<KeyResult> = []
     map.prepare(tree, focus, now_ns, mut results)
     map.pending.push(stroke)
-    map.resolve(false, mut results)
+    map.resolve(.Press, mut results)
     results
 }
 
@@ -197,12 +224,15 @@ priv fn modifier_key(key: u64) -> bool {
 /// by handle_event and should be suppressed from ordinary text input.
 pub fn Keymap.suppress_text(mut map: Keymap, e: Event) -> bool {
     if e.kind == .Text {
+        // An empty host reply outside composition is not a key's paired text.
+        if e.text.is_empty() && !map.composing { return false }
         map.composing = false
         let drop = map.suppress_text
         map.suppress_text = false
         return drop
     }
-    if e.kind == .KeyDown && !modifier_key(e.data.key) || e.kind == .Composition ||
+    if e.kind == .KeyDown && !modifier_key(e.data.key) ||
+        e.kind == .Composition && (map.composing || !e.text.is_empty()) ||
         e.kind == .Blur || e.kind == .Down || e.kind == .Cancel {
         map.suppress_text = false
     }
@@ -216,9 +246,9 @@ pub fn Keymap.suppress_text(mut map: Keymap, e: Event) -> bool {
 pub fn Keymap.handle_event(mut map: Keymap, tree: InputTree, focus: u64, e: Event) -> Vec<KeyResult> {
     match e.kind {
         .Composition => {
-            map.suppress_text = false
             map.sync_scope(tree, focus)
             if e.text.is_empty() {
+                if map.composing { map.suppress_text = false }
                 map.composing = false
             } else {
                 map.composing = true
@@ -232,7 +262,10 @@ pub fn Keymap.handle_event(mut map: Keymap, tree: InputTree, focus: u64, e: Even
             return []
         }
         .Text => {
-            // Some hosts commit without a final empty Composition event.
+            // Rune 4db55851 runtime/input/app_ime.rs (MIT). A commit can
+            // arrive without preedit. Paired key text is filtered upstream
+            // by suppress_text and must not cancel its own prefix.
+            if !map.suppress_text && !e.text.is_empty() { map.cancel() }
             map.composing = false
             return []
         }
@@ -258,8 +291,7 @@ pub fn Keymap.handle_event(mut map: Keymap, tree: InputTree, focus: u64, e: Even
     map.expire(e.time_ns, mut results)
     if modifier_key(e.data.key) { return results }
     map.suppress_text = false
-    if e.data.key == 27 && e.data.modifiers == 0 && !map.pending.is_empty() {
-        map.cancel()
+    if e.data.key == 27 && e.data.modifiers == 0 && map.cancel_pending_key_sequence() {
         return results
     }
     let stroke = Keystroke.new(e.data.key, e.data.modifiers.to_u64())
@@ -268,7 +300,7 @@ pub fn Keymap.handle_event(mut map: Keymap, tree: InputTree, focus: u64, e: Even
         return results
     }
     map.pending.push(stroke)
-    map.resolve(false,mut results,e.key_repeat())
+    map.resolve(.Event,mut results,e.key_repeat())
     let replayed_last = map.pending.is_empty() && !results.is_empty() && results[results.len() - 1] == .Replay(stroke)
     map.suppress_text = !replayed_last && (!results.is_empty() || !map.pending.is_empty())
     results

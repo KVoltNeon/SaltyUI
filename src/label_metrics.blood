@@ -1,12 +1,45 @@
 namespace salty
 
+// Rune 4db55851 rune-text/engine/unicode.rs (MIT). The shaper checks
+// the first scalar of a cluster before adding letter spacing. Its Newline
+// class excludes other break opportunities such as U+0085.
+priv fn tracking_control(c: std.text.Char) -> bool {
+    c == 0xad || c == 0x61c || c == 0x200b || c == 0x200e || c == 0x200f ||
+        (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x2064) ||
+        (c >= 0x2066 && c <= 0x2069) || c == 0xfeff
+}
+
+// Rune 4db55851 engine/shaper/mod.rs excludes joined scripts. Recognize
+// their common letter ranges in replay. Native shaping resolves the full
+// script run, including inherited characters and surrounding punctuation.
+priv fn joined_letter(c: std.text.Char) -> bool {
+    (c >= 0x620 && c <= 0x64a) || (c >= 0x66e && c <= 0x66f) ||
+        (c >= 0x671 && c <= 0x6d3) || (c >= 0x6fa && c <= 0x6fc) ||
+        (c >= 0x710 && c <= 0x72f) || (c >= 0x74d && c <= 0x77f) ||
+        (c >= 0x7ca && c <= 0x7ea) || (c >= 0x840 && c <= 0x858) ||
+        (c >= 0x860 && c <= 0x86a) || (c >= 0x8a0 && c <= 0x8c9) ||
+        (c >= 0x1820 && c <= 0x1878) || (c >= 0x1880 && c <= 0x18aa) ||
+        (c >= 0xa840 && c <= 0xa873) || (c >= 0x10d00 && c <= 0x10d23)
+}
+
 priv fn tracking_width(value: str, tracking: f32) -> f32 {
     if tracking == 0.0 || !tracking.is_finite() { return 0.0 }
     let offset = 0u64
     let extra = 0.0f32
+    let joined = false
     while offset < value.len() {
+        let b = value.byte(offset)
+        if b < 128 {
+            if b != ' ' { joined = false }
+            if !joined && b != '\r' && b != '\n' { extra += tracking }
+        } else {
+            let c = std.text.decode_char_bounded(value,offset,value.len()).c
+            if !tracking_control(c) {
+                joined = joined_letter(c)
+                if !joined { extra += tracking }
+            }
+        }
         offset = std.text.next_grapheme(value,offset)
-        extra += tracking
     }
     extra
 }
@@ -112,13 +145,58 @@ priv fn cursor_x(mut f: Frame, text: str, at: u64, size: f32) -> f32 {
     if at == 0 { 0.0 } else { f.label_width(text[..at].clone(),size,400) }
 }
 
-// The first strong ASCII letter already determines the line direction.
-// For other scripts ask the same shaper that places the insertion bar.
+priv fn paragraph_separator(c: std.text.Char) -> bool {
+    c == 10 || c == 13 || (c >= 28 && c <= 30) || c == 0x85 || c == 0x2029
+}
+
+// Bidi_Class R and AL in U+0590..08FF and the Hebrew/Arabic presentation
+// forms, from Rune 4db55851 rune-unicode lookup.rs and tables (NOTICE.md).
+// None of the intervening characters in these blocks have class L.
+priv fn strong_rtl_in_block(c: std.text.Char) -> bool {
+    if c < 0x600 {
+        return c == 0x590 || c == 0x5be || c == 0x5c0 || c == 0x5c3 || c == 0x5c6 || c >= 0x5ca
+    }
+    if c < 0x700 {
+        return c == 0x608 || c == 0x60b || c == 0x60d || (c >= 0x61b && c <= 0x64a) ||
+            (c >= 0x66d && c <= 0x66f) || (c >= 0x671 && c <= 0x6d5) ||
+            c == 0x6e5 || c == 0x6e6 || c == 0x6ee || c == 0x6ef || c >= 0x6fa
+    }
+    if c < 0x900 {
+        return c <= 0x710 || (c >= 0x712 && c <= 0x72f) || (c >= 0x74b && c <= 0x7a5) ||
+            (c >= 0x7b1 && c <= 0x7ea) || c == 0x7f4 || c == 0x7f5 || (c >= 0x7fa && c <= 0x7fc) ||
+            (c >= 0x7fe && c <= 0x815) || c == 0x81a || c == 0x824 || c == 0x828 ||
+            (c >= 0x82e && c <= 0x858) || (c >= 0x85c && c <= 0x88f) ||
+            (c >= 0x892 && c <= 0x896) || (c >= 0x8a0 && c <= 0x8c9)
+    }
+    c == 0xfb1d || (c >= 0xfb1f && c <= 0xfb28) || (c >= 0xfb2a && c <= 0xfbc2) ||
+        (c >= 0xfbd3 && c <= 0xfd3d) || (c >= 0xfd50 && c <= 0xfd8f) ||
+        (c >= 0xfd92 && c <= 0xfdc7) || (c >= 0xfdf0 && c <= 0xfdfc) || c >= 0xfe70
+}
+
+// Rune Kit 4db55851 (MIT), rune-text-types/direction.rs first_strong_char.
+// Isolated runs do not set the surrounding paragraph's direction. Resolve
+// common strong classes directly even before native caret metrics arrive.
 priv fn editor_rtl(mut f: Frame, text: str, width: f32, size: f32) -> bool {
-    for i in 0..text.len() {
-        let b = text.byte(i)
-        if b >= 128 { return cursor_x(mut f,text,0,size) > width*0.5 }
-        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { return false }
+    let depth = 0u64
+    for c in text.chars() {
+        if c >= 0x2066 && c <= 0x2068 { depth += 1; continue }
+        if c == 0x2069 {
+            if depth > 0 { depth -= 1 }
+            continue
+        }
+        if depth > 0 { continue }
+        if c == 0x200e || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) { return false }
+        if c == 0x200f { return true }
+        if (c >= 0x590 && c <= 0x8ff) || (c >= 0xfb1d && c <= 0xfdff) || (c >= 0xfe70 && c <= 0xfefe) {
+            if strong_rtl_in_block(c) { return true }
+            continue
+        }
+        if paragraph_separator(c) { return false }
+        // AN, EN, NSM and formatting controls are not strong letters.
+        // A leading digit's visual caret can be inside an RTL paragraph.
+        if c == 0xa0 || c == 0xad || (c >= 0x300 && c <= 0x36f) ||
+            (c >= 0x2000 && c <= 0x206f) || c == 0xfeff { continue }
+        if c >= 128 { return cursor_x(mut f,text,0,size) > width*0.5 }
     }
     false
 }
@@ -185,6 +263,43 @@ priv fn resolve_labels(mut f: Frame) -> bool needs { Graphics } {
     changed
 }
 
+// Rune Kit 4db55851 (MIT), paragraph_ranges. Include mandatory line
+// breaks as well as paragraph boundaries. Return bytes to retain source offsets.
+priv fn hard_break_bytes(text: str, at: u64) -> u64 {
+    let b = text.byte(at)
+    if b == '\r' && at+1 < text.len() && text.byte(at+1) == '\n' { return 2 }
+    if (b >= 10 && b <= 13) || (b >= 28 && b <= 30) { return 1 }
+    if b == 0xc2 && at+1 < text.len() && text.byte(at+1) == 0x85 { return 2 }
+    if b == 0xe2 && at+2 < text.len() && text.byte(at+1) == 0x80 &&
+        (text.byte(at+2) == 0xa8 || text.byte(at+2) == 0xa9) { return 3 }
+    0
+}
+
+priv fn hard_line_end(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && hard_break_bytes(text,i) == 0 { i += 1 }
+    i
+}
+
+/// UTF-8 ranges between UAX #9 paragraph separators. CRLF is one break.
+/// Mandatory line breaks with other bidi classes remain inside the range.
+pub fn paragraph_ranges(text: str) -> Vec<(u64,u64)> {
+    let ranges: Vec<(u64,u64)> = []
+    let start = 0u64
+    let at = 0u64
+    while at < text.len() {
+        let end = hard_line_end(text,at)
+        if end == text.len() { break }
+        at = end+hard_break_bytes(text,end)
+        if paragraph_separator(std.text.decode_char_bounded(text,end,at).c) {
+            ranges.push((start,end))
+            start = at
+        }
+    }
+    ranges.push((start,text.len()))
+    move ranges
+}
+
 /// Wrap a read-only label at spaces and explicit line endings. Measure each
 /// token independently so the host can resolve all widths in the same pass.
 /// Oversized tokens stay intact. Use a clip for unbounded external text.
@@ -198,9 +313,10 @@ pub fn Frame.wrap_text(mut f: Frame, text: str, width: f32, size: f32, weight: u
     let line: str = ""
     while cursor <= text.len() {
         let end = cursor == text.len()
-        let byte = if end { 0 } else { text.byte(cursor) }
-        if !end && byte != ' ' && byte != '\t' && byte != '\n' && byte != '\r' {
-            cursor += 1
+        let byte: u8 = if end { 0 } else { text.byte(cursor) }
+        let separator = if end { 0u64 } else { hard_break_bytes(text,cursor) }
+        if !end && separator == 0 && byte != '\t' && !plain_space(text,cursor) {
+            cursor += std.text.scalar_len(byte)
             continue
         }
         if start < cursor {
@@ -215,11 +331,11 @@ pub fn Frame.wrap_text(mut f: Frame, text: str, width: f32, size: f32, weight: u
             line.push(word)
             used += w
         }
-        if end || byte == '\n' || byte == '\r' {
+        if end || separator > 0 {
             lines.push(move line)
             line = ""
             used = 0.0
-            if byte == '\r' && cursor + 1 < text.len() && text.byte(cursor + 1) == '\n' { cursor += 1 }
+            if separator > 0 { cursor += separator-1 }
         }
         cursor += 1
         start = cursor

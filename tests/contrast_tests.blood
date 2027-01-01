@@ -1,0 +1,163 @@
+namespace salty
+
+// Adapted from Rune 4db55851 tokens/legible_tests.rs for packed sRGB.
+test "single surface ink resolves alpha and chooses the reachable side" {
+    assert legible(0x1d3a8aff,0xffffffff,4.5) == 0x1d3a8aff
+    assert legible(0x303030ff,0x303030ff,21.0) == 0xffffffff
+    assert legible(0xd0d0d0ff,0xd0d0d0ff,21.0) == 0x000000ff
+    for fg in [0x8fb3ffffu32,0x000000e6] {
+        let held = legible(fg,0xffffffff,4.5)
+        assert (held & 255) == 255 && surface_ratio(luminance(held),1.0) >= 4.5
+    }
+    for floor in [0.0f32,1.0,std.f32.NAN,std.f32.INFINITY] {
+        assert legible(0x888888ff,0x888888ff,floor) == 0x888888ff
+        assert legible_on_all(0x88888844,[0x888888ff],floor) == 0x88888844
+    }
+}
+
+test "translucent ink and overlays retain their painted contrast" {
+    assert legible_on_all(0x333333ff,[],4.5) == 0x333333ff
+    assert legible_on_all(0xffffffd9,[0x000000ff,0x161616ff,0x242424ff],4.5) == 0xffffffd9
+    assert legible_on_all(0xffffffff,[0x000000ff,0xffffff0d],7.0) == 0xffffffff
+}
+
+test "mixed surfaces find interior windows and impossible floors stabilize" {
+    let held = legible_on_all(0xe53935ff,[0x000000ff,0xffffffff],4.5)
+    assert surface_ratio(luminance(held),0.0) >= 4.5
+    assert surface_ratio(luminance(held),1.0) >= 4.5
+    let fills: Vec<u32> = [0x1e1e1eff,0xf0f0f0ff,0xf0f0f0ff]
+    let best = legible_on_all(0x333333ff,fills,7.0)
+    assert surface_ratio(luminance(best),luminance(fills[0])) > 3.7
+    assert surface_ratio(luminance(best),luminance(fills[1])) > 3.7
+    assert legible_on_all(best,fills,7.0) == best
+}
+
+test "increased contrast lifts muted ink independently of weak and explicit link colors" {
+    let p = PaletteSeed { bg:0xffffffff,fg:0x141414ff,accent:0xaaaaaaff }.palette()
+    p.roles.meta = .Some(0xb7b7b7ff)
+    p.roles.link = .Some(0x8888ffff)
+    let high = p.increased_contrast()
+    assert !p.is_increased_contrast() && high.is_increased_contrast()
+    assert high.theme.muted != p.theme.muted && high.text_weak == p.text_weak
+    assert high.roles.meta != p.roles.meta && high.roles.link == p.roles.link
+    assert (high.border_base & 255) > (p.border_base & 255)
+    assert high.theme.surface == p.theme.surface && high.theme.text == p.theme.text
+    let held = high.legible_text()
+    assert held.theme.accent == p.theme.accent && held.text_accent != p.text_accent
+    assert held.roles.code.is_none() && held.roles.link != p.roles.link
+    assert held.text_short_of_floor().is_empty()
+}
+
+test "contrast audit names inherited roles after tokens and keeps status fills intact" {
+    let p = PaletteSeed { bg:0x1e1e1eff,fg:0xffffffff,accent:0x9cbaffff }.palette()
+    p.layer_01 = 0xf0f0f0ff
+    let held = p.legible_text()
+    let short = held.text_short_of_floor()
+    assert short.len() == 11
+    assert short[0].name == "text_strong" && short[1].name == "text_base"
+    assert short[5].name == "meta" && short[6].name == "link" && short[10].name == "error"
+    for issue in short { assert issue.lowest < issue.floor && issue.floor == 4.5 }
+    assert held.roles.meta.is_none() && held.roles.link.is_none() && held.roles.code.is_none()
+    assert held.danger.fg == p.danger.fg && held.success.icon == p.success.icon
+    assert p.text_short_of_floor_on([]).is_empty() && p.legible_text_on([]).theme.text == p.theme.text
+}
+
+test "find colors follow warning icon on dark surfaces and fixed OKLCH on light" {
+    let dark = PaletteSeed { bg:0x151821ff,fg:0xffffffff,accent:0x3366ffff }.palette()
+    dark.warning.icon = 0xf17832ff
+    let d = dark.find_highlight_colors()
+    assert d.bg == 0xf178323d && d.current_bg == 0xf1783266
+    assert d.current_ring.0 == dark.warning.icon && d.current_ring.1 == 1.0
+    let light = PaletteSeed { bg:0xffffffff,fg:0x111111ff,accent:0x3366ffff }.palette()
+    let colors = light.find_highlight_colors()
+    assert (colors.bg & 255) == 107 && (colors.current_bg & 255) == 148
+    assert colors.current_ring.1 == 1.0
+    assert light.increased_contrast().find_highlight_colors().bg == colors.bg
+    let linear = PaletteSeed { bg:0x151821ff,fg:0xffffffff,accent:0x3366ffff }.palette(.Blue,true)
+    linear.warning.icon = dark.warning.icon
+    let adjusted = linear.find_highlight_colors()
+    assert (adjusted.bg & 255) < (d.bg & 255) && (adjusted.current_bg & 255) > (adjusted.bg & 255)
+}
+
+test "find marks preserve folded source byte ranges on shaped lines" {
+    let p = PaletteSeed { bg:0xffffffff,fg:0x111111ff,accent:0x3366ffff }.palette()
+    let paint = p.find_highlight_colors()
+    let source = "Café cafe\u{301}"
+    let hits = Fold.for_language("en").find(source,"cafe")
+    assert hits == [(0u64,5u64),(6,12)]
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,300.0,60.0))
+    f.begin(.{ width:300.0,height:60.0 })
+    assert f.show(paragraph("body",source).marks([paint.highlight(hits[0],false),paint.highlight(hits[1],true)]),p.theme)
+    f.commit()
+    assert f.scene.commands.any({ cmd => cmd is .Mark { first,last,color,.. } && first == 0 && last == 5 && color == paint.bg })
+    assert f.scene.commands.any({ cmd => cmd is .Mark { first,last,color,.. } && first == 6 && last == 12 && color == paint.current_bg })
+    assert f.scene.is_balanced() && f.issue().is_none()
+}
+
+test "explicit role overrides adapt and inherited metadata and code follow later edits" {
+    for dark in [false,true] {
+        for more in [false,true] {
+            let p = SeededPalette.neutral(dark)
+            if more { p = p.increased_contrast() }
+            let dim: u32 = if dark { 0x4c4c55ff } else { 0xb2b2baff }
+            p.theme.text = dim
+            p.text_weak = dim
+            p.theme.muted = dim
+            p.text_faint = (dim & 0xffffff00) | 153
+            p.text_accent = dim
+            p.roles = .{ link:.Some(dim),added:.Some(dim),removed:.Some(dim),error:.Some(dim) }
+            assert !p.text_short_of_floor().is_empty()
+            let held = p.legible_text()
+            assert held.text_short_of_floor().is_empty() && held.text_strong == p.text_strong
+            assert held.roles.meta.is_none() && held.roles.code.is_none()
+            assert held.roles.link.is_some() && held.roles.added.is_some()
+            assert held.roles.removed.is_some() && held.roles.error.is_some()
+            for role in [TextColorRole.Link,.Added,.Removed,.Error] {
+                assert held.role_color(role) != dim
+            }
+            held.theme.muted = 0x446688ff
+            held.theme.text = 0x112233ff
+            assert held.role_color(.Code) == held.theme.text && held.role_color(.Meta) == held.theme.muted
+        }
+    }
+}
+
+test "status roles distinguish diff glyphs from error text and preserve readable fallbacks" {
+    let p = SeededPalette.neutral(false)
+    p.success.icon = 0x113311ff
+    p.danger.icon = 0x551122ff
+    p.danger.fg = 0x441100ff
+    let held = p.legible_text()
+    assert held.roles.added.is_none() && held.roles.removed.is_none() && held.roles.error.is_none()
+    assert held.role_color(.Added) == p.success.icon
+    assert held.role_color(.Removed) == p.danger.icon
+    assert held.role_color(.Error) == p.danger.fg
+}
+
+test "increased contrast lifts hints that pass linear light but fail encoded sRGB" {
+    let p = SeededPalette.neutral(true)
+    p.theme.surface = 0x1e1e1eff
+    p.theme.canvas = p.theme.surface
+    p.text_faint = 0xffffff80
+    assert p.field_placeholder_color() == p.text_faint
+    let high = p.increased_contrast()
+    high.text_faint = p.text_faint
+    let base = luminance(p.theme.surface)
+    assert surface_ratio(luminance(ink_over(p.text_faint,p.theme.surface)),base) >= 7.0
+    assert surface_ratio(luminance(srgb_ink_over(p.text_faint,p.theme.surface)),base) < 7.0
+    let held = high.field_placeholder_color()
+    assert (held & 255) == 255 && held != p.theme.text && surface_ratio(luminance(held),base) >= 7.0
+    let light = SeededPalette.neutral(false).increased_contrast()
+    light.text_faint = 0x444444ff
+    assert light.field_placeholder_color() == light.text_faint
+}
+
+test "contrast keeps explicit control overrides independent of text and border tokens" {
+    let p = SeededPalette.neutral(true)
+    let high = p.increased_contrast()
+    assert high.theme.divider == high.border_muted && high.theme.disabled == high.text_faint
+    p.theme.divider = 0x11223344
+    p.theme.disabled = 0x556677ff
+    let held = p.increased_contrast().legible_text()
+    assert held.theme.divider == p.theme.divider && held.theme.disabled == p.theme.disabled
+}

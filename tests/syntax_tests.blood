@@ -1,0 +1,185 @@
+namespace salty
+
+// Rune Kit 4db55851 syntax.rs and syntax/{theme,stream}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+test "syntax plain tags bypass fallback and dotted captures inherit their closest kind" {
+    for tag in ["","  ","\tTXT\n","aScIiDoC","No-highlight","restructuredtext","terminal","math","logs","imba"] {
+        assert !Syntax.known(tag)
+    }
+    for tag in [" RS ","blood","json","weird-extension","\u{a0}txt"] { assert Syntax.known(tag) }
+    assert Syntax.kind("tag.component.jsx.other") == .Some(.Type)
+    assert Syntax.kind("tag.component") == .Some(.Keyword)
+    assert Syntax.kind("keyword.operator.other") == .Some(.Operator)
+    assert Syntax.kind("keyword.control") == .Some(.Keyword)
+    assert Syntax.kind("selector.class") == .Some(.Attribute)
+    assert Syntax.kind("diff.minus") == .Some(.Deleted)
+    assert Syntax.kind("diff.plus") == .Some(.Inserted)
+    assert Syntax.kind("text.literal") == .Some(.String)
+    assert Syntax.kind("embedded.other") == .None && Syntax.kind("text") == .None
+}
+
+test "syntax Rune Rust lexer ranges merge touching punctuation and preserve UTF-8 escapes" {
+    // fn main() { let s = "é\n"; }
+    let out: Vec<Highlight> = []
+    let names = ["keyword.declaration","function.definition","punctuation.bracket",
+        "keyword.declaration","variable","operator","string","string.escape","string",
+        "punctuation.delimiter","punctuation.bracket"]
+    let edges = [0u64,3,7,12,16,18,20,23,25,26,28,29]
+    for i in 0..names.len() {
+        assert Syntax.push_highlight(mut out,edges[i],edges[i+1],names[i])
+    }
+    let kinds: Vec<Syntax> = [.Keyword,.Function,.Punctuation,.Keyword,.Variable,.Operator,.String,.Number,.String,.Punctuation]
+    assert out.len() == kinds.len()
+    for i in 0..kinds.len() {
+        assert out[i].paint == .Kind(kinds[i]) && out[i].start == edges[i]
+        assert out[i].end == (if i == 9 { 29u64 } else { edges[i+1] })
+    }
+    assert Syntax.push_highlight(mut out,29,30,"text")
+    assert Syntax.push_highlight(mut out,30,31,"punctuation.bracket")
+    assert out.len() == 11 && out[10].start == 30
+}
+
+test "syntax theme projects captures and direct colors onto rich spans up to u32 overflow" {
+    let t = SyntaxTheme { colors:[0x112233ffu32;17] }.with(.Property,0x00ff00ff)
+        .with_weight(.Property,650.8).with_weight(.Property,std.f32.NAN)
+    let out: Vec<Highlight> = []
+    assert Syntax.push_highlight(mut out,1,4,"property.json_key")
+    assert Syntax.push_highlight(mut out,5,9,"boolean")
+    out.push(.{ start:9,end:12,paint:.Color(0xabcdefff) })
+    assert t.has_weights_in(out)
+    let spans = t.spans(out,100)
+    assert spans.len() == 3 && spans[0].start == 101 && spans[0].end == 104
+    assert spans[0].color == .Some(0x00ff00ff) && spans[0].weight == .Some(650.0)
+    assert spans[1].color == .Some(0x112233ff) && spans[1].weight == .None
+    assert spans[2].color == .Some(0xabcdefff) && spans[2].weight == .None
+    assert t.spans(out,4294967291).len() == 1 && t.spans(out,std.u64.MAX).is_empty()
+    assert t.with_weight(.Keyword,-1.0).weight(.Keyword) == .Some(1.0)
+    assert t.with_weight(.Keyword,1200.0).weight(.Keyword) == .Some(1000.0)
+}
+
+test "syntax bounded highlighting cuts at line ends and merges at capacity" {
+    let full = std.text.repeat("a",131072)
+    assert Syntax.coloured_len(full) == 131072
+    assert Syntax.coloured_len("${full}a") == 0
+    assert Syntax.coloured_len("é\n${full}") == 2
+    let out: Vec<Highlight> = []
+    for i in 0..32768 { out.push(.{ start:i*2,end:i*2+1,paint:.Kind(.Keyword) }) }
+    assert Syntax.push_highlight(mut out,65535,65536,"keyword")
+    assert !Syntax.push_highlight(mut out,65536,65537,"comment")
+    assert out.len() == 32768 && out[32767].end == 65536
+}
+
+test "syntax automatic lexer feeds themed spans with UTF-8 byte ranges" {
+    let code = "fn main() { let s = \"é\\n\"; }"
+    assert Syntax.highlight("txt",code).is_empty()
+    let out = Syntax.highlight("unknown-extension",code)
+    let kinds: Vec<Syntax> = [.Keyword,.Function,.Punctuation,.Punctuation,.Keyword,
+        .Operator,.String,.Number,.String,.Punctuation,.Punctuation]
+    let starts = [0u64,3,7,10,12,18,20,23,25,26,28]
+    let ends = [2u64,7,9,11,15,19,23,25,26,27,29]
+    assert out.len() == kinds.len()
+    for i in 0..out.len() {
+        assert out[i].paint == .Kind(kinds[i]) && out[i].start == starts[i] && out[i].end == ends[i]
+    }
+    let t = SyntaxTheme { colors:[0x112233ffu32;17] }.with(.Number,0x00ff00ff)
+    let spans = t.spans(out,100)
+    assert spans[7].start == 123 && spans[7].end == 125 && spans[7].color == .Some(0x00ff00ff)
+}
+
+test "syntax automatic lexer distinguishes member calls and ignores keywords inside comments" {
+    let out = Syntax.highlight("auto","x.if().await // return\r\n42.5e-2")
+    assert out.len() == 6 && out[1].paint == .Kind(.Function)
+    assert out[2].paint == .Kind(.Punctuation) && out[3].paint == .Kind(.Keyword)
+    assert out[4].paint == .Kind(.Comment) && out[4].end == 22
+    assert out[5].paint == .Kind(.Number) && out[5].start == 24 && out[5].end == 31
+}
+
+test "syntax automatic lexer carries nested comment depth without painting CRLF" {
+    let out = Syntax.highlight("auto","/*a\r\n/*b*/c*/true")
+    assert out.len() == 3 && out[0].end == 3
+    assert out[1].paint == .Kind(.Comment) && out[1].start == 5 && out[1].end == 13
+    assert out[2].paint == .Kind(.Number) && out[2].start == 13
+}
+
+test "syntax automatic lexer handles hex exponents, decimal suffixes and range operators" {
+    let out = Syntax.highlight("auto","0x1.fp-2 1.0e+3f64 0b10..=0o7")
+    assert out.len() == 5
+    assert out[0].paint == .Kind(.Number) && out[0].end == 8
+    assert out[1].start == 9 && out[1].end == 18 && out[1].paint == .Kind(.Number)
+    assert out[2].start == 19 && out[2].end == 23
+    assert out[3].paint == .Kind(.Operator) && out[3].start == 23 && out[3].end == 26
+    assert out[4].paint == .Kind(.Number) && out[4].end == 29
+}
+
+test "syntax automatic lexer resumes multiline strings after CRLF and escaped delimiters" {
+    let out = Syntax.highlight("auto","\"\"\"a\r\nif\\n\"\"\" `x\ny`")
+    assert out.len() == 6
+    let starts = [0u64,6,8,10,14,17]
+    let ends = [4u64,8,10,13,16,19]
+    for i in 0..out.len() {
+        assert out[i].start == starts[i] && out[i].end == ends[i]
+        if i == 2 { assert out[i].paint == .Kind(.Number) }
+        else { assert out[i].paint == .Kind(.String) }
+    }
+}
+
+test "syntax automatic lexer distinguishes hex colors from directives and comment prefixes" {
+    let out = Syntax.highlight("auto","#abc #define #align #abcdefg if\n@tag()")
+    assert out.len() == 6
+    assert out[0].paint == .Kind(.Number) && out[0].end == 4
+    assert out[1].paint == .Kind(.Keyword) && out[1].start == 5 && out[1].end == 12
+    assert out[2].paint == .Kind(.Attribute) && out[2].end == 19
+    assert out[3].paint == .Kind(.Comment) && out[3].start == 20 && out[3].end == 31
+    assert out[4].paint == .Kind(.Attribute) && out[4].start == 32 && out[4].end == 36
+    assert out[5].paint == .Kind(.Punctuation)
+}
+
+test "syntax automatic lexer distinguishes postfix decrement from a dash comment" {
+    let out = Syntax.highlight("auto","i-- -- if\n--! let")
+    assert out.len() == 3
+    assert out[0].paint == .Kind(.Operator) && out[0].start == 1 && out[0].end == 3
+    assert out[1].paint == .Kind(.Comment) && out[1].start == 4 && out[1].end == 9
+    assert out[2].paint == .Kind(.Comment) && out[2].start == 10 && out[2].end == 17
+}
+
+test "syntax hash attributes skip quoted and commented brackets and stop at partial paths" {
+    let out = Syntax.highlight("auto","#[a(\"]\",/*]*/[1])] fn f\n#![foo::bar let")
+    assert out.len() == 5
+    assert out[0].paint == .Kind(.Attribute) && out[0].end == 18
+    assert out[1].paint == .Kind(.Keyword) && out[2].paint == .Kind(.Function)
+    assert out[3].paint == .Kind(.Attribute) && out[3].start == 24 && out[3].end == 35
+    assert out[4].paint == .Kind(.Keyword) && out[4].start == 36
+}
+
+test "syntax identifiers keep mixed scripts and combining marks on scalar boundaries" {
+    let out = Syntax.highlight("auto","fn λx() ifé café() @名 e\u{301}()")
+    let starts = [0u64,3,6,14,19,22,27,30]
+    let ends = [2u64,6,8,19,21,26,30,32]
+    let kinds: Vec<Syntax> = [.Keyword,.Function,.Punctuation,.Function,.Punctuation,.Attribute,.Function,.Punctuation]
+    assert out.len() == kinds.len()
+    for i in 0..out.len() {
+        assert out[i].start == starts[i] && out[i].end == ends[i] && out[i].paint == .Kind(kinds[i])
+    }
+}
+
+test "syntax fallback skips a nonidentifier scalar before a Unicode call" {
+    let out = Syntax.highlight("auto","🎉λ()")
+    assert out.len() == 2 && out[0].paint == .Kind(.Function)
+    assert out[0].start == 4 && out[0].end == 6
+}
+
+test "syntax raw prefixes keep escapes literal and require every closing hash" {
+    let out = Syntax.highlight("auto","br##\"a\\n\"#\r\nlet\"## true")
+    assert out.len() == 3
+    assert out[0].paint == .Kind(.String) && out[0].start == 0 && out[0].end == 10
+    assert out[1].paint == .Kind(.String) && out[1].start == 12 && out[1].end == 18
+    assert out[2].paint == .Kind(.Number) && out[2].start == 19
+}
+
+test "syntax prefixed normal and raw quotes differ on escape tokenization" {
+    let out = Syntax.highlight("auto","b\"\\n\" r\"\\n\"")
+    assert out.len() == 4 && out[0].start == 0 && out[0].end == 2
+    assert out[1].paint == .Kind(.Number) && out[1].start == 2 && out[1].end == 4
+    assert out[2].paint == .Kind(.String) && out[2].end == 5
+    assert out[3].paint == .Kind(.String) && out[3].start == 6 && out[3].end == 11
+}

@@ -1,0 +1,324 @@
+namespace salty
+
+// Rune 4db55851 rune-text-types/src/span and rune-el/src/el/pills.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md. Half-open authored UTF-8 bytes.
+@derive(Copy, Eq)
+pub struct RichSpan {
+    pub start: u64
+    pub end: u64
+    pub weight: Option<f32> = .None
+    pub mono: bool = false
+    pub size: Option<f32> = .None
+    pub color: Option<u32> = .None
+    pub bg: Option<u32> = .None
+    pub bg_pad: f32 = 0.0
+    pub underline: Option<u32> = .None
+    pub italic: bool = false
+}
+
+/// Ink alone does not change the glyph run or the layout decoration key.
+pub fn RichSpan.affects_shaping(s: RichSpan) -> bool {
+    s.weight.is_some() || s.mono || s.size.is_some() || s.italic
+}
+
+pub fn RichSpan.affects_layout(s: RichSpan) -> bool {
+    s.affects_shaping() || s.bg.is_some() || s.underline.is_some()
+}
+
+/// Preserve authored order for brush ordinals, excluding empty and ink-only runs.
+pub fn layout_spans(spans: [RichSpan]) -> Vec<RichSpan> {
+    let out: Vec<RichSpan> = []
+    for s in spans {
+        if s.start < s.end && s.affects_layout() { out.push(s) }
+    }
+    out
+}
+
+priv fn RichSpan.overlay(mut run: RichSpan, s: RichSpan) {
+    if s.weight.is_some() { run.weight = s.weight }
+    if s.size.is_some() { run.size = s.size }
+    if s.color.is_some() { run.color = s.color }
+    if s.bg.is_some() { run.bg = s.bg; run.bg_pad = s.bg_pad }
+    if s.underline.is_some() { run.underline = s.underline }
+    run.mono = run.mono || s.mono
+    run.italic = run.italic || s.italic
+}
+
+/// Preserve the original boundaries of already-flat spans. Otherwise sweep
+/// endpoints in byte order and combine active attributes in author order.
+pub fn flatten_spans(spans: [RichSpan]) -> Vec<RichSpan> {
+    let out: Vec<RichSpan> = []
+    let flat = true
+    for i in 1..spans.len() {
+        if spans[i-1].start >= spans[i-1].end || spans[i-1].end > spans[i].start {
+            flat = false
+            break
+        }
+    }
+    if flat {
+        for s in spans { if s.start < s.end { out.push(s) } }
+        return out
+    }
+    let events: Vec<(u64,u64)> = []
+    for i in 0..spans.len() {
+        let s = spans[i]
+        if s.start < s.end {
+            events.push((s.start,i))
+            events.push((s.end,i))
+        }
+    }
+    events.sort_by_key { e => e.0 }
+    let active: Vec<u64> = []
+    let prev: u64 = 0
+    for event in events {
+        let at = event.0
+        let index = event.1
+        if prev < at && !active.is_empty() {
+            let run = RichSpan { start:prev,end:at }
+            for i in active { run.overlay(spans[i]) }
+            let n = out.len()
+            if n > 0 && out[n-1].end == prev {
+                let prior = out[n-1]
+                prior.start = prev
+                prior.end = at
+                if prior == run { out[n-1].end = at } else { out.push(run) }
+            } else { out.push(run) }
+        }
+        prev = at
+        if spans[index].start == at {
+            let pos = active.len()
+            active.push(index)
+            while pos > 0 && active[pos-1] > index {
+                active.swap(pos,pos-1)
+                pos -= 1
+            }
+        } else {
+            let pos = 0u64
+            while active[pos] != index { pos += 1 }
+            while pos+1 < active.len() {
+                active[pos] = active[pos+1]
+                pos += 1
+            }
+            active.truncate(active.len()-1)
+        }
+    }
+    out
+}
+
+@derive(Copy)
+pub struct PillStyle {
+    pub fg: Option<u32> = .None
+    pub bg: Option<u32> = .None
+    pub pad_x: Option<f32> = .None
+    pub margin_x: Option<f32> = .None
+    pub radius: Option<f32> = .None
+    pub ring: Option<(u32,f32)> = .None
+}
+
+priv fn pill_points(value: Option<f32>, fallback: f32) -> f32 {
+    let .Some(v) = value else { return fallback }
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
+}
+
+/// Rune rune-text/src/layout/pill_chips.rs. The measured chip bounds
+/// exclude the outer margins and are already in device pixels.
+@derive(Copy)
+pub struct PillDecoration {
+    pub color: u32
+    pub radius: f32
+    pub ring: Option<(u32,f32)> = .None
+}
+
+/// Resolve the appearance separately for each visible piece of a wrapped chip.
+pub fn PillStyle.decoration(style: PillStyle, bounds: Rect, scale: f32, background: u32) -> PillDecoration {
+    let limit = std.num.max(0.0,std.num.min(bounds.w,bounds.h)*0.5)
+    let radius = std.num.min(pill_points(style.radius,5.0)*scale,limit)
+    let result = PillDecoration { color:style.bg ?? background,radius }
+    if style.ring is .Some(edge) && edge.1.is_finite() && edge.1 > 0.0 {
+        result.ring = .Some((edge.0,edge.1*scale))
+    }
+    result
+}
+
+/// Horizontal advances before and after the label, in points.
+pub fn PillStyle.advances(style: PillStyle, size: f32, icon: bool) -> (f32,f32) {
+    let margin = pill_points(style.margin_x,std.num.max(size*0.12,1.5))
+    let pad = pill_points(style.pad_x,std.num.max(size*0.36,3.0))
+    let extra = if icon { (size*0.95).round()+std.num.max(size*0.22,2.0) } else { 0.0 }
+    (margin+pad+extra,pad+margin)
+}
+
+/// A leading glyph attached to the following non-whitespace run. Its label
+/// describes the glyph separately and never replaces the text of the run.
+pub struct InlineIcon {
+    pub glyph: Icon
+    pub size: f32 = 14.0
+    pub gap: f32 = 4.0
+    pub label: str = ""
+    pub help: str = ""
+}
+
+pub fn InlineIcon.extra_width(icon: InlineIcon) -> f32 {
+    pill_points(.Some(icon.size),0.0)+pill_points(.Some(icon.gap),0.0)
+}
+
+/// Inline replacement geometry in points. A positive rise lifts the baseline.
+@derive(Copy)
+pub struct InlineImageMetrics {
+    pub width: f32 = 0.0
+    pub ascent: f32 = 0.0
+    pub descent: f32 = 0.0
+    pub rise: f32 = 0.0
+}
+
+pub struct InlinePill {
+    pub start: u64
+    pub end: u64
+    pub style: PillStyle = .{}
+    /// Some denotes replaced bytes, including an image without a spoken label.
+    pub image_label: Option<str> = .None
+    pub image_metrics: InlineImageMetrics = .{}
+    /// A glyph inside the chip, sized from the label font.
+    pub leading: Option<Icon> = .None
+    /// A bare icon has no chip or padding and uses its own size and gap.
+    pub icon: Option<InlineIcon> = .None
+}
+
+/// Attach a bare icon at an authored UTF-8 byte boundary. Resolve its end
+/// against the body and neighbouring chips when building rich_text_runs.
+pub fn InlinePill.inline_icon(at: u64, move icon: InlineIcon) -> InlinePill {
+    InlinePill { start:at,end:at,icon:.Some(move icon) }
+}
+
+priv fn inline_word_end(body: str, start: u64) -> u64 {
+    let chars = std.text.chars(body)
+    chars.at = start
+    let end = start
+    while chars.next() is .Some(c) {
+        if std.text.is_whitespace(c) { break }
+        end = chars.at
+    }
+    end
+}
+
+pub struct RichTextRuns {
+    pub pills: Vec<InlinePill> = []
+    pub spans: Vec<RichSpan> = []
+    pub accessible_text: str = ""
+}
+
+/// Resolve static text decorations. Copy and selection keep using the
+/// original body. Supply the same pills when replacing the authored spans.
+pub fn rich_text_runs(body: str, spans: [RichSpan], pills: [InlinePill]) -> RichTextRuns {
+    let result = RichTextRuns {}
+    for p in pills {
+        if p.start >= body.len() || !body.is_char_boundary(p.start) { continue }
+        let bare = p.icon.is_some()
+        if bare && p.image_label.is_some() { continue }
+        let end = if bare { inline_word_end(body,p.start) } else { p.end }
+        if p.start >= end || end > body.len() || !body.is_char_boundary(end) { continue }
+        if p.image_label.is_some() && body[p.start..end].contains("\n") { continue }
+        let pos = result.pills.len()
+        // Rune disjoint_insert_at: append in constant time for ordered
+        // input, otherwise find the first chip ending after this start.
+        if pos > 0 && result.pills[pos-1].end > p.start {
+            let low = 0u64
+            while low < pos {
+                let mid = low+(pos-low)/2
+                if result.pills[mid].end <= p.start { low = mid+1 } else { pos = mid }
+            }
+        }
+        if bare && pos < result.pills.len() {
+            // An icon can split an earlier icon's word, never a chip or
+            // image. In either insertion order the next start caps the run.
+            if result.pills[pos].start == p.start { continue }
+            if result.pills[pos].start < p.start {
+                if result.pills[pos].icon.is_none() { continue }
+                result.pills[pos].end = p.start
+                pos += 1
+            }
+            if pos < result.pills.len() { end = std.num.min(end,result.pills[pos].start) }
+        } else if pos < result.pills.len() && result.pills[pos].start < end { continue }
+        let i = result.pills.len()
+        result.pills.push(p.clone())
+        result.pills[i].end = end
+        while i > pos { result.pills.swap(i,i-1); i -= 1 }
+    }
+    let all: Vec<RichSpan> = []
+    for s in spans { all.push(s) }
+    let cursor: u64 = 0
+    for p in result.pills {
+        if p.image_label is .Some(label) {
+            if !label.is_empty() {
+                result.accessible_text.push(body[cursor..p.start])
+                result.accessible_text.push(label)
+                cursor = p.end
+            }
+        } else if p.icon.is_none() && p.style.fg.is_some() {
+            all.push(.{start:p.start,end:p.end,color:p.style.fg})
+        }
+    }
+    result.accessible_text.push(body[cursor..body.len()])
+    result.spans = flatten_spans(all)
+    result
+}
+
+// Rune 4db55851 rune-text/src/layout/{shape_styles,shape/compose}.rs.
+// The low bit distinguishes the closing box at a shared byte boundary.
+priv const PILL_BOX: u64 = 0x4000000000000000
+priv const PILL_BARE: u64 = 0x0800000000000000
+
+@derive(Copy)
+pub struct PillBox {
+    pub id: u64
+    pub index: u64
+    pub width: f32
+    pub height: f32 = 0.0
+    pub baseline: Option<f32> = .None
+    pub keep_with_prev: bool = false
+    pub keep_with_next: bool = false
+}
+
+pub fn PillBox.pill_index(b: PillBox) -> u64 {
+    (b.id & 0x07ffffffffffffff) >> 1
+}
+
+/// Build leading and trailing in-flow boxes in device pixels, in text order.
+/// Chips glue both edges to their label. A bare icon has one leading
+/// advance, so its word can wrap after the first cluster. Replaced images
+/// reserve baseline space on the leading edge only.
+pub fn RichTextRuns.inline_boxes(runs: RichTextRuns, body: str, size: f32, scale: f32) -> Vec<PillBox> {
+    let boxes: Vec<PillBox> = []
+    for i in 0..runs.pills.len() {
+        let p = runs.pills[i]
+        let start = std.num.min(p.start,body.len())
+        let end = std.num.min(p.end,body.len())
+        if start >= end || !body.is_char_boundary(start) || !body.is_char_boundary(end) ||
+            body[start..end].contains("\n") { continue }
+        let id = PILL_BOX | (i << 1)
+        let lead = PillBox { id,index:start,width:0.0 }
+        let trail = PillBox { id:id | 1,index:end,width:0.0 }
+        if p.image_label.is_some() {
+            let m = p.image_metrics
+            let asc = pill_points(.Some(m.ascent),0.0)
+            let desc = pill_points(.Some(m.descent),0.0)
+            let rise = if m.rise.is_finite() { m.rise } else { 0.0 }
+            lead.width = std.num.clamp(pill_points(.Some(m.width),0.0)*scale,0.0,10000000.0)
+            lead.height = std.num.clamp((asc+desc)*scale,0.0,10000000.0)
+            lead.baseline = .Some(std.num.clamp((asc+rise)*scale,-10000000.0,10000000.0))
+        } else if p.icon is .Some(icon) {
+            lead.id = lead.id | PILL_BARE
+            trail.id = trail.id | PILL_BARE
+            lead.width = std.num.max((icon.extra_width()*scale).round(),0.0)
+        } else {
+            let widths = p.style.advances(size,p.leading.is_some())
+            lead.width = std.num.max((widths.0*scale).round(),0.0)
+            trail.width = std.num.max((widths.1*scale).round(),0.0)
+            lead.keep_with_next = true
+            trail.keep_with_prev = true
+        }
+        boxes.push(lead)
+        boxes.push(trail)
+    }
+    boxes
+}

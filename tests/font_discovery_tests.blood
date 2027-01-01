@@ -1,0 +1,140 @@
+namespace salty
+
+test "SFNT discovery distinguishes invalid signatures from short headers" {
+    assert face_count("OTT") is .Err(.UnexpectedEof)
+    assert face_count("OTTO") is .Err(.UnexpectedEof)
+    assert face_count("wOF2") is .Err(.InvalidSignature)
+    assert face_count("OTTO12345678") is .Ok(a) && a == 1
+    assert face_count("true12345678") is .Ok(b) && b == 1
+    assert face_count([0,1,0,0,0,0,0,0,0,0,0,0]) is .Ok(c) && c == 1
+}
+
+test "TTC discovery requires every offset and the version two trailer before capping" {
+    let data: Vec<u8> = [116,116,99,102,0,3,0,0,0,0,0,0]
+    assert face_count(data) is .Err(.UnsupportedFormat)
+    data[5] = 1
+    assert face_count(data) is .Err(.InvalidSignature)
+    data[11] = 2
+    for _ in 0..8 { data.push(0) }
+    assert face_count(data) is .Ok(n) && n == 2
+    data[5] = 2
+    assert face_count(data) is .Err(.UnexpectedEof)
+    for _ in 0..12 { data.push(0) }
+    assert face_count(data) is .Ok(m) && m == 2
+    data[10] = 4
+    while data.len() < 24 + 1026*4 - 1 { data.push(0) }
+    assert face_count(data) is .Err(.UnexpectedEof)
+    data.push(0)
+    assert face_count(data) is .Ok(k) && k == 1024
+}
+
+test "TTC table offsets are absolute and checked separately from record discovery" {
+    let data: Vec<u8> = [
+        116,116,99,102,0,1,0,0,0,0,0,2,0,0,0,0,0,0,0,20,
+        79,84,84,79,0,2,0,0,0,0,0,0,
+        104,101,97,100,0,0,0,5,0,0,0,64,0,0,0,2,
+        110,97,109,101,0,0,0,6,255,255,255,255,0,0,0,4,
+        17,32
+    ]
+    assert FontRef.from_index(data.clone(),2) is .Err(.InvalidFaceIndex)
+    assert FontRef.from_data(data.clone()) is .Err(.InvalidSignature)
+    let .Ok(face) = FontRef.from_index(move data,1) else { assert false; return }
+    assert face.sfnt_version() == 0x4f54544f && face.num_tables() == 2
+    assert face.table_record(0x6e616d65) is .Some(rec) && rec.checksum == 6
+    assert face.table_data(0x6e616d65) is .None
+    assert face.table_data(0x68656164) is .Some(bytes) && bytes.len() == 2 && bytes[1] == 32
+    assert face.table_record(0x6d617870) is .None
+}
+
+test "SFNT directories must contain every declared record" {
+    let short: Vec<u8> = [0,1,0,0,0,1,0,0,0,0,0,0]
+    assert FontRef.from_data(move short) is .Err(.UnexpectedEof)
+}
+
+// Rune 4db55851 rune-text-fonts/src/fonts/collection/scan_tests.rs.
+test "registration visits only the first occurrence of a shared TTC directory" {
+    let data: Vec<u8> = [116,116,99,102,0,1,0,0,0,0,0,3,0,0,0,60,0,0,0,60,0,0,0,24]
+    let faces = unique_face_indices(data,3)
+    assert faces.len() == 2 && faces[0] == 0 && faces[1] == 2
+}
+
+test "registration reads native weight and prefers italic over oblique" {
+    let data: Vec<u8> = [0,1,0,0,0,1,0,0,0,0,0,0,
+        79,83,47,50,0,0,0,0,0,0,0,28,0,0,0,78]
+    while data.len() < 106 { data.push(0) }
+    data[32] = 2
+    data[33] = 138
+    data[35] = 3
+    data[90] = 2
+    data[91] = 1
+    let .Ok(face) = FontRef.from_data(data.clone()) else { assert false; return }
+    let (width,style,weight) = read_attributes(face)
+    assert width == 0.75 && style is .Italic && weight == 650.0
+    let faces: Vec<FaceWeights> = [
+        .{ family:"Inter",weight:650.0,range:(600.0,700.0) },
+        .{ family:"INTER",weight:650.0,range:(500.0,800.0) }
+    ]
+    assert range_in(faces,"inter",weight) is .Some((a,b)) && a == 600.0 && b == 700.0
+    assert range_in(faces,"Inter",400.0) is .None
+    data[29] = 5
+    let .Ok(short) = FontRef.from_data(move data) else { assert false; return }
+    let (w,s,v) = read_attributes(short)
+    assert w == 1.0 && s is .Normal && v == 400.0
+}
+
+test "registration falls back to valid head style flags" {
+    let data: Vec<u8> = [0,1,0,0,0,1,0,0,0,0,0,0,
+        104,101,97,100,0,0,0,0,0,0,0,28,0,0,0,54]
+    while data.len() < 82 { data.push(0) }
+    data[46] = 4
+    data[73] = 3
+    let .Ok(face) = FontRef.from_data(move data) else { assert false; return }
+    let (width,style,weight) = read_attributes(face)
+    assert width == 1.0 && style is .Italic && weight == 700.0
+}
+
+test "platform aliases require one registration and direct families retain priority" {
+    let names: Vec<str> = ["Inter","Other"]
+    let aliases = FamilyAliases.new()
+    assert !aliases.record_requested(names,"sans",[0,1])
+    assert !aliases.record_requested(names,"sans",[2])
+    assert !aliases.record_requested(names,"INTER",[1])
+    assert aliases.record_requested(names,"Sans",[0])
+    assert !aliases.record_requested(names,"SANS",[1])
+    assert aliases.resolve_name(names,"sans") == "Inter"
+    names.push("Sans")
+    assert aliases.resolve_id(names,"SANS") is .Some(id) && id == 2
+    assert aliases.resolve_name(names,"sANS") == "sANS"
+}
+
+test "typographic family aliases exclude legacy style suffixes and keep localized base names" {
+    let aliases = FamilyAliases.new()
+    let names: Vec<str> = ["Inter","Other"]
+    aliases.record_face_names("Inter",["Inter","Localized"],["WWS"],["Inter Bold"])
+    assert aliases.len() == 2
+    assert aliases.resolve_id(names,"Inter Bold") is .None
+    aliases.record_face_names("Other",["Localized"],[],["OTHER","別名"])
+    assert aliases.resolve_name(names,"localized") == "Inter"
+    assert aliases.resolve_name(names,"別名") == "Other"
+    aliases.record_face_names("Inter",["  "],[],["Legacy"])
+    assert aliases.resolve_name(names,"legacy") == "Inter"
+}
+
+test "font registration decodes localized OpenType names and rejects overlapping storage" {
+    // Three records, string storage at byte 42 of the name table.
+    let data: Vec<u8> = [0,1,0,0,0,1,0,0,0,0,0,0,
+        110,97,109,101,0,0,0,0,0,0,0,28,0,0,0,55,
+        0,0,0,3,0,42,
+        0,0,0,0,0,0,0,16,0,4,0,0,
+        0,3,0,1,4,9,0,16,0,6,0,4,
+        0,1,0,0,0,0,0,21,0,3,0,10,
+        216,61,222,0,0,65,0,66,0,67,67,97,142]
+    let .Ok(face) = FontRef.from_data(data.clone()) else { assert false; return }
+    let names = FamilyAliases.new()
+    assert names.record_faces(face) is .Some(family) && family == "ABC"
+    assert names.resolve_name(["ABC"],"😀") == "ABC"
+    assert names.resolve_name(["ABC"],"Caé") == "ABC"
+    data[33] = 41
+    let .Ok(bad) = FontRef.from_data(move data) else { assert false; return }
+    assert names.record_faces(bad) is .None && names.len() == 2
+}

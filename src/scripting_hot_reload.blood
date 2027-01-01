@@ -1,0 +1,378 @@
+namespace salty
+
+// Rune 4db55851 rune-psychoscript/src/watch.rs and lifecycle.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+/// Accept normalized script paths, including hidden files with a real extension.
+pub fn is_watched_path(path: str) -> bool {
+    let parts = path.replace("\\","/").split("/")
+    if parts.is_empty() { return false }
+    let name = parts[parts.len()-1]
+    if name.ends_with(".d.ts") { return false }
+    return (name.len() > 3 && (name.ends_with(".js") || name.ends_with(".ts"))) ||
+        (name.len() > 4 && (name.ends_with(".jsx") || name.ends_with(".tsx"))) ||
+        (name.len() > 5 && name.ends_with(".json"))
+}
+
+@derive(Copy, Eq)
+pub enum ScriptChange { Modify, Create, Remove, Rescan, Other }
+
+/// Monotonic milliseconds. Service a due deadline before delivering a later burst.
+pub struct ScriptDebounce {
+    priv deadline: Option<u64> = .None
+    priv limit: u64 = 0
+}
+
+pub fn ScriptDebounce.new() -> ScriptDebounce { ScriptDebounce {} }
+
+pub fn ScriptDebounce.deadline_ms(d: ScriptDebounce) -> Option<u64> { d.deadline }
+
+pub fn ScriptDebounce.notify(mut d: ScriptDebounce, now_ms: u64, kind: ScriptChange, paths: [str]) -> bool {
+    if kind == .Other { return false }
+    if kind != .Rescan && !paths.is_empty() {
+        let watched = false
+        for path in paths {
+            if is_watched_path(path) { watched = true; break }
+        }
+        if !watched { return false }
+    }
+    if d.deadline.is_none() { d.limit = now_ms.saturating_add(500) }
+    d.deadline = .Some(std.num.min(d.limit,now_ms.saturating_add(40)))
+    true
+}
+
+/// True once per burst. Read a complete source snapshot at this point.
+pub fn ScriptDebounce.take_due(mut d: ScriptDebounce, now_ms: u64) -> bool {
+    let .Some(due) = d.deadline else { return false }
+    if now_ms < due { return false }
+    d.deadline = .None
+    true
+}
+
+@derive(Copy, Eq)
+pub enum ScriptWatchAction { Prewarm, DropSpare, Swap(u64) }
+
+/// Single worker, single pending outcome. The host owns source snapshots and
+/// compiled bundles keyed by stable content revision, including the initial one.
+pub struct ScriptWatch {
+    priv live: u64
+    priv reloads: u64 = 0
+    priv compiled: u64
+    priv saving: Option<u64> = .None
+    priv ready: Option<u64> = .None
+    priv failure: Option<str> = .None
+    priv last_error: Option<str> = .None
+    priv errors: Vec<str> = []
+}
+
+pub fn ScriptWatch.new(initial: u64) -> ScriptWatch {
+    ScriptWatch { live:initial,compiled:initial }
+}
+
+pub fn ScriptWatch.live_revision(w: ScriptWatch) -> u64 { w.live }
+/// Count committed swaps only, as in rune-psychoscript/src/script.rs note_reload.
+pub fn ScriptWatch.reloads(w: ScriptWatch) -> u64 { w.reloads }
+pub fn ScriptWatch.last_reload_error(w: ScriptWatch) -> Option<str> { w.last_error.clone() }
+
+pub fn ScriptWatch.has_pending_reload(w: ScriptWatch) -> bool {
+    w.saving.is_some() || w.ready.is_some()
+}
+
+/// Start a compile after debounce. A newer save supersedes an unpolled result.
+/// A failed build is retryable. A compiled but rejected snapshot stays cached.
+pub fn ScriptWatch.begin_save(mut w: ScriptWatch, revision: u64) -> bool {
+    if w.saving.is_some() || w.compiled == revision { return false }
+    w.ready = .None
+    w.failure = .None
+    w.saving = .Some(revision)
+    true
+}
+
+pub fn ScriptWatch.finish_save(mut w: ScriptWatch, revision: u64, error: Option<str>) -> bool {
+    if w.saving != .Some(revision) { return false }
+    w.saving = .None
+    if error is .Some(message) {
+        w.failure = .Some(message.clone())
+    } else {
+        w.compiled = revision
+        w.ready = .Some(revision)
+    }
+    true
+}
+
+/// Watcher diagnostics are separate from compile and swap failures.
+pub fn ScriptWatch.watch_error(mut w: ScriptWatch, message: str) {
+    let n = w.errors.len()
+    if n >= 16 { return }
+    let line = "file watcher error: $message"
+    if n == 0 || w.errors[n-1] != line { w.errors.push(line) }
+}
+
+/// Drain diagnostics before the poll action. Swap must keep the old instance
+/// alive on failure and return the diagnostic. Other action results are ignored.
+/// Both applied and rejected reloads request a redraw.
+pub fn ScriptWatch.poll(mut w: ScriptWatch, mut diagnostics: Vec<str>,
+    apply: fn(ScriptWatchAction) -> Option<str>) -> bool {
+    for line in w.errors { diagnostics.push(line.clone()) }
+    w.errors.clear()
+    if w.saving.is_some() {
+        let _ = apply(.Prewarm)
+        return false
+    }
+    if w.failure.take() is .Some(message) {
+        let _ = apply(.DropSpare)
+        diagnostics.push(message.clone())
+        w.last_error = .Some(message.clone())
+        return true
+    }
+    let .Some(revision) = w.ready.take() else { return false }
+    w.last_error = apply(.Swap(revision))
+    if w.last_error is .Some(message) {
+        diagnostics.push(message.clone())
+    } else {
+        w.live = revision
+        w.reloads += 1
+    }
+    true
+}
+
+// Rune 4db55851 rune-psychoscript/src/sources.rs. Bytecode is opaque here.
+pub struct ScriptSources {
+    priv files: Map<str,str>
+    priv bytecode: Map<str,Vec<u8>>
+    priv explicit_entry: Option<str> = .None
+}
+
+pub fn ScriptSources.new() -> ScriptSources {
+    ScriptSources { files:Map.new(),bytecode:Map.new() }
+}
+
+priv fn script_source_key(path: str) -> str {
+    let key = path.replace("\\","/")
+    let start = 0u64
+    while start+1 < key.len() && key.byte(start) == 46 && key.byte(start+1) == 47 {
+        start += 2
+    }
+    while start < key.len() && key.byte(start) == 47 { start += 1 }
+    key[start..key.len()].clone()
+}
+
+/// Updating source invalidates any attached compiled module for the same path.
+pub fn ScriptSources.insert(mut s: ScriptSources, path: str, source: str) {
+    let key = script_source_key(path)
+    let _ = s.bytecode.remove(key)
+    s.files.insert(move key,source.clone())
+}
+
+pub fn ScriptSources.insert_psbc(mut s: ScriptSources, path: str, move bytes: Vec<u8>) {
+    s.bytecode.insert(script_source_key(path),move bytes)
+}
+
+/// Reads use exact module keys. Only writes and explicit entry selection normalize paths.
+pub fn ScriptSources.get(s: ScriptSources, path: str) -> Option<str> {
+    s.files.lookup(path)
+}
+
+pub fn ScriptSources.psbc(s: ScriptSources, path: str) -> Option<Vec<u8>> {
+    s.bytecode.lookup(path)
+}
+
+pub fn ScriptSources.entry(move s: ScriptSources, path: str) -> ScriptSources {
+    s.explicit_entry = .Some(script_source_key(path))
+    move s
+}
+
+pub fn ScriptSources.entry_path(s: ScriptSources) -> str {
+    if s.explicit_entry is .Some(path) { return path.clone() }
+    for path in ["init.js","init.ts","init.tsx","init.jsx"] {
+        if s.files.get_view(path).is_some() || s.bytecode.get_view(path).is_some() {
+            return path.clone()
+        }
+    }
+    "init.js"
+}
+
+/// Sorted union of source and bytecode module paths, including bytecode-only modules.
+pub fn ScriptSources.paths(s: ScriptSources) -> Vec<str> {
+    let paths: Vec<str> = []
+    for key in s.files.keys_view() { paths.push(key.clone()) }
+    for key in s.bytecode.keys_view() {
+        if s.files.get_view(key).is_none() { paths.push(key.clone()) }
+    }
+    paths.sort()
+    move paths
+}
+
+// Rune 4db55851 rune-psychoscript/src/require.rs and sources/bundle.rs.
+@derive(Eq)
+pub enum ScriptResolution { Found(str), Missing, EscapesFolder }
+
+priv fn ScriptSources.has_module(s: ScriptSources, path: str) -> bool {
+    if path.ends_with(".json") { return s.files.get_view(path).is_some() }
+    if !(path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".tsx") ||
+        (path.ends_with(".ts") && !path.ends_with(".d.ts"))) { return false }
+    s.files.get_view(path).is_some() || s.bytecode.get_view(path).is_some()
+}
+
+priv fn ScriptSources.find_suffix(s: ScriptSources, stem: str, suffixes: [str]) -> ScriptResolution {
+    for suffix in suffixes {
+        let candidate = "$stem$suffix"
+        if s.has_module(candidate) { return .Found(move candidate) }
+    }
+    .Missing
+}
+
+/// Resolve a file import after the host has checked its built-ins. Module keys
+/// stay relative to this snapshot and never cause filesystem reads.
+pub fn ScriptSources.resolve(s: ScriptSources, from_file: str, spec: str) -> ScriptResolution {
+    let parts: Vec<str> = []
+    let start = 0u64
+    if spec.starts_with("@self/") {
+        start = 6
+    } else if spec.starts_with("./") || spec.starts_with("../") {
+        let origin = from_file.split("/")
+        for i in 0..origin.len() {
+            if i+1 < origin.len() && !origin[i].is_empty() { parts.push(origin[i].clone()) }
+        }
+    } else { return .Missing }
+    let relative = spec[start..spec.len()].clone()
+    for segment in relative.split("/") {
+        if segment.is_empty() || segment == "." { continue }
+        if segment == ".." {
+            if parts.is_empty() { return .EscapesFolder }
+            let last = parts.len()-1
+            let _ = parts.try_remove(last)
+        } else { parts.push(segment.clone()) }
+    }
+    if parts.is_empty() { return .EscapesFolder }
+    let base = std.text.join(parts,"/")
+    if s.has_module(base) { return .Found(move base) }
+    if base.ends_with(".js") {
+        return s.find_suffix(base[0..base.len()-3],[".ts",".tsx",".jsx"])
+    }
+    if base.ends_with(".jsx") { return s.find_suffix(base[0..base.len()-4],[".tsx"]) }
+    if base.ends_with(".ts") || base.ends_with(".tsx") || base.ends_with(".json") { return .Missing }
+    s.find_suffix(base,[".js",".ts",".tsx",".jsx","/index.js","/index.ts","/index.tsx",
+        "/index.jsx","/init.js","/init.ts","/init.tsx","/init.jsx",".json"])
+}
+
+// Rune 4db55851 rune-psychoscript/src/task.rs, authoritative frame clock.
+// Callback handles belong to the host. Cancelling or firing releases one handle.
+@derive(Copy)
+priv struct ScriptTimer {
+    priv id: u64
+    priv handle: u64
+    priv since: f64
+    priv at: f64
+    priv is_wait: bool
+}
+
+pub struct ScriptTimers {
+    priv clock: f64 = 0.0
+    priv next_id: u64 = 0
+    priv heap: Vec<ScriptTimer> = []
+    priv positions: Map<u64,u64>
+}
+
+pub fn ScriptTimers.new() -> ScriptTimers { ScriptTimers { positions:Map.new() } }
+
+pub fn ScriptTimers.set_frame_clock(mut s: ScriptTimers, now: f64) {
+    if now.is_finite() { s.clock = now }
+}
+
+priv fn script_timer_before(a: ScriptTimer, b: ScriptTimer) -> bool {
+    a.at < b.at || (a.at == b.at && a.id < b.id)
+}
+
+priv fn ScriptTimers.exchange(mut s: ScriptTimers, i: u64, j: u64) {
+    s.heap.swap(i,j)
+    s.positions.insert(s.heap[i].id,i)
+    s.positions.insert(s.heap[j].id,j)
+}
+
+priv fn ScriptTimers.rise(mut s: ScriptTimers, index: u64) {
+    let i = index
+    while i > 0 {
+        let parent = (i-1)/2
+        if !script_timer_before(s.heap[i],s.heap[parent]) { break }
+        s.exchange(i,parent)
+        i = parent
+    }
+}
+
+priv fn ScriptTimers.push_timer(mut s: ScriptTimers, timer: ScriptTimer) {
+    let index = s.heap.len()
+    s.positions.insert(timer.id,index)
+    s.heap.push(timer)
+    s.rise(index)
+}
+
+pub fn ScriptTimers.delay(mut s: ScriptTimers, seconds: f64, handle: u64, is_wait: bool = false) -> u64 {
+    s.next_id += 1
+    let delay = if seconds > 0.0 { seconds } else { 0.0 }
+    let timer = ScriptTimer { id:s.next_id,handle,since:s.clock,at:s.clock+delay,is_wait }
+    s.push_timer(timer)
+    s.next_id
+}
+
+// An index permits immediate cancellation without retaining stale heap entries.
+priv fn ScriptTimers.remove_timer(mut s: ScriptTimers, index: u64) -> ScriptTimer {
+    let timer = s.heap[index]
+    let last = s.heap.len()-1
+    if last != index { s.exchange(index,last) }
+    let _ = s.heap.try_remove(last)
+    let _ = s.positions.remove(timer.id)
+    if index == last { return timer }
+    if index > 0 && script_timer_before(s.heap[index],s.heap[(index-1)/2]) {
+        s.rise(index)
+        return timer
+    }
+    let i = index
+    while 2*i+1 < s.heap.len() {
+        let child = 2*i+1
+        if child+1 < s.heap.len() && script_timer_before(s.heap[child+1],s.heap[child]) { child += 1 }
+        if !script_timer_before(s.heap[child],s.heap[i]) { break }
+        s.exchange(i,child)
+        i = child
+    }
+    timer
+}
+
+pub fn ScriptTimers.cancel(mut s: ScriptTimers, id: u64) -> Option<u64> {
+    let .Some(index) = s.positions.lookup(id) else { return .None }
+    .Some(s.remove_timer(index).handle)
+}
+
+pub fn ScriptTimers.next_deadline(s: ScriptTimers) -> Option<f64> {
+    if s.heap.is_empty() || !s.heap[0].at.is_finite() { return .None }
+    .Some(s.heap[0].at)
+}
+
+@derive(Copy)
+pub struct ScriptTimerTurn {
+    priv cutoff: u64
+    priv now: f64
+}
+
+/// Begin once per timer pass. A callback scheduling a zero delay waits for the next pass.
+pub fn ScriptTimers.begin_poll(s: ScriptTimers) -> ScriptTimerTurn {
+    ScriptTimerTurn { cutoff:s.next_id,now:s.clock }
+}
+
+/// Only task.wait callbacks receive elapsed seconds.
+pub fn ScriptTimers.take_due(mut s: ScriptTimers, turn: ScriptTimerTurn) -> Option<(u64,Option<f64>)> {
+    let deferred: Vec<ScriptTimer> = []
+    let result: Option<(u64,Option<f64>)> = .None
+    while !s.heap.is_empty() && s.heap[0].at <= turn.now {
+        let timer = s.remove_timer(0)
+        if timer.id > turn.cutoff {
+            deferred.push(timer)
+            continue
+        }
+        let elapsed: Option<f64> = if timer.is_wait { .Some(std.num.max(0.0f64,turn.now-timer.since)) } else { .None }
+        result = .Some((timer.handle,elapsed))
+        break
+    }
+    for timer in deferred { s.push_timer(timer) }
+    result
+}

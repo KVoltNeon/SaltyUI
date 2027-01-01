@@ -17,6 +17,9 @@ pub struct RowSelection {
     priv index: u64 = 0
     priv anchor_index: u64 = 0
     priv version: u64 = 0
+    priv reveal_id: u64 = 0
+    priv reveal_index: u64 = 0
+    priv reveal_end: bool = false
     priv last: RowClick = .{}
 }
 
@@ -86,8 +89,16 @@ priv fn select_row(mut s: RowSelection, index: u64, count: u64, extend: bool, to
     }
     s.cursor = id
     s.index = index
-    if reveal { s.version = s.version.saturating_add(1) }
+    if reveal { queue_row_reveal(mut s) }
     .Changed
+}
+
+// Rune queues scrolling by ID independently from later selection changes.
+priv fn queue_row_reveal(mut s: RowSelection) {
+    s.version = s.version.saturating_add(1)
+    s.reveal_id = s.cursor
+    s.reveal_index = s.index
+    s.reveal_end = false
 }
 
 // Resolve a mounted row by the geometry committed with its hit. Reject a
@@ -125,7 +136,7 @@ priv fn row_input(mut s: RowSelection, e: Event, f: Frame, mut out: Commands,
             // move the cursor and preserve the user's selection.
             s.cursor = id
             s.index = index
-            s.version = s.version.saturating_add(1)
+            queue_row_reveal(mut s)
             if s.anchor == 0 { s.anchor = id; s.anchor_index = index }
             return .Changed
         }
@@ -198,7 +209,9 @@ priv fn row_key(mut s: RowSelection, e: Event, f: Frame, owner: u64, count: u64,
         else if !forward && target > 0 { target -= 1 }
         else { return .Changed }
     }
-    select_row(mut s,target,count,e.shift(),false,true,id_at)
+    let reply = select_row(mut s,target,count,e.shift(),false,true,id_at)
+    if reply == .Changed { s.reveal_end = key == 35 }
+    reply
 }
 
 priv fn row_cursor(s: RowSelection, theme: WidgetTheme, height: f32, header: f32 = 0.0) -> RowCursor {
@@ -283,6 +296,79 @@ pub fn Table.new(name: str, move columns: Vec<TableColumn>, multiple: bool = fal
     Table { name: name.clone(),columns: move columns,selection: row_selection(multiple),widths: Map.new() }
 }
 
+/// Select one stable ID without scrolling. Shift extends from this row.
+pub fn Table.select(mut t: Table, id: u64) {
+    if id == 0 { return }
+    t.selection.selected.clear()
+    let _ = t.selection.selected.insert(id)
+    t.selection.cursor = id
+    t.selection.anchor = id
+}
+
+/// Select a stable row and queue a reveal in the current data order.
+/// A missing ID leaves the selection and scroll position unchanged.
+pub fn Table.reveal(mut t: Table, id: u64, count: u64, id_at: u64 -> u64) -> bool {
+    let .Some(index) = row_index_of(id,t.selection.index,count,id_at) else { return false }
+    t.select(id)
+    t.selection.index = index
+    t.selection.anchor_index = index
+    queue_row_reveal(mut t.selection)
+    true
+}
+
+/// Clear the selected rows while retaining keyboard navigation and the range anchor.
+pub fn Table.clear_selection(mut t: Table) { t.selection.selected.clear() }
+
+/// Drop the keyboard cursor independently of the Shift range anchor.
+pub fn Table.clear_cursor(mut t: Table) {
+    t.selection.cursor = 0
+    t.selection.index = 0
+}
+
+/// The next Shift gesture starts a range at its target.
+pub fn Table.clear_anchor(mut t: Table) {
+    t.selection.anchor = 0
+    t.selection.anchor_index = 0
+}
+
+/// Preserve scroll, sorting and column state when replacing the data set.
+pub fn Table.reset_selection(mut t: Table) {
+    t.clear_selection()
+    t.clear_cursor()
+    t.clear_anchor()
+}
+
+/// Saved resize override before layout applies the column bounds.
+pub fn Table.column_width(t: Table, id: u64) -> Option<f32> { try t.widths.get(id) }
+
+/// Restore a user width by stable column ID, even while the column is hidden.
+pub fn Table.set_column_width(mut t: Table, id: u64, width: f32) {
+    if width.is_finite() { set_width(mut t,id,.Some(std.num.max(0.0f32,width))) }
+}
+
+/// Use the declared width again.
+pub fn Table.reset_column_width(mut t: Table, id: u64) { set_width(mut t,id,.None) }
+
+/// Move a column between zero-based visible slots. Hidden columns retain
+/// their order beside the surviving neighbors, as in Rune table/order.rs.
+pub fn Table.move_column(mut t: Table, from: u64, to: u64) {
+    if from == to { return }
+    let source = t.columns.len()
+    let target = source
+    let slot = 0u64
+    for i in 0..t.columns.len() {
+        if t.columns[i].hidden { continue }
+        if slot == from { source = i }
+        if slot == to { target = i }
+        slot += 1
+    }
+    if from >= slot || to >= slot { return }
+    // Insert before the next visible neighbor or just after the final one.
+    if source < target && next_column(t,target) is .Some(next) { target = next-1 }
+    while source < target { t.columns.swap(source,source+1); source += 1 }
+    while source > target { t.columns.swap(source,source-1); source -= 1 }
+}
+
 priv fn table_widths(t: Table, width: f32) -> Vec<TrackSpan> {
     let tracks: Vec<Track> = []
     for c in t.columns {
@@ -319,6 +405,28 @@ priv fn next_column(t: Table, from: u64) -> Option<u64> {
     .None
 }
 
+priv const TABLE_RESIZE_STEP: f32 = 16.0
+
+@derive(Copy)
+priv struct TableGrip {
+    priv current: f32
+    priv min: f32
+    priv max: f32
+    priv travel: f32
+}
+
+// Keyboard, pointer and native adjustments share the achievable pair range.
+priv fn table_grip(t: Table, sizes: [TrackSpan], i: u64, j: u64, travel: f32) -> TableGrip {
+    let total = sizes[i].size+sizes[j].size
+    let left = t.columns[i].track
+    let right = t.columns[j].track
+    let current = sizes[i].size.to_f32()
+    let low = std.num.max(left.minimum,total-right.maximum).to_f32()
+    let high = std.num.min(left.maximum,total-right.minimum).to_f32()
+    if low > high { return TableGrip { current,min:current,max:current,travel } }
+    TableGrip { current,min:low,max:high,travel }
+}
+
 priv fn table_divider(t: Table, f: Frame, owner: u64, key: u64) -> Option<Divider> {
     if key == 0 || !f.order.contains(key) { return .None }
     let header = f.identified("${t.name}/header")
@@ -333,11 +441,10 @@ priv fn table_divider(t: Table, f: Frame, owner: u64, key: u64) -> Option<Divide
         if !right.resizable { break }
         let .Some(line) = f.find_key(key,"${right.id}") else { break }
         let sizes = table_widths(t,pane.viewport.w)
-        let total = sizes[i].size+sizes[j].size
-        return .Some(Divider { key,line,left:left.id,right:right.id,a:sizes[i].size.to_f32(),b:sizes[j].size.to_f32(),
-            min:std.num.max(left.track.minimum,total-right.track.maximum).to_f32(),
-            max:std.num.min(left.track.maximum,total-right.track.minimum).to_f32(),
-            restore_a:try t.widths.get(left.id),restore_b:try t.widths.get(right.id) })
+        let grip = table_grip(t,sizes,i,j,0.0)
+        return .Some(Divider { key,line,left:left.id,right:right.id,a:grip.current,b:sizes[j].size.to_f32(),
+            min:grip.min,max:grip.max,
+            restore_a:t.column_width(left.id),restore_b:t.column_width(right.id) })
     }
     .None
 }
@@ -347,11 +454,25 @@ priv fn set_width(mut t: Table, id: u64, value: Option<f32>) {
     else { let _ = t.widths.remove(id) }
 }
 
+// Match Rune table/resize.rs width_matches after round trips through f32.
+priv fn same_column_width(value: f32, base: f32) -> bool {
+    (value-base).abs() <= std.f32.EPSILON*std.num.max(1.0f32,value.abs())
+}
+
 priv fn set_pair(mut t: Table, d: Divider, width: f32) {
     if !width.is_finite() || d.min > d.max { return }
     let w = std.num.clamp(width,d.min,d.max)
+    let right = d.b+(d.a-w)
+    // Pointer deltas start at the press. Each key steps from the current
+    // widths, but returning to the focus baseline must restore flex sizing.
+    let base = t.resize ?? d
+    if w == d.a && d.held || !d.held && same_column_width(w,base.a) && same_column_width(right,base.b) {
+        set_width(mut t,base.left,base.restore_a)
+        set_width(mut t,base.right,base.restore_b)
+        return
+    }
     set_width(mut t,d.left,.Some(w))
-    set_width(mut t,d.right,.Some(d.b+(d.a-w)))
+    set_width(mut t,d.right,.Some(right))
 }
 
 priv fn release_divider(mut t: Table, d: Divider, reset: bool) {
@@ -370,12 +491,22 @@ priv fn resize_event(mut t: Table, e: Event, f: Frame, owner: u64) -> bool {
     if t.resize is .Some(previous) {
         let d = previous
         let current = table_divider(t,f,owner,d.key)
+        // Returning to the original overrides lets flex tracks reflow. Use
+        // that new baseline for the next key while focus stays on the pair.
+        if !d.held && current is .Some(live) && live.line == d.line &&
+            (live.restore_a ?? -1.0) == (d.restore_a ?? -1.0) &&
+            (live.restore_b ?? -1.0) == (d.restore_b ?? -1.0) {
+            d = live
+            t.resize = .Some(d)
+        }
         let same = current is .Some(pair) && pair.line == d.line && pair.left == d.left && pair.right == d.right &&
             pair.min == d.min && pair.max == d.max
         if !same || e.kind == .Cancel || e.kind == .Blur || key && e.data.key == 27 && !e.shift() {
             if d.held || !same || key && e.data.key == 27 {
+                let changed = (t.column_width(d.left) ?? -1.0) != (d.restore_a ?? -1.0) ||
+                    (t.column_width(d.right) ?? -1.0) != (d.restore_b ?? -1.0)
                 release_divider(mut t,d,false)
-                return true
+                return d.held || !same || changed
             }
             t.resize = .None
         } else if d.held {
@@ -401,6 +532,21 @@ priv fn resize_event(mut t: Table, e: Event, f: Frame, owner: u64) -> bool {
             t.resize = .None
         }
     }
+    if e.kind == .Adjust {
+        let target = e.data.key
+        if f.access.range(target).is_none() ||
+            !(f.access.entry(target) is .Some(n) && (n.state & (2 | 256 | OFFSCREEN)) == 0) { return false }
+        let .Some(d) = table_divider(t,f,owner,target) else { return false }
+        let delta = e.data.delta
+        if delta != 0.0 && delta != 1.0 && delta != -1.0 { return false }
+        let goal = if delta == 0.0 { x } else { d.a+delta*TABLE_RESIZE_STEP }
+        if !goal.is_finite() || std.num.clamp(goal,d.min,d.max) == d.a { return false }
+        // An assistive adjustment commits without borrowing keyboard focus.
+        t.resize = .None
+        t.click = .{}
+        set_pair(mut t,d,goal)
+        return true
+    }
     if down {
         if x.is_finite() && table_divider(t,f,owner,f.pressed) is .Some(d) {
             // The grip's key names only the left column. Its line belongs
@@ -418,7 +564,7 @@ priv fn resize_event(mut t: Table, e: Event, f: Frame, owner: u64) -> bool {
         if !e.key_repeat() { release_divider(mut t,d,true) }
         return true
     }
-    let step = if e.shift() { 64.0f32 } else { 16.0f32 }
+    let step = if e.shift() { 64.0f32 } else { TABLE_RESIZE_STEP }
     let goal = match e.data.key {
         37 => d.a-step
         39 => d.a+step
@@ -426,6 +572,7 @@ priv fn resize_event(mut t: Table, e: Event, f: Frame, owner: u64) -> bool {
         36 => d.min
         _ => return false
     }
+    if d.min > d.max || std.num.clamp(goal,d.min,d.max) == d.a { return true }
     if t.resize.is_none() {
         if e.key_repeat() { return true }
         t.resize = .Some(d)
@@ -500,8 +647,9 @@ priv fn table_header<T: std.Json>(mut f: Frame, table: Table, width: f32, column
                     .size(1.0,TABLE_HEADER-12.0).fill(rule))
             handle.role = .Some(.Slider)
             handle.inset_focus = true
-            handle.grip_travel = .Some((columns[i].start+columns[i].size-drawn).to_f32())
-            handle.value = "$shown"
+            let grip = table_grip(table,columns,i,j,(columns[i].start+columns[i].size-drawn).to_f32())
+            handle.split = .TableDivider(grip)
+            handle.value = "${grip.current}"
             handle.skip_tab = !table.keyboard_resize
             header.push(move handle)
         } else { header.push(el().absolute(x-1.0,8.0).size(1.0,TABLE_HEADER-16.0).fill(rule)) }
@@ -538,6 +686,28 @@ pub fn Frame.table<T: std.Json>(mut f: Frame, table: Table, count: u64, width: f
             cursor.index = row_index_of(table.anchor,row,count,id_at) ?? row
             cursor.keep_top = true
             break
+        }
+    } else if table.selection.reveal_id != 0 {
+        let owner = f.identified(name)
+        let pending = true
+        let top = 0u64
+        for p in f.scrolls {
+            if p.key != owner { continue }
+            pending = !(p.cursor is .Some(old) && old.version == cursor.version)
+            top = (p.origin/TABLE_ROW.to_f64()).floor().to_u64()
+            break
+        }
+        if pending {
+            let hint = table.selection.reveal_index
+            // End follows a shrinking tail without scanning every row. A
+            // vanished ID must never reveal the replacement at its old slot.
+            if table.selection.reveal_end && hint >= count { cursor.index = hint }
+            else if row_index_of(table.selection.reveal_id,hint,count,id_at) is .Some(index) {
+                cursor.index = index
+            } else {
+                cursor.index = top
+                cursor.keep_top = true
+            }
         }
     }
     let rows = virtual_column(mut f,name,count,TABLE_ROW,.Some(cursor)) { index =>

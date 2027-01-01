@@ -10,6 +10,7 @@ priv struct TreeNode {
     priv depth: u64
     priv disabled: bool
     priv children: Vec<u64> = []
+    priv branch: bool = false
     priv open: bool = false
     priv row: u64 = 0
 }
@@ -18,6 +19,10 @@ priv struct TreeNode {
 /// order. Rendering creates El rows for the current viewport only.
 pub struct Tree {
     pub selection: RowSelection
+    /// The mounted rename field. Set its key before paint if another control uses the node ID.
+    pub editor: Field
+    priv edit_id: Option<u64> = .None
+    priv edit_focus: bool = false
     priv name: str
     priv nodes: Vec<TreeNode> = []
     priv keys: Map<u64,u64>
@@ -25,12 +30,13 @@ pub struct Tree {
     priv visible: Vec<u64> = []
     priv prefix: str = ""
     priv typed_at: u64 = 0
+    priv rtl: bool = false
     priv user_toggle: Option<u64> = .None
 }
 
 /// Create a named outline with single selection or optional multiple selection.
 pub fn Tree.new(name: str, multiple: bool = false) -> Tree {
-    Tree { name:name.clone(),selection:row_selection(multiple),keys:Map.new() }
+    Tree { name:name.clone(),selection:row_selection(multiple),keys:Map.new(),editor:Field.new(0) }
 }
 
 priv fn tree_slot(t: Tree, id: u64) -> Option<u64> { try t.keys.get(id) }
@@ -77,6 +83,24 @@ pub fn Tree.add(mut t: Tree, id: u64, label: str, parent: u64 = 0, disabled: boo
     true
 }
 
+/// Reverse the horizontal navigation keys for right-to-left outlines.
+pub fn Tree.set_right_to_left(mut t: Tree, rtl: bool) { t.rtl = rtl }
+
+priv fn TreeNode.is_branch(node: TreeNode) -> bool {
+    node.branch || !node.children.is_empty()
+}
+
+/// Mark a folder before its children have loaded. Populated nodes remain branches.
+pub fn Tree.set_branch(mut t: Tree, id: u64, branch: bool) {
+    if tree_slot(t,id) is .Some(i) { t.nodes[i].branch = branch }
+}
+
+/// Return true for an explicitly marked folder or a node with children.
+pub fn Tree.is_branch(t: Tree, id: u64) -> bool {
+    let .Some(i) = tree_slot(t,id) else { return false }
+    t.nodes[i].is_branch()
+}
+
 /// Change availability and remove a newly disabled node from the selection.
 pub fn Tree.set_disabled(mut t: Tree, id: u64, disabled: bool) -> bool {
     let .Some(i) = tree_slot(t,id) else { return false }
@@ -110,10 +134,11 @@ pub fn Tree.set_expanded(mut t: Tree, id: u64, open: bool) -> bool {
 
 priv fn tree_expand(mut t: Tree, id: u64, open: bool, user: bool) -> bool {
     let .Some(i) = tree_slot(t,id) else { return false }
-    if t.nodes[i].children.is_empty() || t.nodes[i].open == open { return false }
+    if !t.nodes[i].is_branch() || t.nodes[i].open == open { return false }
     t.nodes[i].open = open
     t.user_toggle = if user { .Some(i) } else { .None }
     if !open {
+        if t.edit_id is .Some(editing) && descendant(t,editing,i) { let _ = t.cancel_edit() }
         if descendant(t,t.selection.cursor,i) {
             if !t.selection.multiple && t.selection.selected.remove(t.selection.cursor) && !t.nodes[i].disabled {
                 let _ = t.selection.selected.insert(id)
@@ -138,10 +163,26 @@ priv fn tree_select(mut t: Tree, row: u64, extend: bool, toggle: bool, reveal: b
     select_row(mut t.selection,row,order.len(),extend,toggle,reveal) { n => tree_id(nodes,order,n) }
 }
 
-/// Open the path, select the enabled item and bring it into view.
-pub fn Tree.reveal(mut t: Tree, id: u64) -> bool {
-    let .Some(i) = tree_slot(t,id) else { return false }
-    if t.nodes[i].disabled { return false }
+/// Count visible rows, including those outside the viewport.
+pub fn Tree.visible_len(t: Tree) -> u64 { t.visible.len() }
+
+/// Look up a stable node ID by zero-based visible row.
+pub fn Tree.visible_id(t: Tree, row: u64) -> Option<u64> {
+    if row >= t.visible.len() { return .None }
+    .Some(t.nodes[t.visible[row]].id)
+}
+
+/// Find the visible row for an ID. Hidden and unknown IDs have no row.
+pub fn Tree.visible_row(t: Tree, id: u64) -> Option<u64> {
+    let .Some(i) = tree_slot(t,id) else { return .None }
+    if !visible_node(t,i) { return .None }
+    .Some(t.nodes[i].row)
+}
+
+/// Open ancestors without changing selection or scrolling the viewport.
+pub fn Tree.expand_to(mut t: Tree, id: u64) {
+    let .Some(i) = tree_slot(t,id) else { return }
+    if visible_node(t,i) { return }
     t.user_toggle = .None
     let next = t.nodes[i].parent
     while next is .Some(p) {
@@ -149,6 +190,132 @@ pub fn Tree.reveal(mut t: Tree, id: u64) -> bool {
         next = t.nodes[p].parent
     }
     tree_order(mut t)
+}
+
+/// Rebuild visible rows only once, even for a deeply nested outline.
+pub fn Tree.expand_all(mut t: Tree) {
+    let changed = false
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].is_branch() && !t.nodes[i].open {
+            t.nodes[i].open = true
+            changed = true
+        }
+    }
+    if changed {
+        t.user_toggle = .None
+        tree_order(mut t)
+    }
+}
+
+priv fn tree_root(t: Tree, id: u64) -> u64 {
+    let .Some(slot) = tree_slot(t,id) else { return id }
+    let i = slot
+    while t.nodes[i].parent is .Some(parent) { i = parent }
+    t.nodes[i].id
+}
+
+/// Preserve hidden multi-selection and move cursor and range anchor to their roots.
+pub fn Tree.collapse_all(mut t: Tree) {
+    let changed = false
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].open {
+            t.nodes[i].open = false
+            changed = true
+        }
+    }
+    if t.edit_id is .Some(editing) && tree_root(t,editing) != editing { let _ = t.cancel_edit() }
+    let cursor = t.selection.cursor
+    let root = tree_root(t,cursor)
+    if root != cursor {
+        let transfer = !t.selection.multiple && t.selection.selected.contains(cursor)
+        if !transfer || (tree_slot(t,root) is .Some(i) && !t.nodes[i].disabled) {
+            if transfer {
+                let _ = t.selection.selected.remove(cursor)
+                let _ = t.selection.selected.insert(root)
+            }
+            t.selection.cursor = root
+            t.selection.version = t.selection.version.saturating_add(1)
+        }
+        changed = true
+    }
+    let anchor = tree_root(t,t.selection.anchor)
+    if anchor != t.selection.anchor {
+        t.selection.anchor = anchor
+        changed = true
+    }
+    if changed {
+        t.user_toggle = .None
+        tree_order(mut t)
+    }
+}
+
+// Rune Headless tree/edit.rs. Use UTF-8 byte offsets for the document selection.
+priv fn tree_begin_edit(mut t: Tree, id: u64, initial: str, stem: bool) -> bool {
+    if !t.keys.contains(id) { return false }
+    t.expand_to(id)
+    let editor = Field.new(id,initial)
+    let name = editor.document.text()
+    let end = name.len()
+    if stem && !t.is_branch(id) {
+        let i = end
+        while i > 1 {
+            i -= 1
+            if name.byte(i) == 46 { end = i; break }
+        }
+    }
+    editor.document.select(0,false)
+    editor.document.select(end,true)
+    t.editor = move editor
+    t.edit_id = .Some(id)
+    t.edit_focus = true
+    t.selection.version = t.selection.version.saturating_add(1)
+    true
+}
+
+/// Reveal a rename target and select its entire initial name.
+pub fn Tree.begin_edit(mut t: Tree, id: u64, initial: str) -> bool {
+    tree_begin_edit(mut t,id,initial,false)
+}
+
+/// Select a filename without its last extension, or the whole folder or dotfile name.
+pub fn Tree.begin_edit_stem(mut t: Tree, id: u64, initial: str) -> bool {
+    tree_begin_edit(mut t,id,initial,true)
+}
+
+/// Return the node currently being renamed.
+pub fn Tree.editing(t: Tree) -> Option<u64> { t.edit_id }
+
+/// Consume the initial focus request once the rename field mounts.
+pub fn Tree.take_edit_focus_request(mut t: Tree) -> bool {
+    let pending = t.edit_focus
+    t.edit_focus = false
+    pending
+}
+
+/// Discard the rename draft and return the affected node ID.
+pub fn Tree.cancel_edit(mut t: Tree) -> Option<u64> {
+    let id = t.edit_id.take()
+    if id.is_some() {
+        t.editor = Field.new(0)
+        t.edit_focus = false
+    }
+    id
+}
+
+/// Finish renaming and return the node ID and draft for the host to apply.
+pub fn Tree.take_edit(mut t: Tree) -> Option<(u64,str)> {
+    let .Some(id) = t.edit_id else { return .None }
+    let name = t.editor.document.text().to_owned()
+    let _ = t.cancel_edit()
+    .Some((id,move name))
+}
+
+/// Open the path, select the enabled item and bring it into view.
+pub fn Tree.reveal(mut t: Tree, id: u64) -> bool {
+    let .Some(i) = tree_slot(t,id) else { return false }
+    if t.nodes[i].disabled { return false }
+    t.user_toggle = .None
+    t.expand_to(id)
     let row = t.nodes[i].row
     tree_select(mut t,row,false,false,true) == .Changed
 }
@@ -338,22 +505,32 @@ priv fn finish_tree_row(mut f: Frame, row: Rect, branch: TreeSlot, before: u64, 
     if grouped { f.scene.fade_from(before,alpha) }
 }
 
-priv fn tree_row<T: std.Json>(node: TreeNode, selection: RowSelection, message: T, theme: WidgetTheme, slot: TreeSlot) -> El {
-    let item = data_row(node.id,node.label,selection,.TreeItem,message,theme)
+priv fn tree_row<T: std.Json>(node: TreeNode, tree: Tree, message: T, theme: WidgetTheme, slot: TreeSlot) -> El {
+    let item = data_row(node.id,node.label,tree.selection,.TreeItem,message,theme)
         .radius(4.0).disabled(node.disabled,false).align(.Start,.Center)
     item.row_layout = .Branch(TreeSlot { depth:node.depth,guide:theme.divider,arrow:theme.muted,..slot })
     item.value = "Level ${node.depth+1}"
     item.push(el().w(6.0+14.0*node.depth.to_f32()))
-    if !node.children.is_empty() {
+    if node.is_branch() {
         item.expanded_state = .Some(node.open)
         let arrow = icon(disclosure_chevron(),16.0).named("chevron").color(theme.muted)
             .icon_rotation(if node.open { 0.0 } else { -std.f32.TAU*0.25 }).motion(.Snap)
         item.push(move arrow)
     } else { item.push(el().w(16.0)) }
     item.push(el().w(4.0))
-    let label = text(node.label).grow().h(20.0).font(theme.size).line_height(20.0).color(theme.text).align(.Start,.Center)
-    label.grid_baseline = .Some(0.0)
-    item.push(move label)
+    if tree.edit_id == .Some(node.id) && slot.closed.is_none() {
+        // The outer row describes the item but must not intercept editor presses.
+        item.has_press = false
+        item.message = ""
+        item.group_state.selected = tree.selection.selected.contains(node.id)
+        item.group_state.expanded = node.is_branch() && node.open
+        item.group_state.collapsed = node.is_branch() && !node.open
+        item.push(field("rename",tree.editor,"Rename ${node.label}").grow().h(22.0))
+    } else {
+        let label = text(node.label).grow().h(20.0).font(theme.size).line_height(20.0).color(theme.text).align(.Start,.Center)
+        label.grid_baseline = .Some(0.0)
+        item.push(move label)
+    }
     item.push(el().w(6.0))
     move item
 }
@@ -361,9 +538,10 @@ priv fn tree_row<T: std.Json>(node: TreeNode, selection: RowSelection, message: 
 /// A virtual tree with one keyboard stop and app-owned selection and expansion.
 pub fn Frame.tree<T: std.Json>(mut f: Frame, tree: Tree, message: T, theme: WidgetTheme = .{}) -> El {
     let cursor = row_cursor(tree.selection,theme,TREE_HEIGHT)
+    if tree.edit_id is .Some(id) && tree.visible_row(id) is .Some(row) { cursor.index = row }
     let rows = virtual_column(mut f,tree.name,tree.visible.len(),TREE_HEIGHT,.Some(cursor)) { i =>
         let node = tree.nodes[tree.visible[i]]
-        tree_row(node,tree.selection,message,theme,.{ id:node.id })
+        tree_row(node,tree,message,theme,.{ id:node.id })
     }
     let owner = f.identified(tree.name)
     for old in f.scrolls {
@@ -395,7 +573,7 @@ pub fn Frame.tree<T: std.Json>(mut f: Frame, tree: Tree, message: T, theme: Widg
             if branch.height <= 0.0 { continue }
             let at = index+after.saturating_sub(first)+added
             if at > rows.children.len() || (range.below > 0.0 && at == rows.children.len()) { break }
-            let item = tree_row(tree.nodes[i],tree.selection,message,theme,branch).h(TREE_HEIGHT)
+            let item = tree_row(tree.nodes[i],tree,message,theme,branch).h(TREE_HEIGHT)
             item.local_name = "closing-${prior.id}"
             item.open = false
             rows.push(move item)
@@ -478,6 +656,40 @@ priv fn tree_search(mut t: Tree, e: Event) -> RowReply {
     .Changed
 }
 
+/// Apply a committed name to app data. A cancelled rename leaves the original label intact.
+pub enum TreeEditReply {
+    Ignored
+    Changed
+    Cancelled(u64)
+    Renamed(u64,str)
+}
+
+/// Route events to the mounted rename field before Tree.handle. Only keyboard
+/// completion returns focus to the tree. A blur preserves the new focus target.
+pub fn Tree.handle_editor(mut t: Tree, e: Event, f: Frame, mut out: Commands) -> TreeEditReply {
+    let .Some(id) = t.edit_id else { return .Ignored }
+    let owner = f.identified(t.name)
+    if owner == 0 || !f.order.contains(t.editor.key) { return .Ignored }
+    let focused = f.has_focus(t.editor.key)
+    let plain = focused && e.kind == .KeyDown && e.data.modifiers == 0 && !t.editor.composing()
+    if plain && e.data.key == 27 {
+        let _ = t.cancel_edit()
+        out.send(.Focus(owner))
+        return .Cancelled(id)
+    }
+    let enter = plain && e.data.key == 13
+    let leave = e.kind == .Blur || (!focused && !t.edit_focus && e.kind is .Focus | .Down)
+    if enter || leave {
+        let .Some((target,name)) = t.take_edit() else { return .Ignored }
+        if enter { out.send(.Focus(owner)) }
+        return .Renamed(target,move name)
+    }
+    if !focused { return .Ignored }
+    t.edit_focus = false
+    if t.editor.handle(e,f,mut out) || e.kind is .Down | .Focus { return .Changed }
+    .Ignored
+}
+
 /// Route input for this outline before application shortcuts and report activation by stable ID.
 pub fn Tree.handle(mut t: Tree, e: Event, f: Frame, mut out: Commands) -> RowReply {
     if reserved_chord(e) { return .Ignored }
@@ -499,6 +711,9 @@ pub fn Tree.handle(mut t: Tree, e: Event, f: Frame, mut out: Commands) -> RowRep
     if e.kind == .Text { return tree_search(mut t,e) }
     if e.kind != .KeyDown || e.alt() { return .Ignored }
     let key = e.data.key
+    if t.rtl {
+        if key == 37 { key = 39 } else if key == 39 { key = 37 }
+    }
     if key == 27 { t.prefix = ""; return .Ignored }
     if !e.shift() && !e.control() && (key == 37 || key == 39 || key == 13 || key == 32) {
         let id = t.selection.cursor
@@ -511,7 +726,7 @@ pub fn Tree.handle(mut t: Tree, e: Event, f: Frame, mut out: Commands) -> RowRep
         }
         let node = t.nodes[i]
         if !visible_node(t,i) { return .Ignored }
-        let branch = !node.children.is_empty()
+        let branch = node.is_branch()
         if key == 13 || key == 32 {
             if node.disabled || e.key_repeat() { return .Changed }
             if !branch { return .Open(id) }
@@ -542,4 +757,96 @@ pub fn Tree.handle(mut t: Tree, e: Event, f: Frame, mut out: Commands) -> RowRep
     // from which the next Up, Down or page command should move.
     let at: Option<u64> = if tree_slot(t,t.selection.cursor) is .Some(i) && visible_node(t,i) { .Some(nodes[i].row) } else { .None }
     row_key(mut t.selection,e,f,owner,order.len(),at) { i => tree_id(nodes,order,i) }
+}
+
+// Rune Kit file_tree.rs and rune-text-fonts collate/fallback.rs. Compare
+// arbitrarily long ASCII digit runs by magnitude without converting to integers.
+priv fn file_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+priv fn file_number(s: str, start: u64) -> (u64,u64) {
+    let first = start
+    while first < s.len() && s.byte(first) == 48 { first += 1 }
+    let end = first
+    while end < s.len() && file_digit(s.byte(end)) { end += 1 }
+    (first,end)
+}
+
+priv fn file_primary(a: str, b: str) -> std.Ordering {
+    let i = 0u64
+    let j = 0u64
+    while i < a.len() && j < b.len() {
+        let x = a.byte(i)
+        let y = b.byte(j)
+        if file_digit(x) && file_digit(y) {
+            let (left,stop) = file_number(a,i)
+            let (right,last) = file_number(b,j)
+            let size = stop-left
+            if size < last-right { return .Less }
+            if size > last-right { return .Greater }
+            for k in 0..size {
+                if a.byte(left+k) < b.byte(right+k) { return .Less }
+                if a.byte(left+k) > b.byte(right+k) { return .Greater }
+            }
+            i = stop
+            j = last
+        } else {
+            if x < y { return .Less }
+            if x > y { return .Greater }
+            i += 1
+            j += 1
+        }
+    }
+    if i < a.len() { .Greater } else if j < b.len() { .Less } else { .Equal }
+}
+
+priv struct FileOrderKey {
+    priv slot: u64
+    priv folder: bool
+    priv label: str
+    priv folded: str
+}
+
+priv fn file_order(a: FileOrderKey, b: FileOrderKey, dirs_first: bool) -> std.Ordering {
+    if dirs_first && a.folder != b.folder { return if a.folder { .Less } else { .Greater } }
+    let primary = file_primary(a.folded,b.folded)
+    if primary != .Equal { return primary }
+    // Numeric equivalence and case folds tie on the exact UTF-8 spelling.
+    for i in 0..std.num.min(a.label.len(),b.label.len()) {
+        if a.label.byte(i) < b.label.byte(i) { return .Less }
+        if a.label.byte(i) > b.label.byte(i) { return .Greater }
+    }
+    if a.label.len() < b.label.len() { return .Less }
+    if a.label.len() > b.label.len() { return .Greater }
+    if a.folder != b.folder { return if a.folder { .Less } else { .Greater } }
+    if a.slot < b.slot { .Less } else if a.slot > b.slot { .Greater } else { .Equal }
+}
+
+priv fn file_siblings(nodes: [TreeNode], slots: [u64], dirs_first: bool) -> Vec<u64> {
+    let keys: Vec<FileOrderKey> = []
+    for i in 0..slots.len() {
+        let node = nodes[slots[i]]
+        keys.push(FileOrderKey { slot:slots[i],folder:node.is_branch(),
+            label:node.label.clone(),folded:tree_lower(node.label) })
+    }
+    keys.sort_by(|a: FileOrderKey,b: FileOrderKey| -> std.Ordering { file_order(a,b,dirs_first) })
+    let result: Vec<u64> = []
+    for i in 0..keys.len() { result.push(keys[i].slot) }
+    move result
+}
+
+/// Order file siblings by case-folded name and numeric runs, including closed folders.
+/// Locale-specific alphabet and accent weights are not yet applied.
+pub fn Tree.sort_files(mut t: Tree, dirs_first: bool = true) {
+    if t.roots.len() > 1 {
+        let roots = file_siblings(t.nodes,t.roots,dirs_first)
+        t.roots = move roots
+    }
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].children.len() > 1 {
+            let children = file_siblings(t.nodes,t.nodes[i].children,dirs_first)
+            t.nodes[i].children = move children
+        }
+    }
+    t.user_toggle = .None
+    tree_order(mut t)
 }

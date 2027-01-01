@@ -1,5 +1,6 @@
 """Build the complete SaltyUI ZIP and updater TAR, or portable test fixtures."""
 import argparse
+from contextlib import ExitStack
 from hashlib import sha256
 import io
 from pathlib import Path
@@ -99,6 +100,7 @@ def app_files(version, data):
         "LICENSE": source_bytes(ROOT / "LICENSE"),
         "README.md": source_bytes(ROOT / "tools/release/starter.md"),
         "AGENTS.md": source_bytes(ROOT / "tools/release/app-agents.md"),
+        "tools/recipes.py": source_bytes(ROOT / "tools/release/recipes.py"),
         "tools/compiler_env.py": source_bytes(ROOT / "tools/compiler_env.py"),
         **{f"tools/premium/{name}": source_bytes(ROOT / "tools/premium" / name)
            for name in ("offscreen.py", "scene.blood.in", "bitmap.cpp.in")},
@@ -146,6 +148,42 @@ def release_version(files):
     return "v" + re.search(r'version: "([^"]+)"', files["package.blood"].decode())[1]
 
 
+def new_project(target, *, no_git=False):
+    """Materialize the same offline workspace as App.zip without a release build."""
+    if target.is_symlink():
+        raise ValueError(f"refusing symlink at {target}")
+    if target.exists() and any(target.iterdir()):
+        raise FileExistsError(f"destination {target} already exists and is not empty")
+    files = local_files(ROOT)
+    app = app_files(release_version(files), runtime(files))
+    # A failed write should leave an existing empty target reusable. Never
+    # recursively remove a workspace that may contain another writer's files.
+    with ExitStack() as rollback:
+        if not target.exists():
+            target.mkdir(parents=True)
+            rollback.callback(target.rmdir)
+        elif target.is_symlink() or any(target.iterdir()):
+            raise FileExistsError(f"destination {target} changed during packaging")
+        created = set()
+        for name, content in app.items():
+            path = target / name
+            for folder in reversed(Path(name).parents):
+                if folder != Path(".") and folder not in created:
+                    (target / folder).mkdir()
+                    rollback.callback((target / folder).rmdir)
+                    created.add(folder)
+            with path.open("xb") as output:
+                rollback.callback(path.unlink)
+                output.write(content)
+        rollback.pop_all()
+    root = target.resolve()
+    if not no_git and not any((folder / ".git").exists() for folder in (root, *root.parents)):
+        try:
+            subprocess.run(["git", "init", "-q"], cwd=root, check=False)
+        except FileNotFoundError:
+            pass  # Git is optional for offline clients.
+
+
 def make(output, blood=None):
     files = local_files(ROOT)
     version = release_version(files)
@@ -171,5 +209,18 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, help="Defaults to build/release with --windows or build/portable for tests")
     parser.add_argument("--windows", type=Path, metavar="BLOOD_DIST",
                         help="Bundle the build/gui demos and this BLOOD distribution's notices")
+    parser.add_argument("--new", type=Path, metavar="DIR", help="Create an offline app in a new or empty directory")
+    parser.add_argument("--no-git", action="store_true", help="Skip repository initialization with --new")
     args = parser.parse_args()
-    make(args.output or ROOT / ("build/release" if args.windows else "build/portable"), args.windows)
+    if args.no_git and not args.new:
+        parser.error("--no-git requires --new")
+    if args.new:
+        if args.output or args.windows:
+            parser.error("--new cannot be combined with --output or --windows")
+        try:
+            new_project(args.new, no_git=args.no_git)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        print(f"Open {args.new} and run 'blood run salty.blood -- offline' followed by 'blood test'.")
+    else:
+        make(args.output or ROOT / ("build/release" if args.windows else "build/portable"), args.windows)

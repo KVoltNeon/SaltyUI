@@ -1,0 +1,132 @@
+namespace salty
+
+// Rune 4db55851 rune/src/popup/win32/geometry_tests.rs, MIT, 2026 Anomaly.
+test "desktop overlay probes an adjacent monitor and rescales against work area" {
+    let probe = anchor_probe_point(.{ x:-1000,y:200 },Rect.new(40.0,20.0,80.0,20.0),1.5)
+    assert probe.x == -880 && probe.y == 245
+    let result = rescale_desktop_popup_rect(.{ x:1700,y:900 },.{ x:1600,y:800 },
+        .{ x:200.0,y:120.0 },.{ left:0,top:0,right:1920,bottom:1040 },2.0,8192)
+    assert result.0 == DesktopPhysicalRect { x:1520,y:800,width:400,height:240 }
+    assert result.1 == Rect.new(-40.0,0.0,200.0,120.0)
+    let client = DesktopPixelPoint { x:150,y:75 }
+    let logical = client.physical_to_logical(1.5)
+    assert logical.x == 100.0 && logical.y == 50.0
+}
+
+test "desktop overlay shadow uses the tighter axis and preserves the card" {
+    let card = DesktopPhysicalRect { x:140,y:198,width:500,height:120 }
+    let expanded = expand_physical_rect_for_shadow(card,16.0,1.0,512)
+    assert expanded.0 == DesktopPhysicalRect { x:134,y:192,width:512,height:132 }
+    assert expanded.1 == 6.0 && card.width == 500
+    assert effective_shadow_insets(16.0,false) == 0.0
+    assert effective_shadow_insets(-8.0,true) == 0.0
+    assert effective_shadow_insets(160.0,true) == 128.0
+}
+
+test "desktop overlay clips oversized cards and ignores a degenerate monitor" {
+    let origin = DesktopPixelPoint { x:-30,y:200 }
+    let size = Point { x:600.0,y:400.0 }
+    let fit = rescale_desktop_popup_rect(origin,origin,size,.{ left:-200,right:0,top:0,bottom:100 },0.0,512)
+    assert fit.0 == DesktopPhysicalRect { x:-200,y:0,width:200,height:100 }
+    let raw = rescale_desktop_popup_rect(origin,origin,size,.{ left:0,right:0,top:0,bottom:100 },-1.0,512)
+    assert raw.0 == DesktopPhysicalRect { x:-30,y:200,width:512,height:400 }
+    let extreme = anchor_probe_point(.{ x:std.i32.MAX,y:std.i32.MIN },Rect.new(1.0,-2.0,0.0,0.0),1.0)
+    assert extreme.x == std.i32.MAX && extreme.y == std.i32.MIN
+}
+
+test "desktop surface allocation matches placement at fractional DPI" {
+    let size = surface_physical_size(101.0,41.0,3.0,1.5,159)
+    let card = DesktopPhysicalRect { x:-120,y:40,width:152,height:62 }
+    let expanded = expand_physical_rect_for_shadow(card,3.0,1.5,159)
+    assert size.0 == 158 && size.1 == 68
+    assert expanded.0.width == size.0 && expanded.0.height == size.1
+    assert expanded.1 == 2.0
+    assert shadow_bleed_px(3.0,1.5) == 5
+    let tiny = surface_physical_size(-1.0,80.0,20.0,0.0,0)
+    assert tiny.0 == 1 && tiny.1 == 1
+}
+
+// Rune 4db55851 rune/src/popup/x11/geometry_tests.rs.
+test "X11 work area clips spanning docks without collapsing secondary screens" {
+    let primary = DesktopWorkArea { left:0,top:0,right:1920,bottom:1080 }
+    let secondary = DesktopWorkArea { left:1920,top:0,right:4480,bottom:1440 }
+    let probe = anchor_probe_point(.{ x:2100,y:120 },Rect.new(20.0,30.0,100.0,24.0),1.5)
+    assert pick_x11_monitor(probe,[primary,secondary]) == .Some(secondary)
+    assert pick_x11_monitor(.{ x:1920,y:0 },[primary,secondary]) == .Some(secondary)
+    let dock = DesktopWorkArea { left:0,top:28,right:1920,bottom:1052 }
+    assert intersect_net_workarea(primary,.Some(dock)) == dock
+    assert intersect_net_workarea(secondary,.Some(dock)) == secondary
+    let spanning = DesktopWorkArea { left:0,top:28,right:4480,bottom:1400 }
+    assert intersect_net_workarea(secondary,.Some(spanning)) ==
+        DesktopWorkArea { left:1920,top:28,right:4480,bottom:1400 }
+}
+
+test "X11 gap selection ignores invalid screens and compares full range center distances" {
+    let invalid = DesktopWorkArea { left:0,top:0,right:0,bottom:1 }
+    let left = DesktopWorkArea { left:-20,top:-5,right:-10,bottom:5 }
+    let right = DesktopWorkArea { left:10,top:-5,right:20,bottom:5 }
+    assert pick_x11_monitor(.{ x:0,y:0 },[invalid]).is_none()
+    assert pick_x11_monitor(.{ x:0,y:0 },[invalid,left,right]) == .Some(left)
+    let far = DesktopWorkArea { left:std.i32.MIN,top:0,right:-2147483646,bottom:2 }
+    let near = DesktopWorkArea { left:std.i32.MIN,top:-1,right:-2147483646,bottom:1 }
+    assert pick_x11_monitor(.{ x:std.i32.MAX,y:0 },[far,near]) == .Some(near)
+}
+
+test "X11 popup rescaling preserves origin and clamps wire coordinates" {
+    let card = DesktopPhysicalRect { x:50,y:80,width:200,height:100 }
+    let scaled = rescale_x11_popup_rect(card,.{ x:200.0,y:100.0 },2.0,300)
+    assert scaled == DesktopPhysicalRect { x:50,y:80,width:300,height:200 }
+    assert scaled.contains_point(349,279) && !scaled.contains_point(350,279)
+    let extreme = DesktopPhysicalRect { x:-100000,y:100000,width:0,height:999999 }
+    let wire = extreme.to_x11_coords()
+    assert wire.0 == -32768 && wire.1 == 32767 && wire.2 == 1 && wire.3 == 65535
+    let huge = rescale_x11_popup_rect(card,.{ x:50000.0,y:50000.0 },2.0,100000)
+    assert huge.width == 65535 && huge.height == 65535
+}
+
+test "popup flips preserve margins and oversized cards slide before resizing" {
+    let work = DesktopWorkArea { left:0,top:32,right:1920,bottom:1040 }
+    let origin = DesktopPixelPoint { x:0,y:0 }
+    let menu = PopupPlacement.below(Rect.new(100.0,960.0,120.0,32.0),.{ x:200.0,y:140.0 },6.0)
+    let result = resolve_desktop_popup_geometry(menu,origin,work,1.0,8192)
+    assert result.flipped_y && !result.slid_y && result.physical_rect.y == 814
+    let sub = PopupPlacement.right_of(Rect.new(1800.0,200.0,100.0,28.0),.{ x:180.0,y:120.0 },4.0)
+    let nested = resolve_desktop_popup_geometry(sub,origin,work,1.0,8192)
+    assert nested.flipped_x && nested.physical_rect.x == 1616
+    let tall = PopupPlacement.below(Rect.new(40.0,50.0,80.0,24.0),.{ x:200.0,y:2000.0 },0.0)
+    tall.constraints = 63
+    let fit = resolve_desktop_popup_geometry(tall,.{ x:0,y:32 },work,1.0,8192)
+    assert !fit.flipped_y && fit.slid_y && fit.resized_y
+    assert fit.physical_rect.y == 32 && fit.physical_rect.height == 1008
+}
+
+test "X11 fractional rounding corrects a one pixel spill after a flip" {
+    let p = PopupPlacement.below(Rect.new(920.0,100.0,80.0,30.0),.{ x:201.0,y:101.0 },4.0)
+    let work = DesktopWorkArea { left:0,top:0,right:1500,bottom:1000 }
+    let origin = DesktopPixelPoint { x:0,y:0 }
+    let .Some(result) = resolve_x11_popup_geometry(p,origin,work,1.5,4096) else { assert false; return }
+    assert result.flipped_x && result.slid_x
+    assert result.physical_rect == DesktopPhysicalRect { x:1198,y:201,width:302,height:152 }
+    assert resolve_x11_popup_geometry(p,origin,work,1.0,0).is_none()
+    p.size.x = 0.0
+    assert resolve_x11_popup_geometry(p,origin,work,1.0,4096).is_none()
+}
+
+test "X11 shadows do not alter flip thresholds and preserve card origin on DPI changes" {
+    let p = PopupPlacement.below(Rect.new(100.0,880.0,120.0,32.0),.{ x:200.0,y:120.0 },4.0)
+    let work = DesktopWorkArea { left:0,top:32,right:1920,bottom:1040 }
+    let origin = DesktopPixelPoint { x:0,y:0 }
+    let .Some(argb) = resolve_x11_popup_geometry_with_shadow(p,origin,work,1.0,8192,16.0,true)
+        else { assert false; return }
+    let .Some(opaque) = resolve_x11_popup_geometry_with_shadow(p,origin,work,1.0,8192,16.0,false)
+        else { assert false; return }
+    assert !argb.0.flipped_y && !opaque.0.flipped_y
+    assert argb.1 == 16.0 && opaque.1 == 0.0 && argb.0.logical_rect == opaque.0.logical_rect
+    assert argb.0.physical_rect == DesktopPhysicalRect { x:84,y:900,width:232,height:152 }
+    assert opaque.0.physical_rect == DesktopPhysicalRect { x:100,y:916,width:200,height:120 }
+    let scaled = rescale_x11_popup_rect_with_shadow(argb.0.physical_rect,p.size,1.0,2.0,420,argb.1,16.0)
+    assert scaled.0 == DesktopPhysicalRect { x:90,y:906,width:420,height:260 }
+    assert scaled.1 == 5.0
+    let back = rescale_x11_popup_rect_with_shadow(scaled.0,p.size,2.0,1.0,8192,scaled.1,16.0)
+    assert back.0 == argb.0.physical_rect && back.1 == argb.1
+}

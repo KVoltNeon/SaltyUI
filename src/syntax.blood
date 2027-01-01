@@ -1,0 +1,547 @@
+namespace salty
+
+// Rune Kit 4db55851 syntax/{stream,theme}.rs and syntax.rs, plus
+// rune-highlights/src/auto.rs plain tags. MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+pub enum Syntax {
+    Keyword, String, Number, Comment, Type, Function, Property, Punctuation,
+    Inserted, Deleted, Parameter, Heading, Link, Operator, Regex, Attribute, Variable
+}
+
+priv fn syntax_space(b: u8) -> bool { b == 32 || (b >= 9 && b <= 13 && b != 11) }
+
+/// Whether a fence requests code highlighting, including automatic fallback.
+pub fn Syntax.known(tag: str) -> bool {
+    let start = 0u64
+    let end = tag.len()
+    while start < end && syntax_space(tag.byte(start)) { start += 1 }
+    while end > start && syntax_space(tag.byte(end-1)) { end -= 1 }
+    if end == start { return false }
+    if end-start > 16 { return true }
+    match std.text.ascii_lower_str(tag[start..end].clone()) {
+        "adoc" | "ansi" | "ascii" | "asciidoc" | "imba" | "logs" | "marko" | "math" |
+        "no-highlight" | "nohighlight" | "none" | "off" | "output" | "plain" | "plaintext" |
+        "raw" | "restructuredtext" | "rst" | "stderr" | "stdout" | "terminal" | "text" | "txt" => false
+        _ => true
+    }
+}
+
+/// Resolve a Zed capture using the longest matching dotted parent.
+pub fn Syntax.kind(name: str) -> Option<Syntax> {
+    let n = name.len()
+    while n > 0 {
+        match name[0..n] {
+            "keyword" | "link_uri" | "preproc" | "punctuation.special" | "selector" | "tag" => return .Some(.Keyword)
+            "string" | "text.literal" => return .Some(.String)
+            "boolean" | "constant" | "label" | "namespace" | "number" | "string.escape" |
+            "string.special" | "variable.special" | "variant" => return .Some(.Number)
+            "comment" | "hint" | "predictive" => return .Some(.Comment)
+            "constructor" | "enum" | "tag.component.jsx" | "type" => return .Some(.Type)
+            "function" | "selector.id" => return .Some(.Function)
+            "property" => return .Some(.Property)
+            "punctuation" => return .Some(.Punctuation)
+            "diff.plus" => return .Some(.Inserted)
+            "diff.minus" => return .Some(.Deleted)
+            "variable.parameter" => return .Some(.Parameter)
+            "title" => return .Some(.Heading)
+            "link_text" | "primary" => return .Some(.Link)
+            "keyword.operator" | "operator" | "selector.pseudo" => return .Some(.Operator)
+            "string.regex" => return .Some(.Regex)
+            "attribute" | "selector.class" => return .Some(.Attribute)
+            "variable" => return .Some(.Variable)
+            _ => {}
+        }
+        while n > 0 && name.byte(n-1) != 46 { n -= 1 }
+        if n > 0 { n -= 1 }
+    }
+    .None
+}
+
+/// The synchronous highlighter stops before the last LF within 128 KiB.
+pub fn Syntax.coloured_len(source: str) -> u64 {
+    let n = 131072u64
+    if source.len() <= n { return source.len() }
+    while n > 0 {
+        n -= 1
+        if source.byte(n) == 10 { return n }
+    }
+    0
+}
+
+@derive(Copy, Eq)
+pub enum SyntaxPaint { Kind(Syntax), Color(u32) }
+
+@derive(Copy, Eq)
+pub struct Highlight {
+    pub start: u64
+    pub end: u64
+    pub paint: SyntaxPaint
+}
+
+/// Feed ordered UTF-8 byte ranges from a lexer, stopping on false. Touching
+/// runs of the same kind can still extend the final entry at the range limit.
+pub fn Syntax.push_highlight(mut out: Vec<Highlight>, start: u64, end: u64, capture: str) -> bool {
+    if Syntax.kind(capture) is .Some(kind) {
+        let n = out.len()
+        if n > 0 && out[n-1].end == start && out[n-1].paint == .Kind(kind) {
+            out[n-1].end = end
+        } else {
+            if n >= 32768 { return false }
+            out.push(.{ start,end,paint:.Kind(kind) })
+        }
+    }
+    true
+}
+
+priv fn Syntax.index(k: Syntax) -> u64 {
+    match k {
+        .Keyword => 0
+        .String => 1
+        .Number => 2
+        .Comment => 3
+        .Type => 4
+        .Function => 5
+        .Property => 6
+        .Punctuation => 7
+        .Inserted => 8
+        .Deleted => 9
+        .Parameter => 10
+        .Heading => 11
+        .Link => 12
+        .Operator => 13
+        .Regex => 14
+        .Attribute => 15
+        .Variable => 16
+    }
+}
+
+/// Explicit palette in Syntax declaration order, with optional weight overrides.
+pub struct SyntaxTheme {
+    pub colors: [u32;17]
+    priv weights: [u16;17] = [0u16;17]
+}
+
+pub fn SyntaxTheme.color(t: SyntaxTheme, k: Syntax) -> u32 { t.colors[k.index()] }
+pub fn SyntaxTheme.with(t: SyntaxTheme, k: Syntax, color: u32) -> SyntaxTheme {
+    let next = t.clone()
+    next.colors[k.index()] = color
+    next
+}
+pub fn SyntaxTheme.with_weight(t: SyntaxTheme, k: Syntax, weight: f32) -> SyntaxTheme {
+    let next = t.clone()
+    if weight.is_finite() { next.weights[k.index()] = std.num.clamp(weight,1.0,1000.0).to_u16() }
+    next
+}
+pub fn SyntaxTheme.weight(t: SyntaxTheme, k: Syntax) -> Option<f32> {
+    let w = t.weights[k.index()]
+    if w == 0 { .None } else { .Some(w.to_f32()) }
+}
+pub fn SyntaxTheme.has_weights_in(t: SyntaxTheme, highlights: [Highlight]) -> bool {
+    for h in highlights {
+        if h.paint is .Kind(k) && t.weights[k.index()] != 0 { return true }
+    }
+    false
+}
+pub fn SyntaxTheme.spans(t: SyntaxTheme, highlights: [Highlight], offset: u64) -> Vec<RichSpan> {
+    let out: Vec<RichSpan> = []
+    if offset > 4294967295 { return out }
+    let limit = 4294967295u64-offset
+    for h in highlights {
+        if h.start > limit || h.end > limit { break }
+        let span = RichSpan { start:h.start+offset,end:h.end+offset }
+        match h.paint {
+            .Kind(k) => { span.color = .Some(t.color(k)); span.weight = t.weight(k) }
+            .Color(c) => { span.color = .Some(c) }
+        }
+        out.push(span)
+    }
+    out
+}
+
+// Automatic fallback from rune-highlights/src/auto.rs and auto/scan.rs.
+priv fn syntax_keyword(word: str) -> str {
+    match word {
+        "await" | "break" | "case" | "catch" | "continue" | "default" | "defer" | "do" | "elif" |
+        "else" | "errdefer" | "except" | "fallthrough" | "finally" | "for" | "goto" | "handle" | "if" |
+        "loop" | "match" | "perform" | "raise" | "resume" | "return" | "select" | "switch" | "then" |
+        "throw" | "try" | "unless" | "until" | "when" | "while" | "yield" => "keyword.control"
+        "Err" | "False" | "None" | "Ok" | "Some" | "True" | "false" | "iota" | "nil" | "none" |
+        "null" | "true" | "undefined" => "constant.builtin"
+        "Self" | "abstract" | "alias" | "alignas" | "alignof" | "and" | "as" | "async" | "auto" |
+        "begin" | "bit_set" | "borrowed" | "box" | "by" | "chan" | "class" | "comptime" | "concept" |
+        "const" | "constexpr" | "context" | "crate" | "data" | "def" | "deriving" | "distinct" |
+        "dyn" | "effect" | "end" | "ensures" | "enum" | "export" | "extend" | "extends" | "extern" |
+        "final" | "fn" | "forall" | "foreign" | "friend" | "from" | "fun" | "func" | "function" |
+        "global" | "go" | "has" | "have" | "impl" | "implements" | "import" | "in" | "inductive" |
+        "infix" | "init" | "inline" | "inout" | "instance" | "interface" | "internal" | "into" |
+        "invariant" | "is" | "lemma" | "let" | "library" | "local" | "macro" | "mod" | "model" |
+        "module" | "move" | "mut" | "mutable" | "namespace" | "native" | "new" | "noinline" | "not" |
+        "of" | "opaque" | "open" | "operator" | "or" | "out" | "override" | "owned" | "package" |
+        "parallel" | "priv" | "private" | "proc" | "protected" | "protocol" | "pub" | "public" |
+        "pure" | "raw" | "readonly" | "record" | "ref" | "region" | "register" | "requires" |
+        "resource" | "scoped" | "sealed" | "self" | "shared" | "sizeof" | "sorry" | "spawn" |
+        "static" | "struct" | "structure" | "sub" | "super" | "syntax" | "template" | "test" |
+        "theorem" | "this" | "throws" | "to" | "trait" | "type" | "typedef" | "typename" | "typeof" |
+        "unchecked" | "uniform" | "union" | "unsafe" | "use" | "using" | "val" | "var" | "variable" |
+        "virtual" | "volatile" | "where" | "with" | "world" | "xor" => "keyword"
+        "any" | "b16" | "b32" | "b64" | "b8" | "bool" | "boolean" | "byte" | "char" | "complex128" |
+        "complex64" | "cstring" | "double" | "f128" | "f16" | "f32" | "f64" | "float" | "float16" |
+        "float32" | "float64" | "i128" | "i16" | "i32" | "i64" | "i8" | "int" | "int16" | "int32" |
+        "int64" | "int8" | "isize" | "mat2" | "mat3" | "mat4" | "nat" | "never" | "rawptr" | "rune" |
+        "str" | "string" | "u128" | "u16" | "u32" | "u64" | "u8" | "uint" | "uint16" | "uint32" |
+        "uint64" | "uint8" | "uintptr" | "unknown" | "usize" | "vec2" | "vec3" | "vec4" | "void" => "type"
+        _ => ""
+    }
+}
+
+priv fn syntax_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+priv fn syntax_upper(b: u8) -> bool { b >= 65 && b <= 90 }
+priv fn syntax_lower(b: u8) -> bool { b >= 97 && b <= 122 }
+priv fn syntax_ident(b: u8) -> bool { b == 95 || syntax_lower(b) || syntax_upper(b) || syntax_digit(b) }
+
+// BLOOD exposes alphabetic, alphanumeric and mark properties. These cover
+// ordinary identifier scalars but differ from Unicode XID on edge cases.
+priv fn syntax_ident_end(s: str, start: u64, n: u64) -> u64 {
+    let i = start
+    while i < n {
+        let b = s.byte(i)
+        if b < 128 {
+            if !syntax_ident(b) || (i == start && syntax_digit(b)) { break }
+            i += 1
+        } else {
+            let c = std.text.decode_char_bounded(s,i,n).c
+            if i == start {
+                if !std.text.is_alphabetic(c) || std.text.mark_kind(c).is_some() { break }
+            } else if !std.text.is_alphanumeric(c) && std.text.mark_kind(c).is_none() { break }
+            i += 1
+            while i < n && (s.byte(i) & 192) == 128 { i += 1 }
+        }
+    }
+    i
+}
+
+priv fn syntax_word(word: str, after_dot: bool, after_fn: bool, call: bool) -> str {
+    if after_dot {
+        if word == "await" { return "keyword.control" }
+        if call { return "function" }
+    } else {
+        let token = syntax_keyword(word)
+        if !token.is_empty() { return move token }
+    }
+    if word.len() >= 2 && (word.byte(0) == 95 || syntax_upper(word.byte(0))) {
+        let upper = false
+        let lower = false
+        for i in 0..word.len() {
+            upper = upper || syntax_upper(word.byte(i))
+            lower = lower || syntax_lower(word.byte(i))
+        }
+        if upper && !lower && std.text.is_ascii(word) { return "constant" }
+        if syntax_upper(word.byte(0)) && lower { return "type" }
+    }
+    if after_fn || call { "function" } else { "" }
+}
+
+priv fn syntax_hex(b: u8) -> bool { syntax_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102) }
+
+priv fn syntax_escape(s: str, slash: u64, n: u64) -> u64 {
+    if slash+1 >= n || s.byte(slash+1) == 10 || s.byte(slash+1) == 13 { return slash+1 }
+    let b = s.byte(slash+1)
+    let i = slash+2
+    if b == 117 && i < n && s.byte(i) == 123 {
+        i += 1
+        while i < n && i < slash+11 && (syntax_hex(s.byte(i)) || s.byte(i) == 95) { i += 1 }
+        if i > slash+3 && i < n && s.byte(i) == 125 { return i+1 }
+        return slash+2
+    }
+    if b == 117 || b == 85 || b == 120 {
+        let end = i+(if b == 117 { 4u64 } else if b == 85 { 8u64 } else { 2u64 })
+        while i < n && i < end && syntax_hex(s.byte(i)) { i += 1 }
+        if i != end { return slash+2 }
+    } else if b >= 48 && b <= 55 {
+        while i < n && i < slash+4 && s.byte(i) >= 48 && s.byte(i) <= 55 { i += 1 }
+    } else {
+        while i < n && (s.byte(i) & 192) == 128 { i += 1 }
+    }
+    i
+}
+
+priv fn syntax_base_digit(b: u8, base: u8) -> bool {
+    if base == 16 { return syntax_hex(b) }
+    b >= 48 && b < 48+base
+}
+
+priv fn syntax_number(s: str, start: u64, n: u64) -> u64 {
+    let i = start
+    let base = 10u8
+    if s.byte(start) == 48 && start+1 < n {
+        base = match s.byte(start+1) {
+            120 | 88 => 16
+            111 | 79 => 8
+            98 | 66 => 2
+            _ => 10
+        }
+        if base != 10 { i += 2 }
+    }
+    while i < n && (syntax_base_digit(s.byte(i),base) || s.byte(i) == 95) { i += 1 }
+    if base == 10 || base == 16 {
+        if i+1 < n && s.byte(i) == 46 && syntax_base_digit(s.byte(i+1),base) {
+            i += 1
+            while i < n && (syntax_base_digit(s.byte(i),base) || s.byte(i) == 95) { i += 1 }
+        }
+        let exponent = if base == 16 { 112u8 } else { 101u8 }
+        if i < n && (s.byte(i) | 32) == exponent {
+            let digits = i+1
+            if digits < n && (s.byte(digits) == 43 || s.byte(digits) == 45) { digits += 1 }
+            if digits < n && syntax_digit(s.byte(digits)) {
+                i = digits+1
+                while i < n && (syntax_digit(s.byte(i)) || s.byte(i) == 95) { i += 1 }
+            }
+        }
+    }
+    if i < n && syntax_ident(s.byte(i)) && !syntax_digit(s.byte(i)) {
+        while i < n && syntax_ident(s.byte(i)) { i += 1 }
+    }
+    i
+}
+
+priv fn syntax_triple(s: str, start: u64, n: u64, quote: u8) -> bool {
+    start+2 < n && s.byte(start) == quote && s.byte(start+1) == quote && s.byte(start+2) == quote
+}
+
+// Return the quote byte offset, raw flag and required closing hash count.
+// An incomplete prefix falls through to ordinary identifier scanning.
+priv fn syntax_string_open(s: str, start: u64, n: u64) -> Option<(u64,bool,u64)> {
+    let b = s.byte(start)
+    if b == 34 || b == 96 || (b == 39 && syntax_triple(s,start,n,b)) {
+        return .Some((start,false,0u64))
+    }
+    if start+1 >= n { return .None }
+    let next = s.byte(start+1)
+    if b == 36 && next == 34 { return .Some((start+1,false,0u64)) }
+    if b != 98 && b != 99 && b != 102 && b != 114 { return .None }
+    let at = start+1
+    if (b != 114 && next == 114) || (b == 114 && (next == 98 || next == 102)) { at += 1 }
+    let is_raw = b == 114 || next == 114
+    let hashes = 0u64
+    if is_raw {
+        while at < n && s.byte(at) == 35 {
+            if hashes == 255 { return .None }
+            hashes += 1
+            at += 1
+        }
+    }
+    if at == n || s.byte(at) != 34 { return .None }
+    .Some((at,is_raw && (hashes > 0 || !syntax_triple(s,at,n,34)),hashes))
+}
+
+priv fn syntax_call(s: str, i: u64, n: u64) -> bool {
+    if i >= n { return false }
+    if s.byte(i) == 40 { return true }
+    if i+1 < n && s.byte(i) == 33 {
+        let next = s.byte(i+1)
+        return next == 40 || next == 91 || next == 123 || next == 60
+    }
+    i+2 < n && s.byte(i) == 58 && s.byte(i+1) == 58 && s.byte(i+2) == 60
+}
+
+priv fn syntax_directive(word: str) -> str {
+    match word {
+        "align" | "assert" | "bounds_check" | "caller_location" | "config" | "force_inline" |
+        "force_no_inline" | "load" | "location" | "no_bounds_check" | "optional_ok" | "packed" |
+        "partial" | "raw_union" | "shared_nil" | "simd" | "soa" | "type" => "attribute"
+        "define" | "elif" | "else" | "endif" | "error" | "extension" | "if" | "ifdef" |
+        "ifndef" | "import" | "include" | "line" | "pragma" | "undef" | "version" | "warning" => "preproc"
+        _ => ""
+    }
+}
+
+// An incomplete attribute paints only the name, leaving following code visible.
+priv fn syntax_attribute(s: str, start: u64, n: u64) -> Option<u64> {
+    let bracket = start+1
+    if bracket < n && s.byte(bracket) == 33 { bracket += 1 }
+    if bracket >= n || s.byte(bracket) != 91 { return .None }
+    let i = bracket+1
+    let limit = std.num.min(n,start+512)
+    let depth = 1u64
+    let quoted = false
+    let comment = 0u64
+    while i < limit {
+        let ch = s.byte(i)
+        if ch == 13 || ch == 10 { break }
+        let next = if i+1 < limit { s.byte(i+1) } else { 0u8 }
+        if quoted {
+            if ch == 92 && next != 10 && next != 13 { i += 1 }
+            else if ch == 34 { quoted = false }
+        } else if ch == 47 && next == 42 {
+            comment += 1
+            i += 1
+        } else if comment > 0 {
+            if ch == 42 && next == 47 { comment -= 1; i += 1 }
+        } else if ch == 34 { quoted = true }
+        else if (ch == 47 && next == 47) || (ch == 35 && next == 91) { break }
+        else if ch == 91 {
+            depth += 1
+            if depth > 8 { break }
+        } else if ch == 93 {
+            depth -= 1
+            if depth == 0 { return .Some(i+1) }
+        }
+        i += 1
+    }
+    i = bracket+1
+    while i < n && i < bracket+513 && (syntax_ident(s.byte(i)) || s.byte(i) == 58) { i += 1 }
+    .Some(i)
+}
+
+priv fn syntax_dash_comment(s: str, start: u64, n: u64) -> bool {
+    if start+1 >= n || s.byte(start+1) != 45 { return false }
+    if start > 0 {
+        let prev = s.byte(start-1)
+        if syntax_ident(prev) || prev == 41 || prev == 93 { return false }
+    }
+    if start+2 == n { return true }
+    match s.byte(start+2) {
+        10 | 13 | 32 | 9 | 45 | 33 | 124 => true
+        _ => false
+    }
+}
+
+/// Bounded automatic highlighting for code fences. Dedicated language
+/// grammars are not yet available, so non-plain tags use the fallback.
+pub fn Syntax.highlight(tag: str, source: str) -> Vec<Highlight> {
+    let out: Vec<Highlight> = []
+    if !Syntax.known(tag) { return move out }
+    let n = Syntax.coloured_len(source)
+    let i = 0u64
+    let after_fn = false
+    let after_dot = false
+    while i < n {
+        let start = i
+        let b = source.byte(i)
+        i += 1
+        if syntax_space(b) {
+            if b == 10 || b == 13 { after_fn = false; after_dot = false }
+            continue
+        }
+        let capture = ""
+        let sets_fn = false
+        let dot = false
+        if b == 35 && syntax_attribute(source,start,n) is .Some(stop) {
+            i = stop
+            capture = "attribute"
+        } else if b == 35 {
+            let end = i
+            while end < n && syntax_hex(source.byte(end)) { end += 1 }
+            let count = end-i
+            if (count == 3 || count == 4 || count == 6 || count == 8) &&
+                (end == n || !syntax_ident(source.byte(end))) {
+                i = end
+                capture = "number"
+            } else if start == 0 || syntax_space(source.byte(start-1)) {
+                while end < n && syntax_ident(source.byte(end)) { end += 1 }
+                capture = syntax_directive(source[i..end])
+                i = end
+                if capture.is_empty() {
+                    while i < n && source.byte(i) != 10 && source.byte(i) != 13 { i += 1 }
+                    capture = "comment"
+                }
+            } else { capture = "operator" }
+        } else if (b == 47 && i < n && source.byte(i) == 47) ||
+            (b == 45 && syntax_dash_comment(source,start,n)) {
+            while i < n && source.byte(i) != 10 && source.byte(i) != 13 { i += 1 }
+            capture = "comment"
+        } else if b == 47 && i < n && source.byte(i) == 42 {
+            let depth = 1u8
+            let segment = start
+            i += 1
+            while i < n && depth > 0 {
+                let ch = source.byte(i)
+                if ch == 10 || ch == 13 {
+                    if segment < i && !Syntax.push_highlight(mut out,segment,i,"comment") { return move out }
+                    i += 1
+                    segment = i
+                } else if ch == 47 && i+1 < n && source.byte(i+1) == 42 {
+                    if depth < 255 { depth += 1 }
+                    i += 2
+                } else if ch == 42 && i+1 < n && source.byte(i+1) == 47 {
+                    depth -= 1
+                    i += 2
+                } else { i += 1 }
+            }
+            if segment < i && !Syntax.push_highlight(mut out,segment,i,"comment") { break }
+        } else if syntax_string_open(source,start,n) is .Some(opening) {
+            let (at,is_raw,hashes) = opening
+            let quote = source.byte(at)
+            let triple = !is_raw && b != 36 && quote != 96 && syntax_triple(source,at,n,quote)
+            i = at+(if triple { 3u64 } else { 1u64 })
+            let segment = start
+            while i < n {
+                let ch = source.byte(i)
+                if ch == 10 || ch == 13 {
+                    if !triple && !is_raw && quote != 96 { break }
+                    if segment < i && !Syntax.push_highlight(mut out,segment,i,"string") { return move out }
+                    i += 1
+                    segment = i
+                } else if is_raw && ch == quote {
+                    i += 1
+                    let stop = i+hashes
+                    while i < stop && i < n && source.byte(i) == 35 { i += 1 }
+                    if i == stop { break }
+                } else if ch == quote && (!triple || syntax_triple(source,i,n,quote)) {
+                    i += if triple { 3u64 } else { 1u64 }
+                    break
+                } else if !is_raw && ch == 92 {
+                    if segment < i && !Syntax.push_highlight(mut out,segment,i,"string") { return move out }
+                    segment = syntax_escape(source,i,n)
+                    if !Syntax.push_highlight(mut out,i,segment,"string.escape") { return move out }
+                    i = segment
+                } else { i += 1 }
+            }
+            if segment < i && !Syntax.push_highlight(mut out,segment,i,"string") { break }
+        } else if b == 64 || b == 36 {
+            let end = syntax_ident_end(source,i,n)
+            if end > i {
+                i = end
+                capture = if b == 64 { "attribute" } else if syntax_call(source,i,n) { "function" } else { "variable" }
+            } else { capture = "operator" }
+        } else if syntax_digit(b) {
+            i = syntax_number(source,start,n)
+            capture = "number"
+        } else if b >= 128 {
+            let end = syntax_ident_end(source,start,n)
+            if end > start {
+                i = end
+                if after_fn || syntax_call(source,i,n) { capture = "function" }
+            } else {
+                while i < n && (source.byte(i) & 192) == 128 { i += 1 }
+            }
+        } else if syntax_ident(b) {
+            i = syntax_ident_end(source,start,n)
+            capture = syntax_word(source[start..i],after_dot,after_fn,syntax_call(source,i,n))
+            if !after_dot {
+                sets_fn = match source[start..i] {
+                    "def" | "fn" | "fun" | "func" | "function" | "macro" | "proc" | "sub" => true
+                    _ => false
+                }
+            }
+        } else if b == 46 && i < n && source.byte(i) == 46 {
+            while i < n && source.byte(i) == 46 { i += 1 }
+            if i < n && source.byte(i) == 61 { i += 1 }
+            capture = "operator"
+        } else if b == 58 && i < n && source.byte(i) == 61 {
+            i += 1
+            capture = "operator"
+        } else {
+            dot = b == 46
+            capture = match b {
+                40 | 41 | 91 | 93 | 123 | 125 | 44 | 46 | 58 | 59 => "punctuation"
+                43 | 45 | 42 | 47 | 37 | 61 | 33 | 60 | 62 | 38 | 124 | 94 | 126 | 63 | 92 => "operator"
+                _ => ""
+            }
+        }
+        if !capture.is_empty() && !Syntax.push_highlight(mut out,start,i,capture) { break }
+        after_fn = sets_fn
+        after_dot = dot
+    }
+    move out
+}

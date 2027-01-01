@@ -1,0 +1,94 @@
+namespace salty
+
+// Rune 4db55851 rune-headless/src/scroll_bar.rs, MIT, copyright 2026
+// Anomaly. See NOTICE.md. All distances are along the chosen track axis.
+@derive(Copy)
+pub struct ThumbGeometry {
+    pub offset: f32
+    pub length: f32
+}
+
+/// Distance the leading edge can move along the track.
+pub fn ThumbGeometry.travel(g: ThumbGeometry, track: f32) -> f32 {
+    std.num.max(0.0,track-g.length)
+}
+
+/// Test a position along the track, including both ends of the thumb.
+pub fn ThumbGeometry.contains(g: ThumbGeometry, position: f32) -> bool {
+    position >= g.offset && position <= g.offset+g.length
+}
+
+/// A positive device scale rounds the length and truncates the origin in
+/// pixels. Preserve the first pixel of movement even for very long lists.
+pub fn thumb_geometry(shown: f32, maximum: f32, offset: f32, track: f32,
+    min_thumb: f32, device_pixels: f32 = 0.0) -> ThumbGeometry {
+    let visible = scroll_points(shown).to_f64()
+    let limit = scroll_points(maximum)
+    let total = std.num.max(1.0,visible+limit.to_f64())
+    let fraction = if limit > 0.0 { std.num.clamp(scroll_points(offset)/limit,0.0,1.0) } else { 0.0 }
+    let span = scroll_points(track)
+    let minimum = scroll_points(min_thumb)
+    if device_pixels > 0.0 && (span*device_pixels).is_finite() {
+        let pixels = (span*device_pixels).round()
+        let scaled = (pixels.to_f64()*visible/total).to_f32().round()
+        let length = std.num.min(pixels,std.num.max(scaled,(minimum*device_pixels).round()))
+        let position = (pixels-length)*fraction
+        let start = if position > 0.0 && position < 1.0 { 1.0 } else { position.floor() }
+        let snapped = ThumbGeometry { offset:start/device_pixels,length:length/device_pixels }
+        if snapped.offset.is_finite() && snapped.length.is_finite() { return snapped }
+    }
+    let length = std.num.min(span,std.num.max(minimum,(span.to_f64()*visible/total).to_f32()))
+    ThumbGeometry { offset:(span-length)*fraction,length }
+}
+
+/// The current offset survives a full-track thumb, including during resize.
+pub fn offset_from_thumb(shown: f32, maximum: f32, current: f32, track: f32,
+    position: f32, min_thumb: f32, device_pixels: f32 = 0.0) -> f32 {
+    let at = if current.is_finite() { current } else { 0.0 }
+    let limit = scroll_points(maximum)
+    let span = scroll_points(track)
+    let travel = thumb_geometry(shown,limit,at,span,min_thumb,device_pixels).travel(span)
+    if travel <= 0.0 { return at }
+    if !position.is_finite() { return std.num.clamp(at,0.0,limit) }
+    std.num.clamp((position.to_f64()/travel.to_f64()*limit.to_f64()).to_f32(),0.0,limit)
+}
+
+/// Rune's quarter-row steering for continuous drags. A pause of 100 ms
+/// changes the next nudge to an exact delta from the last raw destination.
+pub fn steer_drag(shown: f32, to: f32, last_to: f32, dt: f64, maximum: f32, pitch: f32) -> f32 {
+    let limit = scroll_points(maximum)
+    let at = std.num.min(scroll_points(shown),limit)
+    if !to.is_finite() { return at }
+    let target = std.num.clamp(to,0.0,limit)
+    if !pitch.is_finite() || pitch <= 0.0 || target <= 0.0 || target >= limit { return target }
+    if dt >= 0.1 {
+        let last = if last_to.is_finite() { last_to } else { target }
+        let next = at.to_f64()+(target.to_f64()-last.to_f64())
+        return std.num.clamp(next,0.0,limit.to_f64()).to_f32()
+    }
+    let delta = target-at
+    if delta.abs() < 0.5*pitch { return target }
+    let step = quarter_row(delta.abs(),pitch)
+    std.num.clamp(if delta < 0.0 { at-step } else { at+step },0.0,limit)
+}
+
+priv fn quarter_row(distance: f32, pitch: f32) -> f32 {
+    ((distance/pitch-0.25).round()+0.25)*pitch
+}
+
+/// A page is steered only if at least one complete row fits in 90% of the viewport.
+pub fn page_step(visible: f32, pitch: f32) -> Option<f32> {
+    let raw = visible*0.9
+    if pitch > 0.0 && raw >= pitch { .Some(quarter_row(raw,pitch)) } else { .None }
+}
+
+/// Move by a signed number of pages, clamping the destination to the scroll range.
+pub fn page_offset(current: f32, maximum: f32, visible: f32, pitch: f32, toward: i32) -> f32 {
+    let limit = scroll_points(maximum)
+    let at = std.num.min(scroll_points(current),limit)
+    let extent = scroll_points(visible)
+    let step = if page_step(extent,scroll_points(pitch)) is .Some(s) && s.is_finite() {
+        s
+    } else { std.num.max(1.0,extent*0.9) }
+    std.num.clamp(at.to_f64()+step.to_f64()*toward.to_f64(),0.0,limit.to_f64()).to_f32()
+}

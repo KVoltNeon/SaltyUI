@@ -181,3 +181,136 @@ test "an interrupted replacement keeps only the incoming editor's IME target" {
         assert !f.scene.commands.any({ c => c is .Mark {first,last,..} && first == last })
     }
 }
+
+test "IME context keeps reversed multiline selections and rejects masked or composing fields" {
+    let field = Field.multiline(10,"x\nabc\ndef\nz")
+    field.document.select(8,false)
+    field.document.select(3,true)
+    let .Some(context) = field.ime_text() else { assert false; return }
+    let (a,b) = context.selection
+    assert context.start == 2 && context.text == "abc\ndef" && a == 1 && b == 6
+    field.masked = true
+    assert field.ime_text() is .None
+    field.masked = false
+    field.preedit = "仮"
+    assert field.ime_text() is .None
+}
+
+test "IME context trims split UTF-8 scalars outside the selected bytes" {
+    let side = std.text.repeat("a",1023)
+    let field = Field.new(10,"🔐${side}文${side}🔐")
+    field.document.select(1027,false)
+    field.document.select(1030,true)
+    let .Some(context) = field.ime_text() else { assert false; return }
+    let (a,b) = context.selection
+    assert context.start == 4 && context.text == "${side}文${side}"
+    assert a == 1023 && b == 1026
+}
+
+test "reconversion retargets marked text and finishes once in a single undo step" {
+    let field = Field.new(10,"可是新的化的位置跟我原本有問題啊")
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,200.0))
+    field.ime_select(12,12)
+    assert field_input(mut field,.{kind:.Composition,data:.{key:1},text:"話"},f)
+    assert field_display(field) == "可是新的話化的位置跟我原本有問題啊"
+    field.ime_select(13,16)
+    assert field.composing() && field.preedit_cursor == 0
+    assert field.document.selected() == "化" && !field.document.can_undo()
+    assert field_display(field) == "可是新的話的位置跟我原本有問題啊"
+    assert field.finish_composition()
+    assert !field.finish_composition() && !field.composing()
+    assert field.document.text() == "可是新的話的位置跟我原本有問題啊"
+    assert field.document.caret() == 15
+    field.document.undo()
+    assert field.document.selected() == "化" && !field.document.can_undo()
+    assert field_input(mut field,.{kind:.Composition,data:.{},text:"化"},f)
+    assert field.finish_composition() && field.document.caret() == 15
+    assert field.document.selected().is_empty() && !field.document.can_undo() && field.document.can_redo()
+}
+
+test "reconversion cancellation retains scalar selection and blocks masked commits" {
+    let field = Field.new(10,"e\u{301}")
+    field.ime_select(100,2)
+    assert field.document.selected() == "\u{301}"
+    field.preedit = "x"
+    field.cancel_composition()
+    assert !field.composing() && field.document.caret() == 1
+    field.masked = true
+    field.ime_select(0,0)
+    field.preedit = "y"
+    assert !field.finish_composition() && !field.composing()
+    assert field.document.selected() == "\u{301}" && !field.document.can_undo()
+}
+
+test "multiline IME window preserves its origin until the selection crosses the margin" {
+    let field = Field.multiline(10,std.text.repeat("line123456\n",1200))
+    field.ime_select(3584,3584)
+    let .Some(held) = field.ime_text_window(.Some(0),4096) else { assert false; return }
+    assert held.start == 0 && held.text.len() == 4096
+    field.ime_select(3585,3585)
+    let .Some(moved) = field.ime_text_window(.Some(0),4096) else { assert false; return }
+    assert moved.start == 1537 && moved.text.len() == 4096
+    field.ime_select(3584,3584)
+    let .Some(back) = field.ime_text_window(.Some(moved.start),4096) else { assert false; return }
+    let (a,b) = back.selection
+    assert back.start == moved.start && back.start+a == 3584 && a == b
+    field.masked = true
+    assert field.ime_text_window(.None,4096) is .None
+    field.masked = false
+    field.preedit = "字"
+    assert field.ime_text_window(.None,4096) is .None
+}
+
+test "IME window rounds inward at emoji and CRLF while preserving exact budget selections" {
+    let field = Field.multiline(10,"")
+    field.document = source_document("ab\r\ncd")
+    field.ime_select(3,5)
+    assert field.ime_text_window(.None,1) is .None
+    let .Some(full) = field.ime_text_window(.None,2) else { assert false; return }
+    assert full.start == 3 && full.text == "\nc"
+    field.ime_select(1,1)
+    let .Some(prefix) = field.ime_text_window(.None,3) else { assert false; return }
+    assert prefix.start == 0 && prefix.text == "ab"
+    field.document = source_document("😀a😀")
+    field.ime_select(4,5)
+    let .Some(mid) = field.ime_text_window(.Some(2),6) else { assert false; return }
+    assert mid.start == 4 && mid.text == "a😀"
+    field.ime_select(4,4)
+    let .Some(empty) = field.ime_text_window(.None,0) else { assert false; return }
+    assert empty.start == 4 && empty.text.is_empty()
+}
+
+priv fn matches_preedit_target(field: Field, first: u64, last: u64) -> bool {
+    if field.preedit_target() is .Some((a,b)) { return a == first && b == last }
+    false
+}
+
+test "preedit target orders byte offsets and falls back when any host clause is invalid" {
+    let field = Field.new(10,"")
+    field.ime_preedit("日本語",.Some((5,1)))
+    assert matches_preedit_target(field,0,3)
+    let fallback = field.preedit_clauses()
+    assert fallback.len() == 2 && fallback[0].target && fallback[1].first == 3 && fallback[1].last == 9
+    field.ime_preedit("日本語",.Some((1,4)),[ImeClause { first:3,last:9,target:true },ImeClause { first:1,last:4 }])
+    assert matches_preedit_target(field,0,3)
+    field.ime_preedit("日本語",.Some((0,3)),[ImeClause { first:0,last:3 },ImeClause { first:3,last:9,target:true }])
+    assert matches_preedit_target(field,3,9)
+    field.ime_preedit("日本語",.Some((1,2)))
+    assert field.preedit_target() is .None && field.preedit_clauses().len() == 1
+    field.ime_preedit("日本語",.Some((50,99)))
+    assert field.preedit_cursor == 9 && field.preedit_target() is .None
+    field.cancel_composition()
+    assert field.preedit_clauses().is_empty()
+}
+
+test "preedit target follows normalized bytes and is cleared by the next native cursor" {
+    let field = Field.multiline(10,"a")
+    field.ime_preedit("x\r\ne\u{301}",.Some((4,6)))
+    assert matches_preedit_target(field,3,5)
+    let clauses = field.preedit_clauses()
+    assert clauses.len() == 2 && clauses[1].target
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,200.0))
+    assert field_input(mut field,.{kind:.Composition,data:.{key:1},text:"新"},f)
+    assert field.preedit_target() is .None && field.preedit_clauses().len() == 1
+    assert field.finish_composition() && field.document.text() == "a新"
+}

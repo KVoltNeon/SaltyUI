@@ -1,0 +1,218 @@
+namespace salty
+
+// Rune 4db55851 rune-window/src/unix/{wayland/seat/axis,x11/events/input}.rs
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+pub enum AxisSource { Unknown, Finger, Continuous, Wheel, WheelTilt }
+@derive(Copy, Eq)
+pub enum MouseScrollSource { Unknown, Wheel, Touchpad }
+@derive(Copy, Eq)
+pub enum TouchPhase { Started, Moved, Ended, Cancelled }
+
+@derive(Copy)
+pub struct AxisFrame {
+    pub absolute: f64 = 0.0
+    pub discrete: i32 = 0
+    pub value120: i32 = 0
+    pub stop: bool = false
+}
+
+pub fn AxisFrame.add_absolute(mut a: AxisFrame, value: f64) {
+    if !value.is_finite() { return }
+    a.absolute += value
+    if !a.absolute.is_finite() { a.absolute = 0.0 }
+}
+
+pub fn AxisFrame.add_discrete(mut a: AxisFrame, value: i32) {
+    a.discrete = a.discrete.saturating_add(value)
+}
+
+pub fn AxisFrame.add_value120(mut a: AxisFrame, value: i32) {
+    a.value120 = a.value120.saturating_add(value)
+}
+
+priv fn AxisFrame.moving(a: AxisFrame) -> bool {
+    a.value120 != 0 || a.discrete != 0 || (a.absolute.is_finite() && a.absolute != 0.0)
+}
+
+@derive(Copy)
+pub struct PendingAxisFrame {
+    pub time_ms: Option<u32> = .None
+    pub horizontal: AxisFrame = AxisFrame {}
+    pub vertical: AxisFrame = AxisFrame {}
+    pub source: AxisSource = .Unknown
+}
+
+@derive(Copy)
+pub enum MouseScrollDelta { LineDelta(f32,f32), PixelDelta(f64,f64) }
+
+@derive(Copy)
+pub struct UnixWheelEvent {
+    pub time_ms: Option<u32> = .None
+    pub delta: MouseScrollDelta
+    pub phase: TouchPhase = .Moved
+    pub source: MouseScrollSource = .Wheel
+}
+
+pub fn x11_wheel_button(detail: u32, pressed: bool, time_ms: Option<u32> = .None) -> Option<UnixWheelEvent> {
+    if !pressed { return .None }
+    let delta: MouseScrollDelta = match detail {
+        4 => .LineDelta(0.0,1.0)
+        5 => .LineDelta(0.0,-1.0)
+        6 => .LineDelta(1.0,0.0)
+        7 => .LineDelta(-1.0,0.0)
+        _ => return .None
+    }
+    .Some(UnixWheelEvent { delta,time_ms })
+}
+
+priv fn axis_lines(value: i32, divisor: f64) -> f32 {
+    if value == 0 { return 0.0 }
+    (-value.to_f64()/divisor).to_f32()
+}
+
+/// Consume one wl_pointer frame. Keep stored_phase per seat across frames.
+pub fn translate_axis_frame(frame: PendingAxisFrame, scale_factor: f64, framed: bool,
+                            mut stored_phase: TouchPhase) -> Option<UnixWheelEvent> {
+    let h = frame.horizontal
+    let v = frame.vertical
+    let fine = h.value120 != 0 || v.value120 != 0
+    let lines = fine || h.discrete != 0 || v.discrete != 0
+    let stopped = (h.stop || v.stop) && (!h.moving() || h.stop) && (!v.moving() || v.stop)
+    let active = stored_phase == .Started || stored_phase == .Moved
+    let finger = frame.source == .Finger || frame.source == .Continuous
+    let wheel = frame.source == .Wheel || frame.source == .WheelTilt
+    // Select a single resolution for both axes to avoid counting fallback events twice.
+    let delta: MouseScrollDelta = if fine {
+        .LineDelta(axis_lines(h.value120,120.0),axis_lines(v.value120,120.0))
+    } else if lines {
+        .LineDelta(axis_lines(h.discrete,1.0),axis_lines(v.discrete,1.0))
+    } else {
+        let gain = if finger { 2.5f64 } else { 1.0f64 }
+        let scale = if scale_factor.is_finite() && scale_factor >= std.f64.MIN_POSITIVE {
+            scale_factor
+        } else { 1.0f64 }
+        let dx = if h.absolute.is_finite() { -h.absolute*gain*scale } else { 0.0f64 }
+        let dy = if v.absolute.is_finite() { -v.absolute*gain*scale } else { 0.0f64 }
+        if !dx.is_finite() || !dy.is_finite() { return .None }
+        if !h.moving() && !v.moving() && (!stopped || !active) {
+            if stopped { stored_phase = .Ended }
+            return .None
+        }
+        .PixelDelta(dx,dy)
+    }
+    let phased = framed && !lines && !wheel
+    let phase: TouchPhase = if !phased { .Moved } else if stopped { .Ended }
+        else if active { .Moved } else { .Started }
+    stored_phase = if phased { phase } else { .Ended }
+    let source: MouseScrollSource = if finger { .Touchpad } else if lines || wheel { .Wheel } else { .Unknown }
+    .Some(UnixWheelEvent { delta,phase,source,time_ms:frame.time_ms })
+}
+
+// rune-window/src/unix/x11/events/input.rs. Keep one map per XI2 source
+// device. Each XI2 value has a signed integral and unsigned fractional part.
+@derive(Copy)
+pub struct XiScrollValuator {
+    pub horizontal: bool
+    pub increment: f64
+    pub last_value: Option<f64> = .None
+}
+
+pub fn decode_xi_scroll_valuators(mask: [u32], values: [(i32,u32)],
+                                  mut axes: Map<u32,XiScrollValuator>) -> (f32,f32) {
+    let index = 0u64
+    let x = 0.0f32
+    let y = 0.0f32
+    for word in 0..mask.len() {
+        let bits = mask[word]
+        while bits != 0 {
+            if index >= values.len() { return (x,y) }
+            let value = values[index].0.to_f64() + values[index].1.to_f64()/4294967296.0
+            index += 1
+            let bit = bits.trailing_zeros()
+            bits = bits & (bits-1)
+            // Unregistered and oversized indices still consume one value.
+            if word >= 2048 { continue }
+            let number = word.to_u32()*32 + bit
+            let .Some(axis) = axes.lookup(number) else { continue }
+            let previous = axis.last_value
+            let increment = axis.increment
+            let horizontal = axis.horizontal
+            axes.insert(number,XiScrollValuator { horizontal,increment,last_value:.Some(value) })
+            if increment.is_finite() && increment != 0.0 && previous is .Some(last) {
+                let delta = (-(value-last)/increment).to_f32()
+                if delta.is_finite() && delta != 0.0 {
+                    if horizontal { x += delta } else { y += delta }
+                }
+            }
+        }
+    }
+    (x,y)
+}
+
+// rune-window/src/unix/wayland/seat/pointer.rs. One instance per seat.
+pub struct WaylandPointer {
+    pub surface: Option<u64> = .None
+    pub held: Vec<u32> = []
+    pub pending_axis: PendingAxisFrame = PendingAxisFrame {}
+    pub scroll_phase: TouchPhase = .Ended
+}
+
+/// Return the previous window that needs CaptureLost before the new Enter.
+pub fn WaylandPointer.enter(mut p: WaylandPointer, window: u64) -> Option<u64> {
+    let lost: Option<u64> = .None
+    if p.surface is .Some(previous) && previous != window && !p.held.is_empty() {
+        lost = .Some(previous)
+        p.held.clear()
+    }
+    p.surface = .Some(window)
+    p.scroll_phase = .Ended
+    lost
+}
+
+pub fn WaylandPointer.record_button(mut p: WaylandPointer, code: u32, pressed: bool) {
+    if p.surface is .None { return }
+    if pressed {
+        if !p.held.contains(code) { p.held.push(code) }
+    } else {
+        p.held.retain({ button => button != code })
+    }
+}
+
+/// Ignore late leave notifications for another live surface. A leave during
+/// an implicit grab requires CaptureLost before CursorLeft.
+pub fn WaylandPointer.leave(mut p: WaylandPointer, leaving: u64, current_open: bool) -> bool {
+    let .Some(current) = p.surface else { return false }
+    if current != leaving && current_open { return false }
+    let lost = current == leaving && !p.held.is_empty()
+    p.surface = .None
+    p.held.clear()
+    p.pending_axis = PendingAxisFrame {}
+    p.scroll_phase = .Ended
+    lost
+}
+
+pub fn WaylandPointer.flush_axis_frame(mut p: WaylandPointer, version: u32,
+                                        scale: f64, current_open: bool) -> Option<UnixWheelEvent> {
+    let frame = p.pending_axis
+    p.pending_axis = PendingAxisFrame {}
+    if p.surface is .None || !current_open { return .None }
+    translate_axis_frame(frame,scale,version >= 5,mut p.scroll_phase)
+}
+
+/// Pre-v5 pointers have no frame event. Newer versions may follow axis
+/// with higher-resolution detents, so defer translation until frame.
+pub fn WaylandPointer.axis(mut p: WaylandPointer, horizontal: bool, value: f64, time_ms: u32,
+                           version: u32, scale: f64, current_open: bool) -> Option<UnixWheelEvent> {
+    if horizontal { p.pending_axis.horizontal.add_absolute(value) }
+    else { p.pending_axis.vertical.add_absolute(value) }
+    p.pending_axis.time_ms = .Some(time_ms)
+    if version < 5 { return p.flush_axis_frame(version,scale,current_open) }
+    .None
+}
+
+pub fn WaylandPointer.axis_stop(mut p: WaylandPointer, horizontal: bool, time_ms: u32) {
+    if horizontal { p.pending_axis.horizontal.stop = true }
+    else { p.pending_axis.vertical.stop = true }
+    p.pending_axis.time_ms = .Some(time_ms)
+}

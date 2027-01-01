@@ -1,0 +1,238 @@
+namespace salty
+
+// Rune 4db55851 crates/rune/src/shortcuts/{hold,double_tap}_tests.rs.
+test "shortcut holds suppress repeats and balance cancellation per ID" {
+    let t = HoldTracker.new()
+    assert t.transition(1,.Released) is .None
+    assert t.transition(1,.Pressed) == .Some(ShortcutPhase.Pressed)
+    assert t.transition(1,.Pressed) is .None
+    assert t.transition(2,.Pressed) == .Some(ShortcutPhase.Pressed)
+    assert t.cancel(1) == .Some(ShortcutPhase.Released)
+    assert t.cancel(1) is .None
+    assert t.transition(2,.Released) == .Some(ShortcutPhase.Released)
+    assert t.cancel(2) is .None
+    assert t.transition(1,.Pressed) == .Some(ShortcutPhase.Pressed)
+}
+
+test "double press fires at the inclusive boundary and holds through unrelated keys" {
+    let b = DoubleTapBank.new()
+    assert b.register(1,DoublePress { modifier:.RightAlt }) is .None
+    assert b.on_modifier_key(.RightAlt,true,100) is .None
+    assert b.on_modifier_key(.RightAlt,true,130) is .None
+    assert b.on_modifier_key(.RightAlt,false,150) is .None
+    assert b.on_modifier_key(.RightAlt,true,500) == .Some(GlobalShortcutEvent { id:1,phase:.Pressed })
+    assert b.on_modifier_key(.RightAlt,true,800) is .None
+    b.on_other_key_down()
+    assert b.on_modifier_key(.LeftAlt,false,900) is .None
+    assert b.on_modifier_key(.RightAlt,false,1800) == .Some(GlobalShortcutEvent { id:1,phase:.Released })
+    assert b.unregister(1) == .Some(false)
+}
+
+test "expired tap restarts and an unsided trigger permits alternating sides" {
+    let b = DoubleTapBank.new()
+    assert b.register(5,DoublePress { modifier:.Alt }) is .None
+    assert b.on_modifier_key(.LeftAlt,true,0) is .None
+    assert b.on_modifier_key(.LeftAlt,false,50) is .None
+    assert b.on_modifier_key(.RightAlt,true,401) is .None
+    assert b.on_modifier_key(.RightAlt,false,450) is .None
+    assert b.on_modifier_key(.LeftAlt,true,600) == .Some(GlobalShortcutEvent { id:5,phase:.Pressed })
+    assert b.unregister(5) == .Some(true)
+    assert b.unregister(5) is .None
+}
+
+test "other key cancels both a held first tap and the gap before the second" {
+    let b = DoubleTapBank.new()
+    assert b.register(1,DoublePress { modifier:.Alt }) is .None
+    assert b.on_modifier_key(.LeftAlt,true,0) is .None
+    b.on_other_key_down()
+    assert b.on_modifier_key(.LeftAlt,false,80) is .None
+    assert b.on_modifier_key(.LeftAlt,true,120) is .None
+    assert b.on_modifier_key(.LeftAlt,false,150) is .None
+    b.on_other_key_down()
+    assert b.on_modifier_key(.LeftAlt,true,200) is .None
+}
+
+test "wrong side and held modifiers cancel pending presses" {
+    let b = DoubleTapBank.new()
+    assert b.register(1,DoublePress { modifier:.RightCtrl }) is .None
+    assert b.on_modifier_key(.RightCtrl,true,10) is .None
+    assert b.on_modifier_key(.RightCtrl,false,40) is .None
+    assert b.on_modifier_key(.LeftCtrl,true,100) is .None
+    assert b.on_modifier_key(.LeftCtrl,false,110) is .None
+    assert b.on_modifier_key(.RightCtrl,true,120) is .None
+    assert b.on_modifier_key(.RightCtrl,false,130) is .None
+    assert b.on_modifier_flags(.RightCtrl,true,true,150) is .None
+    assert b.on_modifier_flags(.RightCtrl,false,false,160) is .None
+    assert b.on_modifier_flags(.RightCtrl,true,false,170) is .None
+}
+
+test "double tap bank validates registrations and widens host timestamps across wrap" {
+    let b = DoubleTapBank.new()
+    assert b.register(1,DoublePress { modifier:.LeftAlt }) is .None
+    assert b.register(2,DoublePress { modifier:.RightAlt }) is .None
+    assert b.register(3,DoublePress { modifier:.Alt }) == .Some(ShortcutError.Conflict)
+    assert b.register(4,DoublePress { modifier:.Shift,max_interval_ms:0 }) == .Some(ShortcutError.InvalidAccelerator)
+    let t0 = b.widen_ms(4294967245)
+    assert t0 == 0 && b.on_modifier_key(.RightAlt,true,t0) is .None
+    let t1 = b.widen_ms(4294967285)
+    assert t1 == 40 && b.on_modifier_key(.RightAlt,false,t1) is .None
+    let t2 = b.widen_ms(100)
+    assert t2 == 151 && b.on_modifier_key(.RightAlt,true,t2) == .Some(GlobalShortcutEvent { id:2,phase:.Pressed })
+    assert b.widen_ms(99) == 151 && b.widen_ms(101) == 152
+    assert b.unregister(2) == .Some(true)
+    assert b.unregister(1) == .Some(false)
+    assert b.is_empty()
+}
+
+test "double press names preserve sides and reject accelerator syntax" {
+    let keys: Vec<ShortcutModifier> = [.Ctrl,.LeftCtrl,.RightCtrl,.Alt,.LeftAlt,.RightAlt,
+        .Shift,.LeftShift,.RightShift,.Super,.LeftSuper,.RightSuper]
+    for key in keys {
+        if ShortcutModifier.parse(key.canonical_name()) is .Ok(parsed) {
+            assert parsed == key
+        } else { assert false }
+    }
+    assert ShortcutModifier.parse("right_option") is .Ok(.RightAlt)
+    assert ShortcutModifier.parse("ralt") is .Ok(.RightAlt)
+    assert ShortcutModifier.parse("Option") is .Ok(.Alt)
+    assert ShortcutModifier.parse("left-ctrl") is .Ok(.LeftCtrl)
+    assert ShortcutModifier.parse("cmd") is .Ok(.Super)
+    assert ShortcutModifier.parse("  Control-Right ") is .Ok(.RightCtrl)
+    assert ShortcutModifier.parse("L_Option") is .Ok(.LeftAlt)
+    assert ShortcutModifier.parse("rIGHT command") is .Ok(.RightSuper)
+    assert ShortcutModifier.parse("logo") is .Ok(.Super)
+    for invalid in ["","mod","left meta","ctrl+x","AltGraph","left\talt"] {
+        assert ShortcutModifier.parse(invalid) is .Err(.InvalidAccelerator)
+    }
+}
+
+test "desktop modifier decoding preserves physical keys for double press" {
+    assert win32_vk_to_modifier(0xa5) is .Some(.RightAlt)
+    assert win32_vk_to_modifier(0xa3) is .Some(.RightCtrl)
+    assert win32_vk_to_modifier(0x5b) is .Some(.LeftSuper)
+    assert win32_vk_to_modifier(0x20) is .None
+    let syms: Vec<u32> = [0,0,0xffe1,0,0xffea,0,0xffe4,0,0xffeb,0]
+    let rows = x11_modifier_keycodes(50,2,syms)
+    assert rows.len() == 4
+    assert rows[0].0 == 51 && rows[0].1 == .LeftShift
+    assert rows[1].0 == 52 && rows[1].1 == .RightAlt
+    assert rows[2].0 == 53 && rows[2].1 == .RightCtrl
+    assert rows[3].0 == 54 && rows[3].1 == .LeftSuper
+    assert x11_modifier_keycodes(8,0,syms).is_empty()
+    let edge = x11_modifier_keycodes(255,3,[0,0xffe2,0xffe3,0xffea])
+    assert edge.len() == 1 && edge[0].0 == 255 && edge[0].1 == .RightShift
+    let bank = DoubleTapBank.new()
+    assert bank.register(7,.{ modifier:.RightAlt }) is .None
+    assert bank.on_modifier_key(rows[1].1,true,10) is .None
+    assert bank.on_modifier_key(rows[1].1,false,15) is .None
+    assert bank.on_modifier_key(rows[1].1,true,25) == .Some(GlobalShortcutEvent { id:7,phase:.Pressed })
+    assert bank.unregister(7) == .Some(true)
+}
+
+priv fn expect_flags_changed(code: u16, flags: u64, key: ShortcutModifier, down: bool, others: bool) {
+    if macos_flags_changed(code,flags) is .Some((physical,pressed,held)) {
+        assert physical == key && pressed == down && held == others
+    } else { assert false }
+}
+
+test "macOS modifier flags distinguish sides with a synthetic event fallback" {
+    assert carbon_event_phase(5) is .Some(.Pressed)
+    assert carbon_event_phase(6) is .Some(.Released)
+    assert carbon_event_phase(99) is .None
+    expect_flags_changed(61,0x80040,.RightAlt,true,false)
+    expect_flags_changed(61,0,.RightAlt,false,false)
+    expect_flags_changed(61,0x80060,.RightAlt,true,true)
+    expect_flags_changed(61,0x80020,.RightAlt,false,true)
+    expect_flags_changed(58,0x180020,.LeftAlt,true,true)
+    expect_flags_changed(56,0x20000,.LeftShift,true,false)
+    assert macos_flags_changed(49,0) is .None
+}
+
+test "unregister balances a held double press and preserves the remaining physical modifier state" {
+    let bank = DoubleTapBank.new()
+    assert bank.register(1,.{ modifier:.LeftAlt }) is .None
+    assert bank.register(2,.{ modifier:.Ctrl }) is .None
+    assert bank.register(3,.{ modifier:.Alt }) is .Some(.Conflict)
+    assert bank.contains(1) && bank.contains(2) && !bank.contains(3)
+    assert bank.on_modifier_key(.LeftAlt,true,1) is .None
+    assert bank.on_modifier_key(.LeftAlt,false,2) is .None
+    assert bank.on_modifier_key(.LeftAlt,true,3) == .Some(GlobalShortcutEvent { id:1,phase:.Pressed })
+    assert bank.unregister(1) == .Some(true)
+    assert bank.unregister(1) is .None && !bank.contains(1) && bank.contains(2)
+    // The Alt key is physically down even though its registration is gone.
+    assert bank.on_modifier_key(.RightCtrl,true,4) is .None
+    assert bank.on_modifier_key(.RightCtrl,false,5) is .None
+    assert bank.on_modifier_key(.LeftAlt,false,6) is .None
+    assert bank.on_modifier_key(.RightCtrl,true,7) is .None
+    assert bank.on_modifier_key(.RightCtrl,false,8) is .None
+    assert bank.on_modifier_key(.RightCtrl,true,9) == .Some(GlobalShortcutEvent { id:2,phase:.Pressed })
+    assert bank.unregister(2) == .Some(true)
+    assert bank.is_empty()
+    // A reopened bank starts without the retired hook's held keys.
+    assert bank.register(4,.{ modifier:.Alt }) is .None
+    assert bank.on_modifier_key(.LeftAlt,true,10) is .None
+    assert bank.on_modifier_key(.LeftAlt,false,11) is .None
+    assert bank.on_modifier_key(.RightAlt,true,12) == .Some(GlobalShortcutEvent { id:4,phase:.Pressed })
+}
+
+test "failed modifier registration keeps the pending tap and permits retry after release" {
+    let bank = DoubleTapBank.new()
+    assert bank.register(10,.{ modifier:.Shift }) is .None
+    assert bank.on_modifier_key(.LeftShift,true,1) is .None
+    assert bank.on_modifier_key(.LeftShift,false,2) is .None
+    // Validate the interval before checking overlap with the existing trigger.
+    assert bank.register(11,.{ modifier:.RightShift,max_interval_ms:0 }) is .Some(.InvalidAccelerator)
+    assert bank.register(12,.{ modifier:.RightShift,max_interval_ms:30 }) is .Some(.Conflict)
+    assert !bank.contains(11) && !bank.contains(12)
+    assert bank.on_modifier_key(.RightShift,true,20) == .Some(GlobalShortcutEvent { id:10,phase:.Pressed })
+    assert bank.on_modifier_key(.RightShift,false,21) == .Some(GlobalShortcutEvent { id:10,phase:.Released })
+    assert bank.unregister(10) == .Some(false)
+    assert bank.register(13,.{ modifier:.RightShift,max_interval_ms:30 }) is .None
+    assert bank.register(14,.{ modifier:.LeftShift }) is .None
+    assert bank.contains(13) && bank.contains(14)
+}
+
+// Rune 4db55851 rune/src/shortcuts/service/tests.rs, headless delivery.
+test "virtual chord registration uses recorder policy and isolates application conflicts" {
+    let b = ShortcutBindings.new()
+    let other = ShortcutBindings.new()
+    let space = Keystroke.new(32,0)
+    assert b.register(1,space) is .Some(.InvalidAccelerator)
+    assert b.register(2,Keystroke.new(65,1)) is .Some(.InvalidAccelerator)
+    assert b.register(3,Keystroke.new(112,1)) is .None
+    assert b.register(4,Keystroke.new(135,0)) is .None
+    assert b.register(5,Keystroke.new(44,0)) is .None
+    let stroke = Keystroke.new(65,2)
+    assert b.register(6,stroke) is .None
+    assert b.register(7,stroke,true) is .Some(.Conflict)
+    assert other.register(8,stroke) is .None
+    assert b.fire_phase(stroke,.Pressed) is .None
+    assert b.fire_phase(stroke,.Released) is .None
+    let events = b.drain()
+    assert events.len() == 1 && events[0] == GlobalShortcutEvent { id:6,phase:.Pressed }
+    assert other.drain().is_empty()
+    assert b.unregister(7) is .Some(.UnknownId)
+    b.allow_unmodified = true
+    assert b.register(9,space) is .None
+    assert b.register(10,Keystroke.new(0,2)) is .Some(.InvalidAccelerator)
+}
+
+test "virtual hold delivery retires queued input and balances only delivered presses" {
+    let b = ShortcutBindings.new()
+    let key = Keystroke.new(80,6)
+    assert b.register(1,key,true) is .None
+    assert b.fire_phase(key,.Released) is .None
+    assert b.fire_phase(key,.Pressed) is .None
+    assert b.fire_phase(key,.Pressed) is .None
+    let first = b.drain()
+    assert first.len() == 1 && first[0] == GlobalShortcutEvent { id:1,phase:.Pressed }
+    assert b.fire_phase(key,.Released) is .None
+    assert b.unregister(1) is .None
+    assert b.fire_phase(key,.Pressed) is .Some(.UnknownId)
+    assert b.register(2,key,true) is .None
+    assert b.fire_phase(key,.Pressed) is .None
+    assert b.unregister(2) is .None
+    let last = b.drain()
+    assert last.len() == 1 && last[0] == GlobalShortcutEvent { id:1,phase:.Released }
+    assert b.drain().is_empty()
+}

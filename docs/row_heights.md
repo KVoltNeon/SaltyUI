@@ -2,6 +2,21 @@
 
 For a measured column of controls with built-in wheel, keyboard, anchoring and a scrollbar, see [El.scroll](element-scroll.md). Use this lower-level index when painting a subset of a large collection.
 
+For a large El list with known heights, retain the index in your application and
+pass it to `f.virtual_row_heights("Events", rows) { i => salty.text("Event $i") }`.
+Give the column a height or use `.grow()`. Include section headers in the index
+and return their elements at the corresponding indices. Use stable names when
+items can move. Construction covers the window height plus neighboring rows,
+so short panes may build extra rows. Zero-height entries skip the builder.
+The supplied heights control layout. The application must update them when
+content changes. Automatic measurement and sticky section headers are pending.
+
+Use `RowHeights.from_estimates(count, uniform, estimate)` to seed the index from
+an optional height per row. Missing values and values outside (0, 1000000]
+use the uniform fallback. Finite uniform estimates and grid dimensions have a
+minimum of one DIP. Nonfinite grid dimensions also use one DIP. A valid fractional per-item estimate keeps its supplied value.
+Keep the index across frames to preserve measurements.
+
 Keep a `salty.RowHeights` index next to the application's scroll position.
 Use one index per stable row order. Initialize it with the row count and an
 estimated logical height. Replace estimates as the application measures rows.
@@ -101,3 +116,15 @@ million rows.
 ```sh
 blood test tests/layout/row_heights_tests.blood --engine native --release
 ```
+
+## Sectioned grids
+
+Use `f.virtual_grid_sections("Catalog", sections, .{ cell_w: 96.0 }, 48.0)` with a builder
+taking `GridSectionItem`. Return a full-width element for `.Header(section)`
+and a cell for `.Tile { section, index }`. Each `GridSection` supplies a tile
+`count` and optional `header_height`. An empty section keeps its header.
+The last partial row retains its column widths. Each new section begins on a
+fresh line. The grid scans sections and builds only the window plus one cell
+height of overscan on each side. Set `cols` to lock the count, or let the available width
+and optional horizontal `gap` determine it. Set `viewport_width` for a narrower
+pane. Sticky section headers remain open.

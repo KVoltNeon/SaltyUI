@@ -10,6 +10,7 @@ pub struct NumberOptions {
     pub page_step: f64 = 0.0
     pub decimals: Option<u64> = .None
     pub fixed_decimals: bool = false
+    pub symbols: DecimalSymbols = .{}
     pub allow_empty: bool = true
     pub preserve_invalid: bool = false
     pub read_only: bool = false
@@ -25,6 +26,8 @@ pub struct NumberField {
     priv accepted: Option<f64>
     priv options: NumberOptions
     priv draft: NumberDraft = .Settled
+    // Before first sync there is no baseline. An empty external value is a baseline.
+    priv last_controlled: Option<Option<f64>> = .None
 }
 
 priv fn finite_number(x: Option<f64>) -> Option<f64> {
@@ -62,9 +65,10 @@ priv fn rounded_number(x: f64, places: u64) -> f64 {
 }
 
 priv fn number_text(o: NumberOptions, x: f64) -> str {
-    let .Some(d) = o.decimals else { return plain_number(x) }
+    let .Some(d) = o.decimals else { return display_digits(plain_number(x),o.symbols) }
     let value = rounded_number(x,d)
-    if o.fixed_decimals { std.text.fmt_f64_fixed_ties_even(value,d) } else { plain_number(value) }
+    let plain = if o.fixed_decimals { std.text.fmt_f64_fixed_ties_even(value,d) } else { plain_number(value) }
+    display_digits(move plain,o.symbols)
 }
 
 priv fn number_limit(o: NumberOptions, value: f64) -> f64 {
@@ -95,8 +99,9 @@ pub fn NumberField.new(key: u64, value: Option<f64> = .None, options: NumberOpti
         o.page_step = if (o.step*10.0).is_finite() { o.step*10.0 } else { o.step }
     }
     if o.decimals is .Some(d) { o.decimals = .Some(std.num.min(d,12)) }
+    o.symbols = clean_symbols(o.symbols)
     let accepted = finite_number(value)
-    let editor = Field.new(key,if accepted is .Some(v) { plain_number(v) } else { "" })
+    let editor = Field.new(key,if accepted is .Some(v) { number_text(o,v) } else { "" })
     editor.spin = true
     editor.read_only = o.read_only
     NumberField { editor:move editor, accepted, options:o }
@@ -119,16 +124,21 @@ pub fn number_field(name: str, model: NumberField, label: str, style: Style = .{
 priv fn number_draft(mut n: NumberField, source: NumberDraft = .Typed) {
     n.draft = source
     let o = n.options
-    let s = n.text().trim()
     n.editor.invalid = false
-    if s.is_empty() {
+    let raw = draft_digits(n.text(),o.symbols)
+    if raw.is_empty() {
         if o.allow_empty { n.accepted = .None } else { n.editor.invalid = true }
+        return
+    }
+    let input = normalize_digits(raw,o.symbols)
+    let .Plain(s) = input else {
+        n.editor.invalid = input is .Invalid
         return
     }
     if s == "-" || s == "+" || o.decimals != .Some(0) && (s == "." || s == "-." || s == "+.") { return }
     let .Some(v) = decimal_value(s) else { n.editor.invalid = true; return }
     if s.ends_with(".") { n.editor.invalid = o.decimals == .Some(0); return }
-    if n.accepted is .Some(old) && number_limit(o,old) == old && s == number_text(o,old) { return }
+    if n.accepted is .Some(old) && number_limit(o,old) == old && raw == number_text(o,old) { return }
     if number_limit(o,v) != v || o.decimals is .Some(d) && number_places(s) > d {
         n.editor.invalid = true
     } else { n.accepted = .Some(v) }
@@ -145,6 +155,30 @@ priv fn settle_number(mut n: NumberField, value: Option<f64>) {
     n.editor.invalid = false
 }
 
+/// Apply a controlled value while idle. Call after handling focus changes.
+/// A preserved invalid draft survives until the external value changes.
+/// Returns true when the displayed text, accepted value or draft changed.
+pub fn NumberField.sync_if_idle(mut n: NumberField, f: Frame, value: Option<f64>) -> bool {
+    let next = finite_number(value)
+    if editor_focus(f,n.editor.key) || n.draft == .Pad && focused_pad_group(f).is_some() {
+        if n.last_controlled.is_none() { n.last_controlled = .Some(next) }
+        return false
+    }
+    let baseline = n.last_controlled ?? n.accepted
+    n.last_controlled = .Some(next)
+    if n.options.preserve_invalid && n.invalid() && baseline == next { return false }
+    let text = if next is .Some(v) { number_text(n.options,v) } else { "" }
+    if n.draft == .Settled && n.accepted == next && n.text() == text { return false }
+    settle_number(mut n,next)
+    true
+}
+
+priv fn parse_number(text: str, symbols: DecimalSymbols) -> Option<f64> {
+    if symbols.decimal == 46 && symbols.group == 0 && symbols.alternate == 0 { return decimal_value(text) }
+    if normalize_digits(text,symbols) is .Plain(plain) { return decimal_value(plain) }
+    .None
+}
+
 priv fn commit_number(mut n: NumberField) {
     let o = n.options
     let s = n.text().trim()
@@ -153,8 +187,20 @@ priv fn commit_number(mut n: NumberField) {
         settle_number(mut n,.Some(v))
         return
     }
-    let parsed = decimal_value(s)
-    if o.preserve_invalid && (n.editor.invalid || parsed.is_none()) { n.editor.invalid = true; return }
+    let parsed = if n.draft == .Settled { n.accepted } else { parse_number(s,o.symbols) }
+    // A trailing separator is intermediate while typing. Check its value
+    // against the bounds again when committing a preserved draft.
+    if o.preserve_invalid && (n.editor.invalid || parsed.is_none() ||
+        parsed is .Some(v) && number_limit(o,v) != v) {
+        n.editor.invalid = true
+        return
+    }
+    // Reverting malformed or disallowed empty text must retain the exact
+    // accepted value, even when its display has fewer decimal places.
+    if parsed.is_none() && n.accepted is .Some(old) && number_limit(o,old) == old {
+        settle_number(mut n,.Some(old))
+        return
+    }
     let next = if parsed.is_some() { parsed } else { n.accepted }
     if next is .Some(v) {
         let rounded = if o.decimals is .Some(d) { rounded_number(v,d) } else { v }
@@ -162,9 +208,25 @@ priv fn commit_number(mut n: NumberField) {
     } else { settle_number(mut n,.None) }
 }
 
+// Settled display text may round an exact bound or controlled value.
+priv fn effective_number(n: NumberField) -> Option<f64> {
+    if n.draft != .Settled && parse_number(n.text().trim(),n.options.symbols) is .Some(v) { return .Some(v) }
+    n.accepted
+}
+
+/// Whether the current draft or its fallback has reached the lower step limit.
+pub fn NumberField.at_min(n: NumberField) -> bool {
+    n.options.min is .Some(low) && effective_number(n) is .Some(v) && v <= low+0.000000000001
+}
+
+/// Whether the current draft or its fallback has reached the upper step limit.
+pub fn NumberField.at_max(n: NumberField) -> bool {
+    n.options.max is .Some(high) && effective_number(n) is .Some(v) && v >= high-0.000000000001
+}
+
 priv fn step_number(mut n: NumberField, delta: f64) {
     let o = n.options
-    let base = decimal_value(n.text().trim()) ?? (n.accepted ?? 0.0)
+    let base = effective_number(n) ?? 0.0
     let raw = base+delta
     let places = o.decimals ?? std.num.max(number_places(plain_number(base)),number_places(plain_number(delta)))
     let next = if raw.is_finite() { rounded_number(raw,places) } else { base }
@@ -220,8 +282,14 @@ pub enum PadKey { Digit(u64), Decimal, Sign, Backspace, Clear }
 @derive(Copy)
 pub struct NumberPad {
     pub decimal: bool = false
+    /// Use the bound number field's symbols for the decimal key face.
+    pub symbols: DecimalSymbols = .{}
     pub negative: bool = false
     pub clear: bool = false
+    /// Hide Delete without moving zero out of the middle column.
+    pub backspace: bool = true
+    /// Show telephone letter groups beneath digits 2 through 9.
+    pub letters: bool = false
     /// Bit d disables digit d, for example while entering a month.
     pub disabled_digits: u64 = 0
     pub disabled: bool = false
@@ -229,10 +297,29 @@ pub struct NumberPad {
     pub focusable: bool = false
 }
 
+/// Telephone letter group displayed beneath a digit when letters are enabled.
+pub fn PadKey.letters(key: PadKey) -> Option<str> {
+    let .Digit(d) = key else { return .None }
+    match d {
+        2 => .Some("ABC")
+        3 => .Some("DEF")
+        4 => .Some("GHI")
+        5 => .Some("JKL")
+        6 => .Some("MNO")
+        7 => .Some("PQRS")
+        8 => .Some("TUV")
+        9 => .Some("WXYZ")
+        _ => .None
+    }
+}
+
 priv fn pad_button<T: std.Json>(key: PadKey, action: T, pad: NumberPad) -> El {
     let (name,label,face) = match key {
         .Digit(d) => ("$d","$d","$d")
-        .Decimal => ("decimal","Decimal point",".")
+        .Decimal => {
+            let point = clean_symbols(pad.symbols).decimal
+            ("decimal",if point == 46 { "Decimal point" } else { "Decimal separator" },number_symbol(point))
+        }
         .Sign => ("sign","Negative sign","−")
         .Backspace => ("backspace","Delete","")
         .Clear => ("clear","Clear","C")
@@ -241,7 +328,15 @@ priv fn pad_button<T: std.Json>(key: PadKey, action: T, pad: NumberPad) -> El {
         icon(Icon.new("M7.4 4.5H16.2C17 4.5 17.6 5.1 17.6 5.9V14.1C17.6 14.9 17 15.5 16.2 15.5H7.4L2.8 10Z M10.2 7.8L14.2 12.2M14.2 7.8L10.2 12.2",
             .{view_box:Rect.new(0.0,0.0,20.0,20.0),stroke:1.4}),20.0)
     } else if key == .Clear { text(face).font(13.0,500).line_height(20.0).center() }
-    else { text(face).font(21.0,500).line_height(24.15).center() }
+    else {
+        let digit = text(face).font(21.0,500).line_height(24.15).center()
+        if pad.letters && key.letters() is .Some(group) {
+            let letters = text(group).font(10.0,500).line_height(11.5).tracking(0.8).center()
+            letters.decorative_label = true
+            digit.decorative_label = true
+            col().center().gap(1.0).child(move digit).child(move letters)
+        } else { move digit }
+    }
     let disabled = pad.disabled || (key is .Digit(d) && (pad.disabled_digits & (1u64 << d)) != 0)
     let cell = visual_button(name,label,action,move content,.Secondary)
         .grow().h(52.0).center().radius(8.0).press_scale(0.97).disabled(disabled)
@@ -275,7 +370,9 @@ pub fn number_pad<T: std.Json>(name: str, pad: NumberPad, message: |PadKey| -> T
     let bottom = row().gap(8.0)
     if utilities.is_empty() { bottom.push(el().grow().h(52.0)) }
     else { bottom.push(pad_button(utilities[0],message(utilities[0]),pad)) }
-    for key in [PadKey.Digit(0),.Backspace] { bottom.push(pad_button(key,message(key),pad)) }
+    bottom.push(pad_button(PadKey.Digit(0),message(PadKey.Digit(0)),pad))
+    if pad.backspace { bottom.push(pad_button(PadKey.Backspace,message(PadKey.Backspace),pad)) }
+    else { bottom.push(el().grow().h(52.0)) }
     root.push(move bottom)
     if utilities.len() > 1 {
         let extra = row().gap(8.0)
@@ -293,6 +390,9 @@ priv fn pad_targets(mut f: Frame, e: El, first: u64) {
     for line in e.children {
         for cell in line.children {
             group.members.push(cell.id)
+            if cell.local_name == "decimal" && !cell.children.is_empty() && cell.children[0].caption != "." {
+                group.pad_decimal = cell.children[0].caption.clone()
+            }
             if cell.has_press && f.order[first..].any({ key => key == cell.id }) { group.enabled.push(cell.id) }
         }
     }
@@ -342,7 +442,7 @@ priv fn pad_input(mut f: Frame, e: Event) -> Option<u64> {
         return .None
     }
     let name = if e.kind == .Text {
-        if e.text == "." { "decimal" } else if e.text == "-" { "sign" }
+        if e.text == f.segments[index].pad_decimal { "decimal" } else if e.text == "-" { "sign" }
         else if numeric_part(e.text,1,1) >= 0 { e.text.clone() } else { return .None }
     } else if code == 8 { "backspace" } else { "clear" }
     if f.find_key(f.segments[index].pad,name) is .Some(key) && f.segments[index].enabled.contains(key) { return .Some(key) }
@@ -361,8 +461,9 @@ pub fn NumberField.apply(mut n: NumberField, key: PadKey) -> bool {
             n.editor.document.replace("$d")
         }
         .Decimal => {
-            if n.options.decimals == .Some(0) || before[..a].contains(".") || before[b..].contains(".") { return false }
-            n.editor.document.replace(".")
+            let symbols = n.options.symbols
+            if n.options.decimals == .Some(0) || has_number_point(before[..a],symbols) || has_number_point(before[b..],symbols) { return false }
+            n.editor.document.replace(number_symbol(symbols.decimal))
         }
         .Sign => {
             let negative = before.starts_with("-")
@@ -393,6 +494,12 @@ pub fn NumberField.apply(mut n: NumberField, key: PadKey) -> bool {
 /// after 550 ms. Repeat starts at 400 ms, then deletes every 80 ms.
 pub struct NumberPadHold {
     pub repeat: bool = false
+    /// Timing is sampled at press time. A zero delay or repeat interval
+    /// disables the timed gesture and leaves the ordinary tap available.
+    pub clear_delay_ns: u64 = 550000000
+    pub repeat_delay_ns: u64 = 400000000
+    pub repeat_interval_ns: u64 = 80000000
+    priv interval: u64 = 0
     priv key: u64 = 0
     priv due: u64 = 0
     priv fired: bool = false
@@ -415,7 +522,13 @@ pub fn NumberPadHold.handle(mut hold: NumberPadHold, mut n: NumberField, root: u
         return false
     }
     if down {
-        hold.due = e.time_ns.saturating_add(if hold.repeat { 400000000 } else { 550000000 })
+        let delay = if hold.repeat { hold.repeat_delay_ns } else { hold.clear_delay_ns }
+        hold.interval = if hold.repeat { hold.repeat_interval_ns } else { 0 }
+        hold.due = e.time_ns.checked_add(delay) ?? 0
+        if delay == 0 || hold.due == 0 || (hold.repeat && hold.interval == 0) {
+            hold.key = 0
+            return false
+        }
         overlay_wake(mut out,key,e.time_ns,hold.due)
     } else if e.kind == .Up && e.data.key == 1 {
         hold.key = 0
@@ -426,15 +539,16 @@ pub fn NumberPadHold.handle(mut hold: NumberPadHold, mut n: NumberField, root: u
         // must not turn a cancelled hold into a fresh tap.
         hold.due = 0
         return e.kind == .KeyDown
-    } else if e.kind == .Timeout && e.data.key == key && hold.due != 0 && e.time_ns >= hold.due && (!hold.fired || hold.repeat) {
+    } else if e.kind == .Timeout && e.data.key == key && hold.due != 0 && e.time_ns >= hold.due {
         hold.fired = true
-        if !hold.repeat { let _ = n.apply(.Clear); return true }
+        if hold.interval == 0 { hold.due = 0; let _ = n.apply(.Clear); return true }
         // Match Rune's bounded repeat burst when an event loop stalls.
-        let count = std.num.min(32,1+(e.time_ns-hold.due)/80000000)
+        let count = 1u64+std.num.min(31u64,(e.time_ns-hold.due)/hold.interval)
         for _ in 0..count { if !n.apply(.Backspace) { break } }
-        hold.due = hold.due.saturating_add(count*80000000)
-        if hold.due <= e.time_ns { hold.due = e.time_ns.saturating_add(80000000) }
-        overlay_wake(mut out,key,e.time_ns,hold.due)
+        let last = hold.due+(count-1)*hold.interval
+        hold.due = last.checked_add(hold.interval) ?? 0
+        if hold.due <= e.time_ns { hold.due = e.time_ns.checked_add(hold.interval) ?? 0 }
+        if hold.due != 0 { overlay_wake(mut out,key,e.time_ns,hold.due) }
         return true
     }
     false

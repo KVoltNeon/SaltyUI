@@ -133,18 +133,73 @@ test "sidebar stacks below the exact fit threshold and retains focus across resi
     assert f.hit(257.0,1.0) == 2
 }
 
+test "stacked master and detail keep natural heights in an auto height parent" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,460.0,600.0))
+    for w in [460.0f32,800.0] {
+        f.begin(.{width:w,height:600.0})
+        let minimum = if w == 460.0 { 340.0f32 } else { std.f32.MAX }
+        let panes = master_detail(w,el().h(120.0).on_press(1,"Master"),
+            el().h(210.0).on_press(2,"Detail"),240.0,minimum,16.0,-1.0)
+        assert f.show(col().child(move panes))
+        f.commit()
+        assert f.target_bounds(1) == .Some(Rect.new(0.0,0.0,w,120.0))
+        assert f.target_bounds(2) == .Some(Rect.new(0.0,136.0,w,210.0))
+    }
+}
+
 test "a tall master can reserve space for a focused detail when stacked" {
     let f = Frame.new(0,0,Rect.new(0.0,0.0,596.0,240.0))
     f.focused = true
     for w in [596.0f32,595.0,780.0] {
         f.begin(.{width:w,height:240.0})
         let list = col().child(el().h(250.0).on_press(1,"List"))
-        // Rune's stacked_master_max_height is opt-in. Cap only the stacked layout.
-        if w < 596.0 { list = list.h(112.0).clip() }
-        assert f.show(master_detail(w,move list,el().grow().on_press(2,"Detail")))
+        assert f.show(master_detail(w,move list,el().grow().on_press(2,"Detail"),240.0,340.0,16.0,112.0))
         f.commit()
         if w == 596.0 { assert f.request_focus(2) }
         assert f.focus == 2 && f.access.actionable(2)
+        if w < 596.0 {
+            assert f.hit(1.0,111.0) == 1 && f.hit(1.0,113.0) == 0 && f.hit(1.0,128.0) == 2
+        } else { assert f.hit(1.0,180.0) == 1 }
+    }
+    f.begin(.{width:320.0,height:240.0})
+    assert f.show(master_detail(320.0,el().h(32.0),el().grow().on_press(2,"Detail"),240.0,340.0,16.0,112.0))
+    f.commit()
+    assert f.hit(1.0,48.0) == 2
+}
+
+test "invalid stacked caps leave the master height intact" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+    for cap in [0.0f32,-1.0,std.f32.NAN,std.f32.INFINITY] {
+        f.begin(.{width:320.0,height:240.0})
+        assert f.show(master_detail(320.0,el().h(96.0).on_press(1,"List"),
+            el().grow().on_press(2,"Detail"),240.0,340.0,16.0,cap))
+        f.commit()
+        assert f.target_bounds(1) == .Some(Rect.new(0.0,0.0,320.0,96.0))
+        assert f.hit(8.0,112.0) == 2
+    }
+}
+
+test "stacked master preserves the scrolled viewport and focused detail across the custom breakpoint" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,800.0,400.0))
+    let app = NavProbe { nav: Navigation.new(1) }
+    let out = Commands.new()
+    f.focused = true
+    f.set_reduced_motion(true)
+    for w in [800.0f32,576.0,575.0,700.0] {
+        f.begin(.{width:w,height:400.0})
+        let list = col().named("master-scroll").scroll()
+        for i in 0..12 { list.push(el().h(40.0).named("item-$i")) }
+        assert f.show(master_detail(w,move list,el().grow().on_press(2,"Detail"),220.0,340.0,16.0,160.0))
+        f.commit()
+        let key = f.path(["master-scroll"])
+        let .Some(info) = f.scroll_info(key) else { assert false; return }
+        assert info.viewport.h == (if w < 576.0 { 160.0 } else { 400.0 })
+        if w == 800.0 {
+            let _ = dispatch(mut app,mut f,.{ kind: .Wheel,data: .{ x: 8.0,y: 60.0,delta: -100.0 } },mut out)
+            assert f.request_focus(2)
+        } else {
+            assert info.offset == 80.0 && f.focus == 2 && f.access.actionable(2)
+        }
     }
 }
 
@@ -235,7 +290,116 @@ test "nested page changes restore each logical origin and Back at root is inert"
     assert nav.pop()
     assert nav.top() == 1 && nav.depth() == 1 && nav.target == "item"
     assert !nav.pop()
-    assert nav.top() == 1 && nav.depth() == 1 && nav.target == "item" && nav.version == 4
+    assert nav.top() == 1 && nav.depth() == 1 && nav.target == "item" && nav.focus_generation() == 4
+}
+
+test "navigation replaces and unwinds duplicate routes once in oldest-first order" {
+    let nav = Navigation.new(1)
+    assert !nav.can_pop() && nav.previous().is_none() && nav.pop_to_root().is_empty()
+    nav.push(2,"item","list")
+    nav.push(3,"edit","save")
+    nav.push(2,"more","nested")
+    nav.push(4,"second","apply")
+    assert nav.can_pop() && nav.previous() == .Some(2) && nav.root() == 1
+    assert nav.replace(5,"settings") == 4
+    assert nav.depth() == 5 && nav.top() == 5 && nav.target == "settings"
+    assert nav.pop_to(99).is_empty() && nav.pop_to(5).is_empty() && nav.focus_generation() == 5
+    assert nav.pop_to(2) == [5u64]
+    assert nav.depth() == 4 && nav.target == "second" && nav.previous() == .Some(3)
+    assert nav.pop_to_root() == [2u64,3,2]
+    assert nav.focus_generation() == 7 && nav.target == "item" && nav.top() == 1 && !nav.can_pop()
+    assert nav.replace(6) == 1 && nav.root() == 6 && nav.previous().is_none()
+}
+
+test "navigation swipe commits a fast flick once but not a paused or interrupted one" {
+    let nav = Navigation.new(1)
+    assert !nav.begin_swipe(400.0,0.0) && nav.last_direction().is_none()
+    nav.push(2,"item","back")
+    assert nav.begin_swipe(400.0,0.0)
+    nav.update_swipe(60.0,400.0,0.05)
+    assert (nav.swipe_velocity()-1200.0).abs() < 0.01
+    assert !nav.end_swipe(.None,false,0.25) && nav.depth() == 2
+    assert nav.last_direction() == .Some(.Push) && nav.focus_generation() == 1
+    assert nav.begin_swipe(400.0,1.0)
+    nav.update_swipe(40.0,400.0,2.0)
+    nav.update_swipe(0.0,400.0,0.5)
+    nav.update_swipe(0.0,400.0,std.f64.NAN)
+    assert nav.swipe_offset() == 40.0
+    nav.update_swipe(41.0,400.0,2.02)
+    assert (nav.swipe_velocity()-46.5).abs() < 0.1 && !nav.end_swipe(.None,false,2.02)
+    assert nav.begin_swipe(400.0,3.0)
+    nav.update_swipe(320.0,400.0,3.1)
+    assert !nav.end_swipe(.Some(800.0),true,3.12)
+    assert nav.begin_swipe(400.0,4.0)
+    nav.update_swipe(200.0,400.0,4.2)
+    assert !nav.end_swipe(.Some(-350.0),false,4.22)
+    assert nav.begin_swipe(400.0,5.0)
+    nav.update_swipe(60.0,400.0,5.05)
+    assert nav.end_swipe(.None,false,5.06)
+    assert !nav.is_swiping() && nav.top() == 1 && nav.target == "item" && nav.focus_generation() == 2
+    assert nav.last_direction() == .Some(.Pop)
+    assert !nav.end_swipe(.None,false,5.07)
+    nav.push(3,"item","next")
+    assert nav.begin_swipe(400.0,6.0)
+    nav.update_swipe(160.0,400.0,8.0)
+    assert nav.end_swipe(.None,false,8.5)
+    nav.push(4,"item","next")
+    assert nav.begin_swipe(400.0,9.0)
+    nav.update_swipe(300.0,400.0,9.1)
+    let generation = nav.focus_generation()
+    assert nav.replace(5) == 4 && !nav.end_swipe(.None,false,9.2) && nav.top() == 5
+    assert nav.last_direction() == .Some(.Replace) && nav.focus_generation() == generation+1
+}
+
+test "navigation offset signs mirror and a reverse flick overrides inclusive distance" {
+    let cfg = NavigationSwipeConfig {}
+    assert cfg.should_commit(0.35,0.0) && !cfg.should_commit(0.35,-300.0)
+    assert !cfg.should_commit(0.01,1500.0) && cfg.should_commit(0.05,300.0)
+    assert !cfg.should_commit(std.f32.NAN,std.f32.INFINITY)
+    let a = page_offsets(0.25,400.0,cfg,false)
+    let b = page_offsets(0.25,400.0,cfg,true)
+    assert a.top_x == 100.0 && (a.underlay_x+90.0).abs() < 0.001
+    assert a.top_x == -b.top_x && a.underlay_x == -b.underlay_x
+    assert a.scrim_opacity == b.scrim_opacity && (a.scrim_opacity-0.105).abs() < 0.0001
+}
+
+test "restoring ordered route IDs does not replay focus or discard duplicate destinations" {
+    assert Navigation.with_entries([]).is_none()
+    let .Some(nav) = Navigation.with_entries([1,2,3,2]) else { assert false; return }
+    assert nav.focus_generation() == 0 && nav.target.is_empty() && nav.entries() == [1u64,2,3,2]
+    assert nav.pop_to(2).is_empty() && nav.pop() && nav.previous() == .Some(2)
+    assert nav.entries() == [1u64,2,3] && nav.pop_to_root() == [2u64,3]
+    assert nav.entries() == [1u64] && !nav.can_pop()
+}
+
+test "Back prefers a live invoker over earlier initial focus and falls back only once" {
+    for mode in 0..3 {
+        let nav = Navigation.new(1)
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+        f.focused = true
+        f.set_reduced_motion(true)
+        nav.push(2,"item","return")
+        f.begin(.{width:320.0,height:240.0})
+        let detail = button("back","Back",NavAction.Back).identified("return")
+        let screen = nav.page(mut f,88,move detail)
+        assert f.show_actions<NavAction>(move screen)
+        f.commit()
+        assert f.focus != 0 && f.focus == f.identified("return")
+        assert nav.pop()
+        for pass in 0..2 {
+            f.begin(.{width:320.0,height:240.0})
+            let body = col().child(button("next","Next",NavAction.Other).identified("next"))
+            if mode != 1 || pass == 1 {
+                body.push(button("list","Open",NavAction.Open).identified("item").disabled(mode == 2 && pass == 0))
+            }
+            let screen = nav.page(mut f,88,move body,"next")
+            assert f.show_actions<NavAction>(move screen)
+            f.commit()
+            let expected = f.identified(if mode == 0 { "item" } else { "next" })
+            assert expected != 0 && f.focus == expected
+            assert f.access.find(expected,.Button,.{focused:true}).is_some()
+        }
+    }
 }
 
 test "navigation respects keyboard focus already painted in a separate toolbar" {
@@ -821,5 +985,121 @@ test "manual commit reveals narrow long, scrolled multiline and hanging-space de
         let .Some(hbar) = fh.scene.ime_bounds() else { assert false; return }
         assert (hbar.x-8.0-mid).abs() <= 0.1 && hbar.w >= 0.99 &&
             hbar.right() <= 8.0+mid+editor_width(fh.scale)+0.01 && hbar.y >= 8.0 && hbar.bottom() <= 25.5
+    }
+}
+
+// Rune 4db55851 rune-headless/app_bar_tests.rs.
+test "custom app bar thresholds track momentum and preserve independent overrides" {
+    let bar = AppBar.new(50.0,40.0,10.0,5.0)
+    bar.scroll(0.0,true)
+    bar.scroll(8.0)
+    assert bar.height() == 90.0
+    bar.scroll(35.0)
+    assert bar.collapse_fraction() == 0.5 && bar.offset_y() == -25.0 && bar.height() == 65.0
+    bar.scroll(400.0,true)
+    bar.settle()
+    assert bar.height() == 40.0
+    bar.scroll(380.0)
+    assert bar.collapse_fraction() == 0.7 && bar.height() == 55.0
+    bar.focus_within(true)
+    bar.set_keep_shown(true)
+    bar.focus_within(false)
+    bar.scroll(500.0)
+    assert bar.is_forced_shown() && bar.height() == 90.0
+    bar.set_keep_shown(false)
+    bar.scroll(600.0,false,false,520.0)
+    assert bar.offset_y() == -10.0
+    bar.set_mode(.Pinned)
+    assert bar.config().mode == .Pinned && bar.config().pinned_height == 40.0
+    bar.scroll(800.0)
+    assert bar.height() == 90.0
+    bar.set_mode(.EnterAlways)
+    assert bar.height() == 50.0
+}
+
+test "custom app bar snap respects the top and clamps invalid thresholds" {
+    let bar = AppBar.new(60.0,0.0,0.0,std.f32.NAN,-1.0)
+    let settings = bar.config()
+    assert settings.mode == .EnterAlways && settings.collapsible_height == 60.0
+    assert settings.hide_threshold == 0.0 && settings.show_threshold == 4.0 && settings.snap_threshold == 0.0
+    bar.scroll(0.0,true)
+    bar.scroll(40.0)
+    assert bar.collapse_fraction() > 0.5
+    bar.settle()
+    assert bar.height() == 60.0
+    bar.scroll(100.0,true)
+    bar.settle()
+    assert bar.height() == 0.0
+    bar.scroll(95.0)
+    assert bar.height() == 1.0
+}
+
+test "app bar momentum emits changes while edge returns reset hysteresis and settle emits one snap" {
+    let bar = AppBar.new(50.0,40.0,10.0,5.0)
+    let _ = bar.step(.Scroll { offset_y:0.0,max_y:1000.0,source:.None })
+    let _ = bar.step(.Scroll { offset_y:8.0,max_y:1000.0,source:.Direct })
+    let _ = bar.step(.Scroll { offset_y:100.0,max_y:1000.0,source:.EdgeReturn })
+    let down = bar.step(.Scroll { offset_y:135.0,max_y:1000.0,source:.Momentum })
+    assert (down.collapse_changed ?? -1.0) == 0.5 && down.snap_to.is_none()
+    let restore = bar.step(.Scroll { offset_y:400.0,max_y:1000.0,source:.Programmatic })
+    assert restore.collapse_changed.is_none() && restore.snap_to.is_none()
+    let snap = bar.step(.Settle)
+    assert (snap.snap_to ?? -1.0) == 1.0 && (snap.collapse_changed ?? -1.0) == 1.0
+    let again = bar.step(.Settle)
+    assert again.snap_to.is_none() && again.collapse_changed.is_none()
+    let up = bar.step(.Scroll { offset_y:380.0,max_y:1000.0,source:.Momentum })
+    assert (up.collapse_changed ?? -1.0) == 0.7 && up.snap_to.is_none()
+    let focus = bar.step(.FocusWithin(true))
+    assert (focus.collapse_changed ?? -1.0) == 0.0 && focus.snap_to.is_none()
+}
+
+test "app bar preserves fractional motion after crossing a large reveal threshold" {
+    let bar = AppBar.new(56.0,0.0,8.0,16777216.0)
+    bar.scroll(16777300.0,true)
+    bar.scroll(16777400.0)
+    assert bar.height() == 0.0
+    bar.scroll(180.0)
+    assert bar.height() == 4.0
+    bar.scroll(179.5)
+    assert bar.height() == 4.5
+}
+
+priv fn app_bar_view(mut f: Frame, bar: AppBar, width: f32, time: u64) {
+    f.begin_at(.{ width,height:120.0 },time)
+    let heading = col().named("header").h(76.0).sticky_top_showing(bar.height())
+        .child(el().h(56.0)).child(button("pin","Pin",NavAction.Other).h(20.0))
+    let root = col().named("notes").scroll().child(move heading).child(el().h(400.0))
+    assert f.show_actions<NavAction>(move root)
+    f.commit()
+    assert f.issue().is_none() && f.scene.is_balanced()
+}
+
+test "committed app bar tracks a wheel and focus in a nested sticky header control" {
+    for width in [280.0f32,900.0] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,120.0))
+        f.focused = true
+        f.set_reduced_motion(true)
+        let bar = AppBar.new(56.0,20.0)
+        let app = NavProbe { nav: Navigation.new(1) }
+        let out = Commands.new()
+        app_bar_view(mut f,bar,width,1)
+        let pane = f.path(["notes"])
+        let header = f.path(["notes","header"])
+        let pin = f.path(["notes","header","pin"])
+        assert pane != 0 && header != 0 && pin != 0
+        let _ = bar.observe(f,pane,header,.None)
+        let _ = dispatch(mut app,mut f,.{ kind:.Wheel,data:.{ x:12.0,y:96.0,delta:-1.0 } },mut out)
+        app_bar_view(mut f,bar,width,20000000)
+        let down = bar.observe(f,pane,header,.Direct)
+        assert down.collapse_changed == .Some(1.0)
+        app_bar_view(mut f,bar,width,40000000)
+        assert f.hit(12.0,10.0) == pin && f.request_focus(pin)
+        let reveal = bar.observe(f,pane,header,.None)
+        assert reveal.collapse_changed == .Some(0.0) && bar.is_forced_shown()
+        app_bar_view(mut f,bar,width,60000000)
+        assert f.hit(12.0,66.0) == pin && f.access.find(pin,.Button,.{ focused:true }).is_some()
+        assert f.request_focus(0)
+        let _ = bar.observe(f,pane,header,.None)
+        assert !bar.is_forced_shown()
     }
 }

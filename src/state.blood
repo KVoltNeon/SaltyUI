@@ -1,8 +1,9 @@
 namespace salty
 
 /// An entity key is scoped to its store. Reusing a slot invalidates previous handles.
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 pub struct Entity {
+    priv owner: u64
     priv slot: u64
     priv generation: u64
 }
@@ -14,27 +15,30 @@ priv struct Slot<T> {
 }
 
 pub struct Store<T> {
+    priv owner: u64
     priv slots: Vec<Slot<T>>
     priv free: Vec<u64>
 }
 
 pub fn Store.new<T>() -> Store<T> {
-    Store<T> { slots: [], free: [] }
+    Store<T> { owner: std.sync.next_unique_id(), slots: [], free: [] }
 }
 
 pub fn Store.insert<T>(mut s: Store<T>, move item: T) -> Entity {
     if !s.free.is_empty() {
         let index = s.free.pop() ?? 0
+        // Each generation starts fresh. Revision zero denotes an absent entry.
+        s.slots[index].revision = 1
         s.slots[index].item = .Some(move item)
-        return Entity { slot: index, generation: s.slots[index].generation }
+        return Entity { owner: s.owner, slot: index, generation: s.slots[index].generation }
     }
     let slot = s.slots.len()
     s.slots.push(Slot<T> { item: .Some(move item) })
-    Entity { slot, generation: 1 }
+    Entity { owner: s.owner, slot, generation: 1 }
 }
 
 pub fn Store.alive<T>(s: Store<T>, e: Entity) -> bool {
-    e.slot < s.slots.len() && s.slots[e.slot].generation == e.generation && s.slots[e.slot].item.is_some()
+    e.owner == s.owner && e.slot < s.slots.len() && s.slots[e.slot].generation == e.generation && s.slots[e.slot].item.is_some()
 }
 
 pub fn Store.revision<T>(s: Store<T>, e: Entity) -> u64 {
@@ -52,11 +56,30 @@ pub fn Store.set<T>(mut s: Store<T>, e: Entity, move value: T) -> bool {
     true
 }
 
+// Rune 4db55851, rune-core/src/tracked.rs, Tracked::set and Tracked::touch.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+/// Return true only when a live entry changed. Comparing does not subscribe.
+pub fn Store.set_if_changed<T: std.Eq>(mut s: Store<T>, e: Entity, move value: T) -> bool {
+    if !s.alive(e) { return false }
+    if s.slots[e.slot].item is .Some(previous) && previous == value { return false }
+    s.set(e,move value)
+}
+
+/// Publish a change to the contents of a retained handle without replacing it.
+pub fn Store.touch<T>(mut s: Store<T>, e: Entity) -> bool {
+    if !s.alive(e) { return false }
+    s.slots[e.slot].revision += 1
+    true
+}
+
 pub fn Store.remove<T>(mut s: Store<T>, e: Entity) -> bool {
     if !s.alive(e) { return false }
     s.slots[e.slot].item = .None
-    s.slots[e.slot].generation += 1
-    s.free.push(e.slot)
+    // Retire exhausted slots as in Rune tracked/slab.rs. Never wrap a key.
+    if s.slots[e.slot].generation < std.u64.MAX {
+        s.slots[e.slot].generation += 1
+        s.free.push(e.slot)
+    }
     true
 }
 
@@ -73,6 +96,7 @@ pub fn Store.watch<T>(s: Store<T>, e: Entity) -> Watch {
 }
 
 pub fn Watch.changed<T>(mut w: Watch, s: Store<T>) -> bool {
+    if w.entity.owner != s.owner { return false }
     let next = s.revision(w.entity)
     let changed = w.seen != next
     w.seen = next
@@ -107,3 +131,19 @@ pub fn Ids.lookup(ids: Ids, parent: u64, key: str) -> Option<u64> {
 pub fn Ids.commit(mut ids: Ids) {
     ids.keys = std.mem.replace(mut ids.live, Map.new())
 }
+
+// Adapted from Rune 4db55851, rune-el/src/runtime/cx/provided.rs
+// (MIT, copyright 2026 Anomaly, see NOTICE.md).
+/// Retain the handle across builds. Even an equal replacement has a new identity.
+pub struct Provided<T> {
+    priv identity: u64
+    priv item: T
+}
+
+pub fn Provided.new<T>(move value: T) -> Provided<T> {
+    Provided<T> { identity:std.sync.next_unique_id(),item:move value }
+}
+
+pub fn Provided.id<T>(p: Provided<T>) -> u64 { p.identity }
+
+pub fn Provided.value<T>(p: Provided<T>) -> view T { p.item }

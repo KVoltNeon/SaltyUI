@@ -1,0 +1,116 @@
+namespace salty
+
+// Rune Kit Core 4db55851, rune-el/src/file_dialog/filter.rs. See NOTICE.md.
+test "file picker separates MIME ranges from case-preserving extensions" {
+    assert parse_filter_pattern(" IMAGE/* ") == .Some(.Mime("image/*"))
+    assert parse_filter_pattern("Application/Vnd.Example+JSON") == .Some(.Mime("application/vnd.example+json"))
+    assert parse_filter_pattern(" **..Tar.Gz ") == .Some(.Extension("Tar.Gz"))
+    for raw in ["*", "*.*", "*/*", "...", "**"] {
+        assert parse_filter_pattern(raw) == .Some(.Wildcard)
+    }
+    for raw in [" ", "a\u{0}b", "*/png", "image/", "/png", "a/b/c", "a/b;arg", "ä/b", "a/ b"] {
+        assert parse_filter_pattern(raw).is_none()
+    }
+    let extensions = extension_only_filter(["image/*", ".Jpg", "*/*", "a/b/c", "*.png"])
+    assert extensions.len() == 3 && extensions[0] == "Jpg" && extensions[1] == "*" && extensions[2] == "png"
+}
+
+// Rune 4db55851 rune/src/file_dialog/portal_format_tests.rs.
+test "XDG extension globs fold ASCII while preserving class syntax and escapes" {
+    assert extension_glob("tar.GZ") == "*.[tT][aA][rR].[gG][zZ]"
+    assert extension_glob("café") == "*.[cC][aA][fF]é"
+    assert extension_glob("[!]a]x") == "*.[!]a][xX]"
+    assert extension_glob("[^]a]x") == "*.[^]a][xX]"
+    assert extension_glob("foo[bar") == "*.[fF][oO][oO][bar"
+    assert extension_glob("a\\[b") == "*.[aA]\\[[bB]"
+    assert extension_glob("[\\]]a") == "*.[\\]][aA]"
+    assert extension_glob("a\\") == "*.[aA]\\"
+}
+
+test "portal Save filter reply matches original indices, labels and ordered patterns" {
+    let groups: Vec<(str,Vec<str>)> = [("Empty",[]),("Invalid",["/png"]),("",["ncz","IMAGE/*"]),("All",["*.*"])]
+    let sent = portal_filters_indexed(groups)
+    assert sent.len() == 2
+    let reply = PortalFileFilter { label:"*.ncz, image/*",patterns:[(0,"*.[nN][cC][zZ]"),(1,"image/*")] }
+    assert match_current_filter(sent,reply) == .Some(2)
+    reply.patterns[1] = (0,"image/*")
+    assert match_current_filter(sent,reply).is_none()
+    assert match_current_filter(sent,PortalFileFilter { label:"All",patterns:[(0,"*")] }) == .Some(3)
+}
+
+test "portal cancellation, closed parent and invalid status precede URI handling" {
+    assert portal_file_outcome(.Open,false,1,["remote"]) is .Ok(.None)
+    assert portal_file_outcome(.Folder,true,2,["remote"]) is .Ok(.None)
+    assert portal_file_outcome(.Open,true,0,[]) is .Ok(.None)
+    assert portal_file_outcome(.Save,false,9,[]) is .Err(msg) && msg == "file dialog portal response 9"
+    let uris: Vec<str> = ["file:///tmp/a","file://remote/b"]
+    assert portal_file_outcome(.Folder,true,0,uris) is .Err(reason) &&
+        reason == "file dialog returned a non-local URI: file://remote/b"
+    assert portal_file_outcome(.Open,false,0,uris) is .Ok(.Some(one)) && one.paths.len() == 1
+}
+
+test "portal preserves raw Unix bytes, malformed escapes and encoded delimiters" {
+    let result = portal_file_outcome(.Open,true,0,["file://LOCALHOST/%ff%23%3F?x","file:///a%ZZ#tail"])
+    assert result is .Ok(.Some(p)) && p.paths.len() == 2 &&
+        p.paths[0].len() == 4 && p.paths[0][0] == 47 && p.paths[0][1] == 255 &&
+        p.paths[0][2] == 35 && p.paths[0][3] == 63 && (std.text.from_utf8_slice(p.paths[1]) ?? "") == "/a%ZZ"
+    assert portal_file_outcome(.Open,false,0,["FILE:///a"]) is .Err(_)
+    assert portal_file_outcome(.Open,false,0,["file://localhost"]) is .Err(_)
+}
+
+test "portal Save uses one path, the original filter index and checkbox fallback in declaration order" {
+    let boxes: Vec<FileDialogCheckbox> = [
+        .{id:"a",label:" ",checked:false},
+        .{id:"a",label:"Alpha",checked:true},
+        .{id:"b",label:"Beta",checked:false},
+        .{id:"c",label:"Gamma",checked:false},
+        .{id:"c",label:"Duplicate",checked:true},
+        .{id:"d",label:"Delta",checked:true}
+    ]
+    let reply: Vec<(str,str)> = [("b","true"),("b","false"),("d","1"),("unknown","true")]
+    let sent = portal_filters_indexed([("Skipped",[]),("All",["*"])])
+    let current = PortalFileFilter { label:"All",patterns:[(0,"*")] }
+    let result = portal_file_outcome(.Save,true,0,["file:///out","remote"],boxes,reply,sent,.Some(move current))
+    assert result is .Ok(.Some(choice)) && choice.paths.len() == 1 && choice.filter_index == .Some(1) &&
+        choice.checked.len() == 2 && choice.checked[0] == "a" && choice.checked[1] == "b"
+}
+
+test "portal request scopes Save name, folder and multiple selection to the picker kind" {
+    let groups: Vec<(str,Vec<str>)> = [("Exports",["csv"])]
+    let path: Vec<u8> = [47,255]
+    let open = portal_file_request(.Open,true,"t1",path,"export.csv"," Open ",groups)
+    assert open.modal && open.handle_token == "t1" && !open.directory && open.multiple
+    assert open.current_name.is_none() && open.filters.len() == 1 && open.accept_label == .Some(" Open ")
+    assert open.current_folder.len() == 3 && open.current_folder[1] == 255 && open.current_folder[2] == 0
+    let folder = portal_file_request(.Folder,true,"t2",path,"export.csv"," ",groups)
+    assert folder.directory && folder.multiple && folder.filters.is_empty() && folder.current_name.is_none()
+    assert folder.current_folder.len() == 3 && folder.accept_label.is_none()
+    let save = portal_file_request(.Save,true,"t3",[47,0,97],"export.csv","A\u{0}B",groups)
+    assert !save.multiple && !save.directory && save.current_name == .Some("export.csv")
+    assert save.current_folder.is_empty() && save.accept_label.is_none() && save.filters.len() == 1
+    let empty = portal_file_request(.Save,false,"t4")
+    assert empty.current_folder.is_empty() && empty.current_name.is_none() && empty.filters.is_empty()
+}
+
+test "folder version guard never silently falls back to file selection" {
+    assert FileDialogKind.Folder.portal_method() is .Err(missing) && missing.contains("does not advertise")
+    assert FileDialogKind.Folder.portal_method(.Some(2)) is .Err(old) && old.contains("version 2") && old.contains("version 3")
+    assert FileDialogKind.Folder.portal_method(.Some(3)) is .Ok(folder) && folder == "OpenFile"
+    assert FileDialogKind.Open.portal_method() is .Ok(open) && open == "OpenFile"
+    assert FileDialogKind.Save.portal_method() is .Ok(save) && save == "SaveFile"
+}
+
+test "portal boolean choices keep first valid declaration order and string initial values" {
+    let boxes: Vec<FileDialogCheckbox> = [
+        .{id:"x",label:" ",checked:true},
+        .{id:"b",label:"Beta",checked:false},
+        .{id:"x",label:"Extra",checked:true},
+        .{id:"b",label:"Ignored",checked:true},
+        .{id:"a\u{0}z",label:"Invalid",checked:true}
+    ]
+    let request = portal_file_request(.Open,false,"t",boxes:boxes)
+    let options = request.encode_choices()
+    assert options.len() == 2 && options[0].id == "b" && options[0].label == "Beta"
+    assert options[0].alternatives.is_empty() && options[0].initial == "false"
+    assert options[1].id == "x" && options[1].initial == "true"
+}

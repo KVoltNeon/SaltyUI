@@ -1,0 +1,356 @@
+namespace salty
+
+// Rune 4db55851 rune-font/src/{sfnt,error}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+pub enum FontError { UnexpectedEof, InvalidSignature, InvalidFaceIndex, UnsupportedFormat }
+
+priv fn sfnt_word(data: [u8], offset: u64) -> u32 {
+    (data[offset].to_u32() << 24) | (data[offset+1].to_u32() << 16) |
+        (data[offset+2].to_u32() << 8) | data[offset+3].to_u32()
+}
+
+/// Enumerate standalone SFNT or TTC faces before registration. This checks
+/// header extent only. Individual face offsets and tables still need parsing.
+pub fn face_count(data: [u8]) -> Result<u32,FontError> {
+    if data.len() < 4 { return .Err(.UnexpectedEof) }
+    let tag = sfnt_word(data,0)
+    if sfnt_version_valid(tag) {
+        if data.len() < 12 { return .Err(.UnexpectedEof) }
+        return .Ok(1)
+    }
+    if tag != 0x74746366 { return .Err(.InvalidSignature) }
+    if data.len() < 8 { return .Err(.UnexpectedEof) }
+    let version = sfnt_word(data,4)
+    if version != 0x00010000 && version != 0x00020000 { return .Err(.UnsupportedFormat) }
+    if data.len() < 12 { return .Err(.UnexpectedEof) }
+    let count = sfnt_word(data,8)
+    if count == 0 { return .Err(.InvalidSignature) }
+    // Validate the entire advertised directory before applying Rune's scan cap.
+    let trailer = if version == 0x00020000 { 12u64 } else { 0u64 }
+    if 12 + count.to_u64()*4 + trailer > data.len() { return .Err(.UnexpectedEof) }
+    .Ok(if count > 1024 { 1024 } else { count })
+}
+
+priv fn sfnt_version_valid(tag: u32) -> bool {
+    tag == 0x00010000 || tag == 0x4f54544f || tag == 0x74727565
+}
+
+@derive(Copy, Eq)
+pub struct TableRecord {
+    pub tag: u32
+    pub checksum: u32
+    pub offset: u32
+    pub length: u32
+}
+
+/// Own the source buffer so records stay valid for the lifetime of this face.
+/// TTC tables are addressed from the beginning of the whole collection.
+pub struct FontRef {
+    priv bytes: Vec<u8>
+    priv directory: u64
+    priv tables: u16
+    priv version: u32
+}
+
+pub fn FontRef.from_data(move data: Vec<u8>) -> Result<FontRef,FontError> {
+    FontRef.from_index(move data,0)
+}
+
+pub fn FontRef.from_index(move data: Vec<u8>, index: u32) -> Result<FontRef,FontError> {
+    let count = face_count(data)?
+    if index >= count { return .Err(.InvalidFaceIndex) }
+    let base = if sfnt_word(data,0) == 0x74746366 {
+        sfnt_word(data,12u64+index.to_u64()*4).to_u64()
+    } else { 0u64 }
+    if base+4 > data.len() { return .Err(.UnexpectedEof) }
+    let version = sfnt_word(data,base)
+    if !sfnt_version_valid(version) { return .Err(.InvalidSignature) }
+    let directory = base+12
+    if directory > data.len() { return .Err(.UnexpectedEof) }
+    let tables = (sfnt_word(data,base+4) >> 16).to_u16()
+    if directory+tables.to_u64()*16 > data.len() { return .Err(.UnexpectedEof) }
+    .Ok(FontRef { bytes:move data,directory,tables,version })
+}
+
+pub fn FontRef.sfnt_version(f: FontRef) -> u32 { f.version }
+pub fn FontRef.num_tables(f: FontRef) -> u16 { f.tables }
+pub fn FontRef.data(f: FontRef) -> [u8] { f.bytes.view_of() }
+
+pub fn FontRef.table_record(f: FontRef, tag: u32) -> Option<TableRecord> {
+    let lo = 0u64
+    let hi = f.tables.to_u64()
+    while lo < hi {
+        let mid = lo + (hi-lo)/2
+        let pos = f.directory + mid*16
+        let key = sfnt_word(f.bytes,pos)
+        if key < tag { lo = mid+1 }
+        else if key > tag { hi = mid }
+        else {
+            return .Some(TableRecord { tag,checksum:sfnt_word(f.bytes,pos+4),
+                offset:sfnt_word(f.bytes,pos+8),length:sfnt_word(f.bytes,pos+12) })
+        }
+    }
+    .None
+}
+
+priv fn FontRef.table_span(f: FontRef, tag: u32) -> Option<(u64,u64)> {
+    let .Some(rec) = f.table_record(tag) else { return .None }
+    let first = rec.offset.to_u64()
+    let end = first+rec.length.to_u64()
+    if end > f.bytes.len() { return .None }
+    .Some((first,end))
+}
+
+pub fn FontRef.table_data(f: FontRef, tag: u32) -> Option<Vec<u8>> {
+    let .Some((first,end)) = f.table_span(tag) else { return .None }
+    let copy: Vec<u8> = []
+    copy.push_bytes(f.bytes[first..end])
+    .Some(move copy)
+}
+
+// Rune 4db55851 rune-text-fonts/src/fonts/{collection/scan,face_weights}.rs
+// and rune-font/src/metrics.rs. MIT copyright 2026 Anomaly, see NOTICE.md.
+
+/// Register a shared table directory once even when a TTC repeats its offset.
+pub fn unique_face_indices(data: [u8], count: u32) -> Vec<u32> {
+    let indices: Vec<u32> = []
+    if count == 0 { return move indices }
+    if data.len() < 4 || sfnt_word(data,0) != 0x74746366 { return [0] }
+    let seen = Set.new<u32>()
+    for i in 0..std.num.min(count.to_u64(),1024u64) {
+        let at = 12u64+4*i
+        if at+4 > data.len() { break }
+        if seen.insert(sfnt_word(data,at)) { indices.push(i.to_u32()) }
+    }
+    move indices
+}
+
+@derive(Copy)
+pub enum FontStyle { Normal, Italic, Oblique(Option<f32>) }
+
+priv fn sfnt_half(data: [u8], pos: u64) -> u32 {
+    (data[pos].to_u32() << 8) | data[pos+1].to_u32()
+}
+
+priv fn registration_angle(font: FontRef) -> Option<f32> {
+    let .Some((first,end)) = font.table_span(0x706f7374) else { return .None }
+    if end-first < 32 { return .None }
+    let bits = sfnt_word(font.bytes,first+4)
+    if bits == 0 { return .Some(0.0) }
+    if bits >= 0x80000000 { return .Some((4294967296u64-bits.to_u64()).to_f32()/65536.0) }
+    .Some(-bits.to_f32()/65536.0)
+}
+
+/// Width ratio, style and native weight used when registering a face.
+/// Invalid OS/2 tables fall back to head.macStyle and then regular defaults.
+pub fn read_attributes(font: FontRef) -> (f32,FontStyle,f32) {
+    if font.table_span(0x4f532f32) is .Some((start,end)) && end-start >= 78 {
+        let version = sfnt_half(font.bytes,start)
+        let required = if version == 0 { 78u64 } else if version == 1 { 86u64 }
+            else if version <= 4 { 96u64 } else { 100u64 }
+        if end-start >= required {
+            let weight = sfnt_half(font.bytes,start+4).to_f32()
+            let width: f32 = match sfnt_half(font.bytes,start+6) {
+                0 => 0.5, 1 => 0.5, 2 => 0.625, 3 => 0.75, 4 => 0.875,
+                5 => 1.0, 6 => 1.125, 7 => 1.25, 8 => 1.5, _ => 2.0
+            }
+            let flags = sfnt_half(font.bytes,start+62)
+            let style: FontStyle = if (flags & 1) != 0 { .Italic }
+                else if (flags & 512) != 0 { .Oblique(registration_angle(font)) }
+                else { .Normal }
+            return (width,style,weight)
+        }
+    }
+    if font.table_span(0x68656164) is .Some((a,b)) && b-a >= 54 &&
+        sfnt_half(font.bytes,a+18) != 0 && sfnt_half(font.bytes,a+50) <= 1 {
+        let mac = sfnt_half(font.bytes,a+44)
+        let style: FontStyle = if (mac & 2) != 0 { .Italic } else { .Normal }
+        return (1.0,style,if (mac & 1) != 0 { 700.0 } else { 400.0 })
+    }
+    (1.0,.Normal,400.0)
+}
+
+pub struct FaceWeights {
+    pub family: str
+    pub weight: f32
+    pub range: (f32,f32)
+}
+
+pub fn range_in(faces: [FaceWeights], family: str, weight: f32) -> Option<(f32,f32)> {
+    let key = std.text.ascii_lower_str(family)
+    for face in faces {
+        if face.weight == weight && std.text.ascii_lower_str(face.family) == key {
+            return .Some(face.range)
+        }
+    }
+    .None
+}
+
+// Rune 4db55851 rune-text-fonts/src/fonts/aliases.rs. Private alias table.
+// Canonical names are in FontCollection family ID order.
+pub struct FamilyAliases {
+    priv by_lower: Map<str,str>
+}
+
+pub fn FamilyAliases.new() -> FamilyAliases { FamilyAliases { by_lower:Map.new() } }
+pub fn FamilyAliases.len(a: FamilyAliases) -> u64 { a.by_lower.len() }
+
+priv fn direct_family_id(collection: [str], name: str) -> Option<u32> {
+    let key = std.text.lower(name)
+    for i in 0..collection.len() {
+        if std.text.lower(collection[i]) == key { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn FamilyAliases.insert(mut a: FamilyAliases, alternate: str, canonical: str) -> bool {
+    let key = std.text.lower(alternate)
+    if key.is_empty() || key == std.text.lower(canonical) || a.by_lower.get_view(key).is_some() {
+        return false
+    }
+    a.by_lower.insert(move key,canonical.clone())
+    true
+}
+
+pub fn FamilyAliases.resolve_id(a: FamilyAliases, collection: [str], name: str) -> Option<u32> {
+    if direct_family_id(collection,name) is .Some(id) { return .Some(id) }
+    if a.by_lower.lookup(std.text.lower(name)) is .Some(canonical) {
+        return direct_family_id(collection,canonical)
+    }
+    .None
+}
+
+pub fn FamilyAliases.resolve_name(a: FamilyAliases, collection: [str], name: str) -> str {
+    if a.len() == 0 || direct_family_id(collection,name).is_some() { return name.clone() }
+    if a.by_lower.lookup(std.text.lower(name)) is .Some(canonical) { return canonical.clone() }
+    name.clone()
+}
+
+/// Only an unambiguous registration can bind a platform-requested alias.
+pub fn FamilyAliases.record_requested(mut a: FamilyAliases, collection: [str], requested: str, added: [u32]) -> bool {
+    if requested.trim().is_empty() || added.len() != 1 || added[0].to_u64() >= collection.len() ||
+        a.resolve_id(collection,requested).is_some() { return false }
+    a.insert(requested,collection[added[0].to_u64()])
+}
+
+/// Decoded localized names from OpenType IDs 16, 21 and 1, respectively.
+/// A typographic family suppresses legacy subfamily names unless at least
+/// one legacy entry is the canonical family.
+pub fn FamilyAliases.record_face_names(mut a: FamilyAliases, canonical: str, typographic: [str], wws: [str], legacy: [str]) {
+    let include_legacy = true
+    for name in typographic {
+        if name.trim().is_empty() { continue }
+        include_legacy = false
+        let _ = a.insert(name,canonical)
+    }
+    for name in wws {
+        if !name.trim().is_empty() { let _ = a.insert(name,canonical) }
+    }
+    if !include_legacy {
+        let key = std.text.lower(canonical)
+        for name in legacy {
+            if std.text.lower(name) == key { include_legacy = true; break }
+        }
+    }
+    if include_legacy {
+        for name in legacy {
+            if !name.trim().is_empty() { let _ = a.insert(name,canonical) }
+        }
+    }
+}
+
+// Rune 4db55851 rune-font/src/name.rs, rune-text-fonts/src/fonts/collection/scan.rs.
+// Name records store offsets relative to the string storage area, not the face.
+priv fn localized_font_name(data: [u8], record: u64, storage: u64, end: u64) -> str {
+    let platform = sfnt_half(data,record)
+    let encoding = sfnt_half(data,record+2)
+    let start = storage + sfnt_half(data,record+10).to_u64()
+    let stop = start + sfnt_half(data,record+8).to_u64()
+    if stop > end { return "" }
+    let result = ""
+    if platform == 1 && encoding == 0 {
+        let high: [u32;128] = [
+            0x00c4,0x00c5,0x00c7,0x00c9,0x00d1,0x00d6,0x00dc,0x00e1,
+            0x00e0,0x00e2,0x00e4,0x00e3,0x00e5,0x00e7,0x00e9,0x00e8,
+            0x00ea,0x00eb,0x00ed,0x00ec,0x00ee,0x00ef,0x00f1,0x00f3,
+            0x00f2,0x00f4,0x00f6,0x00f5,0x00fa,0x00f9,0x00fb,0x00fc,
+            0x2020,0x00b0,0x00a2,0x00a3,0x00a7,0x2022,0x00b6,0x00df,
+            0x00ae,0x00a9,0x2122,0x00b4,0x00a8,0x2260,0x00c6,0x00d8,
+            0x221e,0x00b1,0x2264,0x2265,0x00a5,0x00b5,0x2202,0x2211,
+            0x220f,0x03c0,0x222b,0x00aa,0x00ba,0x03a9,0x00e6,0x00f8,
+            0x00bf,0x00a1,0x00ac,0x221a,0x0192,0x2248,0x2206,0x00ab,
+            0x00bb,0x2026,0x00a0,0x00c0,0x00c3,0x00d5,0x0152,0x0153,
+            0x2013,0x2014,0x201c,0x201d,0x2018,0x2019,0x00f7,0x25ca,
+            0x00ff,0x0178,0x2044,0x20ac,0x2039,0x203a,0xfb01,0xfb02,
+            0x2021,0x00b7,0x201a,0x201e,0x2030,0x00c2,0x00ca,0x00c1,
+            0x00cb,0x00c8,0x00cd,0x00ce,0x00cf,0x00cc,0x00d3,0x00d4,
+            0xf8ff,0x00d2,0x00da,0x00db,0x00d9,0x0131,0x02c6,0x02dc,
+            0x00af,0x02d8,0x02d9,0x02da,0x00b8,0x02dd,0x02db,0x02c7
+        ]
+        for i in start..stop {
+            let b = data[i].to_u32()
+            let code = if b < 128 { b } else { high[b.to_u64()-128] }
+            std.text.push_char(mut result,std.text.Char(code))
+        }
+        return move result
+    }
+    if platform != 0 && !(platform == 3 && (encoding == 0 || encoding == 1 || encoding == 10)) {
+        return ""
+    }
+    if (stop-start)%2 != 0 { return "" }
+    let pos = start
+    while pos < stop {
+        let code = sfnt_half(data,pos)
+        pos += 2
+        if code >= 0xd800 && code <= 0xdfff {
+            let low = if pos < stop { sfnt_half(data,pos) } else { 0u32 }
+            if code < 0xdc00 && low >= 0xdc00 && low <= 0xdfff {
+                code = 0x10000 + (code-0xd800)*1024 + (low-0xdc00)
+                pos += 2
+            } else { code = 0xfffd }
+        }
+        std.text.push_char(mut result,std.text.Char(code))
+    }
+    move result
+}
+
+/// Register localized names from one parsed face and return its canonical family.
+/// An invalid preferred typographic name prevents fallback to a legacy name.
+pub fn FamilyAliases.record_faces(mut aliases: FamilyAliases, font: FontRef) -> Option<str> {
+    let .Some((first,end)) = font.table_span(0x6e616d65) else { return .None }
+    if end-first < 6 { return .None }
+    let version = sfnt_half(font.bytes,first)
+    let count = sfnt_half(font.bytes,first+2).to_u64()
+    let storage = first + sfnt_half(font.bytes,first+4).to_u64()
+    let records_end = first+6+count*12
+    if version > 1 || records_end > storage || storage > end { return .None }
+    if version == 1 {
+        if records_end+2 > storage { return .None }
+        if records_end+2+sfnt_half(font.bytes,records_end).to_u64()*4 > storage { return .None }
+    }
+    let typographic: Vec<str> = []
+    let wws: Vec<str> = []
+    let legacy: Vec<str> = []
+    let best = 0u32
+    let canonical = ""
+    for i in 0..count {
+        let record = first+6+i*12
+        let id = sfnt_half(font.bytes,record+6)
+        if id != 1 && id != 16 && id != 21 { continue }
+        let name = localized_font_name(font.bytes,record,storage,end)
+        if id == 21 { wws.push(move name); continue }
+        let language = sfnt_half(font.bytes,record+4)
+        let rank = if language == 0x409 { 3u32 } else if language == 0 { 2u32 } else { 1u32 }
+        if id == 16 { rank += 3 }
+        if rank > best { best = rank; canonical = name.clone() }
+        if id == 16 { typographic.push(move name) } else { legacy.push(move name) }
+    }
+    if canonical.is_empty() || canonical.len() > 256 { return .None }
+    let key = std.text.ascii_lower_str(canonical)
+    for family in ["PingFang SC","PingFang TC","PingFang HK","PingFang MO"] {
+        if key == std.text.ascii_lower_str(".$family") { canonical = family.clone(); break }
+    }
+    aliases.record_face_names(canonical,typographic,wws,legacy)
+    .Some(move canonical)
+}

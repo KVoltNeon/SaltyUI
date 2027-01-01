@@ -113,6 +113,33 @@ test "read-only fractions clamp, report immediately, and never take focus" {
     assert !f.show(spinner(""))
 }
 
+test "loader arc preserves Rune SVG endpoints at rest and after a quarter turn" {
+    let center = Point { x: 8.0,y: 8.0 }
+    let rest = loader_path(center,6.0,0.0)
+    assert rest.len() == 3
+    assert (rest.nodes[0].p.x-8.0).abs() < 0.0001 && (rest.nodes[0].p.y-2.0).abs() < 0.0001
+    assert (rest.nodes[2].p.x-13.258).abs() < 0.0001 && (rest.nodes[2].p.y-10.89).abs() < 0.0001
+    let turn = loader_path(center,6.0,0.25)
+    assert (turn.nodes[0].p.x-14.0).abs() < 0.0001 && (turn.nodes[0].p.y-8.0).abs() < 0.0001
+    assert (turn.nodes[2].p.x-5.11).abs() < 0.0001 && (turn.nodes[2].p.y-13.258).abs() < 0.0001
+    // Compare both cubic segments with the pinned icon over its 27 default ticks.
+    let svg = VectorPath.from_svg("M8 2A6 6 0 0 1 13.258 10.89")
+    assert svg.len() == 3
+    for tick in 0u64..27 {
+        let phase = tick.to_f32()/27.0
+        let rotation = Transform2D {}.translate(-8.0,-8.0).rotate(phase*6.283185307).translate(8.0,8.0)
+        let path = loader_path(center,6.0,phase)
+        for i in 1u64..3 {
+            let a = svg.nodes[i]
+            let b = path.nodes[i]
+            for (expected,actual) in [(a.a,b.a),(a.b,b.b),(a.p,b.p)] {
+                let point = rotation.map(expected)
+                assert (point.x-actual.x).abs() < 0.0001 && (point.y-actual.y).abs() < 0.0001
+            }
+        }
+    }
+}
+
 test "paused ring holds its position and only visible work keeps a repaint" {
     let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
     loading_test_frame(mut f,0,loader("a"))
@@ -147,6 +174,105 @@ test "reduced motion holds a centered sweep, resting radar and full skeleton" {
     assert !f.animating()
     loading_test_frame(mut f,4,spinner("task","Read",18.0,.None,true,10.0))
     assert f.animation_deadline() == .Some(100000000)
+}
+
+test "skeleton paragraphs shorten only the final line and retire together" {
+    for width in [180.0f32,640.0] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,80.0))
+        for count in [3u64,1,0] {
+            f.begin_at(.{ width,height: 80.0 },500000000+(3-count))
+            assert f.show(col().child(skeleton(14.0,.Some(0x203040ff),30.0,.Some(count)).named("summary")))
+            f.commit()
+            assert f.access.len() == 0 && f.scene.len() == count && f.animating() == (count > 0)
+            for i in 0u64..count {
+                let w = if i == 2 { width*0.6 } else { width }
+                assert f.scene.commands[i] is .Box { rect,color,.. } &&
+                    rect == Rect.new(0.0,i.to_f32()*22.0,w,14.0) && color == 0x203040bf
+            }
+        }
+    }
+}
+
+test "named skeletons stay decorative alongside an accessible status" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,300.0,200.0))
+    for reduced in [false,true] {
+        f.set_reduced_motion(reduced)
+        f.begin_at(.{ width: 300.0,height: 200.0 },1000000000)
+        let host = progress("host","Transfer",.Some(0.5))
+        let lines = skeleton(14.0,.None,30.0,.Some(3)).named("sk-lines")
+        assert f.show(col().child(move host).child(skeleton(20.0).w(100.0).named("sk-block"))
+            .child(skeleton(24.0).w(24.0).radius(12.0).named("sk-circle")).child(move lines))
+        f.commit()
+        assert f.access.len() == 1 && f.access.find(f.path(["host"]),.ProgressBar).is_some()
+        for name in ["sk-block","sk-circle","sk-lines"] {
+            assert !f.access.contains(f.path([name]))
+        }
+        for name in ["line-0","line-1","line-2"] {
+            assert !f.access.contains(f.path(["sk-lines",name]))
+        }
+        assert f.animating() == !reduced
+    }
+}
+
+test "right to left skeleton aligns its short bar and resizes without a transition" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,640.0,80.0))
+    for width in [200.0f32,600.0] {
+        f.begin_at(.{ width: 640.0,height: 80.0 },100000000)
+        let lines = skeleton(10.0,.None,30.0,.Some(2),3.0,true).named("rtl").w(width)
+        assert f.show(col().child(move lines))
+        f.commit()
+        assert f.scene.len() == 2 && f.animation_deadline() == .Some(133333333) && f.access.len() == 0
+        assert f.scene.commands[1] is .Box { rect,radius,.. } && radius == 3.0 &&
+            rect.y == 18.0 && rect.w == width*0.6 && rect.x+rect.w == width
+    }
+}
+
+test "block avatar and paragraph share sixty deadlines through a full skeleton pulse" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,300.0,200.0))
+    let now = 0u64
+    for tick in 0u64..61 {
+        assert now == (tick*1000000000+15)/30
+        if tick > 0 { assert f.take_animation_wake(now) }
+        f.begin_at(.{ width: 300.0,height: 200.0 },now)
+        let lines = skeleton(14.0,.None,30.0,.Some(3)).named("para")
+        let content = col().w(240.0).gap(8.0).child(skeleton(24.0).w(120.0))
+            .child(skeleton(32.0).w(32.0).radius(16.0)).child(move lines)
+        assert f.show(col().child(move content))
+        f.commit()
+        assert f.access.len() == 0 && f.scene.len() == 5
+        let first = 0u32
+        for cmd in f.scene.commands {
+            let .Box { color,.. } = cmd else { assert false; return }
+            if first == 0 { first = color }
+            assert first == color
+        }
+        if tick == 0 || tick == 60 { assert (first & 255) == 255 }
+        if tick == 30 { assert (first & 255) == 128 }
+        let .Some(next) = f.animation_deadline() else { assert false; return }
+        now = next
+    }
+}
+
+test "a returning skeleton paragraph samples the wall clock between timer ticks" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    for now in [0u64,250000000,1500000000,1600000000] {
+        let hidden = now == 250000000
+        let y = if hidden { 120.0 } else { 0.0 }
+        let h = if now == 1600000000 { 0.0 } else { 14.0 }
+        let lines = skeleton(h,.Some(0x203040c8),0.25,.Some(3)).named("lines").w(200.0)
+        f.begin_at(.{ width: 240.0,height: 100.0 },now)
+        assert f.show(col().child(lines.absolute(0.0,y)))
+        f.commit()
+        assert f.access.len() == 0
+        if hidden || h == 0.0 {
+            assert f.scene.len() == 0 && !f.animating() && f.animation_deadline().is_none()
+        } else {
+            let alpha = if now == 0 { 200u32 } else { 150u32 }
+            assert f.scene.len() == 3
+            for cmd in f.scene.commands { assert cmd is .Box { color,.. } && (color & 255) == alpha }
+            assert f.animation_deadline() == .Some(if now == 0 { 1000000000 } else { 2000000000 })
+        }
+    }
 }
 
 test "replacement interrupts the sweep and shared placeholder pulses retire on removal" {
@@ -388,6 +514,21 @@ test "mixed fractional and whole rates do not split a shared deadline" {
     }
 }
 
+test "explicit loading rates keep their timer across refresh rate changes" {
+    for kind in 0u64..3 {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+        for hz in [60u32,30,120] {
+            f.set_refresh_rate(hz)
+            let item = if kind == 0 { spinner("wait","Scan",18.0,.None,false,60.0) }
+                else if kind == 1 { loader("ring","Scan",16.0,.None,.Normal,60.0) }
+                else { skeleton(14.0,.None,60.0).w(32.0) }
+            loading_test_frame(mut f,10000000,move item)
+            assert !f.animation.playing && f.animation.waiting == .Some(16666667)
+            assert f.animation_deadline() == .Some(16666667)
+        }
+    }
+}
+
 test "display rate fallbacks stay bounded and a one nanosecond turn stays still" {
     let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
     f.set_refresh_rate(120)
@@ -490,18 +631,86 @@ test "an app timer delays loading across replacement even with reduced motion" {
     }
 }
 
+test "non-square radar mirrors positions and keeps subpixel geometry and sample order" {
+    for width in [180.0f32,640.0] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,80.0))
+        for reduced in [false,true] {
+            f.set_reduced_motion(reduced)
+            f.begin_at(.{ width,height: 80.0 },400000000)
+            let left = spinner("one").size(32.0,14.0).absolute(0.25,0.5)
+            let right = spinner("two","Loading",18.0,.None,false,30.0,true).size(32.0,14.0).absolute(64.25,0.5)
+            assert f.show(el().child(move left).child(move right))
+            f.commit()
+            assert f.scene.len() == 50 && f.animating() == !reduced
+            for i in 0u64..25 {
+                let .Box { rect,color,radius,.. } = f.scene.commands[i] else { assert false; return }
+                let x = 2.25+6.0*(i%5).to_f32()
+                let y = 1.375+2.625*(i/5).to_f32()
+                assert rect == Rect.new(x,y,4.0,1.75) && (radius-0.42).abs() < 0.00001
+                assert f.scene.commands[i+25] is .Box { rect: other,color: ink,.. } &&
+                    other == Rect.new(92.5-x,y,4.0,1.75) && ink == color
+            }
+        }
+    }
+}
+
+test "two radars share every sample through a full 30 Hz loop" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,100.0))
+    let last: Vec<u32> = []
+    for tick in 0u64..55 {
+        let now = (tick*1000000000+15)/30
+        if tick > 0 {
+            assert f.animation_deadline() == .Some(now)
+            assert f.take_animation_wake(now)
+        }
+        f.begin_at(.{ width: 200.0,height: 100.0 },now)
+        assert f.show(row().child(spinner("one")).child(spinner("two")))
+        f.commit()
+        assert f.scene.len() == 50
+        let colors: Vec<u32> = []
+        for i in 0u64..25 {
+            let .Box { color,.. } = f.scene.commands[i] else { assert false; return }
+            assert f.scene.commands[i+25] is .Box { color: other,.. } && other == color
+            colors.push(color)
+        }
+        assert colors != last
+        last = move colors
+    }
+}
+
+test "an early redraw holds paced radar dots while display-rate dots advance" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
+    for now in [0u64,99999999,100000000,199999999] {
+        loading_test_frame(mut f,now,spinner("wait","Loading",18.0,.Some(0x203040ff),false,10.0))
+        let alpha = if now < 100000000 { 255u32 } else { 159u32 }
+        assert f.scene.commands[2] is .Box { color,.. } && (color & 255) == alpha
+    }
+    loading_test_frame(mut f,199999999,spinner("wait","Loading",18.0,.Some(0x203040ff),false,0.0))
+    assert f.scene.commands[2] is .Box { color,.. } && (color & 255) < 159
+}
+
 test "radar trail stops and reduced-motion pose match Soft Radar" {
     let f = Frame.new(0,0,Rect.new(0.0,0.0,160.0,32.0))
     f.set_reduced_motion(true)
     loading_test_frame(mut f,0,spinner("wait","Loading",18.0,.Some(0x203040ff),false,0.0))
     assert !f.animating() && f.animation_deadline().is_none() && f.scene.len() == 25
     assert f.scene.commands[2] is .Box { color,.. } && (color & 255) == 86
+    assert f.scene.commands[9] is .Box { color,.. } && (color & 255) == 212
     assert f.scene.commands[12] is .Box { color,.. } && (color & 255) == 163
     assert f.scene.commands[13] is .Box { color,.. } && (color & 255) == 255
     assert f.scene.commands[14] is .Box { color,.. } && (color & 255) == 255
     assert f.scene.commands[22] is .Box { color,.. } && (color & 255) == 51
     f.set_reduced_motion(false)
+    // Each of Rune's three falling edges lands on an independently rounded stop.
+    loading_test_frame(mut f,93600000,spinner("wait","Loading",18.0,.Some(0x203040f0),false,0.0))
+    assert f.scene.commands[2] is .Box { color,.. } && (color & 255) == 150
+    loading_test_frame(mut f,139500000,spinner("wait","Loading",18.0,.Some(0x203040c8),false,0.0))
+    assert f.scene.commands[7] is .Box { color,.. } && (color & 255) == 123
+    loading_test_frame(mut f,206100000,spinner("wait","Loading",18.0,.Some(0x2030407f),false,0.0))
+    assert f.scene.commands[3] is .Box { color,.. } && (color & 255) == 81
     loading_test_frame(mut f,288000000,spinner("wait","Loading",18.0,.Some(0x203040db)))
+    assert f.scene.commands[2] is .Box { color,.. } && (color & 255) == 108
+    loading_test_frame(mut f,288000000,spinner("wait","Loading",18.0,.Some(0x203040db),false,0.0))
     assert f.scene.commands[2] is .Box { color,.. } && (color & 255) == 101
     loading_test_frame(mut f,576000000,spinner("wait","Loading",18.0,.Some(0x203040db)))
     assert f.scene.commands[2] is .Box { color,.. } && (color & 255) == 52
@@ -538,6 +747,10 @@ test "zero-cadence and essential indicators handle cadence switches and interrup
     assert quarter != rest && f.animating() && f.animation_deadline() == .Some(2233333333)
     loading_test_frame(mut f,2225000000,loader("spin","Sync",16.0,.None,.Paused,0.0))
     assert f.scene.bytes == rest && !f.animating() && f.animation_deadline().is_none()
+    loading_test_frame(mut f,2400000000,loader("spin","Sync",16.0,.None,.EssentialPaused,0.0))
+    assert f.scene.bytes == quarter && !f.animating() && f.animation_deadline().is_none()
+    loading_test_frame(mut f,2500000000,loader("spin","Sync",16.0,.None,.EssentialPaused,10.0))
+    assert f.scene.bytes == quarter && !f.animating() && f.animation_deadline().is_none()
     loading_test_frame(mut f,2600000000,loader("spin","Sync",16.0,.None,.Essential,0.0))
     assert f.scene.bytes == quarter && f.animating() && f.animation_deadline() == .Some(2608333333)
     loading_test_frame(mut f,2604000000,loader("spin","Sync",16.0,.None,.Essential,10.0))

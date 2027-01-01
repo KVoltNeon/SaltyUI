@@ -1,0 +1,627 @@
+namespace salty
+
+// Rune Headless 4db55851 dock.rs and dock/zone.rs, MIT copyright 2026 Anomaly, see NOTICE.md.
+/// A horizontal split places panes side by side. A vertical split stacks them.
+@derive(Copy, Eq)
+pub enum DockAxis { Horizontal, Vertical }
+
+/// Choose a side to split a pane or the center to swap or replace it.
+@derive(Copy, Eq)
+pub enum DockEdge { Left, Right, Top, Bottom, Center }
+
+/// Return true for any side of a pane.
+pub fn DockEdge.is_edge(edge: DockEdge) -> bool { edge != .Center }
+/// Return true for a drop onto the pane itself.
+pub fn DockEdge.is_center(edge: DockEdge) -> bool { edge == .Center }
+/// Return true for the left or top side.
+pub fn DockEdge.is_first(edge: DockEdge) -> bool { edge == .Left || edge == .Top }
+/// Return the split axis, or None for a center drop.
+pub fn DockEdge.axis(edge: DockEdge) -> Option<DockAxis> {
+    if edge.is_center() { return .None }
+    if edge == .Left || edge == .Right { return .Some(.Horizontal) }
+    .Some(.Vertical)
+}
+
+/// One step from a split to its first or second child.
+@derive(Copy, Eq)
+pub enum DockBranch { First, Second }
+
+/// Address a split or pane from the root. First means left or top.
+pub struct DockPath {
+    priv steps: Vec<DockBranch> = []
+}
+
+/// Address the root without traversing a split.
+pub fn DockPath.root() -> DockPath { DockPath {} }
+/// Build an address from steps ordered from root to descendant.
+pub fn DockPath.from_branches(move branches: Vec<DockBranch>) -> DockPath {
+    DockPath { steps:move branches }
+}
+/// Extend this address by one child.
+pub fn DockPath.push(mut path: DockPath, branch: DockBranch) { path.steps.push(branch) }
+/// Return an extended copy and leave the original address intact.
+pub fn DockPath.with(path: DockPath, branch: DockBranch) -> DockPath {
+    let next = DockPath.from_branches(path.steps.clone())
+    next.push(branch)
+    move next
+}
+/// Borrow the steps for split ratio queries and edits.
+pub fn DockPath.branches(path: DockPath) -> [DockBranch] { path.steps.view_of() }
+/// Count the splits traversed by this address.
+pub fn DockPath.depth(path: DockPath) -> u64 { path.steps.len() }
+/// Return true when this address contains no steps.
+pub fn DockPath.is_root(path: DockPath) -> bool { path.steps.is_empty() }
+
+/// Stable suffix for split and pane element keys.
+pub fn DockPath.key_suffix(path: DockPath) -> str {
+    if path.is_root() { return "root" }
+    let suffix: str = ""
+    for branch in path.steps {
+        if !suffix.is_empty() { suffix.push("-") }
+        suffix.push(if branch == .First { "0" } else { "1" })
+    }
+    move suffix
+}
+
+/// A center drop swaps or replaces a pane. Outer drops split the whole workspace.
+pub enum DockDropTarget<T> {
+    Empty
+    Leaf { pane: T, edge: DockEdge }
+    Outer(DockEdge)
+}
+
+/// Return the drop side. An empty workspace uses Center.
+pub fn DockDropTarget.edge<T>(target: DockDropTarget<T>) -> DockEdge {
+    match target {
+        .Empty => .Center
+        .Leaf { edge, .. } => edge
+        .Outer(edge) => edge
+    }
+}
+/// Copy the target pane ID for a leaf drop.
+pub fn DockDropTarget.leaf<T: std.Clone>(target: DockDropTarget<T>) -> Option<T> {
+    if target is .Leaf { pane, .. } { return .Some(pane.clone()) }
+    .None
+}
+/// Return true when the drop targets the whole workspace perimeter.
+pub fn DockDropTarget.is_outer<T>(target: DockDropTarget<T>) -> bool { target is .Outer(_) }
+/// Return true when the drop would fill an empty workspace.
+pub fn DockDropTarget.is_empty_target<T>(target: DockDropTarget<T>) -> bool { target is .Empty }
+
+/// Clamp the incoming share. Inverted limits collapse to the lower bound.
+pub fn clamp_dock_ratio(ratio: f32, min: f32, max: f32) -> f32 {
+    let lo = if min.is_finite() { std.num.clamp(min,0.0,1.0) } else { 0.05f32 }
+    let hi = if max.is_finite() { std.num.clamp(max,lo,1.0) } else { std.num.max(0.95,lo) }
+    std.num.clamp(if ratio.is_finite() { ratio } else { 0.5f32 },lo,hi)
+}
+
+priv fn dock_fraction(f: f32) -> f32 {
+    if f.is_finite() { std.num.clamp(f,0.0,0.5) } else { 0.25 }
+}
+
+/// Configure pane drop zones and the optional band around the workspace.
+@derive(Copy, Eq)
+pub struct DockZoneConfig {
+    pub edge_fraction: f32 = 0.25
+    pub outer_edge_band: f32 = 0.0
+    pub outer_edge_fraction: f32 = 0.25
+    pub leaf_split_ratio: f32 = 0.5
+    pub allow_center: bool = true
+}
+
+/// Use quarter-width edge zones and allow center drops.
+pub fn DockZoneConfig.new() -> DockZoneConfig { DockZoneConfig {} }
+/// Set the share of each pane dimension reserved for each edge, up to half.
+pub fn DockZoneConfig.edge_fraction(move c: DockZoneConfig, fraction: f32) -> DockZoneConfig {
+    c.edge_fraction = dock_fraction(fraction)
+    move c
+}
+/// Set the workspace perimeter band in points. Zero disables outer drops.
+pub fn DockZoneConfig.outer_edge_band(move c: DockZoneConfig, points: f32) -> DockZoneConfig {
+    c.outer_edge_band = if points.is_finite() { std.num.max(points,0.0) } else { 0.0 }
+    move c
+}
+/// Set the incoming pane share for a workspace split.
+pub fn DockZoneConfig.outer_edge_fraction(move c: DockZoneConfig, fraction: f32) -> DockZoneConfig {
+    c.outer_edge_fraction = clamp_dock_ratio(fraction,0.05,0.95)
+    move c
+}
+/// Set the incoming pane share for a split within a pane.
+pub fn DockZoneConfig.leaf_split_ratio(move c: DockZoneConfig, ratio: f32) -> DockZoneConfig {
+    c.leaf_split_ratio = clamp_dock_ratio(ratio,0.05,0.95)
+    move c
+}
+/// Choose whether a drop can swap or replace the target pane.
+pub fn DockZoneConfig.allow_center(move c: DockZoneConfig, allow: bool) -> DockZoneConfig {
+    c.allow_center = allow
+    move c
+}
+/// Return the edge share after accounting for disabled center drops.
+pub fn DockZoneConfig.effective_edge_fraction(c: DockZoneConfig) -> f32 {
+    if c.allow_center { dock_fraction(c.edge_fraction) } else { 0.5 }
+}
+/// Choose the incoming pane share for a resolved target.
+pub fn DockZoneConfig.split_ratio_for<T>(c: DockZoneConfig, target: DockDropTarget<T>) -> f32 {
+    let ratio = if target.is_outer() { c.outer_edge_fraction } else { c.leaf_split_ratio }
+    clamp_dock_ratio(ratio,0.05,0.95)
+}
+
+// Both far edges are inclusive. Adjacent leaves resolve in traversal order.
+priv fn dock_contains(x: f32, y: f32, w: f32, h: f32) -> bool {
+    w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 &&
+        x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0 && x <= w && y <= h
+}
+
+priv fn dock_nearest(left: f32, right: f32, top: f32, bottom: f32) -> (DockEdge,f32) {
+    let best: (DockEdge,f32) = (.Left,left)
+    if right < best.1 { best = (.Right,right) }
+    if top < best.1 { best = (.Top,top) }
+    if bottom < best.1 { best = (.Bottom,bottom) }
+    best
+}
+
+/// Leaf coordinates are local. Corners favor the nearest normalized edge,
+/// breaking ties in left, right, top, bottom order.
+pub fn hit_test_leaf(x: f32, y: f32, w: f32, h: f32, edge_fraction: f32) -> Option<DockEdge> {
+    if !dock_contains(x,y,w,h) { return .None }
+    let f = dock_fraction(edge_fraction)
+    if f <= 0.0 { return .Some(.Center) }
+    let nx = x/w
+    let ny = y/h
+    let (edge,d) = dock_nearest(nx,1.0-nx,ny,1.0-ny)
+    if d < f || (f == 0.5 && d == f) { return .Some(edge) }
+    .Some(.Center)
+}
+
+/// The perimeter band is in logical points and excludes its inner boundary.
+pub fn hit_test_outer_edge(x: f32, y: f32, w: f32, h: f32, band: f32) -> Option<DockEdge> {
+    if !band.is_finite() || band <= 0.0 || !dock_contains(x,y,w,h) { return .None }
+    let (edge,d) = dock_nearest(x,w-x,y,h-y)
+    if d < std.num.min(band,std.num.min(w,h)*0.5) { return .Some(edge) }
+    .None
+}
+
+/// Pass visible pane rectangles in tree order, or just the maximized pane
+/// covering root. The point and all rectangles share workspace coordinates.
+pub fn resolve_drop_target<T: std.Clone>(leaves: [(T,Rect)], root: Rect, point: Point,
+    config: DockZoneConfig) -> Option<DockDropTarget<T>> {
+    let x = point.x-root.x
+    let y = point.y-root.y
+    if !dock_contains(x,y,root.w,root.h) { return .None }
+    if leaves.len() == 0 { return .Some(.Empty) }
+    if hit_test_outer_edge(x,y,root.w,root.h,config.outer_edge_band) is .Some(edge) {
+        return .Some(.Outer(edge))
+    }
+    let fraction = config.effective_edge_fraction()
+    for leaf in leaves {
+        let r = leaf.1
+        if hit_test_leaf(point.x-r.x,point.y-r.y,r.w,r.h,fraction) is .Some(edge) {
+            return .Some(.Leaf { pane:leaf.0.clone(),edge })
+        }
+    }
+    .None
+}
+
+/// Compute the incoming pane bounds. A center drop covers the target.
+pub fn preview_rect(bounds: Rect, edge: DockEdge, fraction: f32) -> Rect {
+    let x = bounds.x
+    let y = bounds.y
+    let w = if bounds.w.is_finite() { std.num.max(bounds.w,0.0) } else { 0.0f32 }
+    let h = if bounds.h.is_finite() { std.num.max(bounds.h,0.0) } else { 0.0f32 }
+    let f = clamp_dock_ratio(fraction,0.0,1.0)
+    match edge {
+        .Left => Rect.new(x,y,w*f,h)
+        .Right => Rect.new(x+w*(1.0-f),y,w*f,h)
+        .Top => Rect.new(x,y,w,h*f)
+        .Bottom => Rect.new(x,y+h*(1.0-f),w,h*f)
+        .Center => Rect.new(x,y,w,h)
+    }
+}
+
+// Rune Headless dock.rs and dock/node.rs. Preorder storage keeps traversal
+// and destruction iterative even for a long chain of nested splits.
+priv enum DockEntry<T> {
+    Leaf(T)
+    Split { axis: DockAxis, ratio: f32 }
+}
+
+/// A binary tree of pane IDs with an optional maximized pane.
+pub struct DockLayout<T> {
+    priv nodes: Vec<DockEntry<T>>
+    priv zoom: Option<T>
+}
+
+/// Result of placing a pane, including any displaced or unplaced ID.
+pub enum DockOutcome<T> {
+    Inserted
+    Moved
+    Swapped
+    Replaced { previous: T }
+    NoOp
+    TargetNotFound(T)
+}
+
+/// Return true after an insertion, move, swap or replacement.
+pub fn DockOutcome.changed<T>(result: DockOutcome<T>) -> bool {
+    result is .Inserted | .Moved | .Swapped | .Replaced { .. }
+}
+/// Return true for an ignored drop. A missing target has a separate result.
+pub fn DockOutcome.is_noop<T>(result: DockOutcome<T>) -> bool { result is .NoOp }
+
+/// Create a workspace with no panes.
+pub fn DockLayout.empty<T>() -> DockLayout<T> { DockLayout<T> { nodes:[],zoom:.None } }
+/// Start a workspace with one pane filling the root.
+pub fn DockLayout.single<T>(move id: T) -> DockLayout<T> {
+    let layout = DockLayout.empty<T>()
+    layout.nodes.push(.Leaf(move id))
+    move layout
+}
+/// Return true when the workspace has no root.
+pub fn DockLayout.is_empty<T>(d: DockLayout<T>) -> bool { d.nodes.is_empty() }
+/// Count all panes, including those hidden by maximization.
+pub fn DockLayout.pane_count<T>(d: DockLayout<T>) -> u64 { (d.nodes.len()+1)/2 }
+/// Remove every pane and clear maximization.
+pub fn DockLayout.clear<T>(mut d: DockLayout<T>) {
+    d.nodes.clear()
+    d.zoom = .None
+}
+/// Replace the entire workspace with one pane.
+pub fn DockLayout.set_root<T>(mut d: DockLayout<T>, move id: T) {
+    d.clear()
+    d.nodes.push(.Leaf(move id))
+}
+/// Copy pane IDs in first-child then second-child order.
+pub fn DockLayout.panes<T: std.Clone>(d: DockLayout<T>) -> Vec<T> {
+    let ids: Vec<T> = []
+    for node in d.nodes {
+        if node is .Leaf(id) { ids.push(id.clone()) }
+    }
+    move ids
+}
+
+priv fn dock_index<T: std.Eq>(d: DockLayout<T>, id: T) -> Option<u64> {
+    for i in 0..d.nodes.len() {
+        if d.nodes[i] is .Leaf(item) && item == id { return .Some(i) }
+    }
+    .None
+}
+/// Look for a pane anywhere in the tree.
+pub fn DockLayout.contains<T: std.Eq>(d: DockLayout<T>, id: T) -> bool {
+    dock_index(d,id).is_some()
+}
+
+// Before a second child is the complete subtree of its first sibling.
+// Scan backward until every open child slot has been accounted for.
+priv fn dock_parent<T>(d: DockLayout<T>, index: u64) -> (u64,DockBranch) {
+    let i = index-1
+    if d.nodes[i] is .Split { .. } { return (i,.First) }
+    let count: u64 = 1
+    while count > 0 {
+        i -= 1
+        if d.nodes[i] is .Leaf(_) { count += 1 }
+        else { count -= 1 }
+    }
+    (i,.Second)
+}
+
+/// Return the first address matching this pane ID.
+pub fn DockLayout.find_pane<T: std.Eq>(d: DockLayout<T>, id: T) -> Option<DockPath> {
+    let .Some(index) = dock_index(d,id) else { return .None }
+    let path = DockPath.root()
+    let i = index
+    while i > 0 {
+        let (parent,branch) = dock_parent(d,i)
+        path.push(branch)
+        i = parent
+    }
+    path.steps.reverse()
+    .Some(move path)
+}
+
+priv fn dock_split_at<T>(d: DockLayout<T>, path: [DockBranch]) -> Option<u64> {
+    if d.is_empty() { return .None }
+    let i: u64 = 0
+    for branch in path {
+        if d.nodes[i] is .Leaf(_) { return .None }
+        i += 1
+        if branch == .Second {
+            let count: u64 = 1
+            while count > 0 {
+                if d.nodes[i] is .Leaf(_) { count -= 1 }
+                else { count += 1 }
+                i += 1
+            }
+        }
+    }
+    if d.nodes[i] is .Leaf(_) { .None } else { .Some(i) }
+}
+
+/// Return the first child's share, or None for a leaf or missing path.
+pub fn DockLayout.split_ratio<T>(d: DockLayout<T>, path: [DockBranch]) -> Option<f32> {
+    let .Some(i) = dock_split_at(d,path) else { return .None }
+    if d.nodes[i] is .Split { ratio, .. } { return .Some(ratio) }
+    .None
+}
+/// Set the first child's share within custom bounds. Return false for a missing split.
+pub fn DockLayout.set_ratio_in<T>(mut d: DockLayout<T>, path: [DockBranch], ratio: f32,
+    min: f32, max: f32) -> bool {
+    let .Some(i) = dock_split_at(d,path) else { return false }
+    let .Split { axis, .. } = d.nodes[i] else { return false }
+    d.nodes[i] = .Split { axis,ratio:clamp_dock_ratio(ratio,min,max) }
+    true
+}
+/// Set the first child's share between 5 and 95 percent.
+pub fn DockLayout.set_ratio<T>(mut d: DockLayout<T>, path: [DockBranch], ratio: f32) -> bool {
+    d.set_ratio_in(path,ratio,0.05,0.95)
+}
+/// Divide the addressed split equally between its children.
+pub fn DockLayout.reset_ratio<T>(mut d: DockLayout<T>, path: [DockBranch]) -> bool {
+    d.set_ratio(path,0.5)
+}
+
+/// Copy the maximized pane ID, if any.
+pub fn DockLayout.maximized<T: std.Clone>(d: DockLayout<T>) -> Option<T> { d.zoom.clone() }
+/// Return true when this pane occupies the whole workspace.
+pub fn DockLayout.is_maximized<T: std.Eq>(d: DockLayout<T>, id: T) -> bool {
+    d.zoom is .Some(current) && current == id
+}
+/// Show only this pane while preserving the split tree. Return false if absent.
+pub fn DockLayout.maximize<T: std.Eq>(mut d: DockLayout<T>, move id: T) -> bool {
+    if !d.contains(id) { return false }
+    d.zoom = .Some(move id)
+    true
+}
+/// Toggle this pane and return whether it is now maximized.
+pub fn DockLayout.toggle_maximize<T: std.Eq>(mut d: DockLayout<T>, move id: T) -> bool {
+    if d.is_maximized(id) { d.zoom = .None; return false }
+    d.maximize(move id)
+}
+/// Show the full tree and return the previously maximized pane ID.
+pub fn DockLayout.restore<T: std.Storable>(mut d: DockLayout<T>) -> Option<T> { d.zoom.take() }
+
+/// Compute all pane rectangles within the supplied bounds, ignoring maximization.
+pub fn DockLayout.all_leaf_rects<T: std.Clone>(d: DockLayout<T>, bounds: Rect) -> Vec<(T,Rect)> {
+    let out: Vec<(T,Rect)> = []
+    let pending: Vec<Rect> = [preview_rect(bounds,.Center,1.0)]
+    for node in d.nodes {
+        let r = pending.pop() ?? bounds
+        match node {
+            .Leaf(id) => out.push((id.clone(),r))
+            .Split { axis,ratio } => {
+                let share = clamp_dock_ratio(ratio,0.0,1.0)
+                if axis == .Horizontal {
+                    let w = r.w*share
+                    pending.push(Rect.new(r.x+w,r.y,r.w-w,r.h))
+                    pending.push(Rect.new(r.x,r.y,w,r.h))
+                } else {
+                    let h = r.h*share
+                    pending.push(Rect.new(r.x,r.y+h,r.w,r.h-h))
+                    pending.push(Rect.new(r.x,r.y,r.w,h))
+                }
+            }
+        }
+    }
+    move out
+}
+
+/// Compute visible pane rectangles in the order used by resolve_drop_target.
+pub fn DockLayout.leaf_rects<T: std.Eq + std.Clone>(d: DockLayout<T>, bounds: Rect) -> Vec<(T,Rect)> {
+    if d.zoom is .Some(id) && d.contains(id) { return [(id.clone(),preview_rect(bounds,.Center,1.0))] }
+    d.all_leaf_rects(bounds)
+}
+
+/// Remove a pane and promote its sibling. Removing the last pane empties the workspace.
+pub fn DockLayout.remove<T: std.Eq>(mut d: DockLayout<T>, id: T) -> bool {
+    let .Some(i) = dock_index(d,id) else { return false }
+    if i == 0 { d.clear(); return true }
+    let (parent,_) = dock_parent(d,i)
+    // Removing exactly the split and its leaf promotes the sibling subtree.
+    let write = parent
+    for read in parent+1..d.nodes.len() {
+        if read == i { continue }
+        d.nodes.swap(write,read)
+        write += 1
+    }
+    d.nodes.truncate(write)
+    if d.is_maximized(id) { d.zoom = .None }
+    true
+}
+
+/// Exchange two distinct pane IDs while preserving all split ratios.
+pub fn DockLayout.swap<T: std.Eq>(mut d: DockLayout<T>, a: T, b: T) -> bool {
+    if a == b { return false }
+    let .Some(i) = dock_index(d,a) else { return false }
+    let .Some(j) = dock_index(d,b) else { return false }
+    d.nodes.swap(i,j)
+    true
+}
+
+/// Replace a pane with an external ID and return the displaced ID.
+pub fn DockLayout.replace<T: std.Eq + std.Clone + std.Storable>(mut d: DockLayout<T>, target: T, replacement: T) -> Option<T> {
+    if d.contains(replacement) { return .None }
+    let .Some(i) = dock_index(d,target) else { return .None }
+    let next: DockEntry<T> = .Leaf(replacement.clone())
+    std.mem.swap(mut d.nodes[i],mut next)
+    if d.is_maximized(target) { d.zoom = .None }
+    if move next is .Leaf(previous) { return .Some(move previous) }
+    .None
+}
+
+priv fn dock_insert<T>(mut d: DockLayout<T>, index: u64, move entry: DockEntry<T>) {
+    let i = d.nodes.len()
+    d.nodes.push(move entry)
+    while i > index {
+        d.nodes.swap(i,i-1)
+        i -= 1
+    }
+}
+
+priv fn dock_wrap<T: std.Clone>(mut d: DockLayout<T>, index: u64, end: u64,
+    pane: T, edge: DockEdge, incoming: f32) {
+    let ratio = clamp_dock_ratio(incoming,0.05,0.95)
+    let axis = edge.axis() ?? DockAxis.Horizontal
+    let first = edge.is_first()
+    if !first { ratio = clamp_dock_ratio(1.0-ratio,0.05,0.95) }
+    dock_insert(mut d,if first { index } else { end },.Leaf(pane.clone()))
+    dock_insert(mut d,index,.Split { axis,ratio })
+    d.zoom = .None
+}
+
+/// Split a target pane or use Center to swap or replace it. The ratio belongs to the incoming pane.
+pub fn DockLayout.dock_at_leaf<T: std.Eq + std.Clone + std.Storable>(mut d: DockLayout<T>, pane: T,
+    target: T, edge: DockEdge, incoming_ratio: f32) -> DockOutcome<T> {
+    if pane == target { return .NoOp }
+    if !d.contains(target) { return .TargetNotFound(pane.clone()) }
+    if edge == .Center {
+        if d.swap(pane,target) { return .Swapped }
+        let .Some(previous) = d.replace(target,pane) else { return .NoOp }
+        return .Replaced { previous:move previous }
+    }
+    let moved = d.remove(pane)
+    let .Some(i) = dock_index(d,target) else { return .TargetNotFound(pane.clone()) }
+    dock_wrap(mut d,i,i+1,pane,edge,incoming_ratio)
+    if moved { .Moved } else { .Inserted }
+}
+
+/// Place a pane against the workspace perimeter. Center can replace a single root pane.
+pub fn DockLayout.dock_at_root<T: std.Eq + std.Clone>(mut d: DockLayout<T>, pane: T,
+    edge: DockEdge, incoming_ratio: f32) -> DockOutcome<T> {
+    if d.is_empty() { d.set_root(pane.clone()); return .Inserted }
+    if d.nodes[0] is .Leaf(current) {
+        if current == pane { return .NoOp }
+        if edge == .Center {
+            let previous = current.clone()
+            d.set_root(pane.clone())
+            return .Replaced { previous:move previous }
+        }
+    }
+    if edge == .Center { return .NoOp }
+    let moved = d.remove(pane)
+    let end = d.nodes.len()
+    dock_wrap(mut d,0,end,pane,edge,incoming_ratio)
+    if moved { .Moved } else { .Inserted }
+}
+
+/// Apply a resolved target using the supplied incoming share for splits.
+pub fn DockLayout.apply_drop<T: std.Eq + std.Clone + std.Storable>(mut d: DockLayout<T>, pane: T,
+    target: DockDropTarget<T>, incoming_ratio: f32) -> DockOutcome<T> {
+    match target {
+        .Empty => {
+            if !d.is_empty() { return .NoOp }
+            d.set_root(pane.clone())
+            .Inserted
+        }
+        .Leaf { pane:id,edge } => d.dock_at_leaf(pane,id,edge,incoming_ratio)
+        .Outer(edge) => d.dock_at_root(pane,edge,incoming_ratio)
+    }
+}
+
+/// Predict an unchanged layout, including a self-drop or a missing target pane.
+pub fn DockLayout.would_drop_be_noop<T: std.Eq>(d: DockLayout<T>, pane: T, target: DockDropTarget<T>) -> bool {
+    match target {
+        .Empty => !d.is_empty()
+        .Leaf { pane:id, .. } => id == pane || !d.contains(id)
+        .Outer(edge) => {
+            if d.is_empty() { return false }
+            if d.nodes[0] is .Leaf(id) { return id == pane }
+            edge == .Center
+        }
+    }
+}
+
+/// Visit leaves in pane order. Only splits with two surviving subtrees
+/// keep their divider. A sole surviving subtree inherits the entire slot.
+pub fn DockLayout.retain<T: std.Eq>(mut d: DockLayout<T>, keep: |T| -> bool) -> u64 {
+    if d.is_empty() { return 0 }
+    let live = Vec.filled<bool>(d.nodes.len(),false)
+    let dropped: u64 = 0
+    for i in 0..d.nodes.len() {
+        if d.nodes[i] is .Leaf(id) {
+            live[i] = keep(id)
+            if !live[i] { dropped += 1 }
+        }
+    }
+    if dropped > 0 { dock_compact(mut d,move live) }
+    if d.zoom is .Some(id) && !d.contains(id) { d.zoom = .None }
+    dropped
+}
+
+priv fn dock_compact<T>(mut d: DockLayout<T>, move live: Vec<bool>) {
+    // Reverse preorder visits both children before their parent.
+    let pending: Vec<bool> = []
+    let i = d.nodes.len()
+    while i > 0 {
+        i -= 1
+        if d.nodes[i] is .Leaf(_) { pending.push(live[i]) }
+        else {
+            let first = pending.pop() ?? false
+            let second = pending.pop() ?? false
+            live[i] = first && second
+            pending.push(first || second)
+        }
+    }
+    let write: u64 = 0
+    for read in 0..live.len() {
+        if !live[read] { continue }
+        if write != read { d.nodes.swap(write,read) }
+        write += 1
+    }
+    d.nodes.truncate(write)
+}
+
+/// Keep the first occurrence of each pane and repair invalid split ratios.
+pub fn DockLayout.sanitize_with_bounds<T: std.Eq + std.Hash + std.Clone>(mut d: DockLayout<T>,
+    min: f32, max: f32) {
+    if d.is_empty() { d.zoom = .None; return }
+    let seen = Set.new<T>()
+    let live = Vec.filled<bool>(d.nodes.len(),false)
+    for i in 0..d.nodes.len() {
+        if d.nodes[i] is .Leaf(id) { live[i] = seen.insert(id.clone()) }
+    }
+    if seen.len() != d.pane_count() { dock_compact(mut d,move live) }
+    if d.zoom is .Some(id) && !seen.contains(id) { d.zoom = .None }
+    for i in 0..d.nodes.len() {
+        if d.nodes[i] is .Split { axis,ratio } {
+            d.nodes[i] = .Split { axis,ratio:clamp_dock_ratio(ratio,min,max) }
+        }
+    }
+}
+
+/// Remove duplicate panes, clear stale maximization and constrain splits to 5 through 95 percent.
+pub fn DockLayout.sanitize<T: std.Eq + std.Hash + std.Clone>(mut d: DockLayout<T>) {
+    d.sanitize_with_bounds(0.05,0.95)
+}
+
+// Rune Kit shell/dock/runtime.rs and shell/dock.rs at 4db55851.
+// A measured pane includes divider and minimum-size effects. In gaps,
+// fall back to the proportional rectangles from the current split tree.
+priv fn dock_pointer_target<T: std.Eq + std.Clone>(d: DockLayout<T>, measured: [(T,Rect)],
+    root: Rect, point: Point, zones: DockZoneConfig) -> Option<DockDropTarget<T>> {
+    let x = point.x-root.x
+    let y = point.y-root.y
+    if !dock_contains(x,y,root.w,root.h) { return .None }
+    if d.is_empty() { return .Some(.Empty) }
+    if hit_test_outer_edge(x,y,root.w,root.h,zones.outer_edge_band) is .Some(edge) {
+        return .Some(.Outer(edge))
+    }
+    let fraction = zones.effective_edge_fraction()
+    for leaf in measured {
+        let r = leaf.1
+        if hit_test_leaf(point.x-r.x,point.y-r.y,r.w,r.h,fraction) is .Some(edge) {
+            if d.zoom is .Some(id) && id != leaf.0 { continue }
+            if d.contains(leaf.0) { return .Some(.Leaf { pane:leaf.0.clone(),edge }) }
+        }
+    }
+    let leaves = d.leaf_rects(root)
+    resolve_drop_target(leaves,root,point,zones)
+}
+
+/// Resolve a hover or release using measured pane bounds in workspace coordinates.
+/// Pass the dragged pane ID to suppress self-drops, or None for an external payload.
+pub fn DockLayout.resolve_effective_target<T: std.Eq + std.Clone>(d: DockLayout<T>, measured: [(T,Rect)],
+    root: Rect, point: Point, zones: DockZoneConfig, source: Option<T>) -> Option<DockDropTarget<T>> {
+    let resolved = dock_pointer_target(d,measured,root,point,zones)
+    let .Some(target) = move resolved else { return .None }
+    if source is .Some(id) && d.would_drop_be_noop(id,target) { return .None }
+    .Some(move target)
+}

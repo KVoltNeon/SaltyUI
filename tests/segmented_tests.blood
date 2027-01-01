@@ -111,6 +111,83 @@ test "typed segments share the theme height and skip a disabled choice in compac
     }
 }
 
+test "typed active tints follow selection and leave idle hover ink alone" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,40.0))
+    f.set_reduced_motion(true)
+    let theme = WidgetTheme.light()
+    for day in [true,false] {
+        f.begin(.{ width:240.0,height:40.0 })
+        assert f.show_actions<RangeChoice>(col().child(segmented<RangeChoice>("range",[
+            .{ name:"day", label:"Day", selected:day, message:RangeChoice.Day,
+                active_fill:0x101112ff,active_ink:0xf0f1f2ff,active_border:0x778899ff },
+            .{ name:"month", label:"Month", selected:!day, message:RangeChoice.Month }
+        ]).w(240.0)),theme)
+        f.commit()
+        assert f.scene.commands.any({ c => c is .Box { color,stroke,.. } && color == 0x101112ff && stroke == 0.0 }) == day
+        assert f.scene.commands.any({ c => c is .Box { color,stroke,.. } && color == 0x778899ff && stroke > 0.0 }) == day
+        assert f.scene.commands.any({ c => c is .Text { color,.. } && color == 0xf0f1f2ff }) == day
+        f.hover = f.path(["range","day"])
+    }
+}
+
+test "manual segmented focus defers selection until Enter or Space and respects consumed arrows" {
+    for trigger in [13u64,32] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,40.0))
+        f.focused = true
+        assert f.show_actions<RangeChoice>(col().child(segmented<RangeChoice>("range",[
+            .{ name:"day", label:"Day", selected:true, message:RangeChoice.Day },
+            .{ name:"week", label:"Week", disabled:true, message:RangeChoice.Week },
+            .{ name:"month", label:"Month", message:RangeChoice.Month }
+        ],.{ segment_manual:true }).w(240.0)))
+        f.commit()
+        let day = f.path(["range","day"])
+        let month = f.path(["range","month"])
+        let app = CalendarProbe { consume_right:true }
+        f.focus = day
+        choice_key(mut app,mut f,39)
+        assert f.focus == day && app.activations == 0
+        app.consume_right = false
+        choice_key(mut app,mut f,39)
+        assert f.focus == month && app.activations == 0 && app.choice == .Day
+        assert f.access.find(day,.RadioButton,.{ checked:true }).is_some()
+        assert f.tab_order() == [day]
+        choice_key(mut app,mut f,36)
+        assert f.focus == day && app.activations == 0
+        choice_key(mut app,mut f,35)
+        assert f.focus == month && app.activations == 0
+        choice_key(mut app,mut f,trigger)
+        assert app.activations == 1 && app.choice == .Month
+    }
+}
+
+test "RTL segments mirror the marker and hit cells while Home and End retain logical order" {
+    for width in [180.0f32,480.0] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,40.0))
+        f.enable_inspection(true)
+        let theme = WidgetTheme.light()
+        assert f.show_actions<RangeChoice>(col().child(segmented<RangeChoice>("range",[
+            .{ name:"day", label:"Day", selected:true, message:RangeChoice.Day },
+            .{ name:"week", label:"Week", disabled:true, message:RangeChoice.Week },
+            .{ name:"month", label:"Month", message:RangeChoice.Month },
+            .{ name:"more", label:"More", message:RangeChoice.More }
+        ],.{ segment_rtl:true }).w(width)),theme)
+        f.commit()
+        let day = f.path(["range","day"])
+        let month = f.path(["range","month"])
+        let more = f.path(["range","more"])
+        assert f.hit(width-1.0,14.0) == day && f.hit(1.0,14.0) == more
+        assert f.hit(width*0.625,14.0) == 0 && f.tab_order() == [day]
+        let .Some(hit) = f.target_bounds(day) else { assert false; return }
+        assert hit.x == width*0.75 && f.scene.commands.any({ c => c is .Box { rect, color, stroke, .. } &&
+            rect == hit && color == theme.surface && stroke == 0.0 })
+        f.focus = day
+        assert segment_step(f,37) == .Some(month) && segment_step(f,39) == .Some(more)
+        f.focus = month
+        assert segment_step(f,39) == .Some(day)
+        assert segment_step(f,36) == .Some(day) && segment_step(f,35) == .Some(more)
+    }
+}
+
 priv fn period_marker(mut f: Frame, ms: u64, selected: u64, theme: WidgetTheme) -> f32 {
     f.begin_at(.{ width:320.0,height:84.0 },ms*1000000)
     let periods = segmented<u64>("period",[
@@ -719,5 +796,42 @@ test "Tab reveals a checked radio below a short viewport before its first activa
             choice_key(mut app,mut f,32)
             assert app.activations == 1
         }
+    }
+}
+
+test "manual radio focus skips disabled entries and obeys group or item Enter settings" {
+    for group_return in [true,false] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,240.0))
+        f.focused = true
+        assert f.show_actions<RangeChoice>(col()
+            .child(radio_group<RangeChoice>("mode","Mode",[
+                .{ name:"day",label:"Day",message:RangeChoice.Day,selected:true },
+                .{ name:"week",label:"Week",message:RangeChoice.Week,disabled:true },
+                .{ name:"month",label:"Month",message:RangeChoice.Month,press_on_return:false }
+            ],false,.{ segment_manual:true,press_on_return:.Some(group_return) }))
+            .child(radio("solo","Solo",true,RangeChoice.More,.{ press_on_return:.Some(false) })))
+        f.commit()
+        let day = f.path(["mode","day"])
+        let month = f.path(["mode","month"])
+        let solo = f.path(["solo"])
+        let app = CalendarProbe {}
+        choice_key(mut app,mut f,9)
+        assert f.focus == day && f.tab_order() == [day,solo]
+        choice_key(mut app,mut f,13)
+        let initial = if group_return { 1u64 } else { 0u64 }
+        assert app.activations == initial
+        choice_key(mut app,mut f,40)
+        assert f.focus == month && app.activations == initial
+        choice_key(mut app,mut f,13)
+        assert app.activations == initial
+        choice_key(mut app,mut f,32)
+        assert app.activations == initial+1 && app.choice == .Month
+        choice_key(mut app,mut f,9)
+        assert f.focus == solo
+        choice_key(mut app,mut f,13)
+        assert app.activations == initial+1
+        choice_key(mut app,mut f,32)
+        assert app.activations == initial+2 && app.choice == .More
+        assert f.action<RangeChoice>(.{ kind:.Activate,data:.{ key:solo } }) == .Some(.More)
     }
 }

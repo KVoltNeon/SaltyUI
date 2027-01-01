@@ -14,6 +14,18 @@ pub struct PopoverStyle {
     pub align: Alignment = .Center
     /// Deliver an outside press to the control beneath the popover.
     pub pass_through: bool = false
+    /// Window-space placement override. The trigger still owns dismissal
+    /// and focus return. Negative dimensions clamp to zero. A zero-sized
+    /// rectangle anchors at a point.
+    pub anchor_rect: Option<Rect> = .None
+    /// Fit inside this mounted target intersected with the window.
+    /// A zero or absent key uses the whole window.
+    pub boundary: u64 = 0
+    /// Leave a pass-through toggle press to the trigger's own action.
+    pub exclude_anchor_press: bool = true
+    pub close_on_escape: bool = true
+    /// Return focus held inside the closing surface to the trigger.
+    pub focus_return: bool = true
 }
 
 // Frame.path intentionally reads the committed tree. Placement needs the
@@ -57,17 +69,9 @@ priv fn panel_cross(length: f32, room: f32) -> f32 {
 priv fn attach_panel(area: Rect, anchor: Rect, width: f32, height: f32, style: PopoverStyle) -> (Rect,Point) {
     let horizontal = style.side is .Left | .Right
     let near = style.side is .Above | .Left
-    let delta = if near { -style.gap } else { style.gap }
-    let offset = if horizontal { Point { x:delta,y:0.0 } } else { Point { x:0.0,y:delta } }
-    let align = style.align
-    let low = if horizontal { area.y } else { area.x }
-    let high = if horizontal { area.bottom() } else { area.right() }
-    let start = if horizontal { anchor.y } else { anchor.x }
-    let end = if horizontal { anchor.bottom() } else { anchor.right() }
-    let size = if horizontal { height } else { width }
-    if align == .Start && start+size > high && end-size >= low { align = .End }
-    else if align == .End && end-size < low && start+size <= high { align = .Start }
-    let box = attached_popover(area,anchor,width,height,style.side,offset,align).rect
+    // present_popover has already inset the viewport and measured the fitted body.
+    let placement = FloatingPlacement { side:style.side,align:style.align,gap:style.gap,margin:0.0 }
+    let box = placement.compute_in(anchor,width,height,area).rect
     // The requested origin stays fixed even when placement flips.
     let main = if near { 1.0f32 } else { 0.0f32 }
     let cross = if style.align == .Center { 0.5f32 } else if style.align == .End { 1.0f32 } else { 0.0f32 }
@@ -83,12 +87,15 @@ priv fn overlay_face(mut f: Frame, box: Rect, theme: WidgetTheme) {
     f.scene.stroke(inset(box,0.5),if dark { 0xffffff80 } else { 0x00000080 },theme.radius,1.0)
 }
 
-priv fn begin_modeless(mut f: Frame, trigger: u64, box: Rect, pass_through: bool, hover_card: bool) {
+priv fn begin_modeless(mut f: Frame, trigger: u64, box: Rect, style: PopoverStyle, hover_card: bool) {
+    let pass_through = style.pass_through
     let layer = PopupScope { trigger,parent:f.popup_trigger(),bounds:box,modal:false,restore:trigger,
+        exclude_anchor_press:style.exclude_anchor_press,close_on_escape:style.close_on_escape,
         modeless:true,pass_through,first:f.order.len(),before:0,after:0 }
     if hover_card {
         for key in f.order { if !f.tab_exclusions.contains(key) { layer.restore = key } }
     }
+    if !style.focus_return { layer.restore = 0 }
     if f.last_popup is .Some(old) && old.modeless && old.trigger == trigger {
         if old.pass_through == pass_through { layer.outside = old.outside }
     }
@@ -162,15 +169,27 @@ pub fn Frame.popover_actions<T: std.Json>(mut f: Frame, trigger: [str], open: bo
 }
 
 priv fn present_popover<T: std.Json>(mut f: Frame, trigger: [str], open: bool, label: str,
-    move body: El, theme: WidgetTheme, style: PopoverStyle, hover_card: bool, timed: bool) -> bool {
+    move body: El, theme: WidgetTheme, style: PopoverStyle, hover_card: bool, timed: bool,
+    min_width: f32 = 200.0, max_width: f32 = 320.0, described_by: bool = false) -> bool {
     if f.failure.is_some() { return false }
     let key = overlay_trigger(f,trigger)
-    let .Some(anchor) = f.target_bounds(key) else { return true }
-    let area = inset(f.bounds,8.0)
-    let live = open && !anchor.is_empty() && !area.is_empty() && (!hover_card || f.access.actionable(key))
+    let .Some(target) = f.target_bounds(key) else { return true }
+    let anchor = style.anchor_rect ?? target
+    let boundary = if style.boundary != 0 && f.target_bounds(style.boundary) is .Some(rect) {
+        rect.intersect(f.bounds)
+    } else { f.bounds }
+    let area = inset(boundary,8.0)
+    let live = open && !target.is_empty() && !area.is_empty() && (!hover_card || f.access.actionable(key))
     disclosure(mut f.access,key,live)
     let progress = overlay_progress(mut f,key,live,timed)
     if !live && progress <= 0.0 { return true }
+    // Rune el/anchor.rs explicit_target clamps before computing the far edges.
+    if anchor.w.is_finite() && anchor.w < 0.0 { anchor.w = 0.0 }
+    if anchor.h.is_finite() && anchor.h < 0.0 { anchor.h = 0.0 }
+    if !finite_rect(anchor) {
+        f.failure = bad_view(label,"popover","Supply a finite anchor rectangle")
+        return false
+    }
     if !has_name(label) || !style.width.is_finite() || style.width < 0.0 || !style.padding.is_finite() ||
         style.padding < 0.0 || !style.gap.is_finite() || style.gap < 0.0 {
         f.failure = bad_view(label,"popover","Supply a name and finite nonnegative size, padding and gap")
@@ -182,7 +201,8 @@ priv fn present_popover<T: std.Json>(mut f: Frame, trigger: [str], open: bool, l
     f.paint_only = quiet || !live
     let root = col().pad(style.padding).clip().child(move body)
     let horizontal = style.side is .Left | .Right
-    let requested = if style.width > 0.0 { style.width } else { 320.0f32 }
+    let minimum = positive_size(min_width)
+    let requested = if style.width > 0.0 { style.width } else { std.num.max(minimum,positive_size(max_width)) }
     let width = std.num.min(area.w,requested)
     // A closing disclosure restores its header during preparation. Give
     // it the focus from this layer while leaving page editors alone.
@@ -192,7 +212,7 @@ priv fn present_popover<T: std.Json>(mut f: Frame, trigger: [str], open: bool, l
     }
     prepare_root(mut f,mut root,width,theme,key)
     if f.failure.is_none() {
-        let desired = if style.width == 0.0 { std.num.clamp(root.natural_w,200.0,320.0) } else { requested }
+        let desired = if style.width == 0.0 { std.num.clamp(root.natural_w,minimum,requested) } else { requested }
         width = if horizontal { panel_length(desired,anchor.x-area.x,area.right()-anchor.right(),style.gap) }
             else { panel_cross(desired,area.w) }
         measure_el_height(mut f,mut root,width,theme)
@@ -201,8 +221,16 @@ priv fn present_popover<T: std.Json>(mut f: Frame, trigger: [str], open: bool, l
         let (box,pivot) = attach_panel(area,anchor,width,height,style)
         let zoom = if progress < 1.0 && zoomable(root) { 0.96+0.04*progress } else { 1.0f32 }
         let moved = around(box,pivot,zoom)
-        if !f.paint_only { begin_modeless(mut f,key,moved,style.pass_through,hover_card) }
+        if !f.paint_only { begin_modeless(mut f,key,moved,style,hover_card) }
         if !box.is_empty() && overlay_role(mut f,key,.Dialog,label,moved) {
+            // Rune's open hover card takes precedence over ordinary help.
+            // Exit paint has no semantic surface or description link.
+            if described_by && !f.paint_only {
+                if f.access.descriptions.find_index({ entry => entry.0 == key }) is .Some(i) {
+                    let _ = f.access.descriptions.try_remove(i)
+                }
+                f.access.descriptions.push((key,label.clone()))
+            }
             let first = f.scene.len()
             overlay_face(mut f,box,theme)
             zoom_popover(mut f,root,box,pivot,zoom,theme,key)
@@ -218,7 +246,7 @@ priv fn present_popover<T: std.Json>(mut f: Frame, trigger: [str], open: bool, l
 pub enum DialogPlacement { Center, Left, Right }
 
 /// A zero width uses 480 DIP for a dialog or 300 for a drawer. The viewport
-/// limits the final size. Alert dialogs ignore presses on the scrim.
+/// limits the final size. Alert dialogs ignore scrim presses by default.
 @derive(Copy)
 pub struct DialogStyle {
     pub placement: DialogPlacement = .Center
@@ -228,7 +256,25 @@ pub struct DialogStyle {
     pub alert: bool = false
     /// Defaults to visible in a dialog, hidden in a drawer.
     pub close_button: Option<bool> = .None
-    /// Let a horizontal drag from the outer 24 DIP activate a drawer trigger.
+    /// Disable dialog dismissal while an action runs. Drawers omit the
+    /// disabled close button but can still be opened from the edge.
+    pub close_disabled: bool = false
+    /// Override scrim dismissal independently of the dialog's accessible role.
+    pub outside_dismiss: Option<bool> = .None
+    /// Drawer width as a fraction of the viewport is capped at this value.
+    /// Finite values clamp to 0.1 through 1.0.
+    pub max_fraction: f32 = 0.85
+    /// Drawer activation strip in DIP. Invalid widths fall back to 24.
+    pub edge_width: f32 = 24.0
+    /// Travel and velocity thresholds for opening and dismissing a drawer.
+    pub fling: FlingRule = .{}
+    /// Leave Escape to the host when false. Centered dialogs keep their
+    /// focus trap and independent scrim policy.
+    pub close_on_escape: bool = true
+    /// Committed background key to focus on close. Zero keeps the
+    /// dialog trigger or the drawer's previous focus.
+    pub focus_return: u64 = 0
+    /// Let a horizontal drag from the edge activate a drawer trigger.
     /// A drag back toward the edge dismisses the open drawer.
     pub edge_drag: bool = false
     /// A center-relative offset enables header dragging in a centered dialog.
@@ -257,8 +303,8 @@ priv fn modal_content<T: std.Json>(title: str, move body: El, close: T, theme: W
     let trim = if drawer { 0.0f32 } else { std.num.min(2.0,pad) }
     let header = row().named("header").pad(if drawer { 0.0 } else { pad-trim })
         .align(.Start,.Start).child(col().pad(trim).grow().child(move heading))
-    if style.close_button ?? !drawer {
-        header.push(overlay_close<T>(close,20.0,4.0))
+    if (style.close_button ?? !drawer) && !(drawer && style.close_disabled) {
+        header.push(overlay_close<T>(close,20.0,4.0).disabled(style.close_disabled))
     }
     // The drawer already translates its entire panel on one spring.
     if drawer { return col().clip().pad(pad).gap(12.0).child(header.motion(.Still)).child(move body) }
@@ -281,7 +327,8 @@ priv fn modal_position(bounds: Rect, style: DialogStyle, progress: f32) -> Rect 
     if style.placement == .Center {
         return dialog_box(inset(bounds,16.0),if style.width > 0.0 { style.width } else { 480.0 },style.height)
     }
-    let width = std.num.min(bounds.w*0.85,if style.width > 0.0 { style.width } else { 300.0 })
+    let cap = if style.max_fraction.is_finite() { std.num.clamp(style.max_fraction,0.1,1.0) } else { 0.85f32 }
+    let width = std.num.min(bounds.w*cap,if style.width > 0.0 { style.width } else { 300.0 })
     let x = if style.placement == .Left { bounds.x-width*(1.0-progress) } else { bounds.right()-width*progress }
     Rect.new(x,bounds.y,width,bounds.h)
 }
@@ -301,13 +348,17 @@ priv fn present_modal<T: std.Json>(mut f: Frame, trigger: [str], open: bool, tit
     let key = overlay_trigger(f,trigger)
     let .Some(anchor) = f.target_bounds(key) else { return true }
     let drawer = style.placement != .Center
-    let edge = drawer && style.edge_drag && !style.alert && !anchor.is_empty() && !f.paint_only &&
+    let edge = drawer && style.edge_drag && !(open && style.close_disabled) && !style.alert && !anchor.is_empty() && !f.paint_only &&
         f.access.entry(key) is .Some(node) && node.role == semantic_role(.Button) && f.access.actionable(key)
-    let drag = edge && f.drawer_grab.key == key && f.drawer_grab.open == open && f.drawer_grab.active
-    let progress = overlay_progress(mut f,key,open || drag)
     let zone = DrawerZone { key,open,width:modal_position(f.bounds,style,1.0).w,
+        fling:style.fling,edge_width:if style.edge_width.is_finite() && style.edge_width > 0.0 { style.edge_width } else { 24.0 },
         sign:if style.placement == .Left { 1.0 } else { -1.0 } }
-    let (position,scrim) = if drawer { drawer_position(mut f,zone,progress) }
+    // A changed edge or dismissal lock invalidates capture on this paint,
+    // before commit_drawer retires the grab and suppresses the release.
+    let drag = edge && f.drawer_grab.key == key && f.drawer_grab.open == open &&
+        f.drawer_grab.sign == zone.sign && f.drawer_grab.active
+    let progress = overlay_progress(mut f,key,open || drag)
+    let (position,scrim) = if drawer { drawer_position(mut f,zone,progress,drag) }
         else if sheet.is_some() { slide_progress(mut f,key,open,progress) } else { (progress,progress) }
     if edge && !open { f.drawers.push(zone) }
     if !open && !drag && progress <= 0.0 { return true }
@@ -324,7 +375,7 @@ priv fn present_modal<T: std.Json>(mut f: Frame, trigger: [str], open: bool, tit
         box.y += shift.y
     }
     if sheet is .Some(panel) {
-        let (bounds,opacity) = sheet_position(mut f,key,panel,position,style.alert)
+        let (bounds,opacity) = sheet_position(mut f,key,panel,position,style.alert || style.close_disabled)
         box = bounds
         scrim *= opacity
     }
@@ -350,8 +401,13 @@ priv fn present_modal<T: std.Json>(mut f: Frame, trigger: [str], open: bool, tit
                 let modal = layer
                 modal.bounds = f.bounds.intersect(box)
                 modal.alert = style.alert
+                modal.close_disabled = style.close_disabled
+                modal.outside_dismiss = style.outside_dismiss
+                if !drawer && sheet.is_none() { modal.close_on_escape = style.close_on_escape }
                 modal.auto_focus = true
-                if drawer {
+                if style.focus_return != 0 {
+                    modal.restore = style.focus_return
+                } else if drawer {
                     modal.restore = if f.last_popup is .Some(old) && old.trigger == key { old.restore } else { restore }
                 }
                 block_pointer(mut f,box,.None,[],false,if sheet.is_some() { key } else { 0 })

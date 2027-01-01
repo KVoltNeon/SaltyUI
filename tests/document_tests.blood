@@ -11,7 +11,7 @@ test "deletion follows combining sequences and supplementary scalars" {
     assert d.edit(back, mut out)
     assert d.line(0).is_empty()
     d.undo()
-    assert d.line(0) == "a\u{301}"
+    assert d.line(0) == "a\u{301}🦊" && !d.can_undo()
     d.redo()
     assert d.text() == "\n東京"
 }
@@ -36,23 +36,24 @@ test "undoing a deletion restores the original collapsed caret and the next edit
     }
 }
 
-test "empty boundary deletions leave the last 64 undo steps and redo branch intact" {
+test "empty boundary deletions leave the last 128 undo steps and redo branch intact" {
     let text = ""
-    for _ in 0..65 { text.push("é") }
+    for _ in 0..129 { text.push("é") }
     let d = Document.new(text)
+    assert d.history_capacity() == 128
     d.select(text.len(),false)
     let out = Commands.new()
     let back = Event {kind:.KeyDown,data:.{key:8}}
-    for _ in 0..66 { assert d.edit(back,mut out) }
+    for _ in 0..130 { d.break_history_group(); assert d.edit(back,mut out) }
     assert d.text().is_empty()
-    for _ in 0..64 {
+    for _ in 0..128 {
         assert d.can_undo()
         d.undo()
         assert d.caret() == d.text().len() && d.selected().is_empty()
     }
-    assert !d.can_undo() && d.caret() == 128 && d.can_redo()
+    assert !d.can_undo() && d.caret() == 256 && d.can_redo()
     assert d.edit(.{kind:.KeyDown,data:.{key:46}},mut out) && d.can_redo()
-    for _ in 0..64 { d.redo() }
+    for _ in 0..128 { d.redo() }
     assert d.text().is_empty() && !d.can_redo()
 }
 
@@ -132,9 +133,161 @@ test "find respects whole words, graphemes, line normalization and the original 
     assert Document.new("ＡＰＩ　ｶﾞ").find("api ガ") == [(0u64,18u64)]
     assert Document.new("ＡＰＩ").find("API",true).is_empty()
     assert Document.new("և").find("ւ") == [(0u64,2u64)]
+    assert Document.new("ﬃ\u{fe0f}f").find("f") == [(0u64,6u64),(6,7)]
+    assert Document.new("ﬃ\u{fe0f}").find("ffi").is_empty()
     assert Document.new("αcat catβ 1cat cat_").find("cat",false,true).is_empty()
     assert Document.new("éée").find("ée") == [(2u64,5u64)]
     assert Document.new("ᾳ").find("ι") == [(0u64,3u64)]
     assert Document.new("İ I\u{307} I").find("i",false,false,"tr-TR") == [(0u64,2u64),(3,6)]
     assert Document.new("I").find("ı",false,false,"az") == [(0u64,1u64)]
+    assert Document.new("I").find("ı",false,false,"tr_TR") == [(0u64,1u64)]
+    assert Document.new("I").find("ı",false,false,"az_Latn") == [(0u64,1u64)]
+}
+
+test "find bar status distinguishes hidden, unknown, inactive and clamped match counts" {
+    let bar = FindBar {}
+    assert find_status(bar,"query").is_none()
+    bar.total = .Some(0)
+    assert find_status(bar,"").is_none()
+    assert find_status(bar,"query") == .Some(("No matches",true))
+    bar.total = .Some(12)
+    assert find_status(bar,"query") == .Some(("0 of 12",false))
+    bar.active = .Some(2)
+    assert find_status(bar,"query") == .Some(("3 of 12",false))
+    bar.active = .Some(std.u64.MAX)
+    assert find_status(bar,"query") == .Some(("12 of 12",false))
+    bar.status_text = .Some("Recherche")
+    assert find_status(bar,"") == .Some(("Recherche",false))
+    bar.status_text = .Some("")
+    assert find_status(bar,"query").is_none()
+}
+
+test "localized find counts keep the no-match warning and follow catalog argument order" {
+    let bar = FindBar { total:.Some(0),no_matches:"Keine Treffer",match_count:"{{current}} von {{total}}" }
+    assert find_status(bar,"query") == .Some(("Keine Treffer",true))
+    bar.active = .Some(2)
+    bar.total = .Some(12)
+    assert find_status(bar,"query") == .Some(("3 von 12",false))
+    assert find_count(bar,"88","88") == "88 von 88"
+    bar.match_count = "{{total}} 件中 {{current}} 件目"
+    assert find_status(bar,"query") == .Some(("12 件中 3 件目",false))
+    bar.status_text = .Some("Custom")
+    assert find_status(bar,"") == .Some(("Custom",false))
+}
+
+test "named find bars isolate button routes and restore defaults for empty keys" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,480.0,180.0))
+    let theme = WidgetTheme.light()
+    let a = f.find_bar(Field.new(70,"x"),1u64,2u64,3u64,
+        .{ root_key:"first",input_key:"custom-query",previous_key:"before",next_key:"after",close_key:"dismiss",
+            status_key:"matches",total:.Some(1) },theme)
+    let b = f.find_bar(Field.new(71,"y"),4u64,5u64,6u64,
+        .{ root_key:"second",next_key:"",status_key:"",total:.Some(2) },theme)
+    assert f.show_actions<u64>(col().child(move a).child(move b),theme)
+    f.commit()
+    assert f.access.find(f.path(["first","matches"]),.Status).is_some()
+    assert f.access.find(f.path(["second","status"]),.Status).is_some()
+    let after = f.path(["first","after"])
+    let next = f.path(["second","next"])
+    assert f.action<u64>(.{ kind:.Activate,data:.{ key:after } }) == .Some(2)
+    assert f.action<u64>(.{ kind:.Activate,data:.{ key:next } }) == .Some(5)
+}
+
+test "floating find bar keeps an independent status and disables its controls together" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,780.0,140.0))
+    let query = Field.new(70,"needle")
+    let theme = WidgetTheme.light()
+    let bar = f.find_bar(query,1u64,2u64,3u64,.{ total:.Some(12),active:.Some(2),disabled:true },theme)
+    assert bar.width == 340.0 && bar.px == 4.0 && bar.py == 4.0 && bar.shade == theme.shadow
+    assert f.show_actions<u64>(col().child(move bar),theme)
+    f.commit()
+    assert f.access.find(f.path(["status"]),.Status).is_some()
+    for name in ["prev","next","close"] {
+        assert f.access.find(f.path([name]),.Button,.{ disabled:true }).is_some()
+    }
+    assert f.tab_order().is_empty()
+}
+
+test "prepared search reuses ranges across Unicode and ASCII without trimming or normalizing" {
+    let mode = Fold.for_language("en-US")
+    let scratch = FoldScratch.new()
+    let search = FoldSearcher.new(mode,"cafe")
+    assert search.fold() == mode && !search.is_empty()
+    let hits: Vec<(u64,u64)> = [(20,21)]
+    search.find_into("Café",mut scratch,mut hits)
+    search.find_into("xCAFE",mut scratch,mut hits)
+    search.find_into("",mut scratch,mut hits)
+    search.find_into("cafe\u{301}",mut scratch,mut hits)
+    assert hits == [(20u64,21u64),(0,5),(1,5),(0,6)]
+    assert search.contains("CAFÉ",mut scratch) && !search.contains("tea",mut scratch)
+    assert mode.find("a\r\nb","b") == [(3u64,4u64)]
+    assert mode.contains("Café"," cafe ") && mode.contains(""," \t")
+    let spaces = FoldSearcher.new(mode," cafe ")
+    assert !spaces.contains("Café",mut scratch)
+    assert spaces.find(" café ",mut scratch) == [(0u64,7u64)]
+    let empty = FoldSearcher.new(mode,"")
+    assert empty.is_empty() && !empty.contains("Café",mut scratch)
+    assert empty.find("Café",mut scratch).is_empty()
+    let dotless = FoldSearcher.new(Fold.for_language("tr"),"ı")
+    assert dotless.find("İ I",mut scratch) == [(3u64,4u64)]
+}
+
+test "document history tracks edits across travel and preserves selection on clear" {
+    let d = Document.new("")
+    for _ in 0..130 { d.replace("a") }
+    assert d.history_group_id() == 130
+    d.undo()
+    d.redo()
+    assert d.history_group_id() == 130
+    d.undo()
+    d.replace("é")
+    assert d.history_group_id() == 131 && !d.can_redo()
+    d.undo()
+    let (past,future) = d.history_len()
+    assert past == 127 && future == 1
+    d.select(4,false)
+    d.select(1,true)
+    d.clear_history()
+    d.undo()
+    d.redo()
+    assert d.caret() == 1 && d.selected() == "aaa" && d.text().len() == 129
+    assert d.history_group_id() == 0 && !d.can_redo() && !d.can_undo()
+}
+
+// Rune Edit history_tests.rs coalesced_typing_deletes_linebreaks_and_cloned_frame_isolation.
+test "forward deletion plus typing and backward deletion form separate reversible runs" {
+    let d = Document.new("base")
+    let out = Commands.new()
+    d.select(4,false)
+    assert d.edit(.{kind:.Text,data:.{},text:" hello\nworld"},mut out)
+    d.select(5,false)
+    for _ in 0..2 { assert d.edit(.{kind:.KeyDown,data:.{key:46}},mut out) }
+    assert d.text() == "base llo\nworld" && d.history_group_id() == 2
+    for letter in ["H","E"] { assert d.edit(.{kind:.Text,data:.{},text:letter.clone()},mut out) }
+    assert d.text() == "base HEllo\nworld" && d.history_group_id() == 2
+    for _ in 0..2 { assert d.edit(.{kind:.KeyDown,data:.{key:8}},mut out) }
+    assert d.text() == "base llo\nworld" && d.history_group_id() == 3
+    d.undo()
+    assert d.text() == "base HEllo\nworld" && d.caret() == 7
+    d.undo()
+    assert d.text() == "base hello\nworld" && d.caret() == 5
+    d.undo()
+    assert d.text() == "base"
+    for _ in 0..3 { d.redo() }
+    assert d.text() == "base llo\nworld" && d.caret() == 5
+}
+
+test "word deletion starts a fresh group then accepts single deletions and typing" {
+    let d = Document.new("one two!")
+    let out = Commands.new()
+    d.select(8,false)
+    assert d.edit(.{kind:.KeyDown,data:.{key:8}},mut out)
+    assert d.edit(.{kind:.KeyDown,data:.{key:8,modifiers:2}},mut out)
+    assert d.edit(.{kind:.KeyDown,data:.{key:8}},mut out)
+    assert d.edit(.{kind:.Text,data:.{},text:"X"},mut out)
+    assert d.history_group_id() == 2 && d.text() == "oneX"
+    d.undo()
+    assert d.text() == "one two" && d.caret() == 7
+    d.undo()
+    assert d.text() == "one two!" && d.caret() == 8
 }

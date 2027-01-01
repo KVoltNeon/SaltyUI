@@ -1,0 +1,297 @@
+namespace salty
+
+// Rune 4db55851, rune-spell/src/{lib,pause}.rs and rune-el/src/look_up.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+/// Prepare a system Look Up term within the 1024-byte Foundation IPC
+/// limit. Count from the first non-space scalar and omit trailing space.
+pub fn sanitize_lookup_term(raw: str) -> Option<str> {
+    let chars = std.text.chars(raw)
+    let start = 0u64
+    let end = 0u64
+    while chars.next() is .Some(c) {
+        if end == 0 && std.text.is_whitespace(c) {
+            start = chars.at
+            continue
+        }
+        if chars.at-start > 1024 { break }
+        if !std.text.is_whitespace(c) { end = chars.at }
+    }
+    if end == 0 { return .None }
+    .Some(raw[start..end].clone())
+}
+
+// Rune 4db55851 rune-runtime/src/runtime/api/host_ext.rs.
+pub enum LookUpAnchor { Key(str), Point(f32,f32), Rect(Rect) }
+
+pub struct LookUpRequest {
+    pub term: str
+    pub anchor: LookUpAnchor
+    pub rect: Option<Rect> = .None
+}
+
+/// Headless transaction queue. Drain after committing the handler's frame
+/// so a key mounted by that handler can supply the popover bounds.
+pub struct HeadlessLookUp {
+    priv pending: Vec<LookUpRequest> = []
+}
+
+pub fn HeadlessLookUp.look_up(mut q: HeadlessLookUp, term: str, move anchor: LookUpAnchor) {
+    if sanitize_lookup_term(term) is .Some(clean) {
+        q.pending.push(.{ term:clean.clone(), anchor:move anchor })
+    }
+}
+
+priv fn lookup_anchor_rect(f: Frame, anchor: LookUpAnchor, zoom: f32) -> Option<Rect> {
+    if !zoom.is_finite() || zoom <= 0.0 { return .None }
+    let r = match anchor {
+        .Key(path) => {
+            let key = f.path(path.split("/"))
+            if key == 0 { return .None }
+            if f.target_bounds(key) is .Some(bounds) { bounds }
+            else if f.access.entry(key) is .Some(node) { Rect.new(node.x,node.y,node.width,node.height) }
+            else { return .None }
+        }
+        .Point(x,y) => Rect.new(x,y,0.0,0.0)
+        .Rect(bounds) => bounds
+    }
+    if !r.x.is_finite() || !r.y.is_finite() || !r.w.is_finite() || !r.h.is_finite() { return .None }
+    .Some(Rect.new(r.x*zoom,r.y*zoom,std.num.max(0.0,r.w)*zoom,std.num.max(0.0,r.h)*zoom))
+}
+
+pub fn HeadlessLookUp.take_look_up_requests(mut q: HeadlessLookUp, f: Frame, zoom: f32 = 1.0) -> Vec<LookUpRequest> {
+    let requests = std.mem.replace(mut q.pending,[])
+    for i in 0..requests.len() {
+        let rect = lookup_anchor_rect(f,requests[i].anchor,zoom)
+        requests[i].rect = rect
+    }
+    move requests
+}
+
+priv fn spell_tag(tag: str) -> str {
+    std.text.ascii_lower_str(tag.trim()).replace("_","-")
+}
+
+/// English spell dictionary label. Preserve the original tag when no
+/// dialect name applies, as in Rune's Linux backend.
+pub fn spell_language_name(tag: str) -> str {
+    match spell_tag(tag) {
+        "ar-001" => "Modern Standard Arabic"
+        "de-at" => "Austrian German"
+        "de-ch" => "Swiss High German"
+        "en-au" => "Australian English"
+        "en-ca" => "Canadian English"
+        "en-gb" => "British English"
+        "en-us" => "American English"
+        "es-419" => "Latin American Spanish"
+        "es-es" => "European Spanish"
+        "es-mx" => "Mexican Spanish"
+        "fa-af" => "Dari"
+        "fr-ca" => "Canadian French"
+        "fr-ch" => "Swiss French"
+        "nl-be" => "Flemish"
+        "pt-br" => "Brazilian Portuguese"
+        "pt-pt" => "European Portuguese"
+        "ro-md" => "Moldavian"
+        "sw-cd" => "Congo Swahili"
+        "zh-hans" => "Simplified Chinese"
+        "zh-hant" => "Traditional Chinese"
+        _ => tag.clone()
+    }
+}
+
+// Dictionary ranking differs from locale negotiation. Only the complete
+// primary subtag may match, and a bare dictionary beats a sibling dialect.
+priv fn spell_match(tags: [str], requested: str) -> Option<u64> {
+    let key = spell_tag(requested)
+    if key.is_empty() || key.starts_with("-") { return .None }
+    let base = key.split("-")[0].clone()
+    let bare: Option<u64> = .None
+    let regional: Option<u64> = .None
+    for i in 0..tags.len() {
+        let tag = tags[i]
+        if tag == key { return .Some(i) }
+        if tag == base && bare.is_none() { bare = .Some(i) }
+        if regional.is_none() && !tag.is_empty() && tag.split("-")[0] == base { regional = .Some(i) }
+    }
+    if bare.is_some() { bare } else { regional }
+}
+
+/// Return original dictionary tags in priority order. Explicit choices
+/// may include several dialects. Defaults use one per language and add
+/// US English when no English dictionary was selected.
+pub fn resolve_spell_languages(available: [str], chosen: [str], preferred: [str]) -> Vec<str> {
+    let tags: Vec<str> = []
+    for tag in available { tags.push(spell_tag(tag)) }
+    let found: Vec<str> = []
+    let seen: Vec<str> = []
+    for choice in chosen {
+        if spell_match(tags,choice) is .Some(i) && !seen.contains(tags[i]) {
+            seen.push(tags[i].clone())
+            found.push(available[i].clone())
+        }
+    }
+    if !found.is_empty() { return move found }
+    for preference in preferred {
+        if spell_match(tags,preference) is .Some(i) {
+            let base = tags[i].split("-")[0].clone()
+            if !seen.contains(base) {
+                seen.push(move base)
+                found.push(available[i].clone())
+            }
+        }
+    }
+    if !seen.contains("en") && tags.find_index({ tag => tag == "en-us" }) is .Some(i) {
+        found.push(available[i].clone())
+    }
+    move found
+}
+
+// Rune 4db55851 rune-runtime/src/runtime/input/field_menu.rs.
+/// Apply a dictionary menu pick to the resolved active tags. The last
+/// active dictionary cannot be unchecked through the language menu.
+pub fn toggle_spell_language(available: [str], current: [str], tag: str) -> Option<Vec<str>> {
+    if current.len() == 1 && current[0] == tag { return .None }
+    if available.find_index({ candidate => candidate == tag }).is_none() { return .None }
+    let next: Vec<str> = []
+    let removed = false
+    for active in current {
+        if !removed && active == tag { removed = true }
+        else { next.push(active.clone()) }
+    }
+    if !removed { next.push(tag.clone()) }
+    .Some(move next)
+}
+
+/// A plain field's spelling menu retains the original byte range and word
+/// across asynchronous suggestion delivery. The host owns the dictionary.
+pub struct SpellingAction {
+    priv key: u64
+    priv start: u64
+    priv end: u64
+    priv word: str
+}
+
+priv fn spell_editable(field: Field, start: u64, end: u64, skipped: [(u64,u64)]) -> bool {
+    if field.read_only || field.masked || field.composing() || field.spin || start >= end { return false }
+    let text = field.document.text()
+    if end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) { return false }
+    for span in skipped { if span.0 < end && start < span.1 { return false } }
+    safe_edge(text,start,false) == start && safe_edge(text,end,false) == end
+}
+
+/// Supply the current checker ranges in UTF-8 bytes. A hit at the end of
+/// a word belongs to that word, as in rune-spell's misspelled_at.
+pub fn Field.misspelled_at(field: Field, at: u64, ranges: [(u64,u64)],
+    skipped: [(u64,u64)] = []) -> Option<SpellingAction> {
+    for span in ranges {
+        let (a,b) = span
+        if a <= at && at <= b && spell_editable(field,a,b,skipped) {
+            return .Some(.{ key:field.key,start:a,end:b,word:field.document.text()[a..b].clone() })
+        }
+    }
+    .None
+}
+
+/// Filter the backend's ordered suggestions without changing its ranking.
+pub fn SpellingAction.suggestions(action: SpellingAction, candidates: [str]) -> Vec<str> {
+    let found: Vec<str> = []
+    let letters = 0u64
+    let chars = std.text.chars(action.word)
+    while chars.next() is .Some(c) {
+        if std.text.is_whitespace(c) { letters = 0 }
+        else if std.text.is_alphabetic(c) { letters += 1 }
+        if letters == 2 { break }
+    }
+    if letters < 2 { return move found }
+    for item in candidates {
+        if item == action.word { continue }
+        found.push(item.clone())
+        if found.len() == 5 { break }
+    }
+    move found
+}
+
+priv fn SpellingAction.is_current(action: SpellingAction, field: Field, skipped: [(u64,u64)]) -> bool {
+    field.key == action.key && spell_editable(field,action.start,action.end,skipped)
+        && field.document.text()[action.start..action.end] == action.word
+}
+
+/// Check the live field again before learning a word.
+pub fn SpellingAction.current_word(action: SpellingAction, field: Field,
+    skipped: [(u64,u64)] = []) -> Option<str> {
+    if !action.is_current(field,skipped) { return .None }
+    .Some(action.word.clone())
+}
+
+pub fn SpellingAction.replace(action: SpellingAction, mut field: Field, frame: Frame,
+    suggestion: str, skipped: [(u64,u64)] = []) -> bool {
+    if !editor_focus(frame,field.key) || !action.is_current(field,skipped) { return false }
+    let value = field_text(suggestion,field.rows > 0)
+    if value.is_empty() || value == action.word { return false }
+    field.upstream = .None
+    // Rune's field_menu_pick_impl selects the checked word before paste.
+    // This also restores the word selection when undoing the correction.
+    field.document.select(action.start,false)
+    field.document.select(action.end,true)
+    document_replace_span(mut field.document,action.start,action.end,value,false)
+    true
+}
+
+/// One watch per focused spellchecked field. Use Frame.path for the key.
+/// Keep secure fields out of the checker and discard the watch on blur.
+pub struct SpellWatch {
+    priv field: Option<u64> = .None
+    priv fingerprint: u64 = 0
+    priv anchor: u64 = 0
+    priv caret: u64 = 0
+    priv deadline: Option<f64> = .None
+    priv pending: bool = false
+    priv seen: u64 = 0
+}
+
+/// Observe the current UTF-8 byte selection at paint time. The returned
+/// byte identifies the word to leave unmarked while typing. Pass the same
+/// checker delivery counter to observe and tick.
+pub fn SpellWatch.observe(mut w: SpellWatch, field: u64, text: str, anchor: u64, caret: u64,
+    now: f64, arrivals: u64 = 0) -> Option<u64> {
+    let fingerprint = std.hash.xxh64(text,0)
+    let changed = w.fingerprint != fingerprint
+    if w.field != .Some(field) {
+        w.field = .Some(field)
+        w.seen = arrivals
+        w.deadline = .None
+        w.pending = false
+    } else if changed {
+        let due = now + 1.0
+        w.pending = now.is_finite() && due.is_finite()
+        w.deadline = if w.pending { .Some(due) } else { .None }
+    } else if w.anchor != anchor || w.caret != caret {
+        w.deadline = .None
+        w.pending = false
+    }
+    w.fingerprint = fingerprint
+    w.anchor = anchor
+    w.caret = caret
+    if anchor == caret && w.deadline.is_some() { .Some(caret) } else { .None }
+}
+
+/// Return the next one-shot wake in seconds and whether a redraw is due.
+/// A previous timer firing early cannot expire a newer typing pause.
+pub fn SpellWatch.tick(mut w: SpellWatch, now: f64, arrivals: u64 = 0) -> (Option<f64>,bool) {
+    if w.field.is_none() { return (.None,false) }
+    let fresh = arrivals != w.seen
+    w.seen = arrivals
+    if now.is_finite() && w.deadline is .Some(due) {
+        if now >= due {
+            w.deadline = .None
+            w.pending = false
+            return (.None,true)
+        }
+        if w.pending {
+            w.pending = false
+            return (.Some(due),fresh)
+        }
+    }
+    (.None,fresh)
+}

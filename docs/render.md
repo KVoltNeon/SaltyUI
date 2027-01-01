@@ -22,6 +22,14 @@ Text begins at the left edge and centers vertically in its rectangle. Labels cli
 
 For file-backed bitmaps, vector paths, multi-stop linear and radial gradients, gradient outlines and soft shadows, see [drawing primitives](premium-api.md). Atlas uses the same display list on all three desktop targets.
 
+## Linux slider coverage
+
+At device scales from 1 through 4 the single slider uses [analytic rounded boxes](../src/box_coverage.blood) in BLOOD. The renderer samples physical pixel centers and combines the fill and rim before quantization. A translucent thumb cuts a hole in its shadow. The grain moves with the thumb. Resolving a mixed value fades the entering shapes separately. A disabled slider fades the completed group.
+
+The fill endpoint and thumb edges can land on different device pixels. Snap them separately when the radius spans a fractional pixel. Derive the focus offset from the snapped stroke and keep pointer travel in logical units. A disabled slider prompt uses muted text. For private grayscale fonts on Linux, BLOOD retains two 256-byte coverage curves per window and applies the pinned Rune luminance rule to prompt text up to 4,096 UTF-8 bytes. Longer runs use ordinary text drawing. For a single scalable run Cairo draws Pango's shaped glyphs with horizontal pen locations rounded to quarter pixels. The advance to the next glyph stays unrounded. Keep the original rectangle corner for shadow grain so fractional centers cannot move a sample into another cell. See the [scale comparison](engineering/rune-parity.md#slider-density-and-live-input).
+
+The existing pixel drawing call accepts premultiplied BGRA tiles. Each frame's backdrop retains up to 16 tiles of at most 4,096 pixels apiece across paints. Integer device translations can reuse a tile. Scale, subpixel position, dimensions, shape, color and opacity participate in the key. Larger tiles render without retention. A request above 262,144 pixels or outside the scale range falls back to host drawing. The [measured comparison](engineering/rune-parity.md#slider-rendering-and-gpu-cost) covers 1× only.
+
 ## Windows graphics ABI
 
 [The Direct2D adapter](../native/render_win.cpp) associates a target, solid brush, DirectWrite factory and 16 format slots with each HWND. Its hash buckets index a shared pool of up to 256 DirectWrite layouts for labels of up to 96 UTF-8 bytes. Exact text, weight, size, width and height identify an entry. Draw origin and brush color are supplied at replay. The least recently used layout is replaced when the pool is full. Font and settings changes invalidate the formats and layouts. Long labels fall back to direct drawing.

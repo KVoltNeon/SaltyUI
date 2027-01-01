@@ -1,0 +1,100 @@
+namespace salty
+
+// Rune 4db55851, rune-cpu-boot/src/record_tests.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+priv fn record_word(mut bytes: Vec<u8>, value: u32) {
+    bytes.push((value & 255).to_u8())
+    bytes.push(((value >> 8) & 255).to_u8())
+    bytes.push(((value >> 16) & 255).to_u8())
+    bytes.push((value >> 24).to_u8())
+}
+
+priv fn record_header(w: u32, h: u32, count: u32) -> Vec<u8> {
+    let bytes: Vec<u8> = [82,67,66,49]
+    for v in [w,h,0,0,0,0x3f800000,1,count] { record_word(mut bytes,v) }
+    move bytes
+}
+
+priv fn record_rectangle(mut bytes: Vec<u8>, color: [f32;4]) {
+    for v in [1.0f32,1.0,5.0,4.0] { record_word(mut bytes,v.to_bits()) }
+    for _ in 0..4 { record_word(mut bytes,0) }
+    for v in color { record_word(mut bytes,v.to_bits()) }
+    for _ in 0..7 { record_word(mut bytes,0) }
+    record_word(mut bytes,0x3f800000)
+    for _ in 0..4 { record_word(mut bytes,0) }
+    for v in [-1000000.0f32,-1000000.0,1000000.0,1000000.0] { record_word(mut bytes,v.to_bits()) }
+    for _ in 0..4 { record_word(mut bytes,0) }
+}
+
+test "RCB1 unaligned rectangle recording retains inactive atlas gaps and replays BGRA" {
+    let bytes = record_header(8,6,1)
+    record_rectangle(mut bytes,[0.8,0.2,0.1,1.0])
+    for v in [0u32,3,1024,0,0,0,2,2] { record_word(mut bytes,v) }
+    for i in 0..16u64 { bytes.push(i.to_u8()) }
+    let shifted: Vec<u8> = [170]
+    for b in bytes { shifted.push(b) }
+    let .Some(r) = Recording.decode(shifted.view_of()[1..]) else { assert false; return }
+    shifted.clear()
+    assert r.size().0 == 8 && r.size().1 == 6 && r.lcd && r.instances().len() == 128
+    let target: [u8;193] = [123u8;193]
+    assert r.paint(mut target)
+    for y in 0..6u64 {
+        for x in 0..8u64 {
+            let p = (y*8+x)*4
+            if x >= 1 && x < 6 && y >= 1 && y < 5 {
+                assert target[p] == 26 && target[p+1] == 51 && target[p+2] == 204
+            } else { assert target[p] == 0 && target[p+1] == 0 && target[p+2] == 0 }
+            assert target[p+3] == 255
+        }
+    }
+    assert target[192] == 123
+    assert Recording.decode(bytes.view_of()[..bytes.len()-1]) is .None
+}
+
+test "RCB1 rejects excess dimensions counts and invalid images before reservation" {
+    for size in [(0u32,1u32),(16385,1),(8193,8192)] {
+        let bytes = record_header(size.0,size.1,0)
+        for _ in 0..2 { record_word(mut bytes,0) }
+        assert Recording.decode(bytes) is .None
+    }
+    let bytes = record_header(1,1,0)
+    for v in [0u32,1,0,1] { record_word(mut bytes,v) }
+    assert Recording.decode(bytes) is .None
+    let huge = record_header(1,1,4294967295)
+    for _ in 0..2 { record_word(mut huge,0) }
+    assert Recording.decode(huge) is .None
+}
+
+test "RCB1 unsupported draws and short targets leave the original frame intact" {
+    let bytes = record_header(8,6,2)
+    record_rectangle(mut bytes,[1.0,0.0,0.0,1.0])
+    record_rectangle(mut bytes,[0.0,0.5,0.0,0.5])
+    for _ in 0..2 { record_word(mut bytes,0) }
+    let .Some(r) = Recording.decode(bytes) else { assert false; return }
+    let target: [u8;192] = [123u8;192]
+    assert !r.paint(mut target[..191]) && target[0] == 123
+    assert r.paint(mut target)
+    assert target[37] == 128 && target[38] == 127 && target[39] == 255
+    bytes[36+128+68+3] = 64
+    let .Some(other) = Recording.decode(bytes) else { assert false; return }
+    target[0] = 123
+    assert !other.paint(mut target) && target[0] == 123
+}
+
+test "RCB1 borderless rectangles ignore unused border color and exponent" {
+    let bytes = record_header(8,6,1)
+    record_rectangle(mut bytes,[0.0,1.0,0.0,1.0])
+    for _ in 0..2 { record_word(mut bytes,0) }
+    // Nonzero border red, softness 0.5, zero exponent. The clip starts at x=2.
+    bytes[36+48+2] = 128
+    bytes[36+48+3] = 63
+    bytes[36+72+3] = 63
+    bytes[36+76+2] = 0
+    bytes[36+76+3] = 0
+    for k in 0..3u64 { bytes[36+96+k] = 0 }
+    bytes[36+96+3] = 64
+    let .Some(r) = Recording.decode(bytes) else { assert false; return }
+    let target: [u8;192] = [0u8;192]
+    assert r.paint(mut target)
+    assert target[37] == 0 && target[41] == 255 && target[42] == 0
+}

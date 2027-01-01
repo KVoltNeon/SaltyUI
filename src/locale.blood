@@ -13,24 +13,64 @@ priv struct LanguageTag {
     priv language: str = ""
     priv script: str = ""
     priv area: str = ""
-    priv variants: str = ""
+    priv variants: Vec<str> = []
+    priv numbering: str = ""
 }
 
+// Rune 4db55851 rune-i18n/src/cldr.rs parse_bcp47. Separators are
+// normalized before negotiation, as in locale.rs normalize_tag_sep.
 priv fn language_tag(tag: str) -> LanguageTag {
-    let parts = std.text.lower(tag).replace("_","-").split("-")
-    if parts.is_empty() || !locale_letters(parts[0]) || parts[0].len() < 2 || parts[0].len() > 8 { return .{} }
+    let normalized = std.text.ascii_lower_str(tag).replace("_","-")
+    let parts = normalized.split("-")
+    if parts.is_empty() || !locale_letters(parts[0]) || parts[0].len() < 2 ||
+        parts[0].len() == 4 || parts[0].len() > 8 { return .{} }
     let t = LanguageTag { language:parts[0].clone() }
+    let extensions = ""
+    let payload = false
+    let unicode = false
+    let seen_nu = false
+    let nu = false
+    let private_use = false
     for i in 1..parts.len() {
         let s = parts[i]
-        if s.len() == 1 { break }
-        if s.len() == 4 && locale_letters(s) && t.script.is_empty() && t.area.is_empty() {
+        if s.is_empty() || s.len() > 8 { return .{} }
+        for b in s.chars() {
+            if !(b >= 97 && b <= 122 || b >= 48 && b <= 57) { return .{} }
+        }
+        if private_use { payload = true; continue }
+        if s.len() == 1 {
+            if !extensions.is_empty() && !payload || extensions.contains(s) { return .{} }
+            extensions.push(s)
+            private_use = s == "x"
+            unicode = s == "u"
+            payload = false
+            continue
+        }
+        if !extensions.is_empty() {
+            payload = true
+            if unicode {
+                if s.len() == 2 {
+                    if s.byte(1) < 'a' { return .{} }
+                    nu = s == "nu" && !seen_nu
+                    seen_nu = seen_nu || nu
+                } else if nu {
+                    if t.numbering.is_empty() { t.numbering = s.clone() }
+                    else { t.numbering = ""; nu = false }
+                }
+            }
+            continue
+        }
+        if t.variants.is_empty() && s.len() == 4 && locale_letters(s) && t.script.is_empty() && t.area.is_empty() {
             t.script = s.clone()
-        } else if t.area.is_empty() && (s.len() == 2 && locale_letters(s) || numeric_part(s,3,3) >= 0) {
+        } else if t.variants.is_empty() && t.area.is_empty() &&
+            (s.len() == 2 && locale_letters(s) || numeric_part(s,3,3) >= 0) {
             t.area = s.clone()
-        } else if s.len() >= 4 && s.len() <= 8 {
-            t.variants.push("-$s")
+        } else if s.len() >= 5 || s.len() == 4 && s.byte(0) <= '9' {
+            if t.variants.contains(s) { return .{} }
+            t.variants.push(s.clone())
         } else { return .{} }
     }
+    if !extensions.is_empty() && !payload { return .{} }
     t
 }
 
@@ -39,16 +79,8 @@ pub fn LocaleFormats.new(tag: str) -> LocaleFormats {
     let territory = t.area
     let inherits_pt = t.language == "pt" && t.max_script() == "latn" &&
         " ao ch cv fr gq gw lu mo mz st tl ".contains(" $territory ")
-    let numbering = ""
-    let unicode = false
-    let parts = std.text.lower(tag).replace("_","-").split("-")
-    for i in 1..parts.len() {
-        if parts[i] == "x" { break }
-        if parts[i].len() == 1 { unicode = parts[i] == "u" }
-        if unicode && parts[i] == "nu" && i+1 < parts.len() { numbering = parts[i+1].clone(); break }
-    }
     .{ language:t.language.clone(), area:if inherits_pt { "pt" } else { territory.clone() },
-        fallback:t.format_tags(inherits_pt), numbering:move numbering }
+        fallback:t.format_tags(inherits_pt), numbering:t.numbering.clone() }
 }
 
 priv fn english_world(area: str) -> bool {
@@ -82,54 +114,234 @@ priv fn LanguageTag.format_tags(t: LanguageTag, inherits_pt: bool) -> Vec<str> {
     tags
 }
 
+// Rune 4db55851 CLDR likely.rs and lang_subtags.rs, Unicode 1991-2025.
+// Explicit subtags win over regional and script-specific defaults.
 priv fn LanguageTag.max_script(t: LanguageTag) -> str {
     if !t.script.is_empty() { return t.script.clone() }
     let lang = t.language
-    if lang == "zh" {
-        if t.area == "tw" || t.area == "hk" || t.area == "mo" { return "hant" }
-        return "hans"
+    if !t.area.is_empty() {
+        let key = "$lang-${t.area}"
+        let inferred: str = match key {
+            "abq-tr" | "ky-tr" | "mey-sn" | "pnt-tr" | "sr-me" | "sr-ro"
+                | "sr-tr" => "latn"
+            "az-iq" | "az-ir" | "ha-cm" | "ha-sd" | "kk-af" | "kk-cn"
+                | "kk-ir" | "kk-mn" | "ku-iq" | "ku-ir" | "ku-lb" | "ky-cn"
+                | "ms-cc" | "pa-pk" | "tg-pk" | "uz-af" => "arab"
+            "az-ru" | "ku-am" | "ku-az" | "ku-ge" | "ku-tm" | "pnt-ru"
+                | "ug-kz" | "ug-mn" | "uz-cn" => "cyrl"
+            "hak-tw" | "nan-mo" | "nan-tw" | "zh-au" | "zh-bn" | "zh-gb"
+                | "zh-gf" | "zh-hk" | "zh-id" | "zh-mo" | "zh-pa" | "zh-pf"
+                | "zh-ph" | "zh-sr" | "zh-th" | "zh-tw" | "zh-us" | "zh-vn" => "hant"
+            "lzz-ge" => "geor"
+            "mn-cn" => "mong"
+            "pi-in" | "sd-in" | "unr-np" => "deva"
+            "pi-lk" => "sinh"
+            "pi-mm" => "mymr"
+            "pi-th" => "thai"
+            "stu-cn" => "tale"
+            "yue-cn" => "hans"
+            _ => ""
+        }
+        if !inferred.is_empty() { return inferred }
     }
-    if lang == "sr" && t.area == "me" { return "latn" }
-    if " ru sr be bg mk uk kk ".contains(" $lang ") { return "cyrl" }
-    if lang == "pa" && t.area == "pk" || lang == "az" && t.area == "ir"
-        || lang == "uz" && t.area == "af" || " ar fa ur ".contains(" $lang ") { return "arab" }
-    if lang == "pa" { return "guru" }
-    if lang == "ks" { return "arab" }
-    if lang == "yue" { return "hant" }
-    if lang == "kxv" { return "latn" }
-    if lang == "he" { return "hebr" }
-    if lang == "kok" || lang == "hi" || lang == "mr" || lang == "ne" { return "deva" }
-    if lang == "ja" { return "jpan" }
-    if lang == "ko" { return "kore" }
-    "latn"
+    match lang {
+        "ab" | "abq" | "av" | "ba" | "be" | "bg"
+            | "ce" | "cu" | "cv" | "kk" | "kv" | "ky"
+            | "mk" | "mn" | "os" | "ru" | "sr" | "tg"
+            | "tt" | "uk" => "cyrl"
+        "ae" => "avst"
+        "am" | "ti" => "ethi"
+        "ar" | "fa" | "ks" | "mey" | "ps" | "sd"
+            | "ug" | "ur" => "arab"
+        "arc" => "armi"
+        "as" | "bn" | "unr" => "beng"
+        "bap" | "hi" | "kok" | "lif" | "mr" | "ne"
+            | "sa" => "deva"
+        "bo" | "dz" => "tibt"
+        "ccp" => "cakm"
+        "cr" | "iu" | "oj" => "cans"
+        "dv" => "thaa"
+        "el" | "pnt" => "grek"
+        "gu" => "gujr"
+        "hak" | "nan" | "zh" => "hans"
+        "he" | "iw" | "ji" | "yi" => "hebr"
+        "hnj" => "hmnp"
+        "hy" => "armn"
+        "ii" => "yiii"
+        "ja" => "jpan"
+        "ka" => "geor"
+        "km" => "khmr"
+        "kn" => "knda"
+        "ko" => "kore"
+        "lo" => "laoo"
+        "ml" => "mlym"
+        "my" => "mymr"
+        "or" => "orya"
+        "pa" => "guru"
+        "pal" => "phli"
+        "si" => "sinh"
+        "stu" => "lana"
+        "ta" => "taml"
+        "te" => "telu"
+        "th" => "thai"
+        "yue" => "hant"
+        _ => "latn"
+    }
 }
 
 priv fn LanguageTag.max_region(t: LanguageTag) -> str {
     if !t.area.is_empty() { return t.area.clone() }
-    date_region(t.language,t.max_script())
+    let lang = t.language
+    if !t.script.is_empty() {
+        let key = "$lang-${t.script}"
+        let inferred: str = match key {
+            "abq-latn" | "ky-latn" | "pnt-latn" => "tr"
+            "arc-hatr" | "ku-arab" => "iq"
+            "arc-nbat" => "jo"
+            "arc-palm" => "sy"
+            "az-arab" => "ir"
+            "bap-krai" | "lif-limb" | "pi-deva" | "sd-deva" | "sd-khoj" | "sd-sind" => "in"
+            "cu-glag" => "bg"
+            "en-shaw" => "gb"
+            "ff-adlm" | "man-nkoo" => "gn"
+            "hak-hant" | "nan-hant" | "zh-bopo" | "zh-hanb" | "zh-hant" => "tw"
+            "hnj-hmng" => "la"
+            "kk-arab" | "ky-arab" | "mn-mong" | "pal-phlp" | "stu-tale" | "yue-hans" => "cn"
+            "ku-cyrl" => "am"
+            "ku-yezi" | "lzz-geor" => "ge"
+            "mey-latn" => "sn"
+            "pa-arab" | "tg-arab" => "pk"
+            "pi-mymr" => "mm"
+            "pi-sinh" => "lk"
+            "pi-thai" => "th"
+            "pnt-cyrl" => "ru"
+            "ug-cyrl" => "kz"
+            "unr-deva" => "np"
+            "uz-arab" => "af"
+            _ => ""
+        }
+        if !inferred.is_empty() { return inferred }
+    }
+    match lang {
+        "abq" | "cu" => "ru"
+        "arc" | "pal" => "ir"
+        "atj" => "ca"
+        "az" => "az"
+        "bap" | "lif" => "np"
+        "ccp" => "bd"
+        "en" | "hnj" => "us"
+        "ff" => "sn"
+        "ha" => "ng"
+        "hak" | "nan" | "ug" | "zh" => "cn"
+        "kk" => "kz"
+        "kok" | "kxv" | "pa" | "unr" => "in"
+        "ku" | "lzz" => "tr"
+        "ky" => "kg"
+        "man" => "gm"
+        "mey" => "dz"
+        "mn" => "mn"
+        "ms" => "my"
+        "pi" => "gb"
+        "pnt" => "gr"
+        "sd" => "pk"
+        "sr" => "rs"
+        "stu" => "mm"
+        "tg" => "tj"
+        "uz" => "uz"
+        "yue" => "hk"
+        _ => date_region(lang,t.max_script())
+    }
+}
+
+// Keep raw language and territory for the exact passes. Maximize each
+// supported tag only once, even when the user has multiple preferences.
+priv struct NegotiationTag {
+    priv raw: LanguageTag
+    priv language: str
+    priv script: str
+    priv area: str
+}
+
+// Common undetermined-language entries from CLDR likely.rs. A script
+// with a territory overrides an otherwise ambiguous script default.
+priv fn und_language(script: str, area: str) -> str {
+    if script.is_empty() {
+        return match area {
+            "tw" | "cn" | "hk" | "mo" => "zh"
+            "us" => "en"
+            "jp" => "ja"
+            "kr" => "ko"
+            "br" => "pt"
+            "es" | "mx" => "es"
+            "de" | "fr" | "ru" => area.clone()
+            "in" => "hi"
+            "pk" => "ur"
+            _ => "und"
+        }
+    }
+    let key = "$script-$area"
+    match key {
+        "arab-cn" => "ug"
+        "arab-gb" | "arab-in" | "arab-pk" => "ur"
+        "deva-pk" => "btv"
+        "hant-ca" | "hant-cn" => "yue"
+        "latn-cn" => "za"
+        "latn-ru" => "krl"
+        "latn-tw" => "trv"
+        _ => match script {
+            "hans" | "hant" | "bopo" => "zh"
+            "arab" => "ar"
+            "cyrl" => "ru"
+            "deva" => "hi"
+            "grek" => "el"
+            "guru" => "pa"
+            "hebr" => "he"
+            "jpan" => "ja"
+            "kore" => "ko"
+            "latn" => "en"
+            _ => "und"
+        }
+    }
+}
+
+priv fn negotiation_tag(tag: str) -> NegotiationTag {
+    let raw = language_tag(tag)
+    let t = LanguageTag { language:raw.language.clone(), script:raw.script.clone(), area:raw.area.clone() }
+    if t.script == "zzzz" { t.script = "" }
+    if t.area == "zz" { t.area = "" }
+    if t.language == "und" { t.language = und_language(t.script,t.area) }
+    let script = if t.language == "und" { t.script.clone() } else { t.max_script() }
+    let area = t.max_region()
+    .{ raw:move raw, language:t.language.clone(), script:move script, area:move area }
 }
 
 // Lower ranks win. Preserve catalog order on ties within each preference.
-priv fn LanguageTag.rank(t: LanguageTag, source: LanguageTag) -> u64 {
-    if t.language.is_empty() || t.area == "xa" || t.area == "xb" || source.max_script() != t.max_script() { return 9 }
-    let variants = t.variants == source.variants
+priv fn NegotiationTag.rank(t: NegotiationTag, source: NegotiationTag) -> u64 {
+    if t.language.is_empty() || t.area == "xa" || t.area == "xb" || source.script != t.script { return 9 }
+    let variants = t.raw.variants.len() == source.raw.variants.len()
+    if variants {
+        for name in source.raw.variants {
+            if !t.raw.variants.contains(name) { variants = false; break }
+        }
+    }
     if t.language != source.language {
-        let norwegian = " no nb nn "
-        if norwegian.contains(" ${t.language} ") && norwegian.contains(" ${source.language} ") {
+        if source.language != "no" && source.language != "nb" && source.language != "nn" { return 9 }
+        if t.language == "no" || t.language == "nb" || t.language == "nn" {
             return if variants { 7 } else { 8 }
         }
         return 9
     }
-    if t.max_region() != source.max_region() { return if variants { 5 } else { 6 } }
-    if variants { return if source.area == t.area { 1 } else { 2 } }
-    if source.area == t.area { 3 } else { 4 }
+    if t.area != source.area { return if variants { 5 } else { 6 } }
+    let exact = source.raw.area == t.raw.area && source.raw.language == t.raw.language
+    if variants { return if exact { 1 } else { 2 } }
+    if exact { 3 } else { 4 }
 }
 
 pub fn negotiate(preferred: [str], supported: [str]) -> Option<u64> {
-    let targets: Vec<LanguageTag> = []
-    for tag in supported { targets.push(language_tag(tag)) }
+    let targets: Vec<NegotiationTag> = []
+    for tag in supported { targets.push(negotiation_tag(tag)) }
     for tag in preferred {
-        let source = language_tag(tag)
+        let source = negotiation_tag(tag)
         if source.language.is_empty() { continue }
         let rank = 9u64
         let found: Option<u64> = .None

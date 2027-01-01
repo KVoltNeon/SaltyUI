@@ -1,0 +1,204 @@
+namespace salty
+
+// Rune 4db55851, rune-perf/src/{lib,stats,incident,store}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+@derive(Copy)
+priv enum PerfOutcome { Drawn, Unchanged, Skipped }
+
+@derive(Copy)
+priv struct PerfFrame {
+    priv window: u64 = 0
+    priv seq: u64 = 0
+    priv source: Option<u64> = .None
+    priv outcome: PerfOutcome = .Skipped
+    priv update_ms: Option<f64> = .None
+    priv render_ms: Option<f64> = .None
+    priv input_to_frame_ms: Option<f64> = .None
+    priv gpu_ms: Option<f64> = .None
+    priv allocated_bytes: Option<u64> = .None
+}
+
+// The recorder filters invalid durations before handing a frame to Stats.
+priv fn perf_duration(value: Option<f64>) -> Option<f64> {
+    if value is .Some(ms) && ms >= 0.0 && ms.is_finite() { return .Some(ms) }
+    .None
+}
+
+// Work excludes GPU time. A missing phase must not count as zero.
+priv fn PerfFrame.work_ms(frame: PerfFrame) -> Option<f64> {
+    let .Some(update) = frame.update_ms else { return .None }
+    let .Some(render) = frame.render_ms else { return .None }
+    let work = update+render
+    if update >= 0.0 && render >= 0.0 && work.is_finite() { .Some(work) } else { .None }
+}
+
+@derive(Copy)
+priv struct PerfSample {
+    priv at_ms: u64
+    priv work: Option<f64>
+    priv frame: PerfFrame
+}
+
+priv enum PerfMetric { Work, Input, Gpu, Allocated }
+
+@derive(Copy)
+priv struct PerfDistribution {
+    priv count: u64
+    priv p50: f64
+    priv p95: f64
+    priv peak: f64
+}
+
+@derive(Copy)
+priv enum PerfRule { Stall, LongFrames }
+
+priv struct PerfStats {
+    priv latest_rule: Option<PerfRule> = .None
+    priv recent: Vec<PerfSample> = []
+    priv first: u64 = 0
+    priv count: u64 = 0
+    priv max_work: Option<f64> = .None
+    priv max_bytes: Option<u64> = .None
+    priv total: u64 = 0
+    priv anomalies: u64 = 0
+    priv suppressed: u64 = 0
+    priv log_second: u64 = 0
+    priv logged: u64 = 0
+}
+
+// Retain the allocation across idle periods. A timestamp in the future
+// has zero age, matching the saturating subtraction in Rune.
+priv fn perf_prune(mut stats: PerfStats, now: u64) {
+    while stats.count > 0 {
+        let at = stats.recent[stats.first].at_ms
+        if now <= at || now-at <= 60000 { break }
+        stats.first = (stats.first+1)%600
+        stats.count -= 1
+    }
+    if stats.count == 0 { stats.latest_rule = .None }
+}
+
+priv fn perf_distribution(stats: PerfStats, metric: PerfMetric) -> Option<PerfDistribution> {
+    let values: Vec<f64> = []
+    for i in 0..stats.count {
+        let sample = stats.recent[(stats.first+i)%600]
+        let value: Option<f64> = match metric {
+            .Work => sample.work
+            .Input => sample.frame.input_to_frame_ms
+            .Gpu => sample.frame.gpu_ms
+            .Allocated => if sample.frame.allocated_bytes is .Some(bytes) { .Some(bytes.to_f64()) } else { .None }
+        }
+        if value is .Some(v) { values.push(v) }
+    }
+    let n = values.len()
+    if n == 0 { return .None }
+    values.sort_by(|a: f64,b: f64| -> std.Ordering {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    .Some(PerfDistribution {
+        count: n, p50: values[(n-1)/2], p95: values[(19*n-1)/20], peak: values[n-1]
+    })
+}
+
+// Return whether to log this sample. Suppression never drops counts.
+priv fn perf_accept(mut stats: PerfStats, at_ms: u64, frame: PerfFrame) -> bool {
+    stats.total += 1
+    let work = frame.work_ms()
+    if work is .Some(ms) {
+        stats.max_work = .Some(std.num.max(ms,stats.max_work ?? ms))
+    }
+    if frame.allocated_bytes is .Some(bytes) {
+        stats.max_bytes = .Some(std.num.max(bytes,stats.max_bytes ?? bytes))
+    }
+    let clean = frame
+    clean.update_ms = perf_duration(frame.update_ms)
+    clean.render_ms = perf_duration(frame.render_ms)
+    clean.input_to_frame_ms = perf_duration(frame.input_to_frame_ms)
+    clean.gpu_ms = perf_duration(frame.gpu_ms)
+    let sample = PerfSample { at_ms: at_ms, work: work, frame: clean }
+    let slot = (stats.first+stats.count)%600
+    if slot == stats.recent.len() { stats.recent.push(sample) }
+    else { stats.recent[slot] = sample }
+    if stats.count == 600 { stats.first = (stats.first+1)%600 }
+    else { stats.count += 1 }
+    perf_prune(mut stats,at_ms)
+    // The store evaluates incidents even when line logging is suppressed.
+    stats.latest_rule = perf_frame_rule(stats,sample)
+    if !sample.anomaly() { return false }
+    stats.anomalies += 1
+    let second = at_ms/1000
+    if stats.log_second != second {
+        stats.log_second = second
+        stats.logged = 0
+    }
+    if stats.logged == 10 {
+        stats.suppressed += 1
+        return false
+    }
+    stats.logged += 1
+    true
+}
+
+priv fn PerfSample.anomaly(sample: PerfSample) -> bool {
+    (sample.work ?? 0.0) >= 1000.0/60.0 || (sample.frame.allocated_bytes ?? 0) >= 8388608
+}
+
+// Rune reports the latest frame independently from the newest 20 anomalies.
+// Include suppressed samples and keep source/window identity across ring wraps.
+priv struct PerfReport {
+    priv total: u64
+    priv anomalies: u64
+    priv log_suppressed: u64
+    priv lifetime_max_work_ms: Option<f64>
+    priv lifetime_max_ui_allocated_bytes: Option<u64>
+    priv recent_count: u64
+    priv timed_count: u64
+    priv window_ms: u64 = 60000
+    priv capacity: u64 = 600
+    priv work_ms: Option<PerfDistribution>
+    priv ui_allocated_bytes: Option<PerfDistribution>
+    priv input_to_frame_ms: Option<PerfDistribution>
+    priv gpu_ms: Option<PerfDistribution>
+    priv latest: Option<PerfSample> = .None
+    priv recent_anomalies: Vec<PerfSample> = []
+}
+
+priv fn perf_report(stats: PerfStats) -> PerfReport {
+    let work = perf_distribution(stats,.Work)
+    let timed = if work is .Some(d) { d.count } else { 0u64 }
+    let report = PerfReport {
+        total: stats.total, anomalies: stats.anomalies, log_suppressed: stats.suppressed
+        lifetime_max_work_ms: stats.max_work, lifetime_max_ui_allocated_bytes: stats.max_bytes
+        recent_count: stats.count, timed_count: timed, work_ms: work
+        ui_allocated_bytes: perf_distribution(stats,.Allocated)
+        input_to_frame_ms: perf_distribution(stats,.Input), gpu_ms: perf_distribution(stats,.Gpu)
+    }
+    for i in 0..stats.count {
+        let sample = stats.recent[(stats.first+stats.count-1-i)%600]
+        if i == 0 { report.latest = .Some(sample) }
+        if sample.anomaly() {
+            report.recent_anomalies.push(sample)
+            if report.recent_anomalies.len() == 20 { break }
+        }
+    }
+    move report
+}
+
+// Detector::frame runs after insertion, so the current sample counts.
+// Allocation spikes and GPU-only observations never establish a slow frame.
+priv fn perf_frame_rule(stats: PerfStats, sample: PerfSample) -> Option<PerfRule> {
+    let .Some(work) = sample.work else { return .None }
+    if work >= 250.0 { return .Some(.Stall) }
+    if work < 1000.0/60.0 { return .None }
+    let count = 0u64
+    for i in 0..stats.count {
+        let prev = stats.recent[(stats.first+stats.count-1-i)%600]
+        if sample.at_ms > prev.at_ms && sample.at_ms-prev.at_ms > 1000 { break }
+        if prev.frame.window != sample.frame.window || prev.frame.source != sample.frame.source { continue }
+        if (prev.work ?? 0.0) < 1000.0/60.0 { continue }
+        count += 1
+        if count == 3 { return .Some(.LongFrames) }
+    }
+    .None
+}

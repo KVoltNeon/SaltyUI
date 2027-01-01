@@ -32,3 +32,56 @@ test "paths survive sibling reorder, reject duplicates and expire on omission" {
     ids.commit()
     assert first != ids.claim(1, "a")
 }
+
+test "matching slot generations in independent stores never alias" {
+    let a = Store.new<str>()
+    let b = Store.new<str>()
+    let first = a.insert("first")
+    let second = b.insert("second")
+    assert first != second
+    assert !b.alive(first) && b.revision(first) == 0
+    assert b.read(first).is_none()
+    assert !b.set(first,"wrong") && !b.remove(first)
+    let watch = a.watch(first)
+    assert a.set(first,"new") && b.set(second,"other")
+    assert !watch.changed(b)
+    assert watch.changed(a) && !watch.changed(a)
+    assert a.remove(first)
+    assert !watch.changed(b) && watch.changed(a)
+    assert b.read(second) is .Some(value) && value == "other"
+}
+
+test "equal provided values have distinct stable identities" {
+    let first = Provided.new<str>("dark")
+    let saved = first.id()
+    let second = Provided.new<str>("dark")
+    assert first.value() == second.value()
+    assert first.id() == saved && second.id() != saved
+}
+
+test "tracked equality cutoff and explicit touches preserve watch granularity" {
+    let s = Store.new<str>()
+    let key = s.insert("A")
+    let watch = s.watch(key)
+    let initial = s.revision(key)
+    assert !s.set_if_changed(key,"A")
+    assert initial == s.revision(key) && !watch.changed(s)
+    assert s.touch(key) && watch.changed(s)
+    assert s.read(key) is .Some(value) && value == "A"
+    assert s.set_if_changed(key,"B") && s.touch(key)
+    assert watch.changed(s) && !watch.changed(s)
+    assert s.remove(key)
+    let next = s.insert("B")
+    assert !s.touch(key) && !s.set_if_changed(key,"C")
+    assert s.revision(next) == 1 && watch.changed(s)
+}
+
+test "an exhausted generation retires its slot" {
+    let s = Store.new<u64>()
+    let original = s.insert(1)
+    s.slots[original.slot].generation = std.u64.MAX
+    let last = Entity { owner:s.owner,slot:original.slot,generation:std.u64.MAX }
+    assert s.remove(last)
+    let next = s.insert(2)
+    assert next.slot != last.slot && !s.alive(original) && !s.alive(last)
+}

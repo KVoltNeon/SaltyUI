@@ -1,0 +1,445 @@
+namespace salty
+
+// Rune 4db55851 rune-media-av/video/{control,phases,player}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+@derive(Copy, Eq)
+pub enum VideoRun { Ready, Playing, Ended }
+
+/// Virtual playback for an opened video. All clock and media times are seconds.
+/// The caller supplies the presentation timestamp of each picture actually shown.
+pub struct VideoPlayback {
+    priv length: f64
+    priv live_stream: bool = false
+    priv interval: f64
+    priv last: i64
+    priv run: VideoRun = .Ready
+    priv position: f64 = 0.0
+    priv speed: f32 = 1.0
+    priv video_only: bool = false
+    priv silent: bool = true
+    priv gain: f32 = 1.0
+    priv looping: bool = false
+    priv shown: Option<f64> = .None
+    priv seek_pending: bool = false
+    priv steps: i32 = 0
+    priv anchored: bool = false
+    priv clock: f64 = 0.0
+    priv origin: f64 = 0.0
+}
+
+priv fn video_seconds(t: f64) -> f64 {
+    if t.is_finite() && t > 0.0 { t } else { 0.0 }
+}
+
+/// Unknown durations are unbounded. Unknown frame intervals snap at 30 fps.
+pub fn VideoPlayback.new(duration: f64, frame_step: f64 = 0.0, video_only: bool = false, live_stream: bool = false) -> VideoPlayback {
+    let d = if live_stream { 0.0f64 } else { video_seconds(duration) }
+    let interval = if video_seconds(frame_step) > 0.0 { frame_step } else { 1.0f64/30.0 }
+    let count = if d > 0.0 { std.num.max(1i64,quantize_frame(d/interval)) } else { std.i64.MAX }
+    VideoPlayback { length: d, interval, video_only, live_stream, last: count-1 }
+}
+
+pub fn VideoPlayback.duration(v: VideoPlayback) -> Option<f64> {
+    if v.length > 0.0 { .Some(v.length) } else { .None }
+}
+
+pub fn VideoPlayback.time(v: VideoPlayback) -> f64 { v.position }
+pub fn VideoPlayback.state(v: VideoPlayback) -> VideoRun { v.run }
+pub fn VideoPlayback.rate(v: VideoPlayback) -> f32 { v.speed }
+pub fn VideoPlayback.is_seeking(v: VideoPlayback) -> bool { v.seek_pending || v.steps != 0 }
+pub fn VideoPlayback.presented_time(v: VideoPlayback) -> Option<f64> { v.shown }
+
+priv fn video_clamp(v: VideoPlayback, at: f64) -> f64 {
+    let t = video_seconds(at)
+    if v.length > 0.0 { std.num.min(v.length,t) } else { t }
+}
+
+pub fn VideoPlayback.present(mut v: VideoPlayback, pts: f64) {
+    v.shown = .Some(video_clamp(v,pts))
+}
+
+priv fn video_index(v: VideoPlayback, at: f64) -> i64 {
+    std.num.min(v.last,quantize_frame((at/v.interval+0.000001).floor()))
+}
+
+priv fn video_middle(v: VideoPlayback, index: i64) -> f64 {
+    let t = (index.to_f64()+0.5)*v.interval
+    if v.length > 0.0 { std.num.min(t,v.length) } else { t }
+}
+
+/// Decode at the nominal frame midpoint to avoid landing on either boundary.
+pub fn VideoPlayback.frame_time(v: VideoPlayback) -> f64 {
+    video_middle(v,video_index(v,v.position))
+}
+
+pub fn VideoPlayback.play(mut v: VideoPlayback) {
+    if v.run == .Ended {
+        if v.live_stream { return }
+        v.position = 0.0
+        v.seek_pending = true
+    }
+    v.steps = 0
+    v.run = .Playing
+    v.anchored = false
+}
+
+pub fn VideoPlayback.pause(mut v: VideoPlayback) {
+    if v.run == .Playing { v.run = .Ready }
+}
+
+pub fn VideoPlayback.set_rate(mut v: VideoPlayback, rate: f32) {
+    if rate.is_finite() && rate > 0.0 {
+        v.speed = std.num.clamp(rate,0.01,64.0)
+        v.anchored = false
+    }
+}
+
+pub fn VideoPlayback.muted(v: VideoPlayback) -> bool { v.silent }
+pub fn VideoPlayback.volume(v: VideoPlayback) -> f32 { v.gain }
+
+/// Video-only clips have no audio route and remain muted.
+pub fn VideoPlayback.set_muted(mut v: VideoPlayback, muted: bool) {
+    if !v.video_only { v.silent = muted }
+}
+
+/// The requested gain survives mute and replay.
+pub fn VideoPlayback.set_volume(mut v: VideoPlayback, volume: f32) {
+    if volume.is_finite() { v.gain = std.num.clamp(volume,0.0,1.0) }
+}
+
+pub fn VideoPlayback.set_looping(mut v: VideoPlayback, enabled: bool) {
+    if !v.live_stream { v.looping = enabled }
+}
+
+pub fn VideoPlayback.seek(mut v: VideoPlayback, seconds: f64) {
+    if v.live_stream { return }
+    v.position = video_clamp(v,seconds)
+    v.steps = 0
+    v.seek_pending = true
+    v.anchored = false
+    if v.run == .Ended { v.run = .Ready }
+}
+
+/// Headless scrubbing has no decoder index, so fast seeks land exactly.
+pub fn VideoPlayback.seek_fast(mut v: VideoPlayback, seconds: f64) { v.seek(seconds) }
+
+/// Accept the source clock and report whether the decoder should restart.
+/// A live source can report EOF while paused and cannot be replayed.
+pub fn VideoPlayback.observe(mut v: VideoPlayback, seconds: f64, at_end: bool) -> bool {
+    v.position = video_clamp(v,seconds)
+    v.anchored = false
+    if !at_end || (!v.live_stream && v.run != .Playing) { return false }
+    if v.looping {
+        v.position = 0.0
+        return true
+    }
+    v.run = .Ended
+    false
+}
+
+priv fn video_next(v: VideoPlayback, base: f64, frames: i32) -> f64 {
+    let index = video_index(v,base)
+    let target = std.num.clamp(index.saturating_add(frames.to_i64()),0,v.last)
+    if index == target { base } else { video_middle(v,target) }
+}
+
+/// Pause and coalesce steps until the next clock sample. An outstanding seek
+/// already has a target, so step relative to that target immediately.
+pub fn VideoPlayback.step(mut v: VideoPlayback, frames: i32) {
+    if v.live_stream { return }
+    let playing = v.run == .Playing
+    v.run = .Ready
+    if frames == 0 { return }
+    if v.seek_pending {
+        v.position = video_next(v,v.position,frames)
+        return
+    }
+    if !playing && v.steps == 0 {
+        if v.shown is .Some(pts) {
+            if video_next(v,pts,frames) == pts { return }
+        }
+    }
+    v.steps = v.steps.saturating_add(frames)
+}
+
+
+/// Apply pending work on the first finite tick, then advance from the anchor.
+pub fn VideoPlayback.advance_virtual(mut v: VideoPlayback, now: f64) {
+    if !now.is_finite() { return }
+    v.seek_pending = false
+    if v.steps != 0 {
+        let base = match v.shown { .Some(t) => t, .None => v.position }
+        let next = video_next(v,base,v.steps)
+        if next != base { v.position = next }
+        v.steps = 0
+    }
+    if v.run != .Playing { return }
+    if !v.anchored || now < v.clock {
+        v.anchored = true
+        v.clock = now
+        v.origin = v.position
+    }
+    let t = video_seconds(v.origin+video_seconds(now-v.clock)*v.speed.to_f64())
+    if v.length == 0.0 || t < v.length {
+        v.position = t
+    } else if v.looping {
+        v.position = t%v.length
+    } else {
+        v.position = v.length
+        v.run = .Ended
+    }
+}
+
+// Rune 4db55851 rune-media-surface/src/frame/display.rs.
+@derive(Copy, Eq)
+pub enum Rotation { Deg0, Deg90, Deg180, Deg270 }
+
+@derive(Copy, Eq)
+pub struct CropRect {
+    pub x: u32 = 0
+    pub y: u32 = 0
+    pub width: u32
+    pub height: u32
+}
+
+@derive(Copy, Eq)
+pub enum FrameError {
+    OddBiplanarDimensions(VideoFormat,u32,u32)
+    PlaneLengthMismatch(u64,u64,u64)
+    CodedSizeMismatch(u32,u32,u32,u32)
+    InvalidCodedSize(u32,u32)
+    InvalidCrop(CropRect,u32,u32)
+    InvalidSampleAspect(u32,u32)
+}
+
+@derive(Copy, Eq)
+pub struct SampleAspect {
+    priv numerator: u32 = 1
+    priv denominator: u32 = 1
+}
+
+pub fn SampleAspect.new(num: u32, den: u32) -> Result<SampleAspect,FrameError> {
+    if num == 0 || den == 0 { return .Err(.InvalidSampleAspect(num,den)) }
+    let a = num
+    let b = den
+    while b != 0 {
+        let remainder = a%b
+        a = b
+        b = remainder
+    }
+    .Ok(SampleAspect { numerator:num/a, denominator:den/a })
+}
+
+pub fn SampleAspect.num(s: SampleAspect) -> u32 { s.numerator }
+pub fn SampleAspect.den(s: SampleAspect) -> u32 { s.denominator }
+
+/// Crop in coded pixels, correct non-square samples, then rotate upright.
+@derive(Copy, Eq)
+pub struct DisplayGeometry {
+    priv width: u32
+    priv height: u32
+    priv active: CropRect
+    priv sar: SampleAspect = .{}
+    priv turn: Rotation = .Deg0
+}
+
+pub fn DisplayGeometry.from_coded(width: u32, height: u32) -> Result<DisplayGeometry,FrameError> {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return .Err(.InvalidCodedSize(width,height))
+    }
+    .Ok(DisplayGeometry { width,height,active:CropRect { width,height } })
+}
+
+pub fn DisplayGeometry.with_crop(g: DisplayGeometry, crop: CropRect) -> Result<DisplayGeometry,FrameError> {
+    if crop.width == 0 || crop.height == 0 || crop.width > g.width.saturating_sub(crop.x)
+        || crop.height > g.height.saturating_sub(crop.y) {
+        return .Err(.InvalidCrop(crop,g.width,g.height))
+    }
+    let next = g
+    next.active = crop
+    .Ok(next)
+}
+
+pub fn DisplayGeometry.with_crop_insets(g: DisplayGeometry, left: u32, top: u32, right: u32, bottom: u32) -> Result<DisplayGeometry,FrameError> {
+    if left > std.u32.MAX-right || top > std.u32.MAX-bottom {
+        return .Err(.InvalidCrop(CropRect { x:left,y:top,width:0,height:0 },g.width,g.height))
+    }
+    g.with_crop(CropRect { x:left,y:top,width:g.width.saturating_sub(left+right),
+        height:g.height.saturating_sub(top+bottom) })
+}
+
+pub fn DisplayGeometry.with_sar(g: DisplayGeometry, sar: SampleAspect) -> DisplayGeometry {
+    let next = g
+    next.sar = sar
+    next
+}
+
+pub fn DisplayGeometry.with_rotation(g: DisplayGeometry, rotation: Rotation) -> DisplayGeometry {
+    let next = g
+    next.turn = rotation
+    next
+}
+
+pub fn DisplayGeometry.coded_size(g: DisplayGeometry) -> (u32,u32) { (g.width,g.height) }
+pub fn DisplayGeometry.crop(g: DisplayGeometry) -> CropRect { g.active }
+pub fn DisplayGeometry.rotation(g: DisplayGeometry) -> Rotation { g.turn }
+pub fn DisplayGeometry.sample_aspect(g: DisplayGeometry) -> SampleAspect { g.sar }
+
+pub fn DisplayGeometry.unrotated_display_size(g: DisplayGeometry) -> (u32,u32) {
+    let scaled = g.active.width.to_u64()*g.sar.num().to_u64()
+    let den = g.sar.den().to_u64()
+    let width = std.num.clamp((scaled+den/2)/den,1u64,16384)
+    (width.to_u32(),g.active.height)
+}
+
+pub fn DisplayGeometry.display_size(g: DisplayGeometry) -> (u32,u32) {
+    let (w,h) = g.unrotated_display_size()
+    if g.turn == .Deg90 || g.turn == .Deg270 { (h,w) } else { (w,h) }
+}
+
+pub fn DisplayGeometry.display_aspect(g: DisplayGeometry) -> f64 {
+    let w = g.active.width.to_f64()*g.sar.num().to_f64()
+    let h = g.active.height.to_f64()*g.sar.den().to_f64()
+    if g.turn == .Deg90 || g.turn == .Deg270 { h/w } else { w/h }
+}
+
+pub fn DisplayGeometry.crop_uv_rect(g: DisplayGeometry) -> (f32,f32,f32,f32) {
+    let w = g.width.to_f64()
+    let h = g.height.to_f64()
+    ((g.active.x.to_f64()/w).to_f32(),(g.active.y.to_f64()/h).to_f32(),
+        (g.active.width.to_f64()/w).to_f32(),(g.active.height.to_f64()/h).to_f32())
+}
+
+// Rune 4db55851 rune-media-surface/src/frame/handle.rs and native_surface.
+@derive(Copy, Eq)
+pub enum VideoFormat {
+    Bgra, Rgbx, Bgrx, Rgba16Float, Nv12Video, Nv12Full,
+    P010Video, P010Full, AyuvVideo, AyuvFull, Y410Video, Y410Full
+}
+
+pub struct ByteFrame {
+    pub width: u32
+    pub height: u32
+    pub format: VideoFormat
+    pub plane0: Vec<u8>
+    pub plane1: Vec<u8> = []
+}
+
+/// Owns CPU planes. Row and plane access borrows the backing bytes.
+pub struct VideoFrame {
+    priv bytes: ByteFrame
+    priv geometry: DisplayGeometry
+    priv frame_id: u64
+    priv stride: u64
+    priv row_bytes: u64
+}
+
+priv fn video_component(format: VideoFormat) -> u64 {
+    match format {
+        .Nv12Video | .Nv12Full => 1u64
+        .P010Video | .P010Full => 2u64
+        _ => 0u64
+    }
+}
+
+priv fn video_row_bytes(bytes: ByteFrame) -> u64 {
+    let component = video_component(bytes.format)
+    let pixel = if component != 0 { component } else if bytes.format == .Rgba16Float { 8u64 } else { 4u64 }
+    bytes.width.to_u64()*pixel
+}
+
+pub fn VideoFrame.from_bytes(move bytes: ByteFrame, frame_id: u64) -> Result<VideoFrame,FrameError> {
+    let geometry = DisplayGeometry.from_coded(bytes.width,bytes.height)?
+    let format = bytes.format
+    let component = video_component(format)
+    if component != 0 && (bytes.width%2 != 0 || bytes.height%2 != 0) {
+        return .Err(.OddBiplanarDimensions(format,bytes.width,bytes.height))
+    }
+    let stride = video_row_bytes(bytes)
+    let size = stride*bytes.height.to_u64()
+    let chroma = if component != 0 { size/2 } else { 0u64 }
+    if bytes.plane0.len() != size { return .Err(.PlaneLengthMismatch(0,size,bytes.plane0.len())) }
+    if bytes.plane1.len() != chroma { return .Err(.PlaneLengthMismatch(1,chroma,bytes.plane1.len())) }
+    .Ok(VideoFrame { bytes:move bytes, geometry, frame_id, stride, row_bytes:stride })
+}
+
+pub fn VideoFrame.display_geometry(move f: VideoFrame, geometry: DisplayGeometry) -> Result<VideoFrame,FrameError> {
+    let (w,h) = geometry.coded_size()
+    if w != f.bytes.width || h != f.bytes.height {
+        return .Err(.CodedSizeMismatch(f.bytes.width,f.bytes.height,w,h))
+    }
+    f.geometry = geometry
+    .Ok(move f)
+}
+
+pub fn VideoFrame.id(f: VideoFrame) -> u64 { f.frame_id }
+pub fn VideoFrame.display(f: VideoFrame) -> DisplayGeometry { f.geometry }
+pub fn VideoFrame.byte_size(f: VideoFrame) -> u64 { f.bytes.plane0.len()+f.bytes.plane1.len() }
+pub fn VideoFrame.stride_bytes(f: VideoFrame) -> u64 { f.stride }
+pub fn VideoFrame.as_bytes(f: VideoFrame) -> Option<view ByteFrame> {
+    if f.stride != f.row_bytes || f.bytes.plane0.len() != f.row_bytes*f.bytes.height.to_u64() {
+        return .None
+    }
+    .Some(f.bytes)
+}
+
+pub fn VideoFrame.as_strided_bytes(f: VideoFrame) -> view ByteFrame { f.bytes }
+
+/// An empty slice denotes a row outside the coded frame.
+pub fn VideoFrame.plane0_row(f: VideoFrame, y: u32) -> [u8] {
+    if y >= f.bytes.height { return f.bytes.plane0[..0] }
+    let start = y.to_u64()*f.stride
+    f.bytes.plane0[start..start+f.row_bytes]
+}
+
+/// Single-owner CPU surface. An outstanding frame borrow prevents replacement
+/// or clear until its final use. Failed pushes leave the previous frame intact.
+pub struct NativeSurface {
+    priv latest: Option<VideoFrame> = .None
+}
+
+pub fn NativeSurface.push_video_frame(mut s: NativeSurface, move frame: VideoFrame) {
+    s.latest = .Some(move frame)
+}
+
+pub fn NativeSurface.latest_video_frame(s: NativeSurface) -> Option<view VideoFrame> {
+    if s.latest is .Some(frame) { return .Some(frame) }
+    .None
+}
+
+pub fn NativeSurface.clear(mut s: NativeSurface) { s.latest = .None }
+
+/// Padding after the last active row is optional. Check the multiplication
+/// before constructing a frame so every later plane0_row access is bounded.
+pub fn NativeSurface.push_strided_bytes(mut s: NativeSurface, move bytes: ByteFrame, stride: u64, frame_id: u64) -> Result<(),str> {
+    let .Ok(geometry) = DisplayGeometry.from_coded(bytes.width,bytes.height) else {
+        return .Err("video size must be 1..16384")
+    }
+    if video_component(bytes.format) != 0 {
+        return .Err("strided byte frames require a single-plane packed format")
+    }
+    if !bytes.plane1.is_empty() { return .Err("video plane length does not match dimensions") }
+    let row_bytes = video_row_bytes(bytes)
+    if stride < row_bytes { return .Err("video row stride is smaller than packed row width") }
+    let rows = bytes.height.to_u64()-1
+    if rows > (std.u64.MAX-row_bytes)/stride { return .Err("video plane byte length overflow") }
+    if bytes.plane0.len() < rows*stride+row_bytes {
+        return .Err("video plane length does not match dimensions")
+    }
+    s.push_video_frame(VideoFrame { bytes:move bytes, geometry, frame_id, stride, row_bytes })
+    .Ok(())
+}
+
+pub fn NativeSurface.push_bytes(mut s: NativeSurface, move bytes: ByteFrame, frame_id: u64) -> Result<(),str> {
+    let result = VideoFrame.from_bytes(move bytes,frame_id)
+    match move result {
+        .Ok(frame) => {
+            s.push_video_frame(move frame)
+            return .Ok(())
+        }
+        .Err(.InvalidCodedSize(_,_)) => { return .Err("video size must be 1..16384") }
+        .Err(.OddBiplanarDimensions(_,_,_)) => { return .Err("NV12/P010 requires even dimensions") }
+        .Err(_) => { return .Err("video plane length does not match dimensions") }
+    }
+}

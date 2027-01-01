@@ -1,0 +1,206 @@
+namespace salty
+
+// Rune Kit Core 4db55851 rune/src/native_view/linux/{plan_tests,wayland_under_tests}.rs
+// and system_material/{tests,cpu_tests}.rs. MIT copyright 2026 Anomaly, see NOTICE.md.
+test "X11 reparent preserves children while Wayland recreation drops them" {
+    let s = LinuxSlotMachine.new()
+    s.set_platform_children(1)
+    assert !s.is_backed() && !s.has_subviews() && s.supports_tab_focus()
+    assert !s.set_mapped(true)
+    assert s.attach(.X11,10) == .Created
+    s.set_platform_children(1)
+    assert s.set_mapped(true) && !s.set_mapped(true)
+    assert s.attach(.X11,10) == .ReusedSameHost && s.is_mapped()
+    assert s.set_mapped(false) && s.in_window() && s.takes_tab_focus()
+    assert s.set_mapped(true)
+    assert s.attach(.X11,11) == .Reparented(10)
+    assert !s.is_mapped() && s.has_subviews()
+    assert !s.detach_from(10) && s.host_id() == .Some(11)
+    assert s.attach(.Wayland,11) == .Recreated(.X11,11)
+    assert !s.has_subviews() && !s.supports_tab_focus()
+    s.set_platform_children(2)
+    assert s.attach(.Wayland,12) == .Recreated(.Wayland,11)
+    assert !s.has_subviews()
+    s.set_occupied(true)
+    assert s.has_subviews() && !s.takes_tab_focus()
+    assert s.detach_from(12) && !s.detach_any()
+    assert s.is_occupied() && s.takes_tab_focus() && s.host_id().is_none()
+    assert s.attach(.X11,0) == .Created && s.backend_kind() == .Some(.X11)
+    assert s.detach_from(0)
+}
+
+test "Wayland scales visible bounds and only clips input for self-cropped surfaces" {
+    let d = WaylandSlotDraw { view_id:3,rect:Rect.new(24.0,48.0,320.0,160.0) }
+    let expected = WaylandAppliedState { view_id:3,x:12,y:24,w:160,h:80,hit_enabled:true,input_clip:.None,under:false }
+    assert plan_wayland_slot(d,2.0) == .Visible(expected)
+    d.clip = .Some(Rect.new(24.5,48.0,319.0,160.0))
+    assert plan_wayland_slot(d,2.0) == .Visible(expected)
+    d.clip = .Some(Rect.new(0.0,100.0,400.0,200.0))
+    assert plan_wayland_slot(d,2.0) == .Hidden(.PartiallyClipped)
+    d.self_clipped = true
+    expected.y = 50
+    expected.h = 54
+    expected.input_clip = .Some((160,54))
+    assert plan_wayland_slot(d,2.0,[Rect.new(24.0,48.0,10.0,52.0)]) == .Visible(expected)
+    d.inert = true
+    expected.hit_enabled = false
+    assert plan_wayland_slot(d,2.0) == .Visible(expected)
+    d.inert = false
+    let overlap = Rect.new(24.0,99.0,10.0,2.0)
+    assert plan_wayland_slot(d,2.0,[overlap]) == .Hidden(.Occluded)
+    d.placement = .Under
+    expected.under = true
+    expected.input_clip = .None
+    assert plan_wayland_slot(d,2.0,[overlap]) == .Visible(expected)
+    assert plan_wayland_slot(d,2.0,[overlap],false) == .Hidden(.Occluded)
+    d.clip = .Some(Rect.new(600.0,100.0,1.0,1.0))
+    assert plan_wayland_slot(d,2.0) == .Hidden(.EmptyRect)
+    d.rect.x = std.f32.NAN
+    assert plan_wayland_slot(d,2.0) == .Hidden(.EmptyRect)
+}
+
+test "Wayland rounds cropped far edges before subtracting the origin" {
+    let d = WaylandSlotDraw { view_id:1,rect:Rect.new(0.0,0.0,12.0,20.0),
+        clip:.Some(Rect.new(1.0,0.0,5.0,20.0)),self_clipped:true }
+    assert plan_wayland_slot(d,2.0) is .Visible(state) && state.x == 1 && state.w == 2
+}
+
+test "material views reserve later owner matches and never reuse one twice" {
+    let picks = assign_material_views([(.Glass,.Some(1)),(.Glass,.Some(2)),(.Sidebar,.None)],
+        [(.Glass,3),(.Glass,1),(.Popover,1),(.Sidebar,4),(.Glass,1)])
+    assert picks.len() == 5 && picks[0] == .Some(1) && picks[1] == .Some(0)
+    assert picks[2].is_none() && picks[3] == .Some(2) && picks[4].is_none()
+}
+
+test "CPU material fallback rebuilds on lost transparency or disabled mode but skips unmount" {
+    for mode in [MaterialMode.Synced,MaterialMode.Legacy,MaterialMode.Unsynced] {
+        assert cpu_material_update(false,true,true,mode) == CpuMaterialUpdate { active:true,rebuild:true }
+        assert cpu_material_update(true,true,true,mode) == CpuMaterialUpdate { active:true,rebuild:false }
+        assert cpu_material_update(true,true,false,mode) == CpuMaterialUpdate { active:false,rebuild:false }
+        assert cpu_material_update(true,false,true,mode) == CpuMaterialUpdate { active:false,rebuild:true }
+        assert cpu_material_update(false,false,true,mode) == CpuMaterialUpdate { active:false,rebuild:false }
+    }
+    assert cpu_material_update(true,true,true,.Off) == CpuMaterialUpdate { active:false,rebuild:true }
+}
+
+test "material synchronization settles after four static frames and saturates" {
+    let frames: u8 = 255
+    assert material_sync_flag(false,mut frames) == .Some(false) && frames == 255
+    assert material_sync_flag(true,mut frames) == .Some(true) && frames == 0
+    for i in 0..3 { assert material_sync_flag(false,mut frames).is_none() }
+    assert material_sync_flag(false,mut frames) == .Some(false) && frames == 4
+}
+
+test "Wayland clamps cropped edges before subtraction across the coordinate range" {
+    let d = WaylandSlotDraw { view_id:8,rect:Rect.new(-3000000.0,0.0,6000000.0,20.0),
+        clip:.Some(Rect.new(-2000000.0,0.0,4000000.0,20.0)),self_clipped:true }
+    assert plan_wayland_slot(d,1.0) is .Visible(state) && state.x == -1000000 && state.w == 2000000
+}
+
+test "Wayland stacking anchors mixed siblings by paint index on either side of the parent" {
+    let states: Vec<WaylandAppliedState> = []
+    assert wayland_stack_steps(states).is_empty()
+    for i in 0..4 {
+        let d = WaylandSlotDraw { view_id:10+i,rect:Rect.new(0.0,0.0,40.0,40.0),
+            placement:if i%2 == 0 { .Above } else { .Under } }
+        if plan_wayland_slot(d,1.0) is .Visible(state) { states.push(state) }
+    }
+    let steps = wayland_stack_steps(states)
+    assert steps.len() == 4
+    assert steps[0] == WaylandStackStep { index:3,op:.PlaceBelow(.Parent) }
+    assert steps[1] == WaylandStackStep { index:1,op:.PlaceBelow(.Slot(3)) }
+    assert steps[2] == WaylandStackStep { index:0,op:.PlaceAbove(.Parent) }
+    assert steps[3] == WaylandStackStep { index:2,op:.PlaceAbove(.Slot(0)) }
+}
+
+test "Wayland remaps on changed order, input, under support or a hidden final duplicate" {
+    let a = WaylandSlotDraw { view_id:1,rect:Rect.new(0.0,0.0,40.0,40.0) }
+    let b = WaylandSlotDraw { view_id:2,rect:a.rect,placement:.Under }
+    let first = WaylandAppliedState { view_id:1,x:0,y:0,w:40,h:40,hit_enabled:true,input_clip:.None,under:false }
+    let second = WaylandAppliedState { view_id:2,x:0,y:0,w:40,h:40,hit_enabled:false,input_clip:.None,under:true }
+    assert shown_matches_wayland_draws([second,first],[a,b,a],1.0)
+    assert !shown_matches_wayland_draws([first,second],[a,b,a],1.0)
+    assert !shown_matches_wayland_draws([second,first],[b,a],1.0,false)
+    assert !shown_matches_wayland_draws([second,first],[b,a],2.0)
+    a.inert = true
+    assert !shown_matches_wayland_draws([first],[a],1.0)
+    let masks: Vec<Vec<Rect>> = [[],[a.rect],[a.rect]]
+    assert shown_matches_wayland_draws([second],[a,b,a],1.0,true,masks)
+    assert !shown_matches_wayland_draws([second,first],[a,b,a],1.0,true,masks)
+    assert !shown_matches_wayland_draws([],[a,b,a],1.0,true,masks)
+}
+
+test "Wayland re-synchronizes moves and stacking, hides input and restores it on reattach" {
+    let s = LinuxSlotMachine.new()
+    let next = WaylandAppliedState { view_id:7,x:2,y:3,w:30,h:10,hit_enabled:true,input_clip:.None,under:false }
+    assert s.stage_wayland(.Visible(next)).is_empty()
+    assert s.attach(.Wayland,1) == .Created
+    let start = s.stage_wayland(.Visible(next))
+    assert start.len() == 3 && start[0] == .Attach && start[1] == .SetPosition(2,3) && start[2] == .SetInput(.Full)
+    assert s.set_desync_if_synced() && !s.set_desync_if_synced()
+    next.w = 35
+    assert s.stage_wayland(.Visible(next)).is_empty()
+    next.x = 4
+    let moved = s.stage_wayland(.Visible(next))
+    assert moved.len() == 2 && moved[0] == .SetSync && moved[1] == .SetPosition(4,3)
+    next.input_clip = .Some((12,8))
+    let clipped = s.stage_wayland(.Visible(next))
+    assert clipped.len() == 1 && clipped[0] == .SetInput(.Clip(12,8))
+    assert s.set_desync_if_synced()
+    let stack = s.stage_wayland(.Visible(next),true)
+    assert stack.len() == 1 && stack[0] == .SetSync
+    let hidden = s.stage_wayland(.Hidden(.Occluded))
+    assert hidden.len() == 2 && hidden[0] == .DestroySubsurface && hidden[1] == .SetInput(.Empty)
+    assert s.in_window() && !s.is_mapped() && !s.set_desync_if_synced()
+    assert s.stage_wayland(.Hidden(.Occluded)).is_empty()
+    next.hit_enabled = false
+    let back = s.stage_wayland(.Visible(next))
+    assert back.len() == 3 && back[0] == .Attach && back[1] == .SetPosition(4,3) && back[2] == .SetInput(.Empty)
+    assert s.attach(.Wayland,2) == .Recreated(.Wayland,1)
+    assert !s.set_desync_if_synced() && s.stage_wayland(.Visible(next)).len() == 3
+}
+
+test "settled materials still synchronize unsynced mode, missing hosts and pending hides" {
+    let flag = PresentFlag.new()
+    assert !materials_require_sync(.Synced,true,true,true,4,flag)
+    assert !materials_require_sync(.Legacy,true,true,true,4,flag)
+    assert materials_require_sync(.Unsynced,true,true,true,4,flag)
+    assert materials_require_sync(.Legacy,true,false,false,4,flag)
+    assert materials_require_sync(.Off,false,true,true,4,flag)
+    assert !materials_require_sync(.Off,false,true,false,0,flag)
+    assert MaterialMode.Legacy.resolve_with(.Glass,true,true) == .Popover
+    assert MaterialMode.Legacy.resolve_with(.Backdrop,true,true) == .Popover
+    assert MaterialMode.Synced.resolve_with(.Backdrop,true,false) == .Popover
+    assert MaterialMode.Synced.resolve_with(.Glass,true,false) == .Glass
+    assert MaterialMode.Legacy.resolve_with(.Sidebar,false,false) == .Sidebar
+}
+
+test "shared transaction stays enabled through host handoff and clears after surface loss" {
+    let f = PresentFlag.new()
+    assert f.apply_sync_resize(false,true).is_none() && !f.written()
+    assert f.materials(true) == .Some(true)
+    assert f.native_views(true).is_none() && f.materials(false).is_none()
+    assert f.live(true).is_none() && f.native_views(false).is_none()
+    assert materials_require_quiet_sync(.Synced,true,true,true,4,f,true,false)
+    assert !materials_require_quiet_sync(.Synced,true,true,true,0,f,true,true)
+    assert materials_require_quiet_sync(.Synced,true,true,true,4,f,false,true)
+    assert f.apply_sync_resize(true,true).is_none() && f.live(false).is_none()
+    assert materials_require_quiet_sync(.Synced,true,true,true,4,f,true,true)
+    assert f.apply_sync_resize(false,false) == .Some(false)
+    assert !f.written()
+}
+
+test "transactional presents coalesce until turn end unless resize, launch or reset takes over" {
+    let state = DeferredTxFlush.Idle
+    assert state.step(.TurnEnding).is_none()
+    assert state.step(.Presented { transactional:true,resizing:false,launch_waiting:false }).is_none()
+    assert state.step(.Presented { transactional:true,resizing:false,launch_waiting:false }).is_none()
+    assert state.step(.Presented { transactional:false,resizing:false,launch_waiting:false }).is_none()
+    assert state.step(.TurnEnding) == .Some(.Flush)
+    assert state.step(.TurnEnding).is_none()
+    for cancel in [DeferredTxFlushEvent.Presented { transactional:true,resizing:true,launch_waiting:false },.Presented { transactional:false,resizing:false,launch_waiting:true },.Reset] {
+        assert state.step(.Presented { transactional:true,resizing:false,launch_waiting:false }).is_none() && state == .Armed
+        assert state.step(cancel).is_none() && state == .Idle
+        assert state.step(.TurnEnding).is_none()
+    }
+}

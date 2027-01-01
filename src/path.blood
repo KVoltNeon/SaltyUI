@@ -43,16 +43,113 @@ priv fn valid_matrix(m: Transform2D) -> bool {
         m.tx.is_finite() && m.ty.is_finite()
 }
 
-/// Map pointer coordinates back into the original design space.
+// Rune 4db55851 rune-paint/bounds.rs. Use the same relative
+// singularity threshold for inverse matrices and individual points.
+priv fn affine_determinant(m: Transform2D) -> Option<f64> {
+    if !valid_matrix(m) { return .None }
+    let a = m.xx.to_f64()
+    let b = m.xy.to_f64()
+    let c = m.yx.to_f64()
+    let d = m.yy.to_f64()
+    let det = a*d - b*c
+    let norm_sq = a*a + b*b + c*c + d*d
+    if det.abs() <= 1e-12 * std.num.max(norm_sq,1.0) { return .None }
+    .Some(det)
+}
+
+/// Recover a design point before rounding the inverse translation.
+pub fn Transform2D.unmap(m: Transform2D, p: Point) -> Option<Point> {
+    if !p.x.is_finite() || !p.y.is_finite() { return .None }
+    let .Some(det) = affine_determinant(m) else { return .None }
+    let dx = p.x.to_f64()-m.tx.to_f64()
+    let dy = p.y.to_f64()-m.ty.to_f64()
+    let x = ((m.yy.to_f64()*dx-m.xy.to_f64()*dy)/det).to_f32()
+    let y = ((-m.yx.to_f64()*dx+m.xx.to_f64()*dy)/det).to_f32()
+    if x.is_finite() && y.is_finite() { .Some(Point { x,y }) } else { .None }
+}
+
+/// Invert a reusable matrix. For pointer coordinates use unmap to
+/// avoid cancellation when translation is large relative to the path.
 pub fn Transform2D.inverse(m: Transform2D) -> Option<Transform2D> {
-    let d = m.xx.to_f64()*m.yy.to_f64() - m.xy.to_f64()*m.yx.to_f64()
-    if d == 0.0 || !valid_matrix(m) { return .None }
-    let inv = Transform2D {
-        xx: (m.yy.to_f64()/d).to_f32(), xy: (-m.xy.to_f64()/d).to_f32(),
-        yx: (-m.yx.to_f64()/d).to_f32(), yy: (m.xx.to_f64()/d).to_f32(),
+    let .Some(det) = affine_determinant(m) else { return .None }
+    let a = m.xx.to_f64()
+    let b = m.xy.to_f64()
+    let c = m.yx.to_f64()
+    let d = m.yy.to_f64()
+    let reciprocal = 1.0/det
+    let xx = d*reciprocal
+    let xy = -b*reciprocal
+    let yx = -c*reciprocal
+    let yy = a*reciprocal
+    let tx = m.tx.to_f64()
+    let ty = m.ty.to_f64()
+    let result = Transform2D {
+        xx: xx.to_f32(), xy: xy.to_f32(), yx: yx.to_f32(), yy: yy.to_f32(),
+        tx: (-(xx*tx + xy*ty)).to_f32(), ty: (-(yx*tx + yy*ty)).to_f32(),
     }
-    let result = Transform2D { tx: -m.tx, ty: -m.ty }.then(inv)
     if valid_matrix(result) { .Some(result) } else { .None }
+}
+
+// Keep high edges separately for clipping. Reconstructing them from
+// width can lose the last pixel when the opposite edge is far offscreen.
+priv fn affine_edges(m: Transform2D, r: Rect) -> (f32,f32,f32,f32) {
+    let nan = std.f32.NAN
+    if r.x.is_nan() || r.y.is_nan() || r.right().is_nan() || r.bottom().is_nan() ||
+        m.xx.is_nan() || m.xy.is_nan() || m.yx.is_nan() || m.yy.is_nan() ||
+        m.tx.is_nan() || m.ty.is_nan() { return (nan,nan,nan,nan) }
+    if r.right() < r.x || r.bottom() < r.y { return (0.0,0.0,0.0,0.0) }
+    let left = std.f32.INFINITY
+    let top = std.f32.INFINITY
+    let right = -std.f32.INFINITY
+    let bottom = -std.f32.INFINITY
+    for p in [Point { x:r.x,y:r.y },Point { x:r.right(),y:r.y },
+        Point { x:r.x,y:r.bottom() },Point { x:r.right(),y:r.bottom() }] {
+        let q = m.map(p)
+        if q.x.is_nan() || q.y.is_nan() { return (nan,nan,nan,nan) }
+        left = std.num.min(left,q.x)
+        top = std.num.min(top,q.y)
+        right = std.num.max(right,q.x)
+        bottom = std.num.max(bottom,q.y)
+    }
+    (left,top,right,bottom)
+}
+
+/// Axis-aligned bounds of all four transformed corners, including
+/// zero-area edges. Inverted input has no coverage.
+pub fn Transform2D.forward_bounds(m: Transform2D, r: Rect) -> Rect {
+    let (left,top,right,bottom) = affine_edges(m,r)
+    Rect.new(left,top,right-left,bottom-top)
+}
+
+// Rune rune-paint/bounds.rs pixel_bounds. The quad uses the top-left
+// pixel-center rule. The antialiased clip reaches half a pixel farther.
+priv fn affine_pixel_span(lo: f32, hi: f32, start: f32, end: f32, size: i32) -> (i32,i32) {
+    let first = std.num.max((lo-0.5).ceil(),(start-0.5).floor())
+    let last = std.num.min(hi-0.5,end+0.5).ceil()
+    (std.num.clamp(pixel_i32(first),0,size),std.num.clamp(pixel_i32(last),0,size))
+}
+
+/// Half-open device-pixel edges (left, top, right, bottom) of the
+/// transformed quad under a device-space clip and integer target size.
+pub fn Transform2D.pixel_bounds(m: Transform2D, quad: Rect, clip: Rect,
+    width: i32, height: i32) -> (i32,i32,i32,i32) {
+    if width <= 0 || height <= 0 || !(clip.right() > clip.x && clip.bottom() > clip.y) {
+        return (0,0,0,0)
+    }
+    let (left,top,right,bottom) = affine_edges(m,quad)
+    if !(right > left && bottom > top) { return (0,0,0,0) }
+    let (x0,x1) = affine_pixel_span(left,right,clip.x,clip.right(),width)
+    let (y0,y1) = affine_pixel_span(top,bottom,clip.y,clip.bottom(),height)
+    if x1 <= x0 || y1 <= y0 { return (0,0,0,0) }
+    (x0,y0,x1,y1)
+}
+
+/// Conservative design-space coverage of a window-space rectangle.
+pub fn Transform2D.inverse_bounds(m: Transform2D, r: Rect) -> Option<Rect> {
+    if !finite_rect(r) || r.right() < r.x || r.bottom() < r.y { return .None }
+    let .Some(inv) = m.inverse() else { return .None }
+    let result = inv.forward_bounds(r)
+    if finite_rect(result) { .Some(result) } else { .None }
 }
 
 @derive(Copy)
@@ -173,15 +270,21 @@ priv fn encode_pair(mut bytes: Vec<u8>, a: VectorPath, b: VectorPath, t: f32, m:
 /// Interpolate matching contours in local space before transforming. Stroke width stays in DIPs.
 pub fn Frame.morph(mut f: Frame, a: VectorPath, b: VectorPath, t: f32, fill: u32,
     stroke: u32 = 0, width: f32 = 1.0, transform: Transform2D = .{}) -> bool {
+    let bounds = f.bounds
+    record_path_pair(mut f.scene,bounds,a,b,t,fill,stroke,width,transform)
+}
+
+priv fn record_path_pair(mut scene: Scene, bounds: Rect, a: VectorPath, b: VectorPath, t: f32,
+    fill: u32, stroke: u32, width: f32, transform: Transform2D) -> bool {
     if a.failed || b.failed || !a.drawn || a.len() != b.len() || !t.is_finite() || !width.is_finite() ||
         !valid_matrix(transform) || ((fill & 255) == 0 && ((stroke & 255) == 0 || width <= 0.0)) { return false }
-    let first = f.scene.bytes.len()
-    if !encode_pair(mut f.scene.bytes, a, b, t, transform) {
-        f.scene.bytes.truncate(first)
+    let first = scene.bytes.len()
+    if !encode_pair(mut scene.bytes, a, b, t, transform) {
+        scene.bytes.truncate(first)
         return false
     }
     // The vector stream already carries absolute positions. The native box is unused for kind 4.
-    f.scene.commands.push(.Premium { rect: f.bounds, kind: 4, first, last: f.scene.bytes.len(),
+    scene.commands.push(.Premium { rect: bounds, kind: 4, first, last: scene.bytes.len(),
         a: fill, b: stroke, radius: 0.0, width: std.num.max(0.0, width) })
     true
 }

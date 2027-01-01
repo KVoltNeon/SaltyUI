@@ -1,0 +1,139 @@
+namespace salty
+
+priv fn paint_detent_rows(mut f: Frame, width: f32, now: u64 = 0, first: f32 = 200.0, steps: KeyScroll = .{}) -> f32 {
+    f.begin_at(.{ width,height: 200.0 },now)
+    let pages = col().named("Pages").key_scroll(steps).scroll_snap_type(.Mandatory).scroll()
+    for i in 0u64..4 {
+        pages.push(el().named("row-$i").h(if i == 0 { first } else { 200.0 }).scroll_snap_align(.Start))
+    }
+    assert f.show(move pages)
+    f.commit()
+    let .Some(view) = f.scroll_info(f.path(["Pages"])) else { assert false; return 0.0 }
+    view.offset
+}
+
+test "mandatory snap retains sub-detent ticks across commits and settles unphased precise input under reduced motion" {
+    for width in [240.0f32,840.0f32] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,200.0))
+        f.set_reduced_motion(true)
+        assert paint_detent_rows(mut f,width) == 0.0
+        for i in 1u64..5 {
+            assert scroll_event(mut f,.{ kind: .Wheel,time_ns: i*1000000,data: .{ x: 12.0,y: 12.0,delta: -0.25 } })
+            let offset = paint_detent_rows(mut f,width)
+            assert offset == (if i == 4 { 200.0 } else { 0.0 })
+        }
+        assert scroll_event(mut f,.{ kind: .Wheel,time_ns: 5000000,data: .{ x: 12.0,y: 12.0,delta: 0.25,key: 1 } })
+        assert paint_detent_rows(mut f,width) == 0.0 && !f.animating()
+    }
+}
+
+test "wheel snap preserves overshoot and expires stale, reversed and backward tick runs" {
+    let run = SnapDetents {}
+    assert snap_detent_delta(mut run,0.75,60.0,1) == 0.0
+    assert snap_detent_delta(mut run,0.75,60.0,2) == 80.0
+    assert snap_detent_delta(mut run,0.5,40.0,3) == 80.0
+    assert snap_detent_delta(mut run,0.75,60.0,4) == 0.0
+    assert snap_detent_delta(mut run,-0.5,-40.0,5) == 0.0
+    assert snap_detent_delta(mut run,-0.5,-40.0,500000006) == 0.0
+    assert snap_detent_delta(mut run,-0.5,-40.0,1) == 0.0
+    assert snap_detent_delta(mut run,-0.5,-40.0,500000001) == -80.0
+}
+
+test "short directional movement can stay inside an oversized snap area" {
+    let areas: Vec<SnapArea> = [
+        .{ top: 0.0,bottom: 500.0,align: .Start },
+        .{ top: 500.0,bottom: 700.0,align: .Start }
+    ]
+    assert row_snap_target(.Mandatory,areas,200.0,500.0,100.0,100.125,1.0) == 100.125
+}
+
+// Rune runtime/scroll/snap.rs note_wheel_direct_snap and snap/settle.rs.
+// Unphased direct packets use their combined displacement from the first pose.
+test "precise wheel snap starts at the combined direct offset and settles without a second jump" {
+    for width in [240.0f32,840.0f32] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,200.0))
+        assert paint_detent_rows(mut f,width,1) == 0.0
+        for delta in [-0.75f32,0.25f32] {
+            assert scroll_event(mut f,.{ kind: .Wheel,time_ns: 1000000,data: .{ x: 12.0,y: 12.0,delta,key: 1 } })
+        }
+        assert paint_detent_rows(mut f,width,1000000) == 40.0 && f.animating()
+        let middle = paint_detent_rows(mut f,width,101000000)
+        assert middle > 40.0 && middle < 200.0
+        assert paint_detent_rows(mut f,width,1501000000) == 200.0 && !f.animating()
+    }
+}
+
+test "reversing precise wheel travel during a snap catches the displayed position" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,200.0))
+    let _ = paint_detent_rows(mut f,240.0,1)
+    assert scroll_event(mut f,.{ kind: .Wheel,time_ns: 1000000,data: .{ x: 12.0,y: 12.0,delta: -0.5,key: 1 } })
+    assert paint_detent_rows(mut f,240.0,1000000) == 40.0
+    let caught = paint_detent_rows(mut f,240.0,81000000)
+    assert caught > 40.0 && caught < 200.0
+    assert scroll_event(mut f,.{ kind: .Wheel,time_ns: 82000000,data: .{ x: 12.0,y: 12.0,delta: 0.25,key: 1 } })
+    let reversed = paint_detent_rows(mut f,240.0,82000000)
+    assert (reversed-(caught-20.0)).abs() < 0.001
+    f.set_reduced_motion(true)
+    assert paint_detent_rows(mut f,240.0,83000000) == 0.0 && !f.animating()
+}
+
+test "a moving snap retargets the same row when a preceding item changes height" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,200.0))
+    assert paint_detent_rows(mut f,240.0,1) == 0.0
+    assert scroll_event(mut f,.{ kind: .Wheel,time_ns: 1000000,data: .{ x: 12.0,y: 12.0,delta: -0.5,key: 1 } })
+    assert paint_detent_rows(mut f,240.0,1000000) == 40.0
+    let shown = paint_detent_rows(mut f,240.0,81000000)
+    let rebased = paint_detent_rows(mut f,240.0,82000000,420.0)
+    assert (rebased-shown).abs() < 0.001 && f.animating()
+    assert paint_detent_rows(mut f,240.0,1600000000,420.0) == 420.0
+    assert !f.animating()
+}
+
+test "focus reveal tries the opposite visible edge when the nearest snap would hide the child" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,200.0))
+    let _ = paint_detent_rows(mut f,240.0)
+    assert row_snap_reveal(f.scrolls[0],20.0,20.0,200.0) == 200.0
+    assert row_snap_reveal(f.scrolls[0],380.0,200.0,380.0) == 200.0
+}
+
+test "a configured Page Down during a snap starts from its destination while an instant key starts from the visible row" {
+    for animated in [false,true] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,200.0))
+        let steps = KeyScroll.new()
+        if animated { steps = steps.glide(.Some(.Tween { seconds: 0.1,easing: .Linear })) }
+        assert paint_detent_rows(mut f,240.0,1,200.0,steps) == 0.0
+        assert scroll_event(mut f,.{ kind: .Wheel,time_ns: 1000000,data: .{ x: 12.0,y: 12.0,delta: -0.5,key: 1 } })
+        assert paint_detent_rows(mut f,240.0,1000000,200.0,steps) == 40.0
+        assert scroll_event(mut f,.{ kind: .KeyDown,time_ns: 2000000,data: .{ key: 34 } })
+        let start = paint_detent_rows(mut f,240.0,2000000,200.0,steps)
+        assert start == (if animated { 40.0 } else { 200.0 })
+        assert paint_detent_rows(mut f,240.0,202000000,200.0,steps) == (if animated { 400.0 } else { 200.0 })
+    }
+}
+
+test "a long End glide starts at most two viewport heights away from its target" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,200.0))
+    let steps = KeyScroll.new().glide(.Some(.Tween { seconds: 0.1,easing: .Linear }))
+    let _ = paint_detent_rows(mut f,240.0,1,200.0,steps)
+    assert scroll_event(mut f,.{ kind: .KeyDown,time_ns: 1000000,data: .{ key: 35 } })
+    assert paint_detent_rows(mut f,240.0,1000000,200.0,steps) == 200.0
+    assert paint_detent_rows(mut f,240.0,201000000,200.0,steps) == 600.0
+}
+
+test "track paging snaps in the requested direction but a dragged thumb snaps to the closest row" {
+    for width in [240.0f32,840.0f32] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,200.0))
+        let steps = KeyScroll.new().page_fraction(0.2)
+        f.set_reduced_motion(true)
+        assert paint_detent_rows(mut f,width,1,200.0,steps) == 0.0
+        let x = f.scrolls[0].info.thumb.center().x
+        assert scroll_thumb(mut f,.{ kind: .Down,time_ns: 1000000,data: .{ key: 1,x,y: 185.0 } })
+        assert paint_detent_rows(mut f,width,1000000,200.0,steps) == 200.0
+        assert paint_detent_rows(mut f,width,301000000,200.0,steps) == 400.0
+        assert scroll_thumb(mut f,.{ kind: .Up,data: .{ key: 1,x,y: 185.0 } })
+        assert scroll_thumb(mut f,.{ kind: .Down,data: .{ key: 1,x,y: 105.0 } })
+        assert scroll_thumb(mut f,.{ kind: .Move,data: .{ x,y: 70.0 } })
+        assert paint_detent_rows(mut f,width,302000000,200.0,steps) == 200.0
+        assert scroll_thumb(mut f,.{ kind: .Up,data: .{ key: 1,x,y: 70.0 } })
+    }
+}

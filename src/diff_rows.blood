@@ -1,0 +1,408 @@
+namespace salty
+
+// Rune Headless 4db55851 diff/rows.rs and diff/state.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+pub enum DiffMode { Unified, Split }
+
+/// Indices refer to the original file, hunk and hunk-local lines. Gap ranges
+/// are half-open source line numbers. Patch-only gaps have no text to expand.
+@derive(Copy, Eq)
+pub enum DiffVisibleRow {
+    FileHeader { file: u64, collapsed: bool }
+    FoldGap { file: u64, gap_index: u64, old_range: (u32,u32), new_range: (u32,u32), hidden_lines: u64 }
+    HunkHeader { file: u64, hunk: u64 }
+    UnifiedLine { file: u64, hunk: u64, line: u64 }
+    SplitLine { file: u64, hunk: u64, old: Option<u64>, new: Option<u64> }
+}
+
+@derive(Copy, Eq)
+pub struct DiffLineRef {
+    pub file: u64
+    pub hunk: u64
+    pub line: u64
+    pub side: DiffSide
+}
+
+@derive(Copy, Eq)
+pub struct DiffLineRange {
+    pub anchor: DiffLineRef
+    pub focus: DiffLineRef
+}
+
+pub fn DiffLineRange.single(at: DiffLineRef) -> DiffLineRange { .{ anchor:at,focus:at } }
+
+pub fn DiffLineRange.ordered(r: DiffLineRange) -> (DiffLineRef,DiffLineRef) {
+    let a = r.anchor
+    let b = r.focus
+    let reverse = if a.file != b.file { a.file > b.file }
+        else if a.hunk != b.hunk { a.hunk > b.hunk }
+        else if a.line != b.line { a.line > b.line }
+        else { a.side == .New && b.side == .Old }
+    if reverse { (b,a) } else { (a,b) }
+}
+
+/// One-based source line and half-open UTF-8 byte range.
+@derive(Eq)
+pub struct DiffHighlight {
+    pub file: u64
+    pub side: DiffSide
+    pub line_number: u32
+    pub range: (u64,u64)
+    pub key: str
+    pub active: bool
+}
+
+pub struct DiffState {
+    priv highlights: Vec<DiffHighlight> = []
+    priv current: Option<DiffLineRef> = .None
+    priv selected: Option<DiffLineRange> = .None
+    priv preferred: DiffSide = .New
+    priv data: Vec<FileDiff> = []
+    priv layout: DiffMode = .Unified
+    priv collapsed: Vec<bool> = []
+    priv rows: Vec<DiffVisibleRow> = []
+}
+
+pub fn DiffState.new(move files: Vec<FileDiff>) -> DiffState {
+    let state = DiffState {}
+    state.set_files(move files)
+    move state
+}
+
+pub fn DiffState.files(s: DiffState) -> [FileDiff] { s.data.view_of() }
+pub fn DiffState.visible_rows(s: DiffState) -> [DiffVisibleRow] { s.rows.view_of() }
+pub fn DiffState.mode(s: DiffState) -> DiffMode { s.layout }
+
+pub fn DiffState.set_files(mut s: DiffState, move files: Vec<FileDiff>) {
+    s.current = .None
+    s.selected = .None
+    s.highlights.clear()
+    s.data = move files
+    s.collapsed.clear()
+    for i in 0..s.data.len() { s.collapsed.push(false) }
+    s.rebuild_rows()
+}
+
+pub fn DiffState.set_mode(mut s: DiffState, mode: DiffMode) {
+    if mode == s.layout { return }
+    s.layout = mode
+    s.rebuild_rows()
+}
+
+pub fn DiffState.is_file_collapsed(s: DiffState, file: u64) -> bool {
+    file < s.collapsed.len() && s.collapsed[file]
+}
+
+pub fn DiffState.set_file_collapsed(mut s: DiffState, file: u64, collapsed: bool) {
+    if file >= s.collapsed.len() { return }
+    if collapsed {
+        if s.current is .Some(c) && c.file == file { s.current = .None }
+        if s.selected is .Some(r) && (r.anchor.file == file || r.focus.file == file) { s.selected = .None }
+    }
+    if s.collapsed[file] == collapsed { return }
+    s.collapsed[file] = collapsed
+    s.rebuild_rows()
+}
+
+pub fn DiffState.toggle_file_collapsed(mut s: DiffState, file: u64) -> bool {
+    let next = !s.is_file_collapsed(file)
+    s.set_file_collapsed(file,next)
+    s.is_file_collapsed(file)
+}
+
+priv fn DiffState.set_all(mut s: DiffState, value: bool) {
+    let changed = false
+    for i in 0..s.collapsed.len() {
+        if s.collapsed[i] != value { s.collapsed[i] = value; changed = true }
+    }
+    if changed { s.rebuild_rows() }
+}
+
+pub fn DiffState.collapse_all(mut s: DiffState) {
+    s.current = .None
+    s.selected = .None
+    s.set_all(true)
+}
+pub fn DiffState.expand_all(mut s: DiffState) { s.set_all(false) }
+
+priv fn diff_gap_range(f: FileDiff, i: u64, side: DiffSide) -> (u32,u32) {
+    let start = if i == 0 { 1u32 } else { std.num.min(4294967295u64,f.hunks[i-1].end_u64(side)).to_u32() }
+    (start,f.hunks[i].first(side))
+}
+
+priv fn diff_file_rows(mut rows: Vec<DiffVisibleRow>, f: FileDiff, file: u64, mode: DiffMode) {
+    for hunk in 0..f.hunks.len() {
+        let a = diff_gap_range(f,hunk,.Old)
+        let b = diff_gap_range(f,hunk,.New)
+        let hidden = std.num.max(a.1.saturating_sub(a.0),b.1.saturating_sub(b.0))
+        if hidden > 0 {
+            rows.push(.FoldGap { file,gap_index:hunk,old_range:a,new_range:b,hidden_lines:hidden.to_u64() })
+        }
+        rows.push(.HunkHeader { file,hunk })
+        if mode == .Unified {
+            for line in 0..f.hunks[hunk].lines.len() { rows.push(.UnifiedLine { file,hunk,line }) }
+            continue
+        }
+        for row in f.hunks[hunk].split_rows() {
+            match row {
+                .Pair(del,add) => rows.push(.SplitLine { file,hunk,old:.Some(del),new:.Some(add) })
+                .Line(i) => {
+                    let kind = f.hunks[hunk].lines[i].kind
+                    let old: Option<u64> = if kind == .Added { .None } else { .Some(i) }
+                    let new: Option<u64> = if kind == .Removed { .None } else { .Some(i) }
+                    rows.push(.SplitLine { file,hunk,old,new })
+                }
+            }
+        }
+    }
+}
+
+priv fn DiffState.rebuild_rows(mut s: DiffState) {
+    s.rows.clear()
+    for file in 0..s.data.len() {
+        let collapsed = s.collapsed[file]
+        s.rows.push(.FileHeader { file,collapsed })
+        if !collapsed { diff_file_rows(mut s.rows,s.data[file],file,s.layout) }
+    }
+}
+
+pub fn DiffState.cursor(s: DiffState) -> Option<DiffLineRef> { s.current }
+pub fn DiffState.selection(s: DiffState) -> Option<DiffLineRange> { s.selected }
+pub fn DiffState.clear_selection(mut s: DiffState) { s.selected = .None }
+
+priv fn DiffState.valid_line(s: DiffState, at: DiffLineRef) -> bool {
+    at.file < s.data.len() && at.hunk < s.data[at.file].hunks.len() &&
+        at.line < s.data[at.file].hunks[at.hunk].lines.len()
+}
+
+pub fn DiffState.set_cursor(mut s: DiffState, cursor: Option<DiffLineRef>) {
+    s.current = .None
+    if cursor is .Some(c) && s.valid_line(c) && !s.is_file_collapsed(c.file) {
+        s.current = cursor
+        s.preferred = c.side
+    }
+}
+
+pub fn DiffState.set_selection(mut s: DiffState, selection: Option<DiffLineRange>) {
+    s.selected = .None
+    if selection is .Some(r) && s.valid_line(r.anchor) && s.valid_line(r.focus) { s.selected = selection }
+}
+
+pub fn DiffState.cursor_row_index(s: DiffState) -> Option<u64> {
+    let .Some(c) = s.current else { return .None }
+    for i in 0..s.rows.len() {
+        match s.rows[i] {
+            .UnifiedLine { file,hunk,line } => {
+                if file == c.file && hunk == c.hunk && line == c.line { return .Some(i) }
+            }
+            .SplitLine { file,hunk,old,new } => {
+                if file == c.file && hunk == c.hunk && (old == .Some(c.line) || new == .Some(c.line)) { return .Some(i) }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn DiffState.row_ref(s: DiffState, index: u64) -> Option<DiffLineRef> {
+    match s.rows[index] {
+        .UnifiedLine { file,hunk,line } => {
+            let removed = s.data[file].hunks[hunk].lines[line].kind == .Removed
+            .Some(DiffLineRef { file,hunk,line,side:if removed { .Old } else { .New } })
+        }
+        .SplitLine { file,hunk,old,new } => {
+            if old is .Some(i) && (s.preferred == .Old || new.is_none()) {
+                return .Some(DiffLineRef { file,hunk,line:i,side:.Old })
+            }
+            let .Some(i) = new else { return .None }
+            .Some(DiffLineRef { file,hunk,line:i,side:.New })
+        }
+        _ => .None
+    }
+}
+
+pub fn DiffState.switch_split_side(mut s: DiffState, side: DiffSide) -> bool {
+    s.preferred = side
+    if s.layout != .Split { return false }
+    let .Some(i) = s.cursor_row_index() else { return false }
+    let next = s.row_ref(i)
+    let changed = s.current != next
+    s.current = next
+    changed
+}
+
+/// Count only hunk lines. A missing side falls back for one row without
+/// changing the preference for subsequent paired rows.
+pub fn DiffState.step_line(mut s: DiffState, delta: i64, extend_selection: bool) -> bool {
+    let start = s.cursor_row_index()
+    s.move_line(start,delta,extend_selection)
+}
+
+priv fn DiffState.move_line(mut s: DiffState, start: Option<u64>, delta: i64, extend_selection: bool) -> bool {
+    let remaining = if delta < 0 { (-(delta+1)).to_u64()+1 } else { delta.to_u64() }
+    let index = start ?? (if delta < 0 { s.rows.len().saturating_sub(1) } else { 0u64 })
+    let target: Option<DiffLineRef> = .None
+    while index < s.rows.len() {
+        if s.row_ref(index) is .Some(at) {
+            target = .Some(at)
+            if start.is_none() || remaining == 0 { break }
+            remaining -= 1
+        }
+        if delta < 0 {
+            if index == 0 { break }
+            index -= 1
+        } else { index += 1 }
+    }
+    let .Some(next) = target else { return false }
+    let changed = s.current != target || extend_selection || s.selected.is_some()
+    if extend_selection {
+        let anchor = if s.selected is .Some(r) { r.anchor } else { s.current ?? next }
+        s.selected = .Some(DiffLineRange { anchor,focus:next })
+    } else { s.selected = .None }
+    s.current = target
+    changed
+}
+
+pub fn DiffState.selected_text(s: DiffState) -> Option<str> {
+    let range = if s.selected is .Some(r) { r } else {
+        let .Some(c) = s.current else { return .None }
+        DiffLineRange.single(c)
+    }
+    let (a,b) = range.ordered()
+    let filter_side = s.layout == .Split && a.side == b.side
+    let text = ""
+    let copied = false
+    for file in a.file..(b.file+1) {
+        if s.is_file_collapsed(file) { continue }
+        let first = if file == a.file { a.hunk } else { 0u64 }
+        let end = if file == b.file { b.hunk+1 } else { s.data[file].hunks.len() }
+        for hunk in first..end {
+            let lo = if file == a.file && hunk == a.hunk { a.line } else { 0u64 }
+            let hi = if file == b.file && hunk == b.hunk { b.line+1 } else { s.data[file].hunks[hunk].lines.len() }
+            for i in lo..hi {
+                if filter_side && s.data[file].hunks[hunk].lines[i].number(a.side).is_none() { continue }
+                if copied { text.push("\n") }
+                text.push(s.data[file].hunks[hunk].lines[i].text)
+                copied = true
+            }
+        }
+    }
+    if copied { .Some(move text) } else { .None }
+}
+
+priv fn DiffState.jump_hunk(mut s: DiffState, forward: bool) -> Option<(u64,u64)> {
+    let target: Option<DiffLineRef> = .None
+    for i in 0..s.rows.len() {
+        let .Some(at) = s.row_ref(i) else { continue }
+        if s.current is .Some(c) {
+            if at.file == c.file && at.hunk == c.hunk { continue }
+            let after = at.file > c.file || at.file == c.file && at.hunk > c.hunk
+            if after != forward { continue }
+        }
+        if target is .Some(t) && t.file == at.file && t.hunk == at.hunk { continue }
+        target = .Some(at)
+        if forward { break }
+    }
+    let .Some(at) = target else { return .None }
+    s.current = target
+    .Some((at.file,at.hunk))
+}
+
+pub fn DiffState.next_hunk(mut s: DiffState) -> Option<(u64,u64)> { s.jump_hunk(true) }
+pub fn DiffState.prev_hunk(mut s: DiffState) -> Option<(u64,u64)> { s.jump_hunk(false) }
+
+@derive(Eq)
+pub enum DiffKeyAction {
+    Ignored
+    Handled
+    SelectionChanged(Option<DiffLineRange>)
+    CopyText(str)
+    Comment(DiffLineRange)
+    JumpHunk { file: u64, hunk: u64 }
+}
+
+/// Brackets use committed text so non-US layouts can navigate hunks.
+/// Space uses the physical key event only to avoid toggling twice.
+pub fn DiffState.handle_key(mut s: DiffState, e: Event, page_step: u64, rtl: bool = false) -> DiffKeyAction {
+    let plain = e.data.modifiers == 0
+    if e.kind == .Text && plain && (e.text == "[" || e.text == "]") {
+        let target = if e.text == "]" { s.next_hunk() } else { s.prev_hunk() }
+        let .Some(at) = target else { return .Handled }
+        return .JumpHunk { file:at.0,hunk:at.1 }
+    }
+    if e.kind != .KeyDown { return .Ignored }
+    let key = e.data.key
+    if key == 67 && e.data.modifiers == 2 {
+        let .Some(text) = s.selected_text() else { return .Ignored }
+        return .CopyText(move text)
+    }
+    let extend = e.data.modifiers == 1
+    if !plain && !extend { return .Ignored }
+    if key == 38 || key == 40 || key >= 33 && key <= 36 {
+        let had = s.selected.is_some()
+        let page = std.num.min(9223372036854775807u64,std.num.max(1u64,page_step)).to_i64()
+        let _ = match key {
+            33 => s.step_line(-page,extend)
+            34 => s.step_line(page,extend)
+            35 => s.move_line(.None,-1,extend)
+            36 => s.move_line(.None,1,extend)
+            38 => s.step_line(-1,extend)
+            _ => s.step_line(1,extend)
+        }
+        if extend || had && s.selected.is_none() { return .SelectionChanged(s.selected) }
+        return .Handled
+    }
+    if !plain { return .Ignored }
+    if (key == 37 || key == 39) && s.layout == .Split {
+        let _ = s.switch_split_side(if (key == 37) != rtl { .Old } else { .New })
+        return .Handled
+    }
+    if key == 32 {
+        let .Some(c) = s.current else { return .Ignored }
+        let single = DiffLineRange.single(c)
+        if s.selected == .Some(single) { s.selected = .None } else { s.selected = .Some(single) }
+        return .SelectionChanged(s.selected)
+    }
+    if key == 13 {
+        if s.selected is .Some(r) { return .Comment(r) }
+        if s.current is .Some(c) { return .Comment(DiffLineRange.single(c)) }
+    }
+    if key == 27 && s.selected.is_some() {
+        s.clear_selection()
+        return .SelectionChanged(.None)
+    }
+    .Ignored
+}
+
+/// Row identity follows source indices, independent of collapsed siblings.
+pub fn DiffVisibleRow.element_key(row: DiffVisibleRow, prefix: str) -> str {
+    match row {
+        .FileHeader { file,.. } => "$prefix-f$file-hdr"
+        .FoldGap { file,gap_index,.. } => "$prefix-f$file-gap$gap_index"
+        .HunkHeader { file,hunk } => "$prefix-f$file-h$hunk"
+        .UnifiedLine { file,hunk,line } => "$prefix-f$file-h$hunk-l$line"
+        .SplitLine { file,hunk,old,new } => {
+            if old is .Some(o) {
+                if new is .Some(n) { return "$prefix-f$file-h$hunk-s${o}_$n" }
+                return "$prefix-f$file-h$hunk-so$o"
+            }
+            if new is .Some(n) { return "$prefix-f$file-h$hunk-sn$n" }
+            "$prefix-f$file-h$hunk-se"
+        }
+    }
+}
+
+pub fn DiffState.set_highlights(mut s: DiffState, move highlights: Vec<DiffHighlight>) {
+    s.highlights = move highlights
+}
+
+pub fn DiffState.clear_highlights(mut s: DiffState) { s.highlights.clear() }
+
+pub fn DiffState.highlights_for(s: DiffState, file: u64, side: DiffSide, line_number: u32) -> Vec<DiffHighlight> {
+    let out: Vec<DiffHighlight> = []
+    for h in s.highlights {
+        if h.file == file && h.side == side && h.line_number == line_number { out.push(h.clone()) }
+    }
+    move out
+}

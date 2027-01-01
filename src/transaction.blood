@@ -1,8 +1,8 @@
 namespace salty
 
-// Reuse two display lists for keyed layouts. A speculative label or hover
+// Reuse two display lists for keyed layouts and retained backgrounds. A speculative label or hover
 // rebuild must not replace the last good publication. Direct drawing without
-// mounted views keeps the existing single-buffer fast path.
+// mounted views or a retained prefix keeps the single-buffer fast path.
 priv struct Publication {
     priv scene: Scene
     priv access: AccessibilityTree
@@ -27,6 +27,7 @@ priv struct Publication {
 @derive(Copy)
 priv struct PaintState {
     priv input: PaintInput
+    priv mounted: bool
     priv retry: bool
     priv playing: bool
     priv waiting: Option<u64>
@@ -58,12 +59,16 @@ priv fn swap_display(mut f: Frame) {
     std.mem.swap(mut f.tab_exclusions,mut f.saved[0].tabs)
 }
 
-priv fn clear_display(mut f: Frame) {
-    f.menu_layers.clear()
-    f.details.clear()
+priv fn clear_pending_overlays(mut f: Frame) {
     f.pending_panels.clear()
     f.panel_rings.clear()
     f.popup_requests.clear()
+}
+
+priv fn clear_display(mut f: Frame) {
+    f.menu_layers.clear()
+    f.details.clear()
+    clear_pending_overlays(mut f)
     f.scene.clear()
     clear_targets(mut f)
 }
@@ -98,8 +103,8 @@ priv fn stage_paint(mut f: Frame) {
     if f.before_paint.is_some() { return }
     f.before_paint = .Some(PaintState { input: saved_input(f), retry: f.failure.is_none(), playing: f.animation.playing,
         waiting: f.animation.waiting, composing: f.composing_field, bounds: f.bounds,
-        scale: f.scale, time_ns: f.time_ns, background: f.background })
-    if !f.mounted { return }
+        scale: f.scale, time_ns: f.time_ns, background: f.background, mounted: f.mounted })
+    if !f.mounted && f.scene.prefix == 0 { return }
     if f.saved.is_empty() {
         f.saved.push(Publication { scene: Scene.new(), access: AccessibilityTree.new() })
     }
@@ -118,8 +123,17 @@ priv fn retry_ids(mut f: Frame) {
 
 priv fn reject_paint(mut f: Frame) {
     finish_cursor(mut f.metrics,false)
-    if f.staging { swap_display(mut f) }
-    else { clear_display(mut f) }
+    if f.staging {
+        swap_display(mut f)
+        // The rejected scene and its targets are now in the spare slot.
+        // A failed layout may never receive another paint to clear them.
+        f.saved.clear()
+        clear_pending_overlays(mut f)
+        f.hints.clear()
+    } else { clear_display(mut f) }
+    // These own copied pictures and row data outside the display lists.
+    f.pending_replacements.clear()
+    f.pending_scrolls.clear()
     if f.saved_keys.take() is .Some(keys) { f.ids.keys = move keys }
     f.ids.live = Map.new()
     if f.before_paint is .Some(state) {
@@ -135,15 +149,26 @@ priv fn reject_paint(mut f: Frame) {
         // A consumed host wake cannot be restored at its original time.
         // Retry once. A persistently invalid view waits for external input.
         if f.animation.served.take().is_some() && f.animating() {
-            let retry = attempted.saturating_add(f.animation.interval)
-            if state.retry && retry > attempted { f.animation.due = .Some(retry) }
-            else { f.animation.playing = false; f.animation.waiting = .None }
+            let retry = next_refresh_due(f.animation,attempted)
+            // Preserve a timeline boundary that has not yet fired. Keep
+            // the retry phase separately so a late paint does not drift.
+            if state.playing { f.animation.refresh_due = retry }
+            if state.waiting is .Some(edge) && edge > attempted {
+                retry = .Some(std.num.min(edge,retry ?? edge))
+            }
+            if state.retry && retry.is_some() {
+                f.animation.due = retry
+            } else {
+                f.animation.playing = false
+                f.animation.waiting = .None
+                f.animation.refresh_due = .None
+            }
         }
     } else {
         begin_animation(mut f.animation)
         f.popup = .None
     }
+    f.mounted = f.before_paint is .Some(prior) && prior.mounted
     f.before_paint = .None
-    f.mounted = f.staging
     f.staging = false
 }

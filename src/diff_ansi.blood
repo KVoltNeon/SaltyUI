@@ -1,0 +1,67 @@
+namespace salty
+
+// Rune Headless 4db55851 diff/parse.rs, MIT copyright 2026 Anomaly, see NOTICE.md.
+priv fn diff_string_end(patch: str, start: u64, osc: bool) -> u64 {
+    let i = start
+    while i < patch.len() {
+        let b = patch.byte(i)
+        if osc && b == 7 { return i+1 }
+        if b == 27 {
+            if i+1 < patch.len() && patch.byte(i+1) == 92 { return i+2 }
+            // Leave an interrupting ESC for the outer scanner.
+            return i
+        }
+        i += 1
+    }
+    i
+}
+
+// Return the original position for a literal ESC before a control or UTF-8 byte.
+priv fn diff_escape_end(patch: str, pos: u64) -> u64 {
+    let n = patch.len()
+    if pos+1 == n { return n }
+    let intro = patch.byte(pos+1)
+    if intro < 32 || intro > 126 { return pos }
+    let i = pos+2
+    if intro == ']' || intro == 'P' || intro == 'X' || intro == '^' || intro == '_' {
+        return diff_string_end(patch,i,intro == ']')
+    }
+    let csi = intro == '['
+    if csi {
+        while i < n && patch.byte(i) >= 48 && patch.byte(i) <= 63 { i += 1 }
+    } else if intro >= 48 { return i }
+    // CSI and nF share intermediates, but only nF allows finals below 0x40.
+    while i < n && patch.byte(i) >= 32 && patch.byte(i) <= 47 { i += 1 }
+    if i < n && patch.byte(i) <= 126 && patch.byte(i) >= 48 && (!csi || patch.byte(i) >= 64) {
+        i += 1
+    }
+    i
+}
+
+// The parser can keep borrowing the original patch when this returns None.
+priv fn diff_without_ansi(patch: str) -> Option<str> {
+    let n = patch.len()
+    let pos = std.text.find_byte_in(patch,0,n,27)
+    if pos == n { return .None }
+    let out = std.text.with_capacity(n)
+    let start = 0u64
+    while pos < n {
+        let end = diff_escape_end(patch,pos)
+        if end == pos { pos += 1 }
+        else {
+            out.push(patch[start..pos])
+            start = end
+            pos = end
+        }
+        pos = std.text.find_byte_in(patch,pos,n,27)
+    }
+    out.push(patch[start..])
+    .Some(move out)
+}
+
+/// Strip 7-bit ECMA-48 escapes before parsing a patch. Truncated sequences
+/// are discarded, preserving ordinary whitespace and unrelated control bytes.
+pub fn strip_ansi(patch: str) -> str {
+    if diff_without_ansi(patch) is .Some(clean) { return move clean }
+    patch.clone()
+}

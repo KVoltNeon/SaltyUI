@@ -49,6 +49,7 @@ pub struct WidgetTheme {
     pub radius: f32 = 7.0
     pub card_radius: f32 = 10.0
     pub motion: WidgetMotion = .{}
+    pub radio_look: RadioLook = .{}
     /// Foreground for a warning on the neutral button surface.
     pub warning: u32 = 0x8e5500ff
 }
@@ -93,7 +94,7 @@ pub fn WidgetTheme.comfortable(theme: WidgetTheme) -> WidgetTheme {
 
 /// Loading keeps a pending action legible while removing it from pointer and keyboard input.
 @derive(Copy, Eq)
-pub enum ButtonIntent { Primary, Secondary, Quiet, Destructive, Warning, Outline, Loading }
+pub enum ButtonIntent { Primary, Secondary, Quiet, Destructive, Warning, Outline, Loading, Danger, Submit, GhostMuted, GhostFaint }
 
 @derive(Copy)
 pub struct WidgetStyle {
@@ -104,6 +105,16 @@ pub struct WidgetStyle {
     pub selected: bool = false
     /// A partially selected checkbox. Activation proposes checking it.
     pub mixed: bool = false
+    /// Horizontal space between the checkbox indicator and its visible label.
+    pub checkbox_gap: f32 = 12.0
+    /// Checked track fill for enabled switches, independent of the focus ring.
+    pub track_on_color: Option<u32> = .None
+    /// Remove the switch track sheen, thumb depth, rim and shadow.
+    pub flat_switch: bool = false
+    /// Use the compact web track and squared thumb instead of the desktop pill.
+    pub web_switch: bool = false
+    /// Override the Enter key default for checkboxes and switches.
+    pub press_on_return: Option<bool> = .None
     /// Icon toggles animate the glyph while keeping the target steady.
     pub pulse: bool = false
     /// Paint the entire button around its center. Keep layout and input fixed.
@@ -133,29 +144,34 @@ priv fn panel_restore_candidate(f: Frame, key: u64, style: WidgetStyle) -> bool 
     false
 }
 
-priv fn paint_focus(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle, inset_focus: bool = false) {
+priv fn paint_focus(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle, inset_focus: bool = false, precise: bool = false) {
     if !is_focused(f, key, style) {
         if panel_restore_candidate(f, key, style) {
             f.panel_rings.push(PanelRing { key,bounds: rect,clip: f.bounds,style,inset_focus })
         }
         return
     }
-    paint_focus_ring(mut f,rect,style,inset_focus)
+    paint_focus_ring(mut f,rect,style,inset_focus,.Both,precise)
 }
 
-priv fn paint_focus_ring(mut f: Frame, rect: Rect, style: WidgetStyle, inset_focus: bool) {
+priv enum FocusLayer { Both, Halo, Stroke }
+
+priv fn paint_focus_ring(mut f: Frame, rect: Rect, style: WidgetStyle, inset_focus: bool,
+    layer: FocusLayer = .Both, precise: bool = false) {
     if inset_focus {
         f.scene.stroke(inset(rect,1.0),style.theme.focus,std.num.max(0.0,style.theme.radius-1.0),2.0)
         return
     }
     let halo: f32 = 3.5
-    let stroke: f32 = 2.0
+    let snap = precise && f.scale.is_finite() && f.scale > 0.0
+    let stroke = if snap { slider_line(2.0,f.scale)/f.scale } else { 2.0 }
+    let gap = if snap { stroke*1.5 } else { 3.0 }
     let margin = halo * 0.5
     if f.bounds.w <= stroke || f.bounds.h <= stroke { return }
-    let left = std.num.max(f.bounds.x + margin, rect.x - 3.0)
-    let top = std.num.max(f.bounds.y + margin, rect.y - 3.0)
-    let right = std.num.min(f.bounds.right() - margin, rect.right() + 3.0)
-    let bottom = std.num.min(f.bounds.bottom() - margin, rect.bottom() + 3.0)
+    let left = std.num.max(f.bounds.x + margin, rect.x - gap)
+    let top = std.num.max(f.bounds.y + margin, rect.y - gap)
+    let right = std.num.min(f.bounds.right() - margin, rect.right() + gap)
+    let bottom = std.num.min(f.bounds.bottom() - margin, rect.bottom() + gap)
     let compact = right <= left || bottom <= top
     if compact {
         let half = stroke * 0.5
@@ -167,8 +183,9 @@ priv fn paint_focus_ring(mut f: Frame, rect: Rect, style: WidgetStyle, inset_foc
     }
     let ring = Rect.new(left, top, right - left, bottom - top)
     let radius = focus_radius(rect, ring, style.theme.radius)
-    if !compact { f.scene.stroke(ring, style.theme.surface, radius, halo) }
-    f.scene.stroke(ring, style.theme.focus, radius, stroke)
+    let paint = if precise && std.os.target() is .Linux { BoxPaint.Distance } else { BoxPaint.Native }
+    if !compact && !(layer is .Stroke) { scene_shape(mut f.scene,ring,style.theme.surface,radius,halo,0,paint) }
+    if !(layer is .Halo) { scene_shape(mut f.scene,ring,style.theme.focus,radius,stroke,if paint == .Distance { accent_detail(style.theme.focus) } else { 0 },paint) }
 }
 
 priv fn register_widget(mut f: Frame, key: u64, rect: Rect, label: str, style: WidgetStyle,
@@ -230,24 +247,35 @@ priv fn control_hover_progress(mut f: Frame, key: u64, t: WidgetTheme, start: u6
 
 // Pressure leaves on its own clock, including a drag off the captured control.
 priv fn button_wash(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle,
-    contrast: bool = false, shared: bool = false) -> f32 {
+    contrast: bool = false, shared: bool = false, color_fade: bool = false) -> f32 {
     if style.disabled || f.paint_only { return 0.0 }
     let t = style.theme
     let down = f.hover == key && f.pressed == key
     let start = control_start(f)
     let hot = control_hovered(f,key,shared)
-    let over = control_hover_progress(mut f,key,t,start,hot)
-    let press = if down { Curve.Spring { seconds:0.1,bounce:0.0 } } else { Tempo.Snap.curve() }
-    let (held,_) = sample_presence(mut f,key,320,down,press,false,start)
-    if over > 0.0 || held.value() > 0.0 {
-        let wash = if contrast { control_color(0,t.highlight,0.5) } else { control_hover(t) }
+    // Rune 4db55851 rune-motion/props.rs keeps color fades under
+    // reduced motion. Hover enters instantly and leaves in 100 ms.
+    let (over,held) = if color_fade && f.reduced_motion {
+        let hover = reduced_row_progress(mut f,key,319,hot,start,if hot { 0.0 } else { t.motion.hover })
+        let pressure = reduced_row_progress(mut f,key,320,down,start)
+        (hover,pressure)
+    } else {
+        let hover = control_hover_progress(mut f,key,t,start,hot)
+        let press = if down { Curve.Spring { seconds:0.1,bounce:0.0 } } else { Tempo.Snap.curve() }
+        let (pressure,_) = sample_presence(mut f,key,320,down,press,false,start)
+        (hover,pressure.value())
+    }
+    if over > 0.0 || held > 0.0 {
+        let wash = if contrast {
+            control_color(0,t.highlight,if style.intent == .Submit { 0.6 } else { 0.5 })
+        } else { control_hover(t) }
         if over > 0.0 { f.scene.fill(rect,control_color(0,wash,over),t.radius) }
-        if held.value() > 0.0 {
+        if held > 0.0 {
             // Pressure replaces the hover opacity on a fully lit button.
             let ink = if contrast { t.highlight } else { control_pressed(t) }
             let alpha = (wash & 255).to_f32()
             let extra = ((ink & 255).to_f32()-alpha)/(255.0-alpha)
-            f.scene.fill(rect,control_color(0,ink | 255,extra*held.value()),t.radius)
+            f.scene.fill(rect,control_color(0,ink | 255,extra*held),t.radius)
         }
     }
     over
@@ -269,7 +297,8 @@ priv fn accent(f: Frame, key: u64, style: WidgetStyle) -> u32 {
 // Named palettes layer hover, pressure and disabled opacity over the face.
 // Keep the literal palette, authored state colors and selected artwork intact.
 priv fn button_layers(style: WidgetStyle) -> bool {
-    if style.selected || style.pulse || style.intent is .Destructive | .Loading { return false }
+    if style.pulse || style.intent is .Destructive | .Loading { return false }
+    if style.selected && !(style.intent is .GhostMuted | .GhostFaint) { return false }
     let t = style.theme
     let base = if t.surface == WidgetTheme.dark().surface { WidgetTheme.dark() } else { WidgetTheme.light() }
     if t.surface != base.surface || t.highlight != base.highlight || t.disabled != base.disabled { return false }
@@ -285,10 +314,29 @@ priv fn button_colors(f: Frame, key: u64, style: WidgetStyle, layered: bool) -> 
     let press = hover && f.pressed == key
     if style.disabled && !layered && style.intent != .Loading { return (t.subtle, t.disabled) }
     if style.selected && (style.intent is .Quiet | .Secondary | .Outline) {
+        // A toggled ghost or outline icon retains the neutral pressed wash
+        // while ordinary selected buttons keep their authored selection.
+        if style.pulse && (style.intent is .Quiet | .Outline) && standard_toggle(t) {
+            return (control_pressed(t),t.text)
+        }
         return (t.selection, accent(f, key, style))
     }
     match style.intent {
         .Primary => (if layered { t.accent } else { accent(f, key, style) }, t.on_accent)
+        .Submit => {
+            // Seeded skins use the page ink for their hover wash. Named
+            // neutral skins paint white over the raised face in button_wash.
+            let amount: f32 = if press { 0.2 } else if hover { 0.12 } else { 0.0 }
+            (mix_color(t.text,t.surface,amount),t.surface)
+        }
+        .Danger => (if press { t.selection } else if hover { t.subtle } else { t.surface },control_danger(t))
+        .GhostMuted | .GhostFaint => {
+            let active = style.selected && !style.disabled
+            let fill = if active || press { control_pressed(t) } else if hover { control_hover(t) } else { 0 }
+            let ink = if style.intent == .GhostFaint { control_color(0,t.muted,0.8) }
+                else if active { t.text } else { t.muted }
+            (fill,ink)
+        }
         .Secondary | .Warning => (if press { t.selection } else if hover { t.subtle } else { t.surface },
             if style.intent == .Warning { t.warning } else { t.text })
         .Quiet | .Outline => (if press { t.selection } else if hover { t.subtle } else { 0 },
@@ -327,19 +375,21 @@ priv fn button_face(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle, row_
     let fill = if style.disabled { bg } else { palette_tint(mut f, key, 300, bg, curve, t.surface) }
     let text = if style.disabled { fg } else { palette_tint(mut f, key, 301, fg, curve, t.surface) }
     let down = !layered && !style.disabled && f.hover == key && f.pressed == key
-    let neutral = style.intent is .Secondary | .Warning
+    let solid = style.intent is .Primary | .Submit
+    let ghost = style.intent is .GhostMuted | .GhostFaint
+    let neutral = style.intent is .Secondary | .Warning | .Danger
     let pill = neutral && t.radius >= rect.h * 0.5
-    let raised = !pill && (layered || !style.disabled) && !(style.intent is .Quiet | .Outline | .Loading)
+    let raised = !ghost && !pill && (layered || !style.disabled) && !(style.intent is .Quiet | .Outline | .Loading)
     let rim = layered && raised && neutral
     if rim {
         hairline(mut f,rect,control_border(t),t.radius)
     }
     if raised && !down { f.shadow(rect,t.shadow,t.radius,1.5,1.0) }
     f.scene.fill(rect, fill, t.radius)
-    if raised && !down && style.intent == .Primary {
+    if raised && !down && solid {
         f.gradient(rect,t.highlight,t.highlight & 0xffffff00,t.radius,true)
     }
-    if layered { let _ = button_wash(mut f,key,rect,style,style.intent == .Primary) }
+    if layered { let _ = button_wash(mut f,key,rect,style,solid,false,true) }
     let marked = false
     if style.intent is .Outline | .Loading {
         // Rune Kit controls/actions/skin at 4db55851 uses inset rings here.
@@ -358,7 +408,7 @@ priv fn button_face(mut f: Frame, key: u64, rect: Rect, style: WidgetStyle, row_
         }
     }
     // Selection has a shape cue even on a monochrome display.
-    if style.selected && !marked && !style.pulse && rect.h >= t.size + 9.0 && rect.w >= 12.0 {
+    if style.selected && !ghost && !marked && !style.pulse && rect.h >= t.size + 9.0 && rect.w >= 12.0 {
         if row_marker && rect.w > rect.h * 3.0 {
             let h = std.num.min(26.0, rect.h * 0.5)
             f.scene.fill(Rect.new(rect.x + 1.0, rect.center().y - h * 0.5, 3.0, h), text, 1.5)
@@ -401,14 +451,15 @@ priv fn has_name(label: str) -> bool {
 
 // Single registration and face for all button content. Only the owning button
 // participates in focus, tooltip routing and accessibility.
-priv fn start_button(mut f: Frame, key: u64, rect: Rect, label: str, style: WidgetStyle, row_marker: bool = false) -> Option<(u32, Rect, f32)> {
+priv fn start_button(mut f: Frame, key: u64, rect: Rect, label: str, style: WidgetStyle,
+    row_marker: bool = false, toggle: bool = false) -> Option<(u32, Rect, f32)> {
     let face = style
     if face.intent == .Loading { face.disabled = true }
     if !has_name(label) || !paintable(rect,style.theme.radius) ||
-        !register_widget(mut f,key,rect,label,face) { return .None }
+        !register_widget(mut f,key,rect,label,face,.Button,"",toggle && face.selected) { return .None }
     let layered = !row_marker && button_layers(face)
     let (color,content) = button_face(mut f,key,rect,face,row_marker,layered)
-    let alpha: f32 = if !layered || !style.disabled { 1.0 } else if style.intent == .Primary { 0.4 } else { 0.5 }
+    let alpha: f32 = if !layered || !style.disabled { 1.0 } else if style.intent is .Primary | .Submit { 0.4 } else { 0.5 }
     .Some((color,content,alpha))
 }
 
@@ -431,10 +482,14 @@ priv fn caption_key(key: u64, style: WidgetStyle, still: bool) -> u64 {
     if still || style.intent == .Loading { 0 } else { key }
 }
 
+priv fn button_caption_weight(style: WidgetStyle) -> u32 {
+    if style.intent == .GhostMuted && style.theme.button_weight == 500 { 400 } else { style.theme.button_weight }
+}
+
 priv fn text_control(mut f: Frame, key: u64, rect: Rect, label: str, style: WidgetStyle, still: bool) -> bool {
     let first = f.scene.len()
     let .Some((color, content, alpha)) = start_button(mut f, key, rect, label, style) else { return false }
-    f.changing_label(caption_key(key,style,still),content,label,style.theme.size,color,style.theme.button_weight)
+    f.changing_label(caption_key(key,style,still),content,label,style.theme.size,color,button_caption_weight(style))
     if alpha < 1.0 { f.scene.fade_from(first,alpha) } else { scale_button(mut f,first,key,rect,style) }
     end_button(mut f, key, rect, style)
     true
@@ -460,7 +515,8 @@ priv fn icon_content(mut f: Frame, key: u64, rect: Rect, content: Rect, label: s
     let t = style.theme
     let d = std.num.min(icon.diameter(t), std.num.min(rect.w, rect.h))
     let c = content.center()
-    let width = if caption { f.label_width(label, t.size, t.button_weight) } else { 0.0 }
+    let weight = button_caption_weight(style)
+    let width = if caption { f.label_width(label, t.size, weight) } else { 0.0 }
     let combined = d + t.gap + width
     let show = caption && combined + t.padding <= content.w
     let cell = content
@@ -468,12 +524,16 @@ priv fn icon_content(mut f: Frame, key: u64, rect: Rect, content: Rect, label: s
         cell.x = c.x - combined * 0.5
         cell.w = d
         let left = cell.right() + t.gap
-        f.changing_label(caption_key(key,style,still),Rect.new(left,content.y,width,content.h),label,t.size,color,t.button_weight)
+        f.changing_label(caption_key(key,style,still),Rect.new(left,content.y,width,content.h),label,t.size,color,weight)
     }
     let scale = selection_scale(mut f, key, style)
     let paint = style
     if alpha < 1.0 || style.intent == .Loading { paint.disabled = false }
-    let ok = paint_icon(mut f, cell, icon, paint, color, scale, key)
+    let ink = if style.intent == .GhostFaint && color == control_color(0,t.muted,0.8) {
+        control_color(0,t.muted,0.7)
+    } else { color }
+    let ok = paint_icon(mut f,cell,icon,paint,ink,scale,key,0.0,
+        !style.disabled && style.intent != .Loading && !style.selected,!caption)
     if alpha < 1.0 { f.scene.fade_from(first,alpha) } else { scale_button(mut f,first,key,rect,style) }
     end_button(mut f, key, rect, style, if !show && hint.is_empty() { label } else { hint })
     ok
@@ -522,7 +582,7 @@ pub fn Frame.icon_toggle(mut f: Frame, key: u64, rect: Rect, label: str, selecte
     resolved.pulse = true
     if hint.contains("\u{0}") { return false }
     let first = f.scene.len()
-    let .Some((color, content, _)) = start_button(mut f,key,rect,label,resolved) else { return false }
+    let .Some((color, content, _)) = start_button(mut f,key,rect,label,resolved,false,true) else { return false }
     let scale = selection_scale(mut f,key,resolved)
     let ok = symbol_pair(mut f,key,content,selected,off,on,resolved,color,scale)
     scale_button(mut f,first,key,rect,resolved)
@@ -553,10 +613,18 @@ priv fn toggle_focus(mut f: Frame, key: u64, area: Rect, style: WidgetStyle, rad
     paint_focus(mut f,key,area,ring)
 }
 
+priv fn checkbox_gap(style: WidgetStyle) -> f32 {
+    let gap = style.checkbox_gap
+    if gap.is_finite() && gap > 0.0 { gap } else { 0.0 }
+}
+
 /// Checked state belongs to the application. The entire label is a hit target.
 pub fn Frame.checkbox(mut f: Frame, key: u64, rect: Rect, label: str, checked: bool, style: WidgetStyle = .{}) -> bool {
     if style.hide_label && !has_name(label) { return false }
     if !register_widget(mut f,key,rect,label,style,.CheckBox,"",checked,.None,style.mixed) { return false }
+    if !style.disabled && !f.paint_only && style.press_on_return == .Some(true) {
+        f.boxes[f.boxes.len()-1].space_only = false
+    }
     let t = style.theme
     let hover = !style.disabled && f.hover == key
     let down = hover && f.pressed == key
@@ -621,7 +689,7 @@ pub fn Frame.checkbox(mut f: Frame, key: u64, rect: Rect, label: str, checked: b
                 y + size * (0.67 - 0.34*b), ink, stroke)
         }
     }
-    let offset = slot + 12.0
+    let offset = slot + checkbox_gap(style)
     if !style.hide_label && rect.w > offset {
         f.scene.text(Rect.new(rect.x + offset, rect.y, rect.w - offset, rect.h), label, t.size,
             if style.disabled && !stock { t.disabled } else { t.text }, 400)
@@ -630,7 +698,9 @@ pub fn Frame.checkbox(mut f: Frame, key: u64, rect: Rect, label: str, checked: b
     true
 }
 
-priv fn switch_width(t: WidgetTheme) -> f32 { (t.size + 3.0) * 2.25 }
+priv fn switch_width(t: WidgetTheme, web: bool = false) -> f32 {
+    if web { 24.0 } else { (t.size + 3.0) * 2.25 }
+}
 
 /// A compact switch retains its accessible label even when the caption has no room.
 pub fn Frame.switch_control(mut f: Frame, key: u64, rect: Rect, label: str, checked: bool,
@@ -643,10 +713,16 @@ priv fn paint_switch(mut f: Frame, key: u64, rect: Rect, label: str, checked: bo
     if style.hide_label && !has_name(label) { return false }
     let role: AccessibleRole = if measured { .Switch } else { .CheckBox }
     if !register_widget(mut f,key,rect,label,style,role,"",checked) { return false }
+    // The direct Frame API keeps its legacy checkbox role and switch keyboard behavior.
+    if !style.disabled && !f.paint_only {
+        f.boxes[f.boxes.len()-1].space_only = style.press_on_return == .Some(false)
+    }
     let t = style.theme
     let stock = measured && standard_toggle(t)
-    let w = std.num.max(0.0,std.num.min(switch_width(t),std.num.min(rect.w,rect.h*2.25)))
-    let h = w/2.25
+    let web = style.web_switch
+    let ratio: f32 = if web { 1.5 } else { 2.25 }
+    let w = std.num.max(0.0,std.num.min(switch_width(t,web),std.num.min(rect.w,rect.h*ratio)))
+    let h = w/ratio
     let caption = rect.w-w-8.0
     let left = rect.center().x-w*0.5
     if !style.hide_label && caption > 0.0 {
@@ -660,6 +736,7 @@ priv fn paint_switch(mut f: Frame, key: u64, rect: Rect, label: str, checked: bo
         y = (y*f.scale).round()/f.scale
     }
     let track = Rect.new(left,y,w,h)
+    let on_fill = if !style.disabled && style.track_on_color is .Some(color) { color } else { t.focus }
     let goal: f32 = if checked { 1.0 } else { 0.0 }
     let defaults = WidgetMotion {}
     let automatic = stock && t.motion.toggle is .Spring { seconds,bounce } &&
@@ -667,20 +744,23 @@ priv fn paint_switch(mut f: Frame, key: u64, rect: Rect, label: str, checked: bo
     let position = if automatic { f.animate_since(key,306,goal,Tempo.Snap.curve(),control_start(f)) }
         else { f.animate(key,306,goal,t.motion.toggle) }
     let first = f.scene.len()
-    let d = h*0.875
-    let width = d*1.5
+    let d = if web { h*0.75 } else { h*0.875 }
+    let width = if web { d } else { d*1.5 }
     let offset = (h-d)*0.5
-    let radius = h*0.5
+    let radius = if web { h*0.25 } else { h*0.5 }
+    let thumb_radius = if web { h*0.125 } else { d*0.5 }
     if stock {
         let dark = luminance(t.surface) < 0.18
         let off = if dark { 0x4d4f52ffu32 } else { t.surface }
-        f.scene.fill(track,control_color(off,t.focus,position),radius)
-        f.gradient(track,0xffffff00,control_color(t.highlight,0xffffff1a,position),radius,true)
+        f.scene.fill(track,control_color(off,on_fill,position),radius)
+        if !style.flat_switch {
+            f.gradient(track,0xffffff00,control_color(t.highlight,0xffffff1a,position),radius,true)
+        }
         toggle_hover(mut f,key,track,style,if checked { 0xffffff1a } else { control_hover(t) },radius)
     } else {
         let hover = f.hover == key && !style.disabled
         let color = if style.disabled { if checked { t.disabled } else { t.divider } }
-            else if checked { t.focus } else if hover { t.border } else { mix_color(t.surface,t.border,0.30) }
+            else if checked { on_fill } else if hover { t.border } else { mix_color(t.surface,t.border,0.30) }
         let curve = tint_curve(f,key,t)
         f.scene.fill(track,palette_tint(mut f,key,305,color,curve,t.surface),radius)
         // Preserve the outside edge while the direct Frame thumb stretches.
@@ -692,18 +772,50 @@ priv fn paint_switch(mut f: Frame, key: u64, rect: Rect, label: str, checked: bo
     let knob = Rect.new(x,y+offset,width,d)
     if stock {
         let edge = if luminance(t.surface) < 0.18 { 0x0000004du32 } else { 0x10141c33 }
-        f.shadow(knob,edge,d*0.5,0.5,0.5)
-        f.scene.fill(knob,t.knob,d*0.5)
-        f.gradient(knob,0xffffffff,0xffffff00,d*0.5,true)
-        f.scene.stroke(inset(knob,0.25),0xffffffff,d*0.5-0.25,0.5)
+        if !style.flat_switch { f.shadow(knob,edge,thumb_radius,0.5,0.5) }
+        f.scene.fill(knob,t.knob,thumb_radius)
+        if !style.flat_switch {
+            f.gradient(knob,0xffffffff,0xffffff00,thumb_radius,true)
+            f.scene.stroke(inset(knob,0.25),0xffffffff,std.num.max(0.0,thumb_radius-0.25),0.5)
+        }
         if style.disabled { f.scene.fade_from(first,0.5) }
         toggle_focus(mut f,key,track,style,radius)
     } else {
-        if !style.disabled { f.shadow(knob,t.shadow,d*0.5,1.5,offset) }
-        f.scene.fill(knob,t.knob,d*0.5)
+        if !style.disabled && !style.flat_switch { f.shadow(knob,t.shadow,thumb_radius,1.5,offset) }
+        f.scene.fill(knob,t.knob,thumb_radius)
         paint_focus(mut f,key,rect,style)
     }
     true
+}
+
+@derive(Copy, Eq)
+pub enum SliderSize { Mini, Small, Regular, Large, ExtraLarge }
+
+pub fn SliderSize.height(size: SliderSize) -> f32 {
+    match size { .Mini => 16.0, .Small => 20.0, .Regular => 24.0, .Large => 28.0, .ExtraLarge => 36.0 }
+}
+
+@derive(Copy)
+pub struct SliderOptions {
+    pub size: SliderSize = .Regular
+    pub rtl: bool = false
+    pub knobless: bool = false
+    pub mixed: bool = false
+    /// A positive override moves by this amount without re-snapping keyboard edits.
+    pub keyboard_step: f32 = 0.0
+    // El's implicit step stays in f64 until SliderSpec finishes the edit.
+    priv default_step: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum SliderPhase { Live, Commit, Cancel }
+
+@derive(Copy)
+pub struct SliderEdit {
+    pub value: f32
+    pub phase: SliderPhase
+    /// A cancelled mixed drag has no single original value to restore.
+    pub mixed: bool = false
 }
 
 /// Recreate with the same key and bounds for painting and event delivery.
@@ -713,6 +825,9 @@ pub struct Slider {
     pub min: f32 = 0.0
     pub max: f32 = 1.0
     pub step: f32 = 0.01
+    /// Quantize edits on a grid anchored at min. Keep controlled values as supplied.
+    pub snap: bool = false
+    pub options: SliderOptions = .{}
     pub style: WidgetStyle = .{}
 }
 
@@ -723,6 +838,8 @@ priv struct SliderTarget {
     priv min: f32
     priv max: f32
     priv step: f32
+    priv snap: bool = false
+    priv options: SliderOptions = .{}
     priv value: f32
     priv scrub: bool
     priv limit: Option<SliderLimit> = .None
@@ -738,7 +855,7 @@ priv struct SliderLimit {
 }
 
 priv fn live_slider(t: SliderTarget) -> Slider {
-    Slider { key:t.key, rect:t.rect, min:t.min, max:t.max, step:t.step }
+    Slider { key:t.key, rect:t.rect, min:t.min, max:t.max, step:t.step, snap:t.snap, options:t.options }
 }
 
 @derive(Copy)
@@ -747,10 +864,21 @@ priv struct SliderGrab {
     priv before: f32 = 0.0
     priv x: f32 = 0.0
     priv knob: bool = false
+    priv mixed: bool = false
+    priv changed: bool = false
+    priv last_x: f32 = 0.0
     priv moved: bool = false
     priv scrub: bool = false
     priv range: bool = false
     priv split: Option<SplitTarget> = .None
+}
+
+// Capture survives a layout commit. The one-shot slider_direct paint
+// flag has already been consumed when the window submits that frame.
+priv fn slider_dragging(f: Frame) -> bool {
+    let grab = f.slider_grab
+    grab.moved && grab.key != 0 && f.pressed == grab.key &&
+        !grab.range && !grab.scrub && grab.split.is_none()
 }
 
 priv fn Slider.valid(s: Slider) -> bool {
@@ -759,12 +887,25 @@ priv fn Slider.valid(s: Slider) -> bool {
 }
 
 priv fn Slider.radius(s: Slider) -> f32 {
-    std.num.min(9.0,std.num.min(s.rect.h,s.rect.w-1.0)*0.5)
+    if s.options.knobless { return 0.0 }
+    let r: f32 = match s.options.size {
+        .Mini => 6.0, .Small => 7.0, .Regular => 9.0, .Large => 10.0, .ExtraLarge => 12.0
+    }
+    std.num.min(r,std.num.min(s.rect.h,s.rect.w-1.0)*0.5)
+}
+
+priv fn slider_spec(s: Slider, value: f32) -> SliderSpec {
+    let increment = s.options.keyboard_step
+    let keyboard = if increment.is_finite() && increment > 0.0 { increment }
+        else if s.snap || s.options.default_step { 0.0 } else { s.step }
+    SliderSpec.new(value.to_f64(),s.min.to_f64(),s.max.to_f64(),if s.snap { s.step.to_f64() } else { 0.0 },
+        keyboard.to_f64(),s.radius()*2.0,s.options.knobless,s.options.mixed)
 }
 
 priv fn Slider.center(s: Slider, fraction: f32) -> f32 {
     let r = s.radius()
-    s.rect.x+r+fraction*(s.rect.w-2.0*r)
+    let offset = r+fraction*(s.rect.w-2.0*r)
+    if s.options.rtl { s.rect.right()-offset } else { s.rect.x+offset }
 }
 
 priv fn Slider.fraction(s: Slider, value: f32) -> f64 {
@@ -783,19 +924,35 @@ priv fn slider_input(mut f: Frame, e: Event) {
                 break
             }
             let s = live_slider(target)
-            let center = s.center(s.fraction(target.value).to_f32())
-            f.slider_grab = .{ key:s.key, before:target.value, x:e.data.x, scrub:target.scrub, range:target.limit.is_some(),
-                knob:!target.scrub && (e.data.x-center).abs() <= s.radius()+2.0 }
+            let drag = slider_spec(s,target.value).grab(e.data.x-s.rect.x,s.rect.w,s.options.rtl)
+            f.slider_grab = .{ key:s.key, before:target.value, x:e.data.x, last_x:e.data.x, scrub:target.scrub, range:target.limit.is_some(),
+                mixed:drag.mixed, knob:!target.scrub && drag.grabbed }
+            if target.limit.is_none() {
+                f.slider_grab.changed = s.options.mixed || s.change(f,e,target.value).is_some()
+            }
             break
         }
     } else if e.kind == .KeyDown && e.data.key == 27 {
+        // A returning thumb can pass under the stationary pointer.
+        // Let the next pointer event restore hover after a cancelled drag.
+        if f.slider_grab.moved && f.hover == f.slider_grab.key &&
+            !f.slider_grab.range && f.slider_grab.split.is_none() { f.cancelled_thumb = f.slider_grab.key }
         f.pointer_focus = f.slider_grab.key
         f.pressed = 0
     } else if e.kind == .Move || e.kind == .Up && e.data.key == 1 {
         let axis = if f.slider_grab.split is .Some(t) { split_position(t,e) } else { e.data.x }
         if axis.is_finite() && (f.slider_grab.moved || axis != f.slider_grab.x) {
+            if e.kind == .Move { f.slider_grab.last_x = axis }
             f.slider_grab.moved = true
             f.slider_direct = f.slider_grab.key
+            if e.kind == .Move && !f.slider_grab.changed && !f.slider_grab.range && f.slider_grab.split.is_none() {
+                for target in f.sliders {
+                    if target.key == f.slider_grab.key {
+                        f.slider_grab.changed = live_slider(target).change(f,e,f.slider_grab.before).is_some()
+                        break
+                    }
+                }
+            }
         }
         return
     } else if !(e.kind is .Blur | .Cancel) { return }
@@ -805,45 +962,117 @@ priv fn slider_input(mut f: Frame, e: Event) {
     f.slider_direct = if lost { f.slider_grab.key } else { 0 }
 }
 
-/// Drag continuously. Arrow keys move one step, Page Up and Page Down move
+// Round before narrowing to f32. A target just below a half-step can
+// otherwise jump to the next mark. Callers validate the range and step.
+priv fn slider_mark(target: f64, min: f64, max: f64, step: f64) -> f64 {
+    let value = if target.is_nan() { min } else { std.num.clamp(target,min,max) }
+    if step <= 0.0 { return value }
+    let index = ((value-min)/step).round()
+    if !index.is_finite() { return value }
+    std.num.clamp(min+index*step,min,max)
+}
+
+priv fn slider_delta(e: Event, rtl: bool) -> Option<i32> {
+    if e.kind == .Adjust {
+        if e.data.delta == 1.0 { return .Some(1) }
+        if e.data.delta == -1.0 { return .Some(-1) }
+        return .None
+    }
+    if e.kind != .KeyDown { return .None }
+    match e.data.key {
+        37 => .Some(if rtl { 1 } else { -1 })
+        39 => .Some(if rtl { -1 } else { 1 })
+        40 => .Some(-1)
+        38 => .Some(1)
+        33 => .Some(10)
+        34 => .Some(-10)
+        36 | 35 => .Some(0)
+        _ => .None
+    }
+}
+
+/// Drag continuously unless snap is set. Arrows move one step, Page Up and Page Down move
 /// ten steps, and Home and End reach the limits. A dispatched release samples
 /// its final location. Escape, Cancel and Blur restore the pre-drag value.
 /// Returns None if the input did not produce a value change.
 pub fn Slider.change(s: Slider, f: Frame, event: Event, value: f32) -> Option<f32> {
     if s.style.disabled || !s.valid() || !std.f32.is_finite(value) { return .None }
+    if event.kind == .Adjust && (event.data.key != s.key || f.access.range(s.key).is_none() ||
+        !(f.access.entry(s.key) is .Some(n) && (n.state & (2 | 256 | OFFSCREEN)) == 0)) { return .None }
     let target = value
+    let spec = slider_spec(s,value)
     let grab = f.slider_grab
     let held = grab.key == s.key
     if held && ((event.kind is .Cancel | .Blur) || event.kind == .KeyDown && event.data.key == 27) {
+        if grab.mixed { return .None }
         target = grab.before
     } else if (event.kind == .Move || event.kind == .Down && event.data.key <= 1) && f.pressed == s.key ||
         held && event.kind == .Up && event.data.key == 1 {
         if !event.data.x.is_finite() { return .None }
-        // Custom callers can still set pressed directly and use the original
-        // eight-DIP inset without dispatching a Down event.
-        let r = if held && !grab.scrub { s.radius() } else { 8.0 }
-        let travel = (s.rect.w-2.0*r).to_f64()
-        let span = s.max.to_f64()-s.min.to_f64()
         if held && grab.knob && event.kind == .Down { return .None }
-        let ratio = if held && grab.knob {
-            s.fraction(grab.before)+(event.data.x.to_f64()-grab.x.to_f64())/travel
-        } else { (event.data.x.to_f64()-s.rect.x.to_f64()-r.to_f64())/travel }
-        // Both range thumbs use the same normalized f32 grid.
-        if held && grab.range { ratio = ratio.to_f32().to_f64() }
-        target = (s.min.to_f64()+std.num.clamp(ratio,0.0,1.0)*span).to_f32()
-    } else if event.kind == .KeyDown && f.focus == s.key {
-        match event.data.key {
-            37 | 40 => target -= s.step
-            38 | 39 => target += s.step
-            33 => target += s.step * 10.0
-            34 => target -= s.step * 10.0
-            36 => target = s.min
-            35 => target = s.max
-            _ => return .None
+        if held && !grab.scrub && !grab.range {
+            let drag = SliderDrag { before:grab.before.to_f64(),mixed:grab.mixed,
+                start:grab.x-s.rect.x,grabbed:grab.knob }
+            target = spec.dragged(drag,event.data.x-s.rect.x,s.rect.w,s.options.rtl).to_f32()
+        } else {
+            // Compatibility scrubs and direct pressed callers use an eight-DIP
+            // inset. Both range handles retain their shared normalized f32 grid.
+            let r = if s.options.knobless || held && grab.range { s.radius() } else { 8.0 }
+            let travel = (s.rect.w-2.0*r).to_f64()
+            let local = if s.options.rtl { s.rect.right().to_f64()-event.data.x.to_f64() }
+                else { event.data.x.to_f64()-s.rect.x.to_f64() }
+            let ratio = if held && grab.knob {
+                let dx = event.data.x.to_f64()-grab.x.to_f64()
+                s.fraction(grab.before)+(if s.options.rtl { -dx } else { dx })/travel
+            } else { (local-r.to_f64())/travel }
+            if held && grab.range { ratio = ratio.to_f32().to_f64() }
+            target = spec.value_from_frac(ratio).to_f32()
         }
+    } else if event.kind == .Adjust && event.data.key == s.key && event.data.delta == 0.0 {
+        if !event.data.x.is_finite() { return .None }
+        target = spec.value_from_a11y(value.to_f64(),event.data.x.to_f64()).to_f32()
+    } else if event.kind == .KeyDown && f.focus == s.key || event.kind == .Adjust && event.data.key == s.key {
+        let .Some(delta) = slider_delta(event,s.options.rtl) else { return .None }
+        if delta == 0.0 {
+            target = if event.data.key == 36 { s.min } else { s.max }
+        } else { target = spec.step_by(value.to_f64(),delta).to_f32() }
     } else { return .None }
     let next = std.num.clamp(target, s.min, s.max)
-    if next == value { .None } else { .Some(next) }
+    let resolve = s.options.mixed && (event.kind is .Down | .Adjust || event.kind == .KeyDown && event.data.key != 27)
+    if next == value && !resolve { .None } else { .Some(next) }
+}
+
+/// Observe the complete slider gesture for a bound action, including a final
+/// commit at the last live value. Use this in place of change_from for that action.
+pub fn Frame.slider_edits<T: std.Json>(f: Frame, e: Event, action: T, value: f32) -> Vec<SliderEdit> {
+    let edits: Vec<SliderEdit> = []
+    if !value.is_finite() || !(e.kind is .Down | .Move | .Up | .KeyDown | .Blur | .Cancel | .Adjust) { return move edits }
+    let message = std.json.encode(action)
+    for route in f.routes {
+        if route.message != message || route.range.is_none() { continue }
+        for t in f.sliders {
+            if t.key != route.key || t.limit.is_some() || t.split.is_some() { continue }
+            let grab = f.slider_grab
+            let held = grab.key == t.key
+            if held && ((e.kind is .Cancel | .Blur) || e.kind == .KeyDown && e.data.key == 27) {
+                edits.push(.{ value:std.num.clamp(grab.before,t.min,t.max),phase:.Cancel,mixed:grab.mixed })
+                return move edits
+            }
+            let next = live_slider(t).change(f,e,value)
+            if held && e.kind == .Up && e.data.key == 1 && e.data.x.is_finite() {
+                let final = next ?? value
+                // Rune synchronizes a changed release coordinate before committing.
+                if e.data.x != grab.last_x && next.is_some() { edits.push(.{ value:final,phase:.Live }) }
+                if grab.changed || grab.mixed || final != grab.before || !edits.is_empty() {
+                    edits.push(.{ value:final,phase:.Commit })
+                }
+            } else if next is .Some(level) {
+                edits.push(.{ value:level,phase:if e.kind is .Down | .Move { .Live } else { .Commit } })
+            }
+            if !edits.is_empty() { return move edits }
+        }
+    }
+    move edits
 }
 
 pub fn Frame.slider(mut f: Frame, s: Slider, label: str, value: f32) -> bool {
@@ -859,11 +1088,48 @@ priv fn paint_slider(mut f: Frame, s: Slider, label: str, value: f32, formatted:
     if !s.valid() || !std.f32.is_finite(value) { return false }
     let current = std.num.clamp(value, s.min, s.max)
     if !slider_target(mut f,s,s.rect,label,current,formatted,scrub) { return false }
+    // Bound the opacity layer to the rail and its shadow. Otherwise a
+    // small disabled slider can allocate a window-sized group each frame.
+    let layer = Rect.new(s.rect.x-8.0,s.rect.y-8.0,s.rect.w+16.0,s.rect.h+16.0)
+    let bounded = s.style.disabled && finite_rect(layer) && (layer.w < f.bounds.w || layer.h < f.bounds.h)
+    if bounded { f.scene.clip(layer) }
     let first = f.scene.len()
-    let x = slider_position(mut f,s,current,scrub)
-    slider_rail(mut f,s,s.rect.x,x)
-    slider_knob(mut f,s,x,hint)
-    if s.style.disabled { f.scene.fade_from(first,0.5) }
+    let (x,thumb) = slider_geometry(mut f,s,current,scrub && !s.options.knobless)
+    // Put the contrast backing behind the rail. A halo above the fill
+    // would cut the active color on either side of the focused thumb.
+    let focused = !s.options.knobless && !s.options.mixed && f.pointer_focus != s.key && is_focused(f,s.key,s.style)
+    if focused {
+        let style = s.style
+        style.theme.radius = thumb.h*0.5
+        paint_focus_ring(mut f,thumb,style,false,.Halo,true)
+    }
+    let rail_start = f.scene.len()
+    if s.options.rtl && !s.options.mixed { slider_rail(mut f,s,x,s.rect.right(),true) }
+    else { slider_rail(mut f,s,s.rect.x,x,true) }
+    if !s.options.mixed && !s.options.knobless { slider_knob(mut f,s,thumb,hint,focused,true) }
+    // Only the fill and thumb enter when a mixed selection resolves.
+    // The track remains visible throughout the transition.
+    if s.options.mixed || f.animated_value(s.key,310).is_some() {
+        let alpha = scalar_motion(mut f,s.key,310,if s.options.mixed { 0.0 } else { 1.0 },
+            if s.options.mixed { Tempo.Still.curve() } else { Tempo.Settle.curve() },control_start(f),0.0,.None,true).value()
+        if !s.options.mixed { fade_shapes(mut f.scene,rail_start+1,alpha,f.scale) }
+    }
+    if s.options.mixed || s.options.knobless {
+        let rail = slider_track(s,f.scale)
+        let style = s.style
+        style.theme.radius = rail.h*0.5
+        if f.pointer_focus != s.key { paint_focus(mut f,s.key,rail,style,false,true) }
+        if !f.paint_only && !style.disabled && !hint.is_empty() { f.tooltip(s.key,s.rect,hint,style.theme,TOOLTIP_DELAY_MS) }
+    }
+    if s.style.disabled {
+        if s.options.mixed { fade_shapes(mut f.scene,first,0.5,f.scale) }
+        else {
+            // An 8-bit layer at half strength truncates each premultiplied
+            // channel. Give Cairo the lower representable half for this pass.
+            f.scene.fade_from(first,if std.os.target() is .Linux { 127.0/255.0 } else { 0.5 })
+        }
+    }
+    if bounded { f.scene.unclip() }
     true
 }
 
@@ -871,49 +1137,153 @@ priv fn paint_slider(mut f: Frame, s: Slider, label: str, value: f32, formatted:
 priv fn slider_target(mut f: Frame, s: Slider, hit: Rect, label: str, current: f32,
     formatted: str, scrub: bool, limit: Option<SliderLimit> = .None) -> bool {
     if !register_widget(mut f,s.key,hit,label,s.style,.Slider,
-        if formatted.is_empty() { "$current" } else { formatted }) { return false }
+        if formatted.is_empty() && !s.options.mixed { "$current" } else { formatted }) { return false }
+    if !f.paint_only && limit.is_none() {
+        let spec = slider_spec(s,current)
+        f.access.ranges.push(.{ key:s.key,min:s.min,max:s.max,step:spec.kbd_step.to_f32(),current:spec.a11y_value().to_f32() })
+    }
     if !f.paint_only && !s.style.disabled {
-        f.sliders.push(.{ key:s.key, rect:s.rect, min:s.min, max:s.max, step:s.step, value:current, scrub, limit })
+        f.sliders.push(.{ key:s.key, rect:s.rect, min:s.min, max:s.max, step:s.step, snap:s.snap, options:s.options, value:current, scrub, limit })
     }
     true
 }
 
-priv fn slider_span(mut f: Frame, s: Slider, key: u64, target: f32, direct: bool) -> f32 {
-    let start = control_start(f)
+priv fn slider_motion(mut f: Frame, key: u64, target: f32, direct: bool) -> Motion {
     let curve = if direct { Curve.Tween { seconds:0.0,easing:.Linear } } else { Tempo.Snap.curve() }
-    let position = f.animate_since(key,309,target,curve,start)
-    s.center(std.num.clamp(position,0.0,1.0))
+    scalar_motion(mut f,key,309,target,curve,control_start(f))
 }
 
-priv fn slider_position(mut f: Frame, s: Slider, current: f32, scrub: bool = false) -> f32 {
-    let fraction = s.fraction(current)
-    if scrub {
-        return (s.rect.x.to_f64()+8.0+(s.rect.w.to_f64()-16.0)*fraction).to_f32()
-    }
-    let target = fraction.to_f32()
-    // Carry the resting pixel correction through the spring. Rounding just
-    // the final pose would jump half a pixel on departure and arrival.
+priv fn slider_span(mut f: Frame, s: Slider, key: u64, target: f32, direct: bool) -> f32 {
+    let motion = slider_motion(mut f,key,target,direct)
+    s.center(std.num.clamp(motion.value(),0.0,1.0))
+}
+
+// Rune runtime/paint/state/pixel_snap.rs quantizes stroke widths
+// separately from the two edges defining a box.
+priv fn slider_line(width: f32, scale: f32) -> f32 {
+    std.num.max(1.0,(width*scale+1.0/64.0).floor())
+}
+
+priv fn interval_position(mut f: Frame, s: Slider, current: f32) -> f32 {
+    let target = s.fraction(current).to_f32()
+    // The two interval handles share a moving hit boundary. Keep the
+    // correction in their animated fractions as well as their paint.
     if f.scale > 0.0 {
         let x = s.center(target)
-        target += ((x*f.scale).round()/f.scale-x)/(s.rect.w-2.0*s.radius())
+        let correction = ((x*f.scale).round()/f.scale-x)/(s.rect.w-2.0*s.radius())
+        target += if s.options.rtl { -correction } else { correction }
     }
     slider_span(mut f,s,s.key,target,f.slider_direct == s.key)
 }
 
-priv fn slider_rail(mut f: Frame, s: Slider, left: f32, right: f32) {
-    let t = s.style.theme
-    let rail = Rect.new(s.rect.x,s.rect.center().y-2.0,s.rect.w,4.0)
-    let color = palette_tint(mut f,s.key,307,t.focus,tint_curve(f,s.key,t),t.surface)
-    f.scene.fill(rail,t.track,2.0)
-    if right > left { f.scene.fill(Rect.new(left,rail.y,right-left,rail.h),color,2.0) }
+// The fill ends at the animated center. The two edges of the fixed
+// thumb column have independent rounding corrections at fractional DPI.
+priv fn slider_geometry(mut f: Frame, s: Slider, current: f32, scrub: bool) -> (f32,Rect) {
+    if s.options.mixed { return (s.rect.x,Rect.new(0.0,0.0,0.0,0.0)) }
+    let fraction = s.fraction(current)
+    if scrub {
+        let offset = 8.0+(s.rect.w.to_f64()-16.0)*fraction
+        let x = (if s.options.rtl { s.rect.right().to_f64()-offset } else { s.rect.x.to_f64()+offset }).to_f32()
+        return (x,slider_thumb(s,x))
+    }
+    let target = fraction.to_f32()
+    let motion = slider_motion(mut f,s.key,target,f.slider_direct == s.key)
+    let x = s.center(std.num.clamp(motion.value(),0.0,1.0))
+    let goal = s.center(target)
+    let origin = s.center(motion.origin)
+    let edge = grip_paint_x(mut f,s.key,309,x,goal-x,.Some(origin))
+    // Rune snap_with_shift_cap leaves an axis unsnapped when its
+    // resting extent is less than half a device pixel.
+    if s.options.knobless && f.scale.is_finite() && f.scale > 0.0 {
+        let start = if s.options.rtl { s.rect.right() } else { s.rect.x }
+        let unit = 64.0*f.scale
+        if ((goal*unit).round()-(start*unit).round()).abs() < 32.0 {
+            edge = (x*unit).round()/unit
+        }
+    }
+    let r = s.radius()
+    let scale = f.scale
+    if !(scale > 0.0 && scale.is_finite()) || s.options.knobless { return (edge,slider_thumb(s,edge)) }
+    let left = edge-r
+    let right = edge+r
+    if (r*scale).round() != r*scale {
+        left = grip_paint_x(mut f,s.key,311,x-r,goal-x,.Some(origin-r))
+        right = grip_paint_x(mut f,s.key,312,x+r,goal-x,.Some(origin+r))
+    }
+    let y = s.rect.center().y
+    let top = ((y-r)*scale).round()/scale
+    let bottom = ((y+r)*scale).round()/scale
+    (edge,Rect.new(left,top,right-left,bottom-top))
 }
 
-priv fn slider_knob(mut f: Frame, s: Slider, x: f32, hint: str = "") {
+priv fn slider_track(s: Slider, scale: f32) -> Rect {
+    let h: f32 = match s.options.size {
+        .Mini => 3.0, .Large => 5.0, .ExtraLarge => 6.0, _ => 4.0
+    }
+    let y = s.rect.center().y-h*0.5
+    if scale > 0.0 {
+        let top = (y*scale).round()
+        return Rect.new(s.rect.x,top/scale,s.rect.w,((y+h)*scale).round()/scale-top/scale)
+    }
+    Rect.new(s.rect.x,y,s.rect.w,h)
+}
+
+priv fn neutral_ink(l: f32, chroma: f32, hue: f32, alpha: f32) -> (u32,u32) {
+    let (sin,cos) = (std.f32.TAU*(hue/360.0)).sin_cos()
+    selection_color(l,chroma*cos,chroma*sin,1.0,alpha*255.0)
+}
+
+priv fn accent_detail(ink: u32) -> u32 {
+    if ink != WidgetTheme.light().focus && ink != WidgetTheme.dark().focus { return 0 }
+    let (_,part) = neutral_ink(if ink == WidgetTheme.light().focus { 0.60 } else { 0.66 },0.17,256.0,1.0)
+    part
+}
+
+priv fn slider_rail(mut f: Frame, s: Slider, left: f32, right: f32, precise: bool = false) {
+    let t = s.style.theme
+    let rail = slider_track(s,f.scale)
+    let color = palette_tint(mut f,s.key,307,t.focus,tint_curve(f,s.key,t),t.surface)
+    let paint = if precise && std.os.target() is .Linux { BoxPaint.Distance } else { BoxPaint.Native }
+    let (track,part) = if paint == .Distance && t.track == WidgetTheme.light().track { neutral_ink(0.2,0.01,265.0,0.24) }
+        else if paint == .Distance && t.track == WidgetTheme.dark().track { neutral_ink(1.0,0.0,0.0,0.085) }
+        else { (t.track,0u32) }
+    scene_shape(mut f.scene,rail,track,rail.h*0.5,0.0,part,paint)
+    if right > left {
+        scene_shape(mut f.scene,Rect.new(left,rail.y,right-left,rail.h),color,rail.h*0.5,0.0,
+            if paint == .Distance { accent_detail(color) } else { 0 },paint)
+    }
+}
+
+priv fn slider_thumb(s: Slider, x: f32) -> Rect {
+    let r = std.num.min(s.radius(),std.num.min(x-s.rect.x,s.rect.right()-x))
+    Rect.new(x-r,s.rect.center().y-r,2.0*r,2.0*r)
+}
+
+// The hover wash changes the fill under the rim. Painting an extra
+// translucent circle also darkens the border and the antialiased edge.
+priv fn thumb_color(t: WidgetTheme, hover: f32) -> (u32,u32) {
+    let (base,part) = if t.knob == WidgetTheme.dark().knob { neutral_ink(0.985,0.0,0.0,1.0) } else { (t.knob,0u32) }
+    if hover <= 0.0 { return (base,part) }
+    let (wash,fraction) = if t.track == WidgetTheme.dark().track { neutral_ink(1.0,0.0,0.0,0.016) }
+        else if t.track == WidgetTheme.light().track { neutral_ink(0.2,0.01,265.0,0.07) }
+        else { (control_hover(t),0u32) }
+    let under = box_ink(base,part)
+    let over = box_ink(wash,fraction)
+    let amount = std.num.min(1.0,hover)
+    let remaining = 1.0-over.a*amount/255.0
+    let r = under.r*remaining+over.r*amount
+    let g = under.g*remaining+over.g*amount
+    let b = under.b*remaining+over.b*amount
+    let a = under.a*remaining+over.a*amount
+    let k = 255.0/std.num.max(1.0,a)
+    ((box_byte(r*k) << 24) | (box_byte(g*k) << 16) | (box_byte(b*k) << 8) | box_byte(a),
+        (box_fraction(r) << 24) | (box_fraction(g) << 16) | (box_fraction(b) << 8) | box_fraction(a))
+}
+
+priv fn slider_knob(mut f: Frame, s: Slider, knob: Rect, hint: str = "", backed: bool = false, precise: bool = false) {
     let t = s.style.theme
     let start = control_start(f)
-    let y = s.rect.center().y
-    let r = std.num.min(s.radius(),std.num.min(x-s.rect.x,s.rect.right()-x))
-    let knob = Rect.new(x-r,y-r,2.0*r,2.0*r)
+    let r = knob.h*0.5
     let active = !s.style.disabled && (if f.pointer is .Some(p) {
         // Capture retains an existing hover only until drag starts. An
         // arriving release tests the previously displayed thumb location.
@@ -922,22 +1292,34 @@ priv fn slider_knob(mut f: Frame, s: Slider, x: f32, hint: str = "") {
         let hit = if f.slider_direct == s.key && f.animated_value(s.key,309) is .Some(previous) {
             Rect.new(s.center(previous)-r,knob.y,knob.w,knob.h)
         } else { knob }
-        retained && f.hover == s.key && hit.contains(p.x,p.y)
+        retained && f.cancelled_thumb != s.key && f.hover == s.key && hit.contains(p.x,p.y)
     } else { f.pressed == s.key })
     let hover = f.animate_since(s.key,308,if active { 1.0 } else { 0.0 },
         .Tween { seconds:if active { 0.0 } else { t.motion.hover },easing:.EaseOut },start)
     let shadow = if t.shadow == WidgetTheme.light().shadow || t.shadow == WidgetTheme.dark().shadow {
         (t.shadow & 0xffffff00) | 77
     } else { t.shadow }
-    f.shadow(knob,shadow,r,3.0,1.0)
-    let rim = control_color(t.knob,t.track | 255,if luminance(t.surface) < 0.18 { 0.05 } else { 0.10 })
-    f.scene.fill(knob,rim,r)
-    f.scene.fill(inset(knob,1.0),t.knob,r-1.0)
-    if hover > 0.0 { f.scene.fill(knob,mix_color(0,control_hover(t),hover),r) }
+    if precise && std.os.target() is .Linux && f.scale >= 1.0 && f.scale <= 4.0 {
+        let dark = luminance(t.surface) < 0.18
+        let (shade,part) = if t.shadow == WidgetTheme.dark().shadow { neutral_ink(0.0,0.0,0.0,0.3) }
+            else if t.shadow == WidgetTheme.light().shadow { neutral_ink(0.2,0.02,265.0,0.3) }
+            else { (shadow,0u32) }
+        scene_shape(mut f.scene,Rect.new(knob.x,knob.y+1.0,knob.w,knob.h),shade,r,0.0,part,.Shadow { sigma:1.5,offset_y:1.0,translucent:(t.knob & 255) < 255 })
+        let (base,fraction) = thumb_color(t,hover)
+        scene_shape(mut f.scene,knob,base,r,0.0,fraction,
+            .Rim { color:if dark { 0xffffffff } else { 0x000000ff },opacity:if dark { 0.05 } else { 0.10 } })
+    } else {
+        f.shadow(knob,shadow,r,3.0,1.0)
+        let rim = control_color(t.knob,t.track | 255,if luminance(t.surface) < 0.18 { 0.05 } else { 0.10 })
+        f.scene.fill(knob,rim,r)
+        f.scene.fill(inset(knob,1.0),t.knob,r-1.0)
+        if hover > 0.0 { f.scene.fill(knob,mix_color(0,control_hover(t),hover),r) }
+    }
     if f.pointer_focus != s.key {
         let style = s.style
         style.theme.radius = r
-        paint_focus(mut f,s.key,knob,style)
+        if backed { paint_focus_ring(mut f,knob,style,false,.Stroke,true) }
+        else { paint_focus(mut f,s.key,knob,style) }
     }
     if !f.paint_only && !s.style.disabled && !hint.is_empty() { f.tooltip(s.key,knob,hint,t,TOOLTIP_DELAY_MS) }
 }

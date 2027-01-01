@@ -83,19 +83,95 @@ priv fn view_font(v: View, widget: WidgetStyle, weight: u32, decorative: bool = 
     font_style(style, widget.theme)
 }
 
-priv fn line_metrics(mut f: Frame, caption: str, font: TextStyle, mut fit: TextFit) -> TextMetrics {
+priv fn plain_line_metrics(mut f: Frame, caption: str, font: TextStyle, mut fit: TextFit) -> TextMetrics {
     let i = request_label(mut f, caption, font.size, font.weight, font.tracking)
     if f.metrics.labels[i].estimated { fit.estimated = true }
     let natural = f.metrics.labels[i].height
     let height = if font.line_height.is_finite() { std.num.max(natural,font.line_height) } else { natural }
     if fit.font.line_height == 0.0 { fit.font.line_height = height }
-    TextMetrics { width: f.metrics.labels[i].width, height,
+    let m = TextMetrics { width: f.metrics.labels[i].width, height,
         baseline: f.metrics.labels[i].baseline+(height-natural)*0.5 }
+    m
+}
+
+// Inline edges are sorted by authored byte offset. Start with the first
+// edge at a seam so both the closing and opening advances are available.
+priv fn first_inline_edge(boxes: [PillBox], at: u64) -> u64 {
+    let low = 0u64
+    let high = boxes.len()
+    while low < high {
+        let mid = low+(high-low)/2
+        if boxes[mid].index < at { low = mid+1 } else { high = mid }
+    }
+    low
+}
+
+// Rune shape/compose.rs hides image placeholder text. Keep its authored
+// byte range as a single stop and use the leading box for its advance.
+priv fn inline_stop(text: str, at: u64, base: u64, boxes: [PillBox]) -> u64 {
+    let next = std.text.next_grapheme(text,at)
+    if boxes.is_empty() { return next }
+    let begin = first_inline_edge(boxes,base+at)
+    for i in begin..boxes.len()-1 {
+        let lead = boxes[i]
+        if lead.index > base+at { break }
+        if lead.index != base+at || lead.baseline.is_none() || (lead.id & 1) != 0 { continue }
+        let trail = boxes[i+1]
+        if trail.id == (lead.id | 1) && trail.index > lead.index && trail.index <= base+text.len() &&
+            text.is_char_boundary(trail.index-base) { return std.num.max(next,trail.index-base) }
+    }
+    next
+}
+
+priv fn line_metrics(mut f: Frame, caption: str, font: TextStyle, mut fit: TextFit,
+    boxes: [PillBox] = [], first: u64 = 0, suffix: u64 = 0) -> TextMetrics {
+    if boxes.is_empty() { return plain_line_metrics(mut f,caption,font,mut fit) }
+    let last = first+caption.len().saturating_sub(suffix)
+    let from = 0u64
+    let visible = ""
+    let begin = first_inline_edge(boxes,first)
+    for i in begin..boxes.len()-1 {
+        let lead = boxes[i]
+        if lead.index >= last { break }
+        if lead.index < first+from || lead.baseline.is_none() || (lead.id & 1) != 0 { continue }
+        let trail = boxes[i+1]
+        if trail.id != (lead.id | 1) || trail.index <= lead.index || trail.index > last ||
+            !caption.is_char_boundary(lead.index-first) || !caption.is_char_boundary(trail.index-first) { continue }
+        visible.push(caption[from..lead.index-first])
+        from = trail.index-first
+    }
+    let m = TextMetrics { width:0.0,height:0.0,baseline:0.0 }
+    if from == 0 { m = plain_line_metrics(mut f,caption,font,mut fit) }
+    else {
+        visible.push(caption[from..])
+        if !visible.is_empty() { m = plain_line_metrics(mut f,visible,font,mut fit) }
+    }
+    // Rune inline boxes are device pixels. At a shared boundary the closing
+    // edge belongs to the previous row and the opening edge to the next.
+    let scale = if f.scale > 0.0 && f.scale.is_finite() { f.scale } else { 1.0f32 }
+    let descent = m.height-m.baseline
+    for i in begin..boxes.len() {
+        let item = boxes[i]
+        if item.index > last { break }
+        if (item.id & 1) == 0 {
+            if item.index == last { continue }
+        } else if item.index == first { continue }
+        if item.width.is_finite() && item.width > 0.0 { m.width += item.width/scale }
+        if item.height > 0.0 && item.height.is_finite() {
+            let top = item.baseline ?? item.height
+            if top.is_finite() {
+                m.baseline = std.num.max(m.baseline,top/scale)
+                descent = std.num.max(descent,(item.height-top)/scale)
+            }
+        }
+    }
+    m.height = m.baseline+descent
+    m
 }
 
 /// Measure complete candidates, keeping the same shaping context as the painted string.
 priv fn fit_prefix(mut f: Frame, text: str, start: u64, width: f32, font: TextStyle,
-    suffix: str, mut fit: TextFit) -> u64 {
+    suffix: str, mut fit: TextFit, boxes: [PillBox] = [], base: u64 = 0) -> u64 {
     // Bound candidate lengths by the current line. Measuring every remaining
     // suffix would retain quadratic bytes for a narrow column of external text.
     let stops: Vec<u64> = [start]
@@ -104,13 +180,13 @@ priv fn fit_prefix(mut f: Frame, text: str, start: u64, width: f32, font: TextSt
     let pos = start
     while pos < text.len() {
         while stops.len() <= high && pos < text.len() {
-            pos = std.text.next_grapheme(text, pos)
+            pos = inline_stop(text,pos,base,boxes)
             stops.push(pos)
         }
         high = stops.len() - 1
         let attempt = text[start..pos].clone()
         attempt.push(suffix)
-        if line_metrics(mut f, attempt, font, mut fit).width > width { break }
+        if line_metrics(mut f, attempt, font, mut fit,boxes,base+start,suffix.len()).width > width { break }
         low = high
         high *= 2
     }
@@ -119,16 +195,17 @@ priv fn fit_prefix(mut f: Frame, text: str, start: u64, width: f32, font: TextSt
         let mid = low + (high - low) / 2
         let attempt = text[start..stops[mid]].clone()
         attempt.push(suffix)
-        if line_metrics(mut f, attempt, font, mut fit).width <= width { low = mid }
+        if line_metrics(mut f, attempt, font, mut fit,boxes,base+start,suffix.len()).width <= width { low = mid }
         else { high = mid }
     }
     stops[low]
 }
 
-priv fn shorten_label(mut f: Frame, text: str, width: f32, font: TextStyle, mut fit: TextFit) -> str {
+priv fn shorten_label(mut f: Frame, text: str, width: f32, font: TextStyle, mut fit: TextFit,
+    boxes: [PillBox] = [], first: u64 = 0) -> str {
     fit.shortened = true
     if line_metrics(mut f, "…", font, mut fit).width > width { return "" }
-    let edge = fit_prefix(mut f, text, 0, width, font, "…", mut fit)
+    let edge = fit_prefix(mut f, text, 0, width, font, "…", mut fit,boxes,first)
     let shown = text[..edge].clone()
     shown.push("…")
     move shown
@@ -145,19 +222,42 @@ priv fn plain_space(text: str, at: u64) -> bool {
     at < text.len() && text.byte(at) == ' ' && std.text.next_grapheme(text, at) == at + 1
 }
 
+// Rune 4db55851 rune-unicode/linebreak.rs, LB7, LB8, LB11 and LB18.
+// A break after ZW and any following spaces outranks a word joiner.
+// Only standalone separators qualify, preserving combining clusters.
+priv fn last_space_break(text: str, start: u64, limit: u64, boxes: [PillBox] = [], base: u64 = 0) -> u64 {
+    let cursor = start
+    let word = start
+    let after_zw = false
+    while cursor < limit {
+        let next = inline_stop(text,cursor,base,boxes)
+        let space = next == cursor+1 && text.byte(cursor) == ' '
+        let zw = next == cursor+3 && text[cursor..next] == "\u{200b}"
+        after_zw = zw || (space && after_zw)
+        if space || zw {
+            if next == text.len() { return next }
+            let right = std.text.decode_char_bounded(text,next,text.len()).c
+            if right != 32 && right != 0x200b && (after_zw || (right != 0x2060 && right != 0xfeff)) {
+                word = next
+            }
+        }
+        cursor = next
+    }
+    word
+}
+
 // TextArea opts into hanging standalone trailing spaces (Rune 4db55851) while
 // labels and other components keep the default non-hanging wrap policy.
 priv fn break_lines(mut f: Frame, caption: str, bounds: Rect, font: TextStyle,
-    mut fit: TextFit, hang_spaces: bool = false) -> Vec<FittedLine> {
+    mut fit: TextFit, hang_spaces: bool = false, boxes: [PillBox] = []) -> Vec<FittedLine> {
     let lines: Vec<FittedLine> = []
     let wrap = font.overflow == .Wrap
     let start: u64 = 0
     let height: f32 = 0.0
     while start <= caption.len() {
-        let end = start
-        while end < caption.len() && caption.byte(end) != '\n' && caption.byte(end) != '\r' { end += 1 }
+        let end = hard_line_end(caption,start)
         let paragraph = caption[start..end].clone()
-        let natural = line_metrics(mut f, paragraph, font, mut fit)
+        let natural = line_metrics(mut f, paragraph, font, mut fit,boxes,start)
         fit.intrinsic = std.num.max(fit.intrinsic, natural.width)
         let offset: u64 = 0
         loop {
@@ -167,7 +267,7 @@ priv fn break_lines(mut f: Frame, caption: str, bounds: Rect, font: TextStyle,
             let cut = fitted
             let metrics = natural
             if wrap && natural.width > bounds.w {
-                fitted = fit_prefix(mut f, paragraph, offset, bounds.w, font, "", mut fit)
+                fitted = fit_prefix(mut f, paragraph, offset, bounds.w, font, "", mut fit,boxes,start)
                 cut = fitted
                 if hang_spaces {
                     while plain_space(paragraph, cut) { cut += 1 }
@@ -177,21 +277,14 @@ priv fn break_lines(mut f: Frame, caption: str, bounds: Rect, font: TextStyle,
                 if cut == fitted {
                     if cut == offset {
                         // An indivisible cluster exceeds the entire line.
-                        cut = std.text.next_grapheme(paragraph, offset)
+                        cut = inline_stop(paragraph,offset,start,boxes)
                     } else {
-                        // Only break on a space that forms its own cluster.
-                        let cursor = offset
-                        let word = offset
-                        while cursor < cut {
-                            let next = std.text.next_grapheme(paragraph, cursor)
-                            if paragraph.byte(cursor) == ' ' && next == cursor + 1 { word = next }
-                            cursor = next
-                        }
+                        let word = last_space_break(paragraph,offset,cut,boxes,start)
                         if word > offset { cut = word }
                     }
                 }
                 let piece = paragraph[offset..cut].clone()
-                metrics = line_metrics(mut f, piece, font, mut fit)
+                metrics = line_metrics(mut f, piece, font, mut fit,boxes,start+offset)
                 if metrics.width > bounds.w { fit.shortened = true }
                 lines.push(FittedLine { first: start+offset, text: move piece, metrics })
                 height += metrics.height
@@ -201,17 +294,17 @@ priv fn break_lines(mut f: Frame, caption: str, bounds: Rect, font: TextStyle,
             }
             let text = paragraph[offset..].clone()
             let ellipsis = false
-            metrics = line_metrics(mut f, text, font, mut fit)
+            metrics = line_metrics(mut f, text, font, mut fit,boxes,start+offset)
             if metrics.width > bounds.w || (more && (!wrap || last)) {
                 // A final indivisible cluster gets the same clipped line as
                 // during measurement. An ellipsis would erase its hit range.
                 let single = wrap && !more && offset < paragraph.len() &&
-                    std.text.next_grapheme(paragraph,offset) == paragraph.len()
+                    inline_stop(paragraph,offset,start,boxes) == paragraph.len()
                 if font.overflow == .Clip || single { fit.shortened = true }
                 else {
-                    text = shorten_label(mut f, text, bounds.w, font, mut fit)
+                    text = shorten_label(mut f, text, bounds.w, font, mut fit,boxes,start+offset)
                     ellipsis = !text.is_empty()
-                    metrics = line_metrics(mut f, text, font, mut fit)
+                    metrics = line_metrics(mut f, text, font, mut fit,boxes,start+offset,"…".len())
                 }
             }
             if !text.is_empty() || wrap {
@@ -222,8 +315,7 @@ priv fn break_lines(mut f: Frame, caption: str, bounds: Rect, font: TextStyle,
             break
         }
         if end >= caption.len() { break }
-        start = end + 1
-        if caption.byte(end) == '\r' && start < caption.len() && caption.byte(start) == '\n' { start += 1 }
+        start = end + hard_break_bytes(caption,end)
     }
     move lines
 }
@@ -253,23 +345,24 @@ priv fn place_line(mut f: Frame, bounds: Rect, font: TextStyle, paint: bool, mut
 }
 
 priv fn layout_label(mut f: Frame, bounds: Rect, caption: str, font: TextStyle, paint: bool,
-    marks: [TextMark] = [], select: u64 = 0, focus: u32 = 0, detail: u64 = 0) -> TextFit {
+    marks: [TextMark] = [], select: u64 = 0, focus: u32 = 0, detail: u64 = 0,
+    boxes: [PillBox] = []) -> TextFit {
     let fit = TextFit { bounds: Rect.new(bounds.x, bounds.y, 0.0, 0.0) }
     if caption.is_empty() || !finite_box(bounds) ||
         !font.size.is_finite() || font.size <= 0.0 { return fit }
     fit.font = .{ size: font.size, weight: font.weight & 0xfff, color: font.color,
         tracking: if font.tracking.is_finite() { font.tracking } else { 0.0 } }
     if bounds.is_empty() {
-        if !caption.contains("\n") && !caption.contains("\r") {
-            fit.intrinsic = line_metrics(mut f, caption, font, mut fit).width
+        if hard_line_end(caption,0) == caption.len() {
+            fit.intrinsic = line_metrics(mut f, caption, font, mut fit,boxes).width
         }
         fit.shortened = true
         return fit
     }
     let slot = if paint && select != 0 { label_slot(mut f,select,bounds,caption,font,focus) } else { 0 }
     // A complete line needs neither a paragraph copy nor a vector of owned lines.
-    if !caption.contains("\n") && !caption.contains("\r") {
-        let m = line_metrics(mut f, caption, font, mut fit)
+    if hard_line_end(caption,0) == caption.len() {
+        let m = line_metrics(mut f, caption, font, mut fit,boxes)
         if m.width <= bounds.w && m.height <= bounds.h {
             fit.intrinsic = m.width
             let y = align_origin(bounds.y, bounds.h - m.height, font.vertical)
@@ -278,7 +371,7 @@ priv fn layout_label(mut f: Frame, bounds: Rect, caption: str, font: TextStyle, 
             return fit
         }
     }
-    let lines = break_lines(mut f, caption, bounds, font, mut fit)
+    let lines = break_lines(mut f, caption, bounds, font, mut fit,false,boxes)
     let total: f32 = 0.0
     for line in lines { total += line.metrics.height }
     let y = align_origin(bounds.y, bounds.h - total, font.vertical)
@@ -293,9 +386,11 @@ priv fn layout_label(mut f: Frame, bounds: Rect, caption: str, font: TextStyle, 
     fit
 }
 
-/// Measure the same lines that label() paints. Baseline is in frame coordinates.
-pub fn Frame.fit_text(mut f: Frame, bounds: Rect, caption: str, style: TextStyle = .{}, theme: WidgetTheme = .{}) -> TextFit {
-    layout_label(mut f, bounds, caption, font_style(style, theme), false)
+/// Measure label lines with optional in-flow advances from RichTextRuns.inline_boxes.
+/// The baseline is in frame coordinates. Custom paint supplies the inline content.
+pub fn Frame.fit_text(mut f: Frame, bounds: Rect, caption: str, style: TextStyle = .{}, theme: WidgetTheme = .{},
+    boxes: [PillBox] = []) -> TextFit {
+    layout_label(mut f, bounds, caption, font_style(style, theme), false,[],0,0,0,boxes)
 }
 
 /// Shape, align and draw in a single operation. Retain the complete name for semantics.

@@ -37,7 +37,7 @@ In `Application.view`, pass the composed tree to `f.show_actions<NoteAction>(mov
 
 - A name scopes layers and embedded View roots to their nearest named ancestor. After commit, `f.path(["note-42","pin"])` returns that pin's key. With inspection enabled, `f.locate("pin","note-42")` also finds it. Sorting or relabeling preserves identity. Rebinding the message or role cancels an unfinished press. Moving to another named parent creates a new identity.
 - `show_actions<T>` checks each binding by decoding its JSON as `T` before paint, including hidden and disabled controls. Two enums with identical encodings cannot be distinguished. Give every button a binding, including `.on(...)` on an embedded View button. Field and picker bindings are optional.
-- On a named button, `.press("Open",NoteAction.Open(id)).long_press(NoteAction.Pin(id))` adds a second action after 500 ms. Pass a positive delay in milliseconds as the second argument to `.long_press` to override it. A short primary click, Space or Enter activates on release. A completed hold consumes that release. Moving more than 4 DIPs on either axis cancels the pointer hold. Keep the second action available on a separate accessible control too. The desktop loop, `Tape.run` and scene preview advance the hold clock.
+- On a named button, `.press("Open",NoteAction.Open(id)).long_press(NoteAction.Pin(id))` adds a second action after 500 ms. Pass a positive delay in milliseconds as the second argument to `.long_press` to override it. A short primary click, Space or Enter activates on release. A completed hold consumes that release. A mouse or pen hold cancels beyond 4 DIPs on either axis. GTK touchscreen presses identified by the host use an 8 DIP radius. A small drift across the button edge preserves the hold while capture remains live. Keep the second action available on a separate accessible control too. The desktop loop, `Tape.run` and scene preview advance the hold clock.
 - A closed `.shown(false)` drawer still checks names, labels and control declarations. Descendants have no live paths, targets or animation tracks. Inside a button, a `salty.paragraph(...)` shares the button's accessible name. A nested button keeps its own name and action.
 - For numeric IDs, keep `.on_press(41,"Import")` and handle `.Activate` by key. Use `f.show(tree)` or `f.place(rect,tree)` to mix numeric and typed controls without a tree-wide type check. Choose one name or one numeric key per layer. The frame rejects duplicate names in one scope. Check `f.issue()` after failure. Commit restores previous controls, focus and revision.
 - `salty.row()` vertically centers its children. `salty.col()` stretches them to the available width. `salty.el()` overlays layers back to front. Use `.center()` or `.align(.End,.Center)` for intrinsic children. Use `.absolute(x,y)` inside a parent for a freely positioned child. Use `.w(w)`, `.h(h)`, `.size(w,h)`, `.pad(all)`, `.padding(x,y)` and `.gap(d)` in DIPs. `.grow()` and `salty.spacer()` share remaining main-axis space. Build lists with `items.push(move child)`. Chain temporary expressions directly.
@@ -102,6 +102,10 @@ Use `salty.col()` for vertical content and `salty.toolbar(.End)` for end-aligned
 
 For a one-line window header, pass the leading and trailing controls to `salty.window_toolbar("header","Document actions",move add,move actions,.Some(salty.text("Release plans")))`. Group adjacent buttons in `salty.row().gap(4.0)`. The title centers in the window when possible and gives way to the controls on narrower screens. Omit the final argument for a two-sided bar. If both sides cannot fit, the bar clips actions at its edges. Use the wrapping `salty.toolbar()` when every action needs to stay visible. Run `blood test -k "window toolbar"` in the starter for the [complete example](../tests/consumer/recipes.blood.in).
 
+For a client-drawn titlebar, use `salty.window_titlebar("bar","Roadmap",move menu,move actions,.{ height:38.0,left:78.0 })`. Supply actual native control insets in DIPs. The left and right reservations remain on their physical sides when `rtl` swaps the controls. The default band is 44 DIPs tall. `TitlebarSpacing` adds 14 leading and 12 trailing DIPs inside those reservations and a 6 DIP gap beside the middle slot. These logical paddings swap sides in RTL. A custom center replaces the title text, and `tabs` takes the entire space between the controls when supplied. The title remains the accessible toolbar name. See the [titlebar fixture](../tests/window_toolbar_tests.blood).
+
+On Windows, [Caption](api.md) still defines the native drag strip separately. Keep interactive controls outside that strip, including after a resize. Automatic exclusions for buttons and tabs inside the strip remain open.
+
 Add `.keep_selection()` to a group of Quote and Copy buttons so a pointer press leaves the [selected text](ime.md#static-selection) available to the action. Read `f.selected_text()` in the handler. See the [Copy example](controls.md) for a host that can confirm clipboard writes.
 
 ## Pick a control
@@ -110,14 +114,84 @@ Use a [command menu](pickers.md#selection-or-commands) for actions and a [picker
 
 Use a [toast stack](controls.md#notifications) for a timed update with an optional action such as Undo. The stack owns its timer and returns a typed message to the app.
 
+## Draw a chart
+
+Build a [line chart](../src/line_chart.blood) or [bar chart](../src/bar_chart.blood) as an El. A finite range overrides automatic scaling. Nonfinite values leave gaps and read as a dash. A formatter receives only finite values and must be a noncapturing function.
+
+~~~blood
+let chart = salty.LineChart.new("usage").label("CPU and memory")
+    .labels(["Mon","Tue","Wed"])
+    .series("CPU",[12.0,30.0,22.0])
+    .series("Memory",[40.0,42.0,45.0])
+    .hovered(a.hover,true).build(t)
+let files = salty.BarChart.new("files").label("Files by language")
+    .bar("Rust",412.0).bar("Markdown",64.0).horizontal().build(t)
+~~~
+
+Keep `hover: Option<u64>` in app state. In event handling use `if f.chart_hover(["usage"],e,mut a.hover) { return .Redraw }`. Include named ancestors in the path. The second argument of `hovered` reserves a readout row during tracking so the pointer stays over the same plot. For a static readout pass `.hovered(.Some(1))`. The line axis fits up to 12 labels by default. `.max_x_labels(0)` hides that strip while preserving the band names.
+
+## Workspace and timeline geometry
+
+- Pass ordered visible `(pane, Rect)` pairs to [resolve_drop_target](../src/dock.blood) with the workspace rectangle, pointer and `DockZoneConfig`. For a maximized pane pass only that pane covering the workspace. Use `preview_rect` with the chosen target and split share.
+- In [NodeGraphState](../src/node_graph.blood), add nodes in drawing order, call `measure_viewport` with the current pane size, and pass pane-local points to the camera. `visible_node_ids` takes overscan in world units.
+- [Clip timeline](../src/clip_timeline.blood) positions use signed 64-bit whole frames. Keep scroll and zoom in double precision. Pass lane-local x to `zoom_around_x` and each moving edge's raw and original frame to `find_best_snap`. The snap threshold stays in screen points.
+
+## Headless permission fixtures
+
+Use [Credentials.memory()](../src/credentials_privacy.blood) for disposable test data only. A service write replaces all its accounts. Use `write_account` to preserve siblings. Wipe owned read results and delete entries before teardown. No persistent OS store or guaranteed erasure on drop is available here.
+
+Create one `HeadlessPrivacy {}` per fixture. Set the initial status with `set_headless_status` and the next simulated response with `set_headless_request_result`. The override persists until cleared. `request` calls back synchronously. Inspect `take_open_settings_requests()` to drain the ordered requests without opening settings.
+
+## Image and media coordinates
+
+Keep one [ImageZoom](../src/image_zoom.blood) per image. Call `measure(window,natural,band)` after a size change. It returns the preview body and fitted image size. Subtract the body origin before passing pointer positions to `hits_image`, `zoom_at`, `wheel` or `magnify`. Scale 1 fits the image. Call `actual_size()` for its original size. This camera applies changes immediately.
+
+For [media comparison](../src/media_viewer.blood), pass a single `ViewerCamera` to `compute_viewer_layout`. Choose the pane with `pane_at_point` and store annotation points in normalized media coordinates. Convert to export pixels only when exporting. `evaluate_ghost_visibility` takes an authored frame, hold length, playhead frame and ghost configuration.
+
+## Code selections and highlighting
+
+Convert a [GutterEvent](../src/line_selection.blood) with `to_line_event()` and feed it to `LineSelection.step` with a visible row lookup. Report the selection on `.Ended`. Send `.Cancel` on capture loss. Source offsets are zero-based and displayed line numbers start at one by default.
+
+[Syntax](../src/syntax.blood) maps lexer captures to styled byte ranges. Supply an explicit palette in enum order. For a synchronous callback lex only the prefix ending at `Syntax.coloured_len(source)`. Pass each ordered UTF-8 byte range and capture name to `Syntax.push_highlight(mut runs,start,end,name)` and stop on false. `theme.spans(runs,offset)` shifts the ranges into the containing text. `Syntax.known(tag)` includes automatic fallback tags. The caller supplies the lexer.
+
+## Read a unified patch
+
+Use [parse_diff](../src/diff.blood) with a complete Git or unified patch. It strips ANSI formatting and returns one `FileDiff` per file, including binary and mode-only entries.
+
+~~~blood
+let files = salty.parse_diff("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n")
+let text = files[0].line_text(.{side:.New,line:1})
+let rows = files[0].hunks[0].split_rows()
+let normalized = files[0].patch()
+~~~
+
+Line numbers start at one. A lookup outside the patch returns `.None`. A split row contains one zero-based hunk line index or a pair of removed and added indices. Each paired line's `changes` holds at most one half-open UTF-8 byte range enclosing the edits. If either line exceeds 1,000 UTF-16 units, the pair has no word marks. Export normalizes headers and quoting. See the [tested scope](engineering/rune-parity.md#diff-patch-comparison).
+
+## Decode a streaming ANSI log
+
+Keep one [AnsiLog](../src/ansi_log.blood) per input stream. Pass raw chunks to `push_bytes` when a read can split a UTF-8 scalar, or use `push` for complete UTF-8 chunks. Call `finish()` at end of input. For a complete string use `salty.AnsiLog.parse(text)`.
+
+~~~blood
+let log = salty.AnsiLog.new(.Some(2000))
+log.push("[12:34:57] \u{1b}[33mWARN\u{1b}[0m slow query\n")
+log.finish()
+let warnings = log.matching_lines(.Some(.Warn),"query")
+let matches = log.find_matches("slow")
+~~~
+
+The optional limit counts retained lines, including an open last line. A single long line can still consume memory. Use `line(index)` to snapshot one retained row and `row_key(index)` for its stable identity across evictions. Search, style and hyperlink ranges count UTF-8 bytes in decoded text. Use `slice_lines` to copy a clean range or `plain_text()` to join all retained lines. An OSC 8 URI is metadata. The decoder never opens it. See the [tested scope](engineering/rune-parity.md#ansi-log-comparison).
+
 ## Feedback and details
 
 The [transfer recipe](../tests/consumer/recipes.blood.in) combines a removable tag, an avatar, progress and a disclosure. Run `blood test -k "transfer feedback"` in the starter.
 
 - Use `salty.progress("copy","Copy",.Some(0.4))` for a fraction between zero and one. Use `.None` for an unknown total. In a column the track stretches to the available width. Give it a width or a grow share in a row. Use `salty.progress_circle("backup","Backup",0.4)` for a compact readout. Both accept localized `value_text`.
-- Use `salty.loader("busy")` for a rotating ring or `salty.spinner("scan")` for dots. Give each indicator a stable name and pass a localized label for assistive technology. Remove it when work finishes. Reduced motion holds a still pose by default. Use `salty.LoaderMode.Paused` to keep the current angle. Reserve `salty.LoaderMode.Essential` for work where the motion itself conveys necessary information.
-- To avoid flashing a loader for short tasks, send `out.send(.After { token, ms: 150 })` when work starts. Give each task a distinct token. On `e.kind == .Timeout && e.data.key == token`, show the loader and return `.Redraw` only if that task is still busy. This delay also works with reduced motion. A decorative `salty.skeleton()` reserves a 14 DIP line. Put it in a row and apply `.w_fraction(0.6)` for a shorter final line.
-- For a notification that stays in the layout, use `salty.callout("sync","Saved","Available offline",t)`. It is silent by default. Set the final `alert` argument to `true` only for urgent changes. Add a trailing button with `.child(...)`. Use `salty.description_list("info","File",[("Owner","Alex Jones")],narrow,t)` to stack terms above their values when space is tight. Selection copies the values and skips the terms.
+- Use `salty.loader("busy")` for a rotating ring or `salty.spinner("scan")` for dots. Give each indicator a stable name and pass a localized label for assistive technology. Remove it when work finishes. Reduced motion holds a still pose by default. Use `salty.LoaderMode.Paused` to keep the current angle. Reserve `salty.LoaderMode.Essential` for work where the motion itself conveys necessary information. Pause it with `salty.LoaderMode.EssentialPaused` to retain the visible angle even under reduced motion.
+- To avoid flashing a loader for short tasks, send `out.send(.After { token, ms: 150 })` when work starts. Give each task a distinct token. On `e.kind == .Timeout && e.data.key == token`, show the loader and return `.Redraw` only if that task is still busy. This delay also works with reduced motion.
+- A decorative `salty.skeleton()` reserves a 14 DIP line. For a paragraph, use `salty.skeleton(14.0,.None,30.0,.Some(3)).named("summary")`. The three bars share a pulse, leave 8 DIP between lines and shorten the last line to 60% width. Name sibling paragraphs separately so each has its own line keys. Use `.w(200.0)` on the paragraph for a fixed width or place it in a column to fill the available width.
+- Group related content with `salty.card("files","Files","Available offline",t)`. Pass body children and actions after the accent and leading icon. A title indents the actions by 24 DIPs. An action named `open` has the path `["files","body","actions","open"]`. Apply fill and shadow to the returned element when needed. For custom drawing, `Frame.card` paints a raised surface.
+- For a notification that stays in the layout, use `salty.callout("sync","Saved","Available offline",t)`. It defaults to an informational note. Set `alert` to `true` only for urgent changes. The variant controls color and icon independently. Supply `a11y_label` to override the accessible name and `description_style` to change the description typography. Body children live under `sync/body`. Add a trailing button with `.child(...)`.
+- Use `salty.description_list("info","File",[("Owner","Alex Jones")],narrow,t)` to stack terms above their values when space is tight. Selection copies the values by default. Enable `selectable_labels` to include terms. Use `dividers` to separate rows and `label_align` to align the terms.
 - Add `salty.accordion_item("details","Details",open,Intent.Details,move content,false,t)` to `salty.accordion("files","Transfers")`. Handle the typed message in the app. Keep one open key for exclusive expansion or a set for independent panels. Place sibling items directly in the same named group. Give nested groups distinct names. The nearest named scope determines which headers share arrow navigation. Enter and Space activate the focused header. Up and Down cycle through enabled sibling headers. Home and End jump to the first and last enabled header. These keys move focus without expanding a panel. Keep focus on the header during opening. Tab reaches the children once entry finishes. Closing a panel restores focus to its enabled trigger when focus was inside. The `disabled` argument disables the trigger. Apply `.disabled()` to the whole item to exclude the subtree from keyboard and accessibility navigation. The panel in this example reserves the sibling name `panel-details`.
 - For initials behind a photo, place centered text before `salty.image(path)` inside a square `salty.el()` and apply half the side as the radius to both the background and image. Supply the initials and status in app state. Give a group with one action a single named press target and include its current status in the accessible label. Keep a removable tag on its own target. Use `Style.fill` on `salty.badge` for the compact pill and `.fill(...)` on the enclosing layer for a larger background.
 
@@ -127,7 +201,7 @@ Start with `settings_form` in the [offline recipes](../tests/consumer/recipes.bl
 
 - Use `salty.segmented<Intent>("mode",items)` for a few mutually exclusive choices. Give each item a name, label and message and derive exactly one `selected` flag from app state. Tab enters the selected enabled choice, falling back to the first enabled choice. Return `.Quiet` for unhandled key events. This lets dispatch send `.Activate` when arrows change focus or Enter or Space activates the focused button. Accept the action by updating the model and returning `.Redraw`.
 - For [document tabs](segmented.md#document-tabs), keep a `salty.TabStrip` in app state. Use `f.tab_strip` for the headings and `tabs.panel` for the selected content. A close request leaves the tab open until the app accepts it. Try `blood test -k "document tabs"` in the starter.
-- Call `.prompt("host","Host",.{ required: true })` on `salty.field`, `salty.picker` or `salty.slider`. Give the wrapper a persistent label and the child its own name and prompt. The path `f.path(["settings","host","input"])` resolves to the editor key. The app validates the value and decides whether Save is available. `required` marks the label. A nonblank `error` replaces `help` until cleared.
+- Call `.prompt("host","Host",.{ required: true })` on `salty.field`, `salty.picker` or `salty.slider`. Give the wrapper a persistent label and the child its own name and prompt. The path `f.path(["settings","host","input"])` resolves to the editor key. The app validates the value and decides whether Save is available. `required` marks the label. A nonblank `error` replaces `help` until cleared. Pass `.{ hide_label:true }` as the prompt style to omit the visible label and keep its accessible name. Use `prefix` for wrapping guidance above the control that remains visible during validation. Use `description` for guidance that stays in the accessible name before either message and takes no extra space.
 - Keep the `Picker` and `Field` in the app across paints. Call `app.edition.handle(e,f,mut out)` first. Redraw on `.Chosen(_)` or `.Changed`, return `.Quiet` on `.Consumed` and continue on `.Ignored`. When `app.heading.handle(e,f,mut out)` returns true, redraw so selection and validation feedback follow the edit. Route remaining events to `f.action<Intent>(e)`. [Event handler](../examples/preferences.blood) · [Picker and editor behavior](pickers.md)
 
 ## Keys and moving controls

@@ -1,0 +1,209 @@
+namespace salty
+
+// Rune 4db55851 backend_tests.rs and ring_tests.rs, MIT, see NOTICE.md.
+test "GPU startup distinguishes the direct path and legacy overrides" {
+    for value in ["gl","gles","GL","GLES"," gl "," Gles "] {
+        assert gpu_active_backends(.Linux,value,true,true) == .Gl
+        assert gpu_active_backends(.Android,value,false,true) == .Gl
+        assert !gpu_linux_lazy_gl_enabled_for(true,value)
+        assert gpu_active_backends(.Windows,value,false,true) == .Dx12
+        assert gpu_active_backends(.Other,value,false,true) == .All
+        assert gpu_active_backends(.Linux,value,true,false) == .Vulkan
+        assert gpu_active_backends(.Android,value,true,false) == .Vulkan
+    }
+    for value in ["","wgpu","metal","vulkan","bogus"] {
+        assert gpu_active_backends(.Linux,value,true,true) == .Vulkan
+        assert gpu_active_backends(.Android,value,false,true) == .All
+        assert gpu_linux_lazy_gl_enabled_for(true,value)
+        assert !gpu_linux_lazy_gl_enabled_for(false,value)
+    }
+    let active = gpu_active_backends(.Windows,"",false,false)
+    assert active.single_backend_matches(.Dx12)
+    assert !active.single_backend_matches(.Vulkan)
+    assert !gpu_active_backends(.Other,"",false,false).single_backend_matches(.Metal)
+}
+
+test "staging retention requires 600 consecutive small submissions" {
+    let r = StagingRing {}
+    assert r.keep_bytes() == 2097152 && r.keep_chunk_max() == 2097152
+    for _ in 0..599 { assert r.flush(524288) == .None }
+    assert r.flush(524292) == .None
+    for _ in 0..599 { assert r.flush(0) == .None }
+    assert !r.prefer_smallest()
+    assert r.flush(524288) == .TrimToSmallActive
+    assert r.keep_bytes() == 1572864 && r.keep_chunk_max() == 524288
+    assert r.flush(0) == .None
+    assert r.trim() == .InvalidateAboveIdle
+    r.large_write()
+    assert !r.prefer_smallest()
+    assert r.trim() == .InvalidateAboveIdle
+    assert r.prefer_smallest()
+    assert r.flush(524289) == .None
+    assert !r.prefer_smallest()
+}
+
+test "Metal selection honors the override, OS floor and driver latch" {
+    assert gpu_current_backend("metal",.Wgpu,false,.Some(13),false) == .Metal
+    assert gpu_current_backend("metal",.Wgpu,false,.Some(12),false) == .Wgpu
+    assert gpu_current_backend("",.Metal,true,.Some(15),false) == .Wgpu
+    assert gpu_current_backend("",.Metal,true,.Some(16),false) == .Metal
+    assert gpu_current_backend("bogus",.Metal,true,.None,false) == .Metal
+    assert gpu_current_backend("metal",.Metal,true,.None,true) == .Wgpu
+    assert gpu_current_backend("wgpu",.Metal,false,.None,false) == .Wgpu
+    assert gpu_current_backend(" Gles ",.Metal,false,.None,false) == .Wgpu
+}
+
+// Rune rune-staging/src/oversized_tests.rs.
+test "oversized staging expires lone uploads and evicts recurring uploads after twelve idle flushes" {
+    let pool = OversizedPool {}
+    assert !pool.trim()
+    assert pool.write(20971521) == .OneShot
+    assert !pool.trim()
+    assert pool.write(20971520) == .OneShot
+    for _ in 0..12 { assert !pool.flush(false) }
+    assert pool.write(10444800) == .OneShot
+    assert !pool.accepts_returns()
+    for _ in 0..11 { assert !pool.flush(false) }
+    assert pool.write(10444800) == .Recycle
+    for _ in 0..11 { assert !pool.flush(false) }
+    assert !pool.flush(true)
+    for _ in 0..11 { assert !pool.flush(false) }
+    assert pool.write(20971521) == .OneShot
+    assert pool.accepts_returns()
+    assert pool.flush(false)
+    assert !pool.accepts_returns()
+    assert pool.write(10444800) == .OneShot
+    assert pool.trim()
+    assert !pool.trim()
+}
+
+test "oversized buffer reuse allows at most twice the payload" {
+    assert oversized_fits_reusable(10485760,10485760)
+    assert oversized_fits_reusable(10485760,5242880)
+    assert !oversized_fits_reusable(10485760,5242879)
+    assert !oversized_fits_reusable(10485759,10485760)
+}
+
+test "oversized staging uses the smallest fit and evicts oldest returns first" {
+    assert (oversized_alloc_size(10444800) ?? 0) == 10485760
+    assert (oversized_alloc_size(4194308) ?? 0) == 4259840
+    assert (oversized_alloc_size(8388608) ?? 0) == 8388608
+    assert oversized_alloc_size(std.u64.MAX).is_none()
+    let pool = OversizedPool {}
+    assert pool.write(8388608) == .OneShot
+    assert pool.return_evictions([],8388608).is_none()
+    assert pool.write(8388608) == .Recycle
+    assert (pool.return_evictions([],8388608) ?? 99) == 0
+    assert (pool.return_evictions([10485760],10485760) ?? 99) == 0
+    assert (pool.return_evictions([10485760,8388608],12582912) ?? 99) == 1
+    assert (pool.return_evictions([8388608,10485760],12582912) ?? 99) == 2
+    assert pool.return_evictions([8388608],20971521).is_none()
+    assert (pool.reuse_index([10485760,8388608],5242880) ?? 99) == 1
+    assert (pool.reuse_index([8388608,8388608],5242880) ?? 99) == 0
+    assert (pool.reuse_index([8388608],4194303) ?? 99) == 0
+    assert pool.reuse_index([8388608],4194300).is_none()
+    assert pool.trim()
+    assert pool.reuse_index([8388608],5242880).is_none()
+}
+
+test "adapter ranking separates software and deferred Kepler before backend and power" {
+    let cpu = GpuAdapterCandidate { backend:.Vulkan,device_type:.Cpu }
+    let gl = GpuAdapterCandidate { backend:.Gl,device_type:.Integrated }
+    let nvk = GpuAdapterCandidate { backend:.Vulkan,device_type:.Discrete,vendor:0x10de,
+        device:0x0fc6,driver_info:"Mesa (NVK) 25" }
+    let candidates: Vec<GpuAdapterCandidate> = [cpu,nvk,gl]
+    assert (gpu_pick_best_adapter(.HighPerformance,candidates) ?? 99) == 2
+    assert (gpu_pick_best_adapter(.None,candidates[..2]) ?? 99) == 1
+    candidates[1].driver_info = "Mesa NVK2"
+    candidates.swap(1,2)
+    assert (gpu_pick_best_adapter(.LowPower,candidates[1..]) ?? 99) == 1
+    candidates[2].usable = false
+    assert gpu_pick_best_adapter(.None,candidates[2..]).is_none()
+    let warp = GpuAdapterCandidate { backend:.Dx12,device_type:.Other,vendor:0x1414,device:0x008c }
+    assert warp.is_software()
+    let mesa = GpuAdapterCandidate { backend:.Gl,device_type:.Other,name:"Mesa SoFtPiPe" }
+    assert mesa.is_software()
+    candidates[1] = mesa
+    candidates.swap(0,1)
+    assert (gpu_pick_best_adapter(.None,candidates[..2]) ?? 99) == 1
+}
+
+test "power preference breaks same backend ties without disturbing enumeration order" {
+    let low = GpuAdapterCandidate { backend:.Vulkan,device_type:.Integrated }
+    let high = GpuAdapterCandidate { backend:.Vulkan,device_type:.Discrete }
+    let devices: Vec<GpuAdapterCandidate> = [high,low]
+    assert (gpu_pick_best_adapter(.None,devices) ?? 99) == 0
+    assert (gpu_pick_best_adapter(.LowPower,devices) ?? 99) == 1
+    devices.swap(0,1)
+    assert (gpu_pick_best_adapter(.HighPerformance,devices) ?? 99) == 1
+}
+
+// rune-staging/src/coalesce_tests.rs and reentrancy_tests.rs.
+test "recorded uploads suppress the pending budget until the encoder flushes" {
+    let batch = StagingBatch {}
+    assert !batch.needs_auto_submit(16777217)
+    assert !batch.record()
+    assert batch.stage(1).is_none()
+    assert !batch.needs_auto_submit(16777212)
+    assert batch.needs_auto_submit(16777213)
+    assert batch.record()
+    assert !batch.record()
+    assert batch.stage(9437184) is .Some(.OneShot)
+    assert !batch.needs_auto_submit(9437184)
+    assert batch.stage(9437184) is .Some(.Recycle)
+    assert batch.flush().uploaded_bytes == 18874372
+    assert batch.stage(9437184) is .Some(.Recycle)
+    assert batch.needs_auto_submit(9437184)
+    assert batch.flush().uploaded_bytes == 9437184
+    for _ in 0..11 { assert !batch.flush().evict_oversized }
+    assert batch.flush().evict_oversized
+    assert batch.stage(9437184) is .Some(.OneShot)
+}
+
+test "recording preserves aligned bytes for the normal ring and empty flushes do not count" {
+    let batch = StagingBatch {}
+    for _ in 0..599 {
+        assert batch.stage(1).is_none()
+        assert batch.record()
+        assert batch.flush().normal_effect == .None
+    }
+    assert batch.flush().normal_effect == .None
+    assert batch.stage(524287).is_none()
+    assert batch.record()
+    let flushed = batch.flush()
+    assert flushed.uploaded_bytes == 524288
+    assert flushed.normal_effect == .TrimToSmallActive
+}
+
+// rune-staging/src/tests.rs copy_only_record_clears_busy_and_tracks_dropped_encoder_loss.
+// This test covers busy and budget decisions. Encoder completion belongs to the owner.
+test "copy only recording clears busy without arming the mapped upload exemption" {
+    let batch = StagingBatch {}
+    batch.queue_texture_copy()
+    assert batch.busy()
+    assert batch.needs_auto_submit(16777217)
+    assert batch.record()
+    assert !batch.busy()
+    assert !batch.record()
+    assert batch.stage(4).is_none()
+    assert batch.needs_auto_submit(16777216)
+    batch.queue_texture_copy()
+    assert batch.record()
+    assert batch.busy()
+    assert !batch.needs_auto_submit(16777217)
+    assert batch.flush().uploaded_bytes == 4
+    assert !batch.busy()
+}
+
+test "a copy only flush advances normal retention but a drained record does not" {
+    let batch = StagingBatch {}
+    for _ in 0..599 {
+        batch.queue_texture_copy()
+        assert batch.flush().normal_effect == .None
+    }
+    batch.queue_texture_copy()
+    assert batch.record()
+    assert batch.flush().normal_effect == .None
+    batch.queue_texture_copy()
+    assert batch.flush().normal_effect == .TrimToSmallActive
+}

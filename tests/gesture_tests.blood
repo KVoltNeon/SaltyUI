@@ -142,3 +142,135 @@ test "decay rate conversion and invalid time or parameters" {
     assert decay.sample(8.0,10.0,-1.0).0 == 8.0
     assert decay.sample(8.0,10.0,std.f64.NAN).1 == 10.0
 }
+
+test "decay sanitizes in f32 before widening for sampling and settlement" {
+    let minimum = 0.001f32
+    let normal = Decay {}
+    for rate in [std.f32.NAN,std.f32.INFINITY,-std.f32.INFINITY] {
+        let d = Decay { rate }
+        assert d.sanitized_rate() == normal.rate.to_f64()
+        assert d.settling_duration(40.0,1.0,10.0) == normal.settling_duration(40.0,1.0,10.0)
+    }
+    for rate in [-1.0f32,0.0,0.00099,minimum] {
+        let d = Decay { rate }
+        assert d.sanitized_rate() == minimum.to_f64()
+        assert d.sample(3.0,7.0,std.f64.INFINITY).0 == 3.0 + 7.0/minimum.to_f64()
+    }
+    assert Decay.fast().sanitized_rate() == Decay.fast().rate.to_f64()
+}
+
+test "velocity fits four independent lanes and rejects incomplete samples" {
+    let track = VelocityTracker.new()
+    track.add_lanes(0,[1.0,2.0,3.0,4.0])
+    track.add_lanes(3000000,[300.0,400.0,500.0,std.f32.NAN])
+    track.add_lanes(4000000,[200.0,500.0])
+    track.add_lanes(10000000,[11.0,-3.0,3.0,24.0])
+    let v = track.velocity_lanes()
+    assert v[0] == 1000.0 && v[1] == -500.0 && v[2] == 0.0 && v[3] == 2000.0
+    track.reset()
+    track.add_lanes(0,[1.0])
+    track.add_lanes(20000000,[-1.0])
+    let scalar = track.velocity_lanes()
+    assert scalar[0] == -100.0 && scalar[1] == 0.0 && scalar[2] == 0.0 && scalar[3] == 0.0
+}
+
+test "an overflowing slope only zeroes the affected velocity lane" {
+    let track = VelocityTracker.new()
+    track.add_lanes(0,[-std.f32.MAX,2.0,4.0])
+    track.add_lanes(10000000,[std.f32.MAX,3.0,2.0])
+    let v = track.velocity_lanes()
+    assert v[0] == 0.0 && v[1] == 100.0 && v[2] == -200.0 && v[3] == 0.0
+}
+
+test "two-sample velocity crosses the variance floor between 1414 and 1415 ns" {
+    let track = VelocityTracker.new()
+    for gap in [1414u64,1415] {
+        track.reset()
+        track.add_lanes(0,[0.0])
+        track.add_lanes(gap,[1.0])
+        let v = track.velocity_lanes()
+        if gap == 1414 { assert v[0] == 0.0 }
+        else { assert v[0] == (1000000000.0f64/1415.0).to_f32() }
+    }
+}
+
+test "four-lane release keeps an exact stop gap and drops one nanosecond more" {
+    let track = VelocityTracker.new()
+    track.add_lanes(0,[0.0,0.0,0.0,0.0])
+    track.add_lanes(40000000,[4.0,8.0,12.0,-16.0])
+    let live = track.velocity_lanes()
+    assert live[0] == 100.0 && live[1] == 200.0 && live[2] == 300.0 && live[3] == -400.0
+    track.add_lanes(80000001,[5.0,9.0,13.0,-17.0])
+    let stopped = track.velocity_lanes()
+    for i in 0..4u64 { assert stopped[i] == 0.0 }
+}
+
+test "Rune 120 Hz constant velocity fixture coasts then stops after a pause" {
+    let track = VelocityTracker.new()
+    for i in 0..30u64 {
+        let t = i.to_f64()/120.0
+        track.add_lanes(i*1000000000/120,[300.0f32*t.to_f32()])
+    }
+    assert (track.velocity_lanes()[0]-300.0).abs() < 0.5
+    track.add_lanes(450000000,[75.0])
+    assert track.velocity_lanes()[0] == 0.0
+}
+
+// Rune 4db55851 spring_tests.rs, decay_helpers_match_analytic_exponential_coast.
+// A sampled coast and its remaining displacement must project to the same rest point.
+test "continuous decay preserves projected rest through the settlement boundary" {
+    let d = Decay {}
+    let seconds = d.settling_duration(1000.0,1.0,120.0)
+    assert seconds > 3.0 && seconds < 4.0
+    assert d.settling_duration(std.f64.NAN,1.0,120.0) == 0.0
+    assert d.settling_duration(0.5,1.0,120.0) == 0.0
+    let k = d.sanitized_rate()
+    for velocity in [500.0f64,-500.0] {
+        let deadline = d.settling_duration(velocity,1.0,120.0)
+        for t in [0.0f64,0.5,deadline] {
+            let (x,v) = d.sample(10.0,velocity,t)
+            assert ((x-10.0) + (v-velocity)/k).abs() < 0.000000001
+            if t == 0.0 { assert x == 10.0 && v == velocity }
+            if t == deadline { assert (v.abs()-1.0).abs() < 0.000000001 }
+        }
+    }
+}
+
+test "gesture decay uses a rounded target and sleeps at the position threshold" {
+    let d = Decay { rate: 1.0 }
+    let lane = d.release(10.0,8.0)
+    assert lane.target == 18.0
+    assert (lane.duration-6.931471805599453).abs() < 0.000000001
+    assert lane.sample(0.0) == (10.0f32,8.0f32)
+    assert lane.sample(0.6931471805599453) == (14.0f32,4.0f32)
+    assert lane.sample(lane.duration-0.000001).1 > 0.0
+    assert lane.sample(lane.duration) == (18.0f32,0.0f32)
+    assert d.release(10.0,8.0,2.0).duration > lane.duration
+    let rounded = d.release(16777216.0,1.0)
+    assert rounded.target == 16777216.0 && rounded.sample(0.0).0 == 16777215.0
+}
+
+test "fast gesture decay waits for speed and slow decay caps at 120 seconds" {
+    let fast = Decay { rate: 20.0 }.release(10.0,-10.0)
+    assert fast.target == 9.5
+    assert (fast.duration-0.24260151319598083).abs() < 0.000000001
+    assert fast.sample(0.23).1 < 0.0
+    assert fast.sample(fast.duration) == (9.5f32,0.0f32)
+    assert Decay { rate: 0.001 }.release(0.0,1.0).duration == 120.0
+    assert Decay {}.release(10.0,0.0).sample(0.0) == (10.0f32,0.0f32)
+}
+
+test "gesture decay uses inclusive scale thresholds and normalized pixel density" {
+    let d = Decay { rate: 1.0 }
+    let one = d.release(0.0,0.0078125)
+    assert one.duration == 0.0 && one.sample(0.0).1 == 0.0
+    let two = d.release(0.0,0.0078125,2.0)
+    assert (two.duration-0.6931471805599453).abs() < 0.000000001
+    assert two.sample(0.0).1 == 0.0078125
+    assert d.release(0.0,0.0078125,std.f32.NAN).duration == one.duration
+    assert d.release(0.0,0.0078125,-2.0).duration == one.duration
+    assert d.release(0.0,1.0,std.f32.INFINITY).duration == d.release(0.0,1.0,1000000.0).duration
+    let fast = Decay { rate: 20.0 }
+    assert fast.release(0.0,0.078125).duration == 0.0
+    assert fast.release(0.0,0.078126).duration > 0.0
+}

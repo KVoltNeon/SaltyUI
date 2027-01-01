@@ -9,6 +9,8 @@ pub struct TextMark {
     pub background: u32 = 0
     pub underline: u32 = 0
     pub strike: u32 = 0
+    /// A retained selection paints only in its original mounted text.
+    pub source_path: Option<u64> = .None
 }
 
 @derive(Copy)
@@ -26,6 +28,7 @@ priv struct LabelLine {
 }
 
 priv struct StaticLabel {
+    priv path: u64
     priv key: u64
     priv group: u64
     priv control: bool
@@ -38,9 +41,19 @@ priv struct StaticLabel {
     priv lines: Vec<LabelLine> = []
 }
 
+@derive(Copy)
+priv struct SelectedSource {
+    priv path: u64
+    priv first: u64
+    priv length: u64
+}
+
 priv struct StaticSelection {
+    priv sources: Vec<SelectedSource>
     priv group: u64
     priv owner: u64
+    // A programmatic selection can coexist with an already focused field.
+    priv editor: u64 = 0
     priv document: Document
     priv time_ns: u64
     priv x: f32
@@ -59,14 +72,77 @@ priv fn selection_menu(f: Frame, owner: u64) -> bool {
 }
 
 /// Read the selected run of static text, including separators between labels,
-/// while its owner or the owner's context menu has focus.
+/// while its owner, context menu or a preserved editor has focus.
 /// Editor drafts and preedit text stay in their application-owned field.
 pub fn Frame.selected_text(f: Frame) -> Option<str> {
-    if f.reading is .Some(r) && (editor_focus(f,r.owner) || !f.blurred && selection_menu(f,r.owner)) &&
+    if f.reading is .Some(r) && (editor_focus(f,r.owner) || editor_focus(f,r.editor) ||
+        !f.blurred && selection_menu(f,r.owner)) &&
         r.document.first() < r.document.last() {
         return .Some(r.document.selected().to_owned())
     }
     .None
+}
+
+// Rune 4db55851 rune-el/src/runtime/text_selection.rs and text_marks.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md. Paths are Frame path IDs.
+pub struct SelectedText {
+    pub path: u64
+    pub first: u64
+    pub last: u64
+    pub length: u64
+    pub text: str
+}
+
+pub fn SelectedText.is_whole(piece: SelectedText) -> bool {
+    piece.first == 0 && piece.last == piece.length && piece.length > 0
+}
+
+priv fn SelectedText.matches(piece: SelectedText, body: str) -> bool {
+    piece.first < piece.last && piece.last <= body.len() &&
+        body.is_char_boundary(piece.first) && body.is_char_boundary(piece.last) &&
+        body[piece.first..piece.last] == piece.text
+}
+
+/// Repaint saved selections in this selectable label's own selection colour.
+/// A changed prefix or suffix is allowed if the same bytes remain at the same
+/// offsets. The mounted path is checked later, when the label has its key.
+pub fn El.mark_texts(move e: El, pieces: [SelectedText]) -> El {
+    for piece in pieces {
+        let matches = if e.widget is .Some(v) { v.kind is .Text && piece.matches(v.caption) }
+            else { piece.matches(e.caption) }
+        if matches {
+            e.marks.push(.{first:piece.first,last:piece.last,source_path:.Some(piece.path)})
+        }
+    }
+    move e
+}
+
+pub struct TextSelection {
+    pub texts: Vec<SelectedText> = []
+    pub text: str
+    pub backward: bool
+}
+
+/// Split the mounted selection into label-local byte ranges in tree order.
+/// The joined text alone contains the separators inserted between labels.
+pub fn Frame.text_selection(f: Frame) -> Option<TextSelection> {
+    let .Some(joined) = f.selected_text() else { return .None }
+    let .Some(r) = f.reading else { return .None }
+    let first = r.document.first()
+    let last = r.document.last()
+    let result = TextSelection { text:move joined,backward:r.document.caret() == first }
+    // Context menus temporarily replace the hit targets. Use the same
+    // source snapshot as copy, including while the menu owns focus.
+    let body = r.document.text()
+    for source in r.sources {
+        let a = first.saturating_sub(source.first)
+        let b = std.num.min(source.length,last.saturating_sub(source.first))
+        if a >= b { continue }
+        result.texts.push(SelectedText { path:source.path,first:a,last:b,length:source.length,
+            text:body[source.first+a..source.first+b].clone() })
+    }
+    if result.texts.is_empty() { return .None }
+    .Some(move result)
 }
 
 // A toolbar can include fields and menus. Only ordinary buttons preserve
@@ -87,7 +163,7 @@ priv fn label_slot(mut f: Frame, key: u64, bounds: Rect, text: str, font: TextSt
     let control = f.selecting.control != 0
     if visible.is_empty() || !control && f.order.contains(key) { return 0 }
     let first = f.selecting.next
-    f.labels.push(StaticLabel { key: if control { f.selecting.control } else { key }, control,
+    f.labels.push(StaticLabel { path:key,key: if control { f.selecting.control } else { key }, control,
         group: f.selecting.group, first, text: text.clone(), bounds: visible,
         size: font.size, weight: font.weight, color: (focus & 0xffffff00) | 77 })
     f.labels.len()
@@ -113,6 +189,13 @@ priv fn mark_line(mut f: Frame, line: Rect, text: str, font: TextStyle, baseline
     let last = first + text.len() - (if ellipsis { 3 } else { 0 })
     for mark in marks {
         if first >= last || mark.first >= mark.last || mark.first >= last || mark.last <= first { continue }
+        if mark.source_path is .Some(path) {
+            if slot == 0 || f.labels[slot-1].path != path { continue }
+            let a = mark.first.saturating_sub(first)
+            let b = std.num.min(mark.last,last)-first
+            scene_mark(mut f.scene,line,text,a,b,font.size,f.labels[slot-1].color,font.weight,false,reuse)
+            continue
+        }
         let a = safe_edge(text,mark.first.saturating_sub(first),false)
         let b = safe_edge(text,std.num.min(mark.last,last)-first,true)
         scene_mark(mut f.scene,line,text,a,b,font.size,mark.background,font.weight,false,reuse)
@@ -132,7 +215,8 @@ priv fn mark_line(mut f: Frame, line: Rect, text: str, font: TextStyle, baseline
     let hit = line.intersect(f.labels[index].bounds)
     if hit.is_empty() { return }
     f.labels[index].lines.push(LabelLine { first, last, bounds: line })
-    if f.reading is .Some(reading) && reading.group == f.labels[index].group && reading.owner == f.focus {
+    if f.reading is .Some(reading) && reading.group == f.labels[index].group &&
+        (reading.owner == f.focus || reading.editor != 0 && reading.editor == f.focus) {
         let start = f.labels[index].first+first
         let a = std.num.min(last-first,reading.document.first().saturating_sub(start))
         let b = std.num.min(last-first,reading.document.last().saturating_sub(start))
@@ -140,19 +224,71 @@ priv fn mark_line(mut f: Frame, line: Rect, text: str, font: TextStyle, baseline
     }
 }
 
-priv fn label_source(f: Frame, group: u64) -> str {
+priv fn label_separator(previous: Rect, current: Rect) -> str {
+    if previous.y < current.bottom() && current.y < previous.bottom() { "\t" } else { "\n" }
+}
+
+priv fn label_source(f: Frame, group: u64, mut sources: Vec<SelectedSource>) -> str {
     let source = ""
     let previous = Rect.new(0.0,0.0,0.0,0.0)
     for label in f.labels {
         if label.group != group { continue }
-        if !source.is_empty() {
-            let beside = previous.y < label.bounds.bottom() && label.bounds.y < previous.bottom()
-            source.push(if beside { "\t" } else { "\n" })
-        }
+        if !source.is_empty() { source.push(label_separator(previous,label.bounds)) }
+        sources.push(.{path:label.path,first:source.len(),length:label.text.len()})
         source.push(label.text)
         previous = label.bounds
     }
     move source
+}
+
+// Rune 4db55851 runtime/virtual_list/selection_collect/request.rs, mounted
+// endpoints. Programmatic offsets floor to a scalar, unlike pointer hits.
+priv fn selection_offset(label: StaticLabel, offset: u64) -> u64 {
+    let at = std.num.min(label.text.len(),offset)
+    while at > 0 && !label.text.is_char_boundary(at) { at -= 1 }
+    label.first+at
+}
+
+/// Select a directed span of two mounted paths in the same selectable group.
+pub fn Frame.select_text_span(mut f: Frame, anchor_path: u64, anchor_byte: u64,
+    focus_path: u64, focus_byte: u64) -> bool {
+    let .Some(a) = f.labels.find_index({ label => label.path == anchor_path }) else { return false }
+    let .Some(b) = f.labels.find_index({ label => label.path == focus_path }) else { return false }
+    let group = f.labels[a].group
+    if group != f.labels[b].group { return false }
+    let owner = f.labels[a].key
+    let sources: Vec<SelectedSource> = []
+    let document = source_document(label_source(f,group,mut sources))
+    document_move_to(mut document,selection_offset(f.labels[a],anchor_byte),false)
+    document_move_to(mut document,selection_offset(f.labels[b],focus_byte),true)
+    let editor = if f.focus != 0 && field_hit(f,f.focus).is_some() { f.focus } else { 0u64 }
+    if editor == 0 { let _ = f.request_focus(owner) }
+    f.reading = .Some(StaticSelection { group,owner,editor,document:move document,sources:move sources,
+        x:0.0,y:0.0,time_ns:0 })
+    true
+}
+
+/// Select a half-open byte range in a mounted selectable label.
+pub fn Frame.select_text(mut f: Frame, path: u64, first: u64, last: u64) -> bool {
+    f.select_text_span(path,first,path,std.num.max(first,last))
+}
+
+/// Select a mounted label or all mounted members of a selectable group.
+pub fn Frame.select_all_text(mut f: Frame, path: u64) -> bool {
+    let .Some(a) = f.labels.find_index({ label => label.path == path || label.group == path }) else { return false }
+    let b = a
+    if f.labels[a].group == path {
+        for i in a..f.labels.len() { if f.labels[i].group == path { b = i } }
+    }
+    let start = f.labels[a].path
+    let end = f.labels[b].path
+    let bytes = f.labels[b].text.len()
+    f.select_text_span(start,0,end,bytes)
+}
+
+/// Clear the current static selection without changing the editor draft.
+pub fn Frame.clear_text_selection(mut f: Frame) -> bool {
+    f.reading.take().is_some()
 }
 
 // A modal retains the background picture. Source changes can also occur
@@ -166,13 +302,32 @@ priv fn clear_selection(mut scene: Scene) {
 }
 
 priv fn selection_source(f: Frame, r: StaticSelection) -> bool {
-    f.labels.any({ l => l.group == r.group && l.key == r.owner }) &&
-        label_source(f,r.group) == r.document.text()
+    // Equal joined text can hide a removed or replaced selection endpoint.
+    // Compare each mounted path and range without rebuilding the document.
+    let body = r.document.text()
+    let previous = Rect.new(0.0,0.0,0.0,0.0)
+    let index = 0u64
+    let owner = false
+    for label in f.labels {
+        if label.group != r.group { continue }
+        if index >= r.sources.len() { return false }
+        let source = r.sources[index]
+        if label.path != source.path || label.text.len() != source.length ||
+            body[source.first..source.first+source.length] != label.text { return false }
+        if source.first > 0 && body[source.first-1..source.first] != label_separator(previous,label.bounds) {
+            return false
+        }
+        owner = owner || label.key == r.owner
+        previous = label.bounds
+        index += 1
+    }
+    owner && index == r.sources.len()
 }
 
 priv fn commit_selection(mut f: Frame) {
     if f.reading is .Some(r) && (f.ids.keys.lookup("?nav-selection") == .Some(r.owner) ||
-        !selection_menu(f,r.owner) && (f.focus != r.owner || !selection_source(f,r))) {
+        !selection_menu(f,r.owner) && ((f.focus != r.owner && (r.editor == 0 || f.focus != r.editor)) ||
+            !selection_source(f,r))) {
         f.reading = .None
         clear_selection(mut f.scene)
     }
@@ -204,7 +359,7 @@ priv fn label_hit(f: Frame, group: u64, key: u64, x: f32, y: f32, mut out: Comma
     .Some(AreaRow { first:label.first+line.first,last:label.first+line.last })
 }
 
-priv fn label_click(mut r: StaticSelection, at: u64) {
+priv fn label_click(mut r: StaticSelection, at: u64, labels: [StaticLabel]) {
     if !r.extend && r.clicks == 1 && r.document.first() < r.document.last() {
         r.deferred = .Some(at)
         return
@@ -219,6 +374,18 @@ priv fn label_click(mut r: StaticSelection, at: u64) {
         let cursor = if r.document.caret() >= last { previous_edge(text,last) } else { r.document.caret() }
         first = previous_word(text,next_edge(text,cursor),true)
         last = next_word(text,cursor,false)
+    } else if r.clicks == 3 {
+        // Rune selectable_text_edges: include the authored paragraph break,
+        // but never a separator inserted by label_source between siblings.
+        last = r.document.start(line+1)
+        for label in labels {
+            let end = label.first+label.text.len()
+            if label.group == r.group && label.first <= at && at <= end {
+                first = std.num.max(first,label.first)
+                last = std.num.min(last,end)
+                break
+            }
+        }
     }
     if !r.extend { r.start = first; r.end = last }
     r.document.select(if first < r.start { r.end } else { r.start },false)
@@ -264,6 +431,7 @@ priv fn label_input(mut f: Frame, e: Event, mut out: Commands) -> bool {
                 e.time_ns-r.time_ns < 500000000 && (x-r.x).abs() <= 4.0 && (y-r.y).abs() <= 4.0
             r.clicks = if repeat { r.clicks%3+1 } else { 1 }
             r.owner = owner
+            r.editor = 0
             r.extend = e.shift()
             r.deferred = .None
             r.pending = pending
@@ -272,13 +440,20 @@ priv fn label_input(mut f: Frame, e: Event, mut out: Commands) -> bool {
             r.y = y
             f.reading = .Some(move r)
         } else {
-            f.reading = .Some(StaticSelection { group,owner,document:source_document(label_source(f,group)),
+            let sources: Vec<SelectedSource> = []
+            let document = source_document(label_source(f,group,mut sources))
+            f.reading = .Some(StaticSelection { group,owner,document:move document,sources:move sources,
                 x,y,time_ns:e.time_ns,pending })
         }
         return false
     }
     let .Some(r) = f.reading.take() else { return false }
-    if f.focus != r.owner || e.kind is .Blur | .Cancel { return false }
+    if e.kind is .Blur | .Cancel { return false }
+    if r.editor != 0 && f.focus == r.editor {
+        f.reading = .Some(move r)
+        return false
+    }
+    if f.focus != r.owner { return false }
     let handled = false
     let moving = e.kind == .Move && f.pressed == r.owner
     if (moving || e.kind == .Up && e.data.key == 1) && r.deferred.take() is .Some(at) {
@@ -292,7 +467,7 @@ priv fn label_input(mut f: Frame, e: Event, mut out: Commands) -> bool {
         r.pending = .None
         if e.data.key >= row.first && e.data.key <= row.last {
             r.upstream = .Some(row.last)
-            label_click(mut r,e.data.key)
+            label_click(mut r,e.data.key,f.labels)
         }
         handled = true
     } else if e.kind == .KeyDown && editor_focus(f,r.owner) && !e.alt() && !reserved_chord(e) {

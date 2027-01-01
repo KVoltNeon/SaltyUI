@@ -1,0 +1,168 @@
+namespace salty
+
+// Rune Kit 4db55851, MIT copyright 2026 Anomaly, see NOTICE.md.
+
+// Rune 4db55851 rune-el/src/flight.rs and rune/src/runtime/motion/flights_tests.rs.
+test "text handoff follows a live destination with one growth clock" {
+    let f = TextFlight.new(Rect.new(40.0,400.0,500.0,40.0),0)
+    let target = Rect.new(120.0,260.0,400.0,22.0)
+    let first = f.measure(target,80000000,false)
+    let moved = f.measure(Rect.new(120.0,220.0,400.0,22.0),80000000,false)
+    assert first.progress == moved.progress && !moved.settled
+    assert (moved.progress-0.465584).abs() < 0.00001
+    assert moved.presented.y == 400.0+(220.0-400.0)*first.progress
+    assert moved.source_alpha == 0.0 && moved.target_alpha == 1.0
+    assert f.measure(target,2000000000,false).settled
+    let wrapped = f.measure(target,30000000,false)
+    let line = f.measure(Rect.new(120.0,260.0,400.0,38.0),30000000,false)
+    assert f.measure(target,20000000,false).target_alpha == 0.0
+    assert wrapped.source_alpha < line.source_alpha && wrapped.target_alpha < line.target_alpha
+    assert (wrapped.target_alpha-0.06102857).abs() < 0.00001
+    let half = f.measure(target,75000000,true)
+    assert half.presented == target && !half.settled
+    assert half.source_alpha == 0.5 && half.target_alpha == 0.5
+    assert f.measure(target,150000000,true).settled
+}
+
+priv fn scrolled_flight() -> ItemFlight {
+    ItemFlight.new(.{ x: 0.0, y: 500.0 }, .{ x: 0.0, y: 0.0 }, Rect.new(0.0,400.0,200.0,40.0),
+        .{ x: 0.0, y: -100.0 }, .None)
+}
+
+priv fn flight_pass(mut f: ItemFlight, k: u64, travel: f32, y: f32, commit: u64, live: bool = true) -> f32 {
+    f.offset_fix(k*10000000,commit,.{ x: 0.0,y },.{ x: travel,y: travel },live).y
+}
+
+test "item flights ride glides and blend only the jump on a commit" {
+    let f = scrolled_flight()
+    assert flight_pass(mut f,0,0.0,-100.0,1) == 0.0
+    assert flight_pass(mut f,1,0.2,-110.0,1) == 0.0
+    let _ = flight_pass(mut f,1,0.2,-300.0,1,false)
+    assert flight_pass(mut f,2,0.4,-120.0,2).abs() < 0.001
+    assert flight_pass(mut f,3,0.5,-130.0,2).abs() < 0.001
+    assert (flight_pass(mut f,4,0.6,-180.0,3)-16.0).abs() < 0.001
+    assert (flight_pass(mut f,5,0.75,-185.0,3)-10.0).abs() < 0.001
+    assert flight_pass(mut f,6,1.0,-187.0,3) == 0.0
+}
+
+test "takeoff repaint and slowing commit frames use last painted speed" {
+    let f = scrolled_flight()
+    let _ = flight_pass(mut f,0,0.0,-100.0,1)
+    assert flight_pass(mut f,0,0.0,-140.0,1) == 40.0
+    assert flight_pass(mut f,1,0.2,-150.0,1) == 32.0
+    let g = scrolled_flight()
+    let _ = flight_pass(mut g,0,0.0,-100.0,1)
+    let _ = flight_pass(mut g,1,0.1,-120.0,1)
+    assert flight_pass(mut g,2,0.2,-125.0,2) == 0.0
+    assert flight_pass(mut g,3,0.3,-130.0,3) == 0.0
+    assert flight_pass(mut g,4,0.5,-175.0,4) == 20.0
+}
+
+test "horizontal travel unrolls a scrolled slot and deep text aligns to the top" {
+    let slot = Rect.new(0.0,500.0,400.0,180.0)
+    let target = Rect.new(200.0,200.0,180.0,500.0)
+    let zero = Point { x: 0.0,y: 0.0 }
+    let f = ItemFlight.new(.{ x: 0.0,y: 200.0 },zero,target,zero,.Some(slot))
+    let .Some(clip) = f.slot_clip(200.0,200.0,.{ x: 0.25,y: 1.0 },1.0,false) else { assert false; return }
+    assert clip.y == 425.0 && clip.bottom() == 680.0
+    let deep = ItemFlight.new(.{ x: 20.0,y: 20.0 },.{ x: 5.0,y: 2.0 },target,zero,.Some(slot))
+    assert deep.start == Rect.new(15.0,500.0,180.0,500.0)
+}
+
+test "ancestor zoom aligns the pen and tests deep takeoff in screen coordinates" {
+    let slot = Rect.new(0.0,500.0,400.0,180.0)
+    let pen = Point { x: 180.0,y: 420.0 }
+    let inset = Point { x: 8.0,y: 10.0 }
+    let shift = Point { x: 2.0,y: -5.0 }
+    let anchor = Point { x: 20.0,y: 30.0 }
+    let to = Point { x: 40.0,y: 60.0 }
+    let target = Rect.new(0.0,0.0,180.0,63.0)
+    let f = ItemFlight.new(pen,inset,target,shift,.Some(slot),2.0,anchor,to)
+    assert f.start == Rect.new(80.0,205.0,180.0,63.0)
+    let .Some(clip) = f.slot_clip(400.0,700.0,.{ x: 0.25,y: 0.5 },2.0,true) else { assert false; return }
+    assert clip.y == 950.0 && clip.bottom() == 1360.0
+    // At exactly 24 visible points the item starts flush with the slot.
+    let deep = ItemFlight.new(pen,inset,Rect.new(0.0,0.0,180.0,62.0),shift,.Some(slot),2.0,anchor,to)
+    assert deep.start == Rect.new(80.0,255.0,180.0,62.0)
+}
+
+test "airborne items respect sticky headers and the live rise boundary" {
+    let zero = Point { x: 0.0,y: 0.0 }
+    let parent = Rect.new(20.0,30.0,400.0,570.0)
+    let paint = Rect.new(20.0,80.0,400.0,440.0)
+    let item = ItemFlight.new(zero,zero,parent,zero,.None)
+    let above = item.presented_clip_px(0.0,0.0,zero,2.0,39.0,parent,paint)
+    assert above.y == -1000000.0 && above.bottom() == 1000000.0
+    let at = item.presented_clip_px(0.0,0.0,zero,2.0,39.5,parent,paint,true,.Some(6.0))
+    assert at.y == 80.0 && at.bottom() == 532.0
+    let slot = ItemFlight.new(zero,zero,parent,zero,.Some(Rect.new(0.0,0.0,400.0,300.0)))
+    let waiting = slot.presented_clip_px(0.0,400.0,zero,2.0,80.0,parent,paint,true)
+    assert waiting.bottom() == 600.0
+    let bounded = slot.presented_clip_px(0.0,400.0,zero,2.0,80.0,parent,paint,true,.Some(6.0),.Some(590.0))
+    assert bounded.y == 80.0 && bounded.bottom() == 600.0
+}
+
+test "a header preserves the fractional slot edge after the source has unrolled" {
+    let zero = Point { x: 0.0,y: 0.0 }
+    let parent = Rect.new(0.0,64.0,400.0,600.0)
+    let slot = Rect.new(0.0,0.0,400.0,300.015625)
+    let f = ItemFlight.new(zero,zero,parent,zero,.Some(slot))
+    let clip = f.presented_clip_px(0.0,100.0,zero,1.0,70.0,parent,parent)
+    assert clip.y == 64.0 && clip.bottom() == 300.015625
+}
+
+test "reduced flight settles on the same sample that exhausts the source alpha" {
+    let box = Rect.new(0.0,0.0,200.0,40.0)
+    let f = TextFlight.new(box,0)
+    let before = f.measure(box,149999995,true)
+    let last = f.measure(box,149999996,true)
+    assert !before.settled && before.source_alpha > 0.0
+    assert last.settled && last.source_alpha == 0.0 && last.target_alpha == 1.0
+}
+
+test "text flight waits for the opacity velocity tail before landing" {
+    let f = TextFlight.new(Rect.new(0.0,0.0,400.0,20.0),0)
+    let target = Rect.new(0.0,400.0,400.0,20.0)
+    let slow = f.measure(target,500000000,false)
+    assert !slow.settled && slow.progress > 1.0-1.0/1024.0
+    let landed = f.measure(target,510000000,false)
+    assert landed.settled && landed.progress == 1.0 && landed.presented == target
+}
+
+test "reduced text copies retain distinct geometry while a moving overlay escapes the receiver mask" {
+    let source = Rect.new(10.0,300.0,100.0,20.0)
+    let target = Rect.new(20.0,10.0,100.0,20.0)
+    let slot = Rect.new(10.0,305.0,100.0,15.0)
+    let parent = Rect.new(-10.0,0.0,140.0,50.0)
+    let viewport = Rect.new(0.0,0.0,320.0,400.0)
+    let f = TextFlight.new(source,0)
+    let reduced = f.paint_sample(target,75000000,true,2.0,slot,parent,viewport)
+    assert reduced.source_rect == source && reduced.source_clip == slot
+    assert reduced.sample.presented == target && reduced.sample.target_alpha == 0.5
+    assert reduced.target_clip == Rect.new(0.0,0.0,130.0,50.0)
+    let moving = f.paint_sample(target,30000000,false,2.0,slot,parent,viewport)
+    assert moving.source_rect == moving.sample.presented && moving.source_clip == moving.target_clip
+    assert moving.target_clip.bottom() > parent.bottom()
+    let y = moving.source_rect.y*128.0
+    assert y == y.round()
+}
+
+test "flight paint resolves a subpixel size residual before rounding its edges" {
+    let source = Rect.new(0.0,0.0,80.005,20.005)
+    let target = Rect.new(0.0,0.0,80.0,20.0)
+    let f = TextFlight.new(source,0)
+    let sample = f.paint_sample(target,0,false,2.0,source,target,target)
+    assert sample.sample.presented == target
+    assert f.measure(target,0,false).presented == source
+}
+
+test "flight edges keep their original coordinates without a valid device grid" {
+    let source = Rect.new(0.003,1.007,80.0,20.0)
+    let f = TextFlight.new(source,0)
+    for scale in [0.0f32,-1.0f32,std.f32.MAX] {
+        let paint = f.paint_sample(source,0,false,scale,source,source,source)
+        assert paint.source_rect.x == source.x && paint.source_rect.y == source.y
+    }
+    let fractional = f.paint_sample(source,0,false,1.25,source,source,source)
+    assert fractional.source_rect.x == 0.0 && fractional.source_rect.y == 81.0/80.0
+}

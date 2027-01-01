@@ -1,0 +1,451 @@
+namespace salty
+
+// Rune 4db55851, rune-host/src/window/app_drag.rs and
+// rune-transfer/src/drag_out/{operation,drag_image}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+@derive(Copy, Eq)
+pub enum DragOperation { Copy, Move, Link, Ask }
+
+@derive(Copy, Eq)
+pub struct DragOperations {
+    priv bits: u8 = 0
+}
+
+pub fn DragOperations.from_operation(op: DragOperation) -> DragOperations {
+    let bits: u8 = match op {
+        .Copy => 1,
+        .Move => 2,
+        .Link => 4,
+        .Ask => 8,
+    }
+    DragOperations { bits }
+}
+
+/// Ask requires explicit opt-in even when all concrete actions are offered.
+pub fn DragOperations.all() -> DragOperations { DragOperations { bits:7 } }
+pub fn DragOperations.is_empty(ops: DragOperations) -> bool { ops.bits == 0 }
+pub fn DragOperations.contains(ops: DragOperations, op: DragOperation) -> bool {
+    (ops.bits & DragOperations.from_operation(op).bits) != 0
+}
+pub fn DragOperations.union(ops: DragOperations, other: DragOperations) -> DragOperations {
+    DragOperations { bits:ops.bits | other.bits }
+}
+pub fn DragOperations.intersection(ops: DragOperations, other: DragOperations) -> DragOperations {
+    DragOperations { bits:ops.bits & other.bits }
+}
+
+/// Pass Event.data.modifiers after intersecting the source and target offers.
+pub fn DragOperations.resolve(ops: DragOperations, modifiers: u32) -> Option<DragOperation> {
+    let shift = (modifiers & 1) != 0
+    let ctrl = (modifiers & 2) != 0
+    if ((modifiers & 4) != 0 || (ctrl && shift)) && ops.contains(.Link) { return .Some(.Link) }
+    if shift && !ctrl && ops.contains(.Move) { return .Some(.Move) }
+    if ops.contains(.Copy) { return .Some(.Copy) }
+    if ops.contains(.Move) { return .Some(.Move) }
+    if ops.contains(.Link) { return .Some(.Link) }
+    if ops.contains(.Ask) { return .Some(.Ask) }
+    .None
+}
+
+@derive(Copy)
+pub enum OsTopWindow { Unsupported, Window { id: u64 }, None }
+@derive(Copy, Eq)
+pub enum DragTarget { Window { slot: u64 }, OwnWindowChrome, Outside }
+
+@derive(Copy)
+pub struct DragTargetCandidate {
+    pub slot: u64
+    pub native_id: Option<u64> = .None
+    pub visible: bool
+    pub always_on_top: bool = false
+    pub contains_point: bool
+}
+
+pub fn drag_target_visible(shown: bool, minimized: bool, click_through: bool, concealed: bool) -> bool {
+    shown && !minimized && !click_through && !concealed
+}
+
+/// Candidates in host slot order, focus slots most recent first. An authoritative
+/// OS hit outside content must never fall through to a covered window.
+pub fn resolve_drag_target(candidates: [DragTargetCandidate], top: OsTopWindow, focus_order: [u64]) -> DragTarget {
+    if top is .Window { id } {
+        for c in candidates {
+            if c.visible && c.native_id is .Some(native) && native == id {
+                if c.contains_point { return .Window { slot:c.slot } }
+                return .OwnWindowChrome
+            }
+        }
+        return .Outside
+    }
+    if top is .None { return .Outside }
+    for elevated in [true,false] {
+        for slot in focus_order {
+            for c in candidates {
+                if c.slot == slot && c.visible && c.contains_point && c.always_on_top == elevated {
+                    return .Window { slot }
+                }
+            }
+        }
+        // Windows created before the first focus report still participate.
+        for i in 0..candidates.len() {
+            let c = candidates[candidates.len()-1-i]
+            if c.visible && c.contains_point && c.always_on_top == elevated {
+                return .Window { slot:c.slot }
+            }
+        }
+    }
+    .Outside
+}
+
+@derive(Copy)
+pub enum DragImagePlacement {
+    Pointer,
+    Element,
+    Hotspot { x:f32, y:f32 },
+    At { x:f32, y:f32 },
+}
+
+/// A snapshot keeps its pixel-aligned origin until the press leaves the
+/// source and the bounds move more than half a point during handoff.
+pub fn DragImagePlacement.align_snapshot_to_bounds(mut placement: DragImagePlacement, rect: Rect, bounds: Rect, press: Point) {
+    if placement is .At { .. } {
+        let inside = press.x >= rect.x && press.y >= rect.y && press.x <= rect.right() && press.y <= rect.bottom()
+        if !inside && ((bounds.x-rect.x).abs() > 0.5 || (bounds.y-rect.y).abs() > 0.5) {
+            placement = .Element
+        }
+    }
+}
+
+/// Natural size, optional explicit size, bounds and press are all in window points.
+pub fn DragImagePlacement.frame(placement: DragImagePlacement, bounds: Rect, press: Point, natural: Point, size: Option<Point> = .None) -> Rect {
+    let dims = if size is .Some(explicit) { explicit } else if placement is .Element {
+        Point { x:bounds.w,y:bounds.h }
+    } else { natural }
+    if placement is .At { x,y } { return Rect.new(x,y,dims.x,dims.y) }
+    if placement is .Hotspot { x,y } {
+        let hx = if x.is_finite() { x } else { 0.0 }
+        let hy = if y.is_finite() { y } else { 0.0 }
+        return Rect.new(press.x-hx,press.y-hy,dims.x,dims.y)
+    }
+    if placement is .Element {
+        let w = if dims.x.is_finite() { std.num.max(1.0,dims.x) } else { dims.x }
+        let h = if dims.y.is_finite() { std.num.max(1.0,dims.y) } else { dims.y }
+        return Rect.new(bounds.x,bounds.y,w,h)
+    }
+    Rect.new(press.x-dims.x*0.5,press.y-dims.y*0.5,dims.x,dims.y)
+}
+
+/// Host slot order for resolve_drag_target when OS hit testing is unavailable.
+pub struct FocusOrder {
+    priv order: Vec<u64> = []
+}
+
+pub fn FocusOrder.slots(f: FocusOrder) -> [u64] { f.order.view_of() }
+
+/// A newly opened or refocused window leads the stack exactly once.
+pub fn FocusOrder.promote(mut f: FocusOrder, slot: u64) {
+    let pos = 0u64
+    while pos < f.order.len() && f.order[pos] != slot { pos += 1 }
+    if pos == f.order.len() { f.order.push(slot) }
+    while pos > 0 {
+        f.order[pos] = f.order[pos-1]
+        pos -= 1
+    }
+    f.order[0] = slot
+}
+
+pub fn FocusOrder.retain(mut f: FocusOrder, keep: fn(u64) -> bool) {
+    let n = 0u64
+    for i in 0..f.order.len() {
+        let slot = f.order[i]
+        if keep(slot) {
+            f.order[n] = slot
+            n += 1
+        }
+    }
+    f.order.truncate(n)
+}
+
+// Rune 4db55851 rune-transfer/src/drag_out/mod.rs, eager offers.
+pub const MAX_CUSTOM_DATA_ENTRIES: u64 = 64
+pub const MAX_CUSTOM_DATA_BYTES: u64 = 33554432
+
+@derive(Copy, Eq)
+pub enum DragDataError {
+    InvalidMime
+    TooManyEntries { limit:u64 }
+    TooLarge { len:u64, used:u64, limit:u64 }
+}
+
+pub struct DragDataEntry {
+    pub mime: str
+    pub bytes: Vec<u8>
+}
+
+pub struct DragItem {
+    priv custom: Vec<DragDataEntry> = []
+    priv offered: DragOperations = DragOperations { bits:1 }
+    priv local: bool = false
+    priv link: Option<str> = .None
+    priv files: Vec<str> = []
+    priv explicit_text: Option<str> = .None
+    priv image_bytes: Option<Vec<u8>> = .None
+    priv omit_paths: bool = false
+    priv title: Option<str> = .None
+}
+
+pub fn DragItem.new() -> DragItem { DragItem {} }
+pub fn DragItem.operation(move item: DragItem, op: DragOperation) -> DragItem {
+    item.offered = DragOperations.from_operation(op)
+    move item
+}
+pub fn DragItem.allow(move item: DragItem, op: DragOperation) -> DragItem {
+    item.offered = item.offered.union(DragOperations.from_operation(op))
+    move item
+}
+pub fn DragItem.within_app(move item: DragItem) -> DragItem {
+    item.local = true
+    move item
+}
+pub fn DragItem.drops_within_app(item: DragItem) -> bool { item.local }
+pub fn DragItem.operations(item: DragItem) -> DragOperations { item.offered }
+pub fn DragItem.offers(item: DragItem, op: DragOperation) -> bool { item.offered.contains(op) }
+pub fn DragItem.custom_data(item: DragItem) -> [DragDataEntry] { item.custom.view_of() }
+
+/// Keep the source's preference order. Reject oversized replacements before
+/// copying any payload or discarding the previously offered bytes.
+pub fn DragItem.try_insert_data(mut item: DragItem, mime: str, bytes: [u8]) -> Result<(),DragDataError> {
+    if mime.is_empty() || mime.len() > 255 || mime.byte(0) == 32 || mime.byte(mime.len()-1) == 32 {
+        return .Err(.InvalidMime)
+    }
+    for i in 0..mime.len() {
+        if mime.byte(i) < 32 || mime.byte(i) > 126 { return .Err(.InvalidMime) }
+    }
+    let used = 0u64
+    let at = item.custom.len()
+    for i in 0..item.custom.len() {
+        if item.custom[i].mime == mime { at = i }
+        else { used += item.custom[i].bytes.len() }
+    }
+    if at == item.custom.len() && at >= MAX_CUSTOM_DATA_ENTRIES {
+        return .Err(.TooManyEntries { limit:MAX_CUSTOM_DATA_ENTRIES })
+    }
+    if bytes.len() > MAX_CUSTOM_DATA_BYTES-used {
+        return .Err(.TooLarge { len:bytes.len(),used,limit:MAX_CUSTOM_DATA_BYTES })
+    }
+    let copy: Vec<u8> = []
+    copy.push_bytes(bytes)
+    if at == item.custom.len() {
+        item.custom.push(DragDataEntry { mime:mime.clone(),bytes:move copy })
+    } else { item.custom[at].bytes = move copy }
+    .Ok(())
+}
+
+pub fn DragItem.data(move item: DragItem, mime: str, bytes: [u8]) -> DragItem {
+    let _ = item.try_insert_data(mime,bytes)
+    move item
+}
+
+pub fn DragItem.data_for(item: DragItem, mime: str) -> Option<Vec<u8>> {
+    for entry in item.custom {
+        if entry.mime == mime { return .Some(entry.bytes.clone()) }
+    }
+    .None
+}
+
+// Rune 4db55851 rune-transfer/src/drag_out/promise/name.rs.
+priv fn promise_reserved(name: str) -> bool {
+    let stem = std.text.ascii_lower_str(name.split(".")[0].trim())
+    if is_windows_reserved_device_name(stem) || stem == "conin\u{24}" || stem == "conout\u{24}" { return true }
+    (stem.starts_with("com") || stem.starts_with("lpt")) &&
+        stem.len() == 5 && (stem.ends_with("¹") || stem.ends_with("²") || stem.ends_with("³"))
+}
+
+priv fn promise_trim(name: str) -> str {
+    let chars = std.text.chars(name)
+    let last = 0u64
+    while chars.next() is .Some(c) {
+        if c != 46 && !std.text.is_whitespace(c) { last = chars.at }
+    }
+    name[..last].clone()
+}
+
+// The byte limit also bounds UTF-16 units. Reserve a short extension first.
+priv fn promise_suffix(name: str, suffix: str) -> str {
+    let dot = name.len()
+    while dot > 0 && name.byte(dot-1) != 46 { dot -= 1 }
+    let split = if dot > 1 && dot < name.len() && name.len()-dot < 64 { dot-1 } else { name.len() }
+    let budget = 255u64-suffix.len()-(name.len()-split)
+    let end = std.text.floor_char_boundary(name,std.num.min(split,budget))
+    let result = name[..end].clone()
+    result.push(suffix)
+    result.push(name[split..])
+    move result
+}
+
+/// Produce one safe leaf before advertising an outbound promised file.
+pub fn sanitize_promise_name(raw: str) -> str {
+    let chars = std.text.chars(raw)
+    let leaf = ""
+    let separated = false
+    while chars.next() is .Some(c) {
+        if c < 32 || c >= 127 && c <= 159 || c == 0x61c || c == 0x200e || c == 0x200f ||
+            c >= 0x202a && c <= 0x202e || c >= 0x2066 && c <= 0x2069 { continue }
+        if c == 47 || c == 92 { separated = true; continue }
+        if separated { leaf = ""; separated = false }
+        if c == 60 || c == 62 || c == 58 || c == 34 || c == 124 || c == 63 || c == 42 {
+            leaf.push("_")
+        } else { std.text.push_char(mut leaf,c) }
+    }
+    let name = promise_trim(leaf.trim())
+    if name.is_empty() { return "file" }
+    if promise_reserved(name) { name = "_$name" }
+    if name.len() > 255 {
+        name = promise_trim(promise_suffix(name,""))
+        if name.is_empty() { return "file" }
+        if promise_reserved(name) { name = promise_trim(promise_suffix("_$name","")) }
+    }
+    move name
+}
+
+/// Input names have already passed sanitize_promise_name.
+pub fn unique_sanitized_names(names: [str]) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for name in names {
+        let candidate = name.clone()
+        let n = 2u64
+        while !seen.insert(std.text.lower(candidate)) {
+            candidate = promise_suffix(name," ($n)")
+            n += 1
+        }
+        out.push(move candidate)
+    }
+    move out
+}
+
+// Rune 4db55851 rune-transfer/src/clipboard/uri_list.rs and drag_out/mod.rs.
+// Clipboard and drag URLs use the same rules, including ASCII-only edge spaces.
+pub fn sanitize_url(raw: str) -> Option<str> {
+    let first = 0u64
+    let end = raw.len()
+    while first < end && raw.byte(first) == 32 { first += 1 }
+    while end > first && raw.byte(end-1) == 32 { end -= 1 }
+    if end-first < 4 || end-first > 16384 || !uri_letter(raw.byte(first)) { return .None }
+    let i = first+1
+    while i < end && raw.byte(i) != 58 {
+        let b = raw.byte(i)
+        if !uri_letter(b) && !(b >= 48 && b <= 57) && b != 43 && b != 45 && b != 46 { return .None }
+        i += 1
+    }
+    if i-first < 2 || i+1 >= end { return .None }
+    let scheme = std.text.ascii_lower_str(raw[first..i].clone())
+    if scheme == "file" || scheme == "javascript" || scheme == "vbscript" { return .None }
+    let body = raw[i+1..end].clone()
+    if body == "//" || body.starts_with("///") { return .None }
+    let chars = std.text.chars(body)
+    while chars.next() is .Some(c) {
+        if c < 32 || c >= 127 && c <= 159 || std.text.is_whitespace(c) { return .None }
+    }
+    .Some(raw[first..end].clone())
+}
+
+pub fn sanitize_url_title(raw: str) -> Option<str> {
+    let chars = std.text.chars(raw)
+    let title = ""
+    let space = true
+    let end = 0u64
+    while chars.next() is .Some(c) {
+        if c == 9 || c == 10 || c == 13 || c == 32 {
+            if space { continue }
+            title.push(" ")
+            space = true
+        } else {
+            if c < 32 || c >= 127 && c <= 159 { continue }
+            std.text.push_char(mut title,c)
+            space = false
+        }
+        if title.len() > 1024 { break }
+        if !std.text.is_whitespace(c) { end = title.len() }
+    }
+    if end == 0 { return .None }
+    .Some(title[..end].clone())
+}
+
+pub fn DragItem.url_with_title(move item: DragItem, raw: str, title: str) -> DragItem {
+    if sanitize_url(raw) is .Some(link) {
+        item.link = .Some(link.clone())
+        item.title = sanitize_url_title(title)
+    }
+    move item
+}
+pub fn DragItem.url(move item: DragItem, raw: str) -> DragItem { item.url_with_title(raw,"") }
+pub fn DragItem.url_str(item: DragItem) -> Option<str> { item.link.clone() }
+pub fn DragItem.url_title(item: DragItem) -> Option<str> { item.title.clone() }
+
+pub fn DragItem.file(move item: DragItem, path: str) -> DragItem {
+    item.files.push(path.clone())
+    move item
+}
+pub fn DragItem.files_only(move item: DragItem) -> DragItem {
+    item.omit_paths = true
+    move item
+}
+pub fn DragItem.text(move item: DragItem, value: str) -> DragItem {
+    item.explicit_text = .Some(value.clone())
+    move item
+}
+pub fn DragItem.png(move item: DragItem, move bytes: Vec<u8>) -> DragItem {
+    item.image_bytes = .Some(move bytes)
+    move item
+}
+pub fn DragItem.is_empty(item: DragItem) -> bool {
+    item.files.is_empty() && item.image_bytes.is_none() && item.explicit_text.is_none() &&
+        item.link.is_none() && item.custom.is_empty()
+}
+
+// Rune 4db55851 rune-host/src/platform/wayland/drag_source/mime.rs.
+// Wayland has no Link action. Ask occupies the wire bit used locally by Link.
+pub fn dnd_action_mask(ops: DragOperations) -> u32 {
+    let mask = 0u32
+    if ops.contains(.Copy) { mask = mask | 1 }
+    if ops.contains(.Move) { mask = mask | 2 }
+    if ops.contains(.Ask) { mask = mask | 4 }
+    mask
+}
+
+priv fn offer_drag_bytes(mut offers: Vec<DragDataEntry>, mime: str, payload: [u8]) {
+    for entry in offers { if entry.mime == mime { return } }
+    let bytes: Vec<u8> = []
+    bytes.push_bytes(payload)
+    offers.push(DragDataEntry { mime:mime.clone(),bytes:move bytes })
+}
+
+/// Eager Linux drag payloads in transfer order, without a desktop portal.
+/// Keep custom entries ahead of file/URL, PNG and text fallbacks.
+pub fn offers_from_item_without_portal(item: DragItem) -> Vec<DragDataEntry> {
+    let offers: Vec<DragDataEntry> = []
+    for entry in item.custom {
+        if entry.mime != "application/vnd.portal.filetransfer" {
+            offers.push(DragDataEntry { mime:entry.mime.clone(),bytes:entry.bytes.clone() })
+        }
+    }
+    let plain = item.explicit_text.clone()
+    if !item.files.is_empty() {
+        let uris = encode_uri_list(item.files)
+        if !uris.is_empty() { offer_drag_bytes(mut offers,"text/uri-list",uris) }
+        if plain.is_none() && !item.omit_paths { plain = .Some(std.text.join(item.files,"\n")) }
+    } else if item.link is .Some(link) {
+        offer_drag_bytes(mut offers,"text/uri-list","${link}\r\n")
+        if plain.is_none() { plain = .Some(link.clone()) }
+    }
+    if item.image_bytes is .Some(png) && !png.is_empty() {
+        offer_drag_bytes(mut offers,"image/png",png)
+    }
+    if plain is .Some(value) {
+        offer_drag_bytes(mut offers,"text/plain;charset=utf-8",value)
+        offer_drag_bytes(mut offers,"text/plain",value)
+    }
+    move offers
+}

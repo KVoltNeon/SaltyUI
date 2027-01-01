@@ -1,12 +1,15 @@
 """Offline checks for the capability matrix and the separate motion study."""
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from tools import reference_space as space
 from tools.comparison.rune import compare
 from tools.inventory import rune_study as study
 
@@ -14,6 +17,26 @@ from tools.inventory import rune_study as study
 class RuneStudyTests(unittest.TestCase):
     definitions = "\n".join(f"{key}: {study.BASE}/{path}".rstrip("/") for key, path in study.ORIGINS.items())
     row = "| Input | [K]/controls/text_input/area | partial | [Code](../../src/app.blood) | [Test](../../tests/render/animation_tests.blood) | Check IME. |"
+
+    def test_active_budget_includes_reservation_and_reports_archive_separately(self):
+        with TemporaryDirectory() as tmp, patch.object(space, "ROOT", Path(tmp)), \
+                patch.object(space.shutil, "disk_usage") as disk, redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()):
+            disk.return_value.free = 20 * space.GB
+            self.assertEqual(space.main(["--reserve-mb", "9999"]), 0)
+            self.assertEqual(space.main(["--reserve-mb", "10000"]), 1)
+            disk.return_value.free = 500_000
+            self.assertEqual(space.main(["--reserve-mb", "1"]), 1)
+            self.assertIn("archived", out.getvalue())
+
+    @unittest.skipIf(os.name == "nt", "creating symbolic links can require Windows developer mode")
+    def test_reference_size_ignores_link_cycles_and_counts_shared_files_once(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            item = root / "fixture"
+            item.write_bytes(b"x" * 65536)
+            (root / "alias").hardlink_to(item)
+            (root / "loop").symlink_to(root)
+            self.assertEqual(space.usage(root), space.usage(item) + root.stat().st_blocks * 512)
 
     def test_shipped_matrix_has_current_pin_and_local_evidence(self):
         rows = study.matrix(study.MATRIX.read_text(encoding="utf8"))
@@ -55,6 +78,20 @@ class RuneStudyTests(unittest.TestCase):
         for bad in ("", "- malformed", "- item [crates/rune-el/src/absent.rs]"):
             with self.subTest(index=bad), self.assertRaises(ValueError):
                 study.scope(files, {"test": bad})
+
+    def test_focus_resolves_pinned_children_and_local_files_without_matching_gap_prose(self):
+        rows = study.matrix(self.definitions + "\n" + self.row)
+        stem = "crates/rune-kit-core/src/controls/text_input/area"
+        files = {stem + suffix for suffix in (".rs", "_tests.rs", "/layout.rs", "/nested/hidden.rs")}
+        links = study.check(rows, files, set(), urls=False)
+        with redirect_stdout(StringIO()) as out:
+            study.focus(rows, links, files, "AREA", 1)
+        for value in ("Input (partial)", "Check IME.", stem + ".rs", stem + "_tests.rs", "layout.rs",
+                      "src/app.blood", "tests/render/animation_tests.blood"):
+            self.assertIn(value, out.getvalue())
+        self.assertNotIn("hidden", out.getvalue())
+        with self.assertRaisesRegex(ValueError, "No capability"):
+            study.focus(rows, links, files, "IME", 1)
 
     def test_study_never_writes_inventory_golden_files(self):
         with patch.object(sys, "argv", ["compare.py", "--study", "--write"]), redirect_stderr(StringIO()):

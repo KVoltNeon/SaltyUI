@@ -51,3 +51,89 @@ test "cancellation and removal do not deliver stale presses" {
     f.commit()
     assert f.focus == 0 && f.hover == 0 && f.pressed == 0
 }
+
+test "rejected layout keeps a direct cached scene and its dispatch targets together" {
+    let app = ClickTest {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,200.0))
+    let size = Packet { width:360.0,height:200.0 }
+    f.begin(size)
+    f.scene.text(f.bounds,"before",12.0,0xffffffff,400)
+    f.scene.cache_background()
+    app.view(mut f)
+    f.commit()
+    let prior = Backdrop {}
+    assert !same_background(mut prior,f.scene,f.background)
+    let commands = f.scene.len()
+    let revision = f.revision
+    for width in [240.0f32,960.0f32] {
+        f.begin(.{ width,height:300.0,scale:2.0 })
+        f.set_background(0x112233ff)
+        f.scene.text(f.bounds,"failed",12.0,0xffffffff,400)
+        f.scene.cache_background()
+        assert !f.place(Rect.new(0.0,0.0,-1.0,10.0),el())
+        f.commit()
+        assert f.failure.is_some() && f.revision == revision && !f.mounted
+        assert f.saved.is_empty()
+        assert f.bounds.w == size.width && f.bounds.h == size.height && f.scale == size.scale
+        assert f.scene.len() == commands && same_background(mut prior,f.scene,f.background)
+        assert f.hit(20.0,16.0) == 4 && f.access.len() == 1
+    }
+    let out = Commands.new()
+    let pos = Packet { key:1,x:20.0,y:16.0 }
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:pos },mut out)
+    let _ = dispatch(mut app,mut f,.{ kind:.Up,data:pos },mut out)
+    assert app.count == 1
+    draw(app,mut f,size)
+    assert f.failure.is_none() && f.revision == revision+1
+    assert f.saved.is_empty()
+    assert !same_background(mut prior,f.scene,f.background) && prior.commands.is_empty()
+}
+
+test "late rejection releases candidate pictures and scroll data before another paint" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,200.0))
+    let size = Packet { width:360.0,height:200.0 }
+    f.begin(size)
+    assert f.show(page(50,1,text("published")))
+    f.commit()
+    f.begin(size)
+    assert f.show(page(50,2,text("discard")))
+    assert f.show(col().named("Pane").scroll().child(el().h(400.0).on_press(7,"Item")))
+    assert f.target(88,f.bounds)
+    f.tooltip(88,f.bounds,"discard",.{},500,true)
+    assert !f.hints.is_empty() && !f.pending_scrolls.is_empty() && !f.pending_replacements.is_empty()
+    assert !f.place(Rect.new(0.0,0.0,-1.0,10.0),el())
+    f.commit()
+    assert f.failure.is_some() && f.replacements.len() == 1 && f.replacements[0].revision == 1
+    assert f.hints.is_empty() && f.pending_scrolls.is_empty() && f.pending_replacements.is_empty()
+    assert f.scrolls.is_empty() && !f.access.contains(7)
+}
+
+test "minimize releases spare paint storage while preserving the live publication" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,200.0))
+    let size = Packet { width:360.0,height:200.0 }
+    let app = ClickTest {}
+    for _ in 0..2 {
+        f.begin(size)
+        f.scene.text(f.bounds,"cached",12.0,0xffffffff,400)
+        f.scene.cache_background()
+        app.view(mut f)
+        f.commit()
+    }
+    assert !f.saved.is_empty()
+    assert !same_background(mut f.backdrop,f.scene,f.background)
+    f.backdrop.saved = true
+    let revision = f.revision
+    assert frame_command(mut f,.Minimize,.Quiet,.Activate) == .Quiet
+    assert f.saved.is_empty() && !f.backdrop.saved
+    assert f.backdrop.commands.is_empty() && f.backdrop.bytes.is_empty()
+    assert f.hit(20.0,16.0) == 4 && f.access.len() == 1 && f.revision == revision
+    assert !same_background(mut f.backdrop,f.scene,f.background)
+    assert same_background(mut f.backdrop,f.scene,f.background)
+    f.begin(size)
+    assert frame_command(mut f,.Minimize,.All,.Activate) == .All
+    assert !f.saved.is_empty()
+    assert !f.place(Rect.new(0.0,0.0,-1.0,10.0),el())
+    f.commit()
+    assert f.hit(20.0,16.0) == 4 && f.scene.prefix != 0 && f.revision == revision
+    assert f.saved.is_empty()
+}

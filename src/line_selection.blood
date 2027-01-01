@@ -1,0 +1,378 @@
+namespace salty
+
+// Rune Kit 4db55851 line_selection.rs, diff/state.rs and code_editor/gutter{,/plan}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+/// One-based code line or a line on either side of a diff file.
+@derive(Copy, Eq)
+pub enum LinePoint { Code(u32), Diff { file: u64, at: LineRef } }
+
+pub fn LinePoint.joins(p: LinePoint, other: LinePoint) -> bool {
+    match p {
+        .Code(_) => other is .Code(_)
+        .Diff { file,.. } => {
+            let .Diff { file:target,.. } = other else { return false }
+            file == target
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Lines { pub start: LinePoint, pub end: LinePoint }
+
+pub fn Lines.line(at: LinePoint) -> Lines { Lines { start:at,end:at } }
+
+@derive(Copy, Eq)
+pub enum Column { Numbers, Text }
+
+@derive(Copy, Eq)
+pub enum LineEvent {
+    Press { at: LinePoint, column: Column, shift: bool }
+    Move(LinePoint)
+    Release
+    Cancel
+    Set(Option<Lines>)
+}
+
+@derive(Copy, Eq)
+pub enum LineEffect { Ended(Option<Lines>) }
+
+@derive(Copy, Eq)
+pub enum LineSelection {
+    Idle(Option<Lines>)
+    Unselecting(Lines)
+    Selecting { selected: Lines, before: Option<Lines> }
+    Pressing { origin: LinePoint, before: Option<Lines> }
+    Dragging { selected: Lines, before: Option<Lines> }
+}
+
+pub fn LineSelection.new() -> LineSelection { .Idle(.None) }
+
+pub fn LineSelection.selected(s: LineSelection) -> Option<Lines> {
+    match s {
+        .Idle(value) => value
+        .Unselecting(line) => .Some(line)
+        .Selecting { selected,.. } => .Some(selected)
+        .Pressing { before,.. } => before
+        .Dragging { selected,.. } => .Some(selected)
+    }
+}
+
+pub fn LineSelection.tracking(s: LineSelection) -> bool { !(s is .Idle(_)) }
+
+priv fn press_number(before: Option<Lines>, at: LinePoint, shift: bool,
+    row: fn(LinePoint) -> Option<u32>) -> LineSelection {
+    let single = Lines.line(at)
+    if before is .Some(lines) {
+        if shift && lines.start.joins(at) {
+            let .Some(start) = row(lines.start) else { return .Idle(before) }
+            let .Some(end) = row(lines.end) else { return .Idle(before) }
+            let .Some(here) = row(at) else { return .Idle(before) }
+            let keep = if start <= end { here >= start } else { here <= end }
+            let anchor = if keep { lines.start } else { lines.end }
+            return .Selecting { selected:Lines { start:anchor,end:at },before }
+        }
+        if lines == single { return .Unselecting(single) }
+    }
+    .Selecting { selected:single,before }
+}
+
+priv fn move_line(s: LineSelection, at: LinePoint) -> LineSelection {
+    match s {
+        .Idle(_) => s
+        .Unselecting(line) => {
+            if line.start == at || !line.start.joins(at) { return s }
+            .Selecting { selected:Lines { start:line.start,end:at },before:.Some(line) }
+        }
+        .Pressing { origin,before } => {
+            if origin == at || !origin.joins(at) { return s }
+            .Dragging { selected:Lines { start:origin,end:at },before }
+        }
+        .Selecting { selected,before } => {
+            if !selected.start.joins(at) { return s }
+            .Selecting { selected:Lines { start:selected.start,end:at },before }
+        }
+        .Dragging { selected,before } => {
+            if !selected.start.joins(at) { return s }
+            .Dragging { selected:Lines { start:selected.start,end:at },before }
+        }
+    }
+}
+
+/// Supply display rows for Shift extension. A missing row ignores the press.
+/// An ended gesture that clears the selection emits Some(Ended(None)).
+pub fn LineSelection.step(mut s: LineSelection, event: LineEvent,
+    row: fn(LinePoint) -> Option<u32>) -> Option<LineEffect> {
+    match event {
+        .Set(value) => { s = .Idle(value) }
+        .Press { at,column,shift } => {
+            let before = s.selected()
+            s = if column == .Text { .Pressing { origin:at,before } } else { press_number(before,at,shift,row) }
+        }
+        .Move(at) => { s = move_line(s,at) }
+        .Cancel => {
+            let saved: Option<Lines> = match s {
+                .Idle(_) => return .None
+                .Unselecting(line) => .Some(line)
+                .Selecting { before,.. } => before
+                .Dragging { before,.. } => before
+                .Pressing { before,.. } => before
+            }
+            s = .Idle(saved)
+        }
+        .Release => {
+            let value: Option<Lines> = match s {
+                .Idle(_) => return .None
+                .Unselecting(_) => .None
+                .Selecting { selected,.. } => .Some(selected)
+                .Dragging { selected,.. } => .Some(selected)
+                .Pressing { origin,before } => {
+                    let click = Lines.line(origin)
+                    if before == .Some(click) { .None } else { .Some(click) }
+                }
+            }
+            s = .Idle(value)
+            return .Some(.Ended(value))
+        }
+    }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum GutterPhase { Down, Move, Up, Cancel }
+
+/// Zero-based source lines, one-based first displayed number. Modifiers use
+/// the Event bit mask captured on pointer down.
+@derive(Copy, Eq)
+pub struct GutterEvent {
+    pub phase: GutterPhase
+    pub anchor_line: u64
+    pub line: u64
+    pub first_line: u64 = 1
+    pub clicks: u32 = 1
+    pub mods: u64 = 0
+}
+
+pub fn GutterEvent.line_number(e: GutterEvent) -> u64 { e.first_line.saturating_add(e.line) }
+pub fn GutterEvent.anchor_line_number(e: GutterEvent) -> u64 { e.first_line.saturating_add(e.anchor_line) }
+
+pub fn GutterEvent.to_line_event(e: GutterEvent) -> LineEvent {
+    let at = LinePoint.Code(std.num.min(e.line_number(),4294967295u64).to_u32())
+    match e.phase {
+        .Down => .Press { at,column:.Numbers,shift:(e.mods & 1) != 0 }
+        .Move => .Move(at)
+        .Up => .Release
+        .Cancel => .Cancel
+    }
+}
+
+// Sorted, disjoint inclusive source ranges from the collapsed fold plan.
+priv fn gutter_fold(line: u64, folds: [(u64,u64)]) -> (u64,u64) {
+    let low: u64 = 0
+    let high = folds.len()
+    while low < high {
+        let mid = low+(high-low)/2
+        if folds[mid].0 <= line { low = mid+1 } else { high = mid }
+    }
+    if low > 0 && folds[low-1].1 >= line { return folds[low-1] }
+    (line,line)
+}
+
+priv fn gutter_anchor(d: Document, anchor: u64) -> u64 {
+    let probe = anchor
+    if anchor > d.caret() && d.text().byte(anchor-1) == '\n' { probe -= 1 }
+    let low: u64 = 0
+    let high = d.lines()
+    while high > low+1 {
+        let mid = low+(high-low)/2
+        if d.start(mid) <= probe { low = mid } else { high = mid }
+    }
+    low
+}
+
+/// Default, unclaimed editor gutter gesture on a single-caret Document.
+pub struct GutterSelection {
+    priv drag: Option<(u64,u64,u64)> = .None
+}
+
+pub fn GutterSelection.new() -> GutterSelection { GutterSelection {} }
+
+pub fn GutterSelection.step(mut g: GutterSelection, mut d: Document, event: GutterEvent,
+    folds: [(u64,u64)] = []) {
+    if event.phase == .Down {
+        let saved = if d.caret() == d.first() { d.last() } else { d.first() }
+        let start = if (event.mods & 1) != 0 { gutter_fold(gutter_anchor(d,saved),folds).0 } else { event.line }
+        g.drag = .Some((start,saved,d.caret()))
+    }
+    let .Some(drag) = g.drag else { return }
+    if event.phase == .Cancel {
+        d.select(drag.1,false)
+        d.select(drag.2,true)
+        g.drag = .None
+        return
+    }
+    let first = d.start(std.num.min(drag.0,event.line))
+    let last = gutter_fold(std.num.max(drag.0,event.line),folds).1
+    let after = d.start(last.saturating_add(1))
+    let forward = event.line >= drag.0
+    d.select(if forward { first } else { after },false)
+    d.select(if forward { after } else { first },true)
+    if event.phase == .Up { g.drag = .None }
+}
+
+/// Source lines are zero-based. Wrapped rows may repeat a source line, and
+/// folded rows skip the hidden body. Row tops exclude the vertical padding.
+pub struct GutterPlan {
+    pub line_px: f32
+    pub uniform_rows: Option<(u64,f32)> = .None
+    pub row_to_source_line: Vec<u64> = []
+    pub row_ys: Vec<f32> = []
+    priv first_number: u64 = 1
+    priv number_ranges: Vec<(u64,u64)> = []
+    priv sources: Vec<u64> = []
+    priv bounds: Vec<(f32,f32,f32)> = []
+}
+
+pub fn GutterPlan.uniform(count: u64, height: f32, first_line: u64 = 1) -> GutterPlan {
+    GutterPlan { line_px:height,first_number:std.num.max(1u64,first_line),uniform_rows:.Some((count,height)) }
+}
+
+pub fn GutterPlan.hit_source_line(plan: GutterPlan, local_y: f32, pad_y: f32) -> Option<u64> {
+    if !plan.line_px.is_finite() || plan.line_px <= 0.0 { return .None }
+    let y = if local_y.is_finite() && pad_y.is_finite() { std.num.max(0.0,local_y-pad_y) } else { 0.0 }
+    if plan.uniform_rows is .Some(rows) {
+        let (count,height) = rows
+        if count == 0 || !height.is_finite() || height <= 0.0 { return .None }
+        // A painted f32 top may round below its exact f64 quotient boundary.
+        let h = height.to_f64()
+        let last = count-1
+        let estimate = (y.to_f64()/h).floor()
+        let i = if estimate >= last.to_f64() { last } else { estimate.to_u64() }
+        if (i.to_f64()*h).to_f32() <= y && (i == last || ((i+1).to_f64()*h).to_f32() > y) {
+            return .Some(i)
+        }
+        // Locate the final coincident top even for very large documents.
+        let lo = 0u64
+        let hi = count
+        while lo < hi {
+            let mid = lo+(hi-lo)/2
+            if (mid.to_f64()*h).to_f32() <= y { lo = mid+1 } else { hi = mid }
+        }
+        return .Some(lo.saturating_sub(1))
+    }
+    let n = plan.row_to_source_line.len()
+    if n == 0 { return .None }
+    if plan.row_ys.len() != n {
+        let row = (y/plan.line_px).floor()
+        let index = if row >= (n-1).to_f32() { n-1 } else { row.to_u64() }
+        return .Some(plan.row_to_source_line[index])
+    }
+    let low = 0u64
+    let high = n
+    while low < high {
+        let mid = low+(high-low)/2
+        if plan.row_ys[mid] <= y { low = mid+1 } else { high = mid }
+    }
+    .Some(plan.row_to_source_line[low.saturating_sub(1)])
+}
+
+/// One visible logical line after fold projection, in increasing source order.
+@derive(Copy)
+pub struct GutterLine {
+    pub source: u64
+    pub rows: u64 = 1
+    pub height: f32 = 0.0
+    pub first_height: f32 = 0.0
+}
+
+/// Distribute the height after the first subrow over the remaining wraps.
+/// Accumulate in f64 so painted edges and hit testing share the same rounding.
+pub fn GutterPlan.build(line_px: f32, lines: [GutterLine], first_line: u64 = 1) -> GutterPlan {
+    let plan = GutterPlan { line_px,first_number:std.num.max(1u64,first_line) }
+    let byte_offset = 0u64
+    if !line_px.is_finite() || line_px <= 0.0 { return move plan }
+    let y = 0.0f64
+    for line in lines {
+        let count = std.num.max(1u64,line.rows)
+        let h = if line.height.is_finite() && line.height > 0.0 { line.height }
+            else { (count.to_f64()*line_px.to_f64()).to_f32() }
+        let first = if line.first_height.is_finite() && line.first_height > 0.0 {
+            std.num.min(h,line.first_height)
+        } else { std.num.min(h,line_px) }
+        let number = plan.first_number.saturating_add(line.source)
+        let end = byte_offset.saturating_add(gutter_digits(number))
+        plan.number_ranges.push((byte_offset,end))
+        byte_offset = end.saturating_add(count)
+        plan.sources.push(line.source)
+        plan.bounds.push((y.to_f32(),h,first))
+        plan.row_ys.push(y.to_f32())
+        plan.row_to_source_line.push(line.source)
+        if count > 1 {
+            let step = (h.to_f64()-first.to_f64())/(count-1).to_f64()
+            for i in 1..count {
+                plan.row_ys.push((y+first.to_f64()+(i-1).to_f64()*step).to_f32())
+                plan.row_to_source_line.push(line.source)
+            }
+        }
+        y += h.to_f64()
+    }
+    move plan
+}
+
+pub fn GutterPlan.visible_line_count(p: GutterPlan) -> u64 {
+    if p.uniform_rows is .Some(rows) { rows.0 } else { p.sources.len() }
+}
+
+pub fn GutterPlan.visible_line_bounds(p: GutterPlan, i: u64) -> Option<(f32,f32,f32)> {
+    if i >= p.visible_line_count() { return .None }
+    if p.uniform_rows is .Some(rows) { return .Some(((i.to_f64()*rows.1.to_f64()).to_f32(),rows.1,rows.1)) }
+    .Some(p.bounds[i])
+}
+
+/// Inclusive visible logical line indices. A range entirely inside a fold has no visible line.
+pub fn GutterPlan.visible_range_for_source_lines(p: GutterPlan, start: u64, end: u64) -> Option<(u64,u64)> {
+    if start > end { return .None }
+    if p.uniform_rows is .Some(rows) {
+        if start >= rows.0 { return .None }
+        return .Some((start,std.num.min(end,rows.0-1)))
+    }
+    let lo = 0u64
+    let hi = p.sources.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if p.sources[mid] < start { lo = mid+1 } else { hi = mid }
+    }
+    let first = lo
+    hi = p.sources.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        if p.sources[mid] <= end { lo = mid+1 } else { hi = mid }
+    }
+    if first < lo { .Some((first,lo-1)) } else { .None }
+}
+
+priv fn gutter_digits(number: u64) -> u64 {
+    let n = number
+    let digits = 1u64
+    while n >= 10 { n /= 10; digits += 1 }
+    digits
+}
+
+/// Half-open byte range in the decimal gutter text. Each wrap continuation
+/// occupies one empty row. Uniform plans count decimal tiers without walking lines.
+pub fn GutterPlan.visible_num_range(p: GutterPlan, i: u64) -> Option<(u64,u64)> {
+    if i >= p.visible_line_count() { return .None }
+    if p.uniform_rows.is_none() { return .Some(p.number_ranges[i]) }
+    let target = p.first_number.saturating_add(i)
+    let start = p.first_number
+    let offset = 0u64
+    let tier = 10u64
+    let digits = 1u64
+    while start < target {
+        while tier <= start { tier = tier.saturating_mul(10); digits += 1 }
+        let next = std.num.min(tier,target)
+        offset = offset.saturating_add((next-start).saturating_mul(digits+1))
+        start = next
+    }
+    .Some((offset,offset.saturating_add(gutter_digits(target))))
+}

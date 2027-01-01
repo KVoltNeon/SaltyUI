@@ -1,0 +1,358 @@
+namespace salty
+
+// Adapted from Rune 4db55851, rune-shell/src/popup/desktop_geometry.rs.
+// MIT, 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+pub struct DesktopPixelPoint {
+    pub x: i32
+    pub y: i32
+}
+
+@derive(Copy, Eq)
+pub struct DesktopPhysicalRect {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+}
+
+@derive(Copy, Eq)
+pub struct DesktopWorkArea {
+    pub left: i32
+    pub top: i32
+    pub right: i32
+    pub bottom: i32
+}
+
+priv fn desktop_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+priv fn desktop_coordinate(value: i64) -> i32 {
+    std.num.clamp(value,std.i32.MIN.to_i64(),std.i32.MAX.to_i64()).to_i32()
+}
+
+priv fn desktop_probe_axis(origin: i32, center: f32, scale: f32) -> i32 {
+    let delta = (center*scale).round()
+    if delta.is_nan() { return origin }
+    // Keep offsets wider than i32 until after adding a negative desktop origin.
+    desktop_coordinate(origin.to_i64()+std.num.clamp(delta,-4294967296.0,4294967296.0).to_i64())
+}
+
+pub fn anchor_probe_point(parent: DesktopPixelPoint, anchor: Rect, scale_factor: f32) -> DesktopPixelPoint {
+    let scale = desktop_scale(scale_factor)
+    .{ x:desktop_probe_axis(parent.x,anchor.x+anchor.w*0.5,scale),
+       y:desktop_probe_axis(parent.y,anchor.y+anchor.h*0.5,scale) }
+}
+
+pub fn DesktopPixelPoint.physical_to_logical(p: DesktopPixelPoint, scale_factor: f32) -> Point {
+    let scale = desktop_scale(scale_factor)
+    .{ x:p.x.to_f32()/scale,y:p.y.to_f32()/scale }
+}
+
+priv fn desktop_extent(value: f32, scale: f32, limit: u32) -> u32 {
+    let logical = if value >= 1.0 { value } else { 1.0 }
+    let px = (logical*scale).round()
+    if px >= 4294967296.0 { return std.num.max(limit,1) }
+    std.num.clamp(px,1.0,std.num.max(limit,1).to_f32()).to_u32()
+}
+
+priv fn desktop_fit_axis(origin: i32, length: u32, low: i32, high: i32) -> (i32,u32) {
+    let end = high.to_i64()
+    let span = std.num.min(end-low.to_i64(),length.to_i64())
+    let pos = std.num.clamp(origin.to_i64(),low.to_i64(),end-span)
+    (pos.to_i32(),std.num.min(span,std.i32.MAX.to_i64()).to_u32())
+}
+
+/// Retain the physical origin on a DPI change where possible. Return the
+/// monitor-clamped card and its logical bounds relative to the parent.
+pub fn rescale_desktop_popup_rect(current: DesktopPixelPoint, parent: DesktopPixelPoint,
+    size: Point, work: DesktopWorkArea, scale_factor: f32, max_dim: u32) -> (DesktopPhysicalRect,Rect) {
+    let scale = desktop_scale(scale_factor)
+    let card = DesktopPhysicalRect { x:current.x,y:current.y,
+        width:desktop_extent(size.x,scale,max_dim),height:desktop_extent(size.y,scale,max_dim) }
+    if work.is_non_empty() {
+        let horizontal = desktop_fit_axis(current.x,card.width,work.left,work.right)
+        let vertical = desktop_fit_axis(current.y,card.height,work.top,work.bottom)
+        card.x = horizontal.0
+        card.width = horizontal.1
+        card.y = vertical.0
+        card.height = vertical.1
+    }
+    let logical = Rect.new((card.x.to_i64()-parent.x.to_i64()).to_f32()/scale,
+        (card.y.to_i64()-parent.y.to_i64()).to_f32()/scale,
+        std.num.max(card.width.to_f32()/scale,1.0),std.num.max(card.height.to_f32()/scale,1.0))
+    (card,logical)
+}
+
+pub fn effective_shadow_insets(requested: f32, translucent: bool) -> f32 {
+    if translucent && requested.is_finite() && requested > 0.0 { std.num.min(requested,128.0) } else { 0.0 }
+}
+
+pub fn shadow_bleed_px(effective_bleed: f32, scale_factor: f32) -> u32 {
+    let pixels = (effective_shadow_insets(effective_bleed,true)*desktop_scale(scale_factor)).round()
+    if pixels >= 4294967296.0 { std.u32.MAX } else { pixels.to_u32() }
+}
+
+/// Both axes share one physical margin and its matching logical inset.
+pub fn uniform_shadow_bleed(card_w: u32, card_h: u32, requested: f32,
+    scale_factor: f32, max_dim: u32) -> (u32,f32) {
+    let limit = std.num.max(max_dim,1)
+    let largest = std.num.max(card_w,card_h)
+    if largest >= limit { return (0,0.0) }
+    let scale = desktop_scale(scale_factor)
+    let pad = std.num.min(shadow_bleed_px(requested,scale),(limit-largest)/2)
+    (pad,pad.to_f32()/scale)
+}
+
+/// Round the card and its margins separately to match desktop placement.
+pub fn surface_physical_size(logical_w: f32, logical_h: f32, effective_bleed: f32,
+    scale_factor: f32, max_dim: u32) -> (u32,u32) {
+    let scale = desktop_scale(scale_factor)
+    let w = desktop_extent(logical_w,scale,max_dim)
+    let h = desktop_extent(logical_h,scale,max_dim)
+    let margin = uniform_shadow_bleed(w,h,effective_bleed,scale,max_dim)
+    (w+2*margin.0,h+2*margin.0)
+}
+
+/// Expand after placement without re-clamping the shadow to the monitor.
+pub fn expand_physical_rect_for_shadow(card: DesktopPhysicalRect, requested: f32,
+    scale_factor: f32, max_dim: u32) -> (DesktopPhysicalRect,f32) {
+    let margin = uniform_shadow_bleed(card.width,card.height,requested,scale_factor,max_dim)
+    let pad = margin.0
+    let surface = DesktopPhysicalRect {
+        x:desktop_coordinate(card.x.to_i64()-pad.to_i64()),
+        y:desktop_coordinate(card.y.to_i64()-pad.to_i64()),
+        width:card.width+2*pad,height:card.height+2*pad }
+    (surface,margin.1)
+}
+
+// Rune 4db55851 rune-shell/src/popup/x11/geometry.rs.
+pub fn DesktopWorkArea.is_non_empty(area: DesktopWorkArea) -> bool {
+    area.left < area.right && area.top < area.bottom
+}
+
+pub fn DesktopWorkArea.contains_point(area: DesktopWorkArea, x: i32, y: i32) -> bool {
+    x >= area.left && x < area.right && y >= area.top && y < area.bottom
+}
+
+// Twice the difference from a monitor center needs 33 magnitude bits.
+// Accumulate both squares in base 2^32 so even opposite i32 extremes compare exactly.
+priv fn desktop_center_distance(probe: DesktopPixelPoint, area: DesktopWorkArea) -> (u64,u64) {
+    let x = (probe.x.to_i64()*2-area.left.to_i64()-area.right.to_i64()).abs().to_u64()
+    let y = (probe.y.to_i64()*2-area.top.to_i64()-area.bottom.to_i64()).abs().to_u64()
+    let a = x/65536
+    let b = x%65536
+    let c = y/65536
+    let d = y%65536
+    let low = (a*b+c*d)*131072+b*b+d*d
+    (a*a+c*c+low/4294967296,low%4294967296)
+}
+
+pub fn pick_x11_monitor(probe: DesktopPixelPoint, monitors: [DesktopWorkArea]) -> Option<DesktopWorkArea> {
+    let best: Option<DesktopWorkArea> = .None
+    let distance = (std.u64.MAX,std.u64.MAX)
+    for area in monitors {
+        if !area.is_non_empty() { continue }
+        if area.contains_point(probe.x,probe.y) { return .Some(area) }
+        let next = desktop_center_distance(probe,area)
+        if next.0 < distance.0 || (next.0 == distance.0 && next.1 < distance.1) {
+            best = .Some(area)
+            distance = next
+        }
+    }
+    best
+}
+
+pub fn intersect_net_workarea(monitor: DesktopWorkArea, net: Option<DesktopWorkArea>) -> DesktopWorkArea {
+    let .Some(work) = net else { return monitor }
+    let clipped = DesktopWorkArea {
+        left:std.num.max(monitor.left,work.left),top:std.num.max(monitor.top,work.top),
+        right:std.num.min(monitor.right,work.right),bottom:std.num.min(monitor.bottom,work.bottom) }
+    if clipped.is_non_empty() { clipped } else { monitor }
+}
+
+pub fn DesktopPhysicalRect.contains_point(card: DesktopPhysicalRect, x: i32, y: i32) -> bool {
+    x >= card.x && y >= card.y &&
+        x.to_i64() < card.x.to_i64()+card.width.to_i64() &&
+        y.to_i64() < card.y.to_i64()+card.height.to_i64()
+}
+
+/// X11 CreateWindow uses signed 16-bit positions and nonzero unsigned extents.
+pub fn DesktopPhysicalRect.to_x11_coords(card: DesktopPhysicalRect) -> (i16,i16,u16,u16) {
+    (std.num.clamp(card.x,-32768,32767).to_i16(),std.num.clamp(card.y,-32768,32767).to_i16(),
+     std.num.clamp(card.width,1,65535).to_u16(),std.num.clamp(card.height,1,65535).to_u16())
+}
+
+pub fn rescale_x11_popup_rect(current: DesktopPhysicalRect, logical_size: Point,
+    new_scale: f32, max_texture_dim: u32) -> DesktopPhysicalRect {
+    let origin = DesktopPixelPoint { x:current.x,y:current.y }
+    let result = rescale_desktop_popup_rect(origin,origin,logical_size,
+        .{ left:0,top:0,right:0,bottom:0 },new_scale,std.num.clamp(max_texture_dim,1,65535))
+    result.0
+}
+
+// Rune 4db55851 rune-shell/src/popup/placement.rs and desktop_geometry.rs.
+// Anchor and gravity use the same per-axis Start, Center and End convention.
+@derive(Copy)
+pub struct PopupPlacement {
+    pub anchor_rect: Rect
+    pub size: Point
+    pub min_size: Point = .{ x:1.0,y:1.0 }
+    pub anchor_x: Alignment = .Start
+    pub anchor_y: Alignment = .End
+    pub gravity_x: Alignment = .End
+    pub gravity_y: Alignment = .End
+    pub gap: Point = .{ x:0.0,y:0.0 }
+    pub offset: Point = .{ x:0.0,y:0.0 }
+    // xdg_positioner bit pairs in order: slide, flip, resize.
+    pub constraints: u32 = 15
+}
+
+pub fn PopupPlacement.below(anchor: Rect, size: Point, gap: f32) -> PopupPlacement {
+    .{ anchor_rect:anchor,size,gap:.{ x:0.0,y:gap } }
+}
+
+pub fn PopupPlacement.right_of(anchor: Rect, size: Point, gap: f32) -> PopupPlacement {
+    .{ anchor_rect:anchor,size,anchor_x:.End,anchor_y:.Start,gap:.{ x:gap,y:0.0 } }
+}
+
+@derive(Copy)
+pub struct ResolvedDesktopPopup {
+    pub physical_rect: DesktopPhysicalRect
+    pub logical_rect: Rect
+    pub scale_factor: f32
+    pub flipped_x: bool
+    pub flipped_y: bool
+    pub slid_x: bool
+    pub slid_y: bool
+    pub resized_x: bool
+    pub resized_y: bool
+}
+
+priv struct DesktopPopupAxis {
+    priv pos: i32
+    priv length: u32
+    priv flipped: bool
+    priv slid: bool
+    priv resized: bool
+}
+
+priv fn popup_axis_origin(start: f32, span: f32, size: f32, edge: Alignment,
+    gravity: Alignment, offset: f32, flip: bool) -> f32 {
+    let anchor = if edge is .Center { start+span*0.5 }
+        else if (edge is .End) != flip { start+span } else { start }
+    let origin = if gravity is .Center { anchor-size*0.5 }
+        else if (gravity is .Start) != flip { anchor-size } else { anchor }
+    origin+offset
+}
+
+priv fn resolve_popup_axis(start: f32, span: f32, requested: f32, minimum: f32, edge: Alignment,
+    gravity: Alignment, offset: f32, flags: u32, parent: i32, low: i32, high: i32,
+    bounded: bool, scale: f32, cap: u32) -> DesktopPopupAxis {
+    let lo = if bounded { (low.to_i64()-parent.to_i64()).to_f32()/scale } else { -1000000.0 }
+    let hi = if bounded { lo+(high.to_i64()-low.to_i64()).to_f32()/scale } else { 1000000.0 }
+    let length = std.num.max(requested,1.0)
+    let pos = popup_axis_origin(start,span,length,edge,gravity,offset,false)
+    let flipped = false
+    let slid = false
+    let resized = false
+    if (flags & 4) != 0 && (pos < lo || pos+length > hi) {
+        let candidate = popup_axis_origin(start,span,length,edge,gravity,offset,true)
+        if candidate >= lo && candidate+length <= hi {
+            pos = candidate
+            flipped = true
+        }
+    }
+    if (flags & 1) != 0 {
+        let candidate = pos
+        if pos < lo && pos+length < hi { candidate += std.num.min(lo-pos,hi-(pos+length)) }
+        else if pos+length > hi && pos > lo { candidate -= std.num.min(pos+length-hi,pos-lo) }
+        if (candidate-pos).abs() > 0.00000011920929 { pos = candidate; slid = true }
+    }
+    if (flags & 16) != 0 && (pos < lo || pos+length > hi) {
+        let floor = std.num.max(1.0,std.num.min(minimum,hi-lo))
+        let begin = std.num.max(pos,lo)
+        let clipped = std.num.max(floor,std.num.min(pos+length,hi)-begin)
+        if begin+clipped > hi && hi-lo >= clipped { begin = hi-clipped }
+        if (begin-pos).abs() > 0.00000011920929 || (clipped-length).abs() > 0.00000011920929 {
+            pos = begin
+            length = clipped
+            resized = true
+        }
+    }
+    let raw = desktop_probe_axis(parent,pos,scale)
+    let pixels = desktop_extent(length,scale,std.u32.MAX)
+    let extent = std.num.min(pixels,cap)
+    let origin = raw.to_i64()
+    if bounded {
+        let near = pos >= lo-0.5 && pos+length <= hi+0.5
+        if near || (flags & 16) != 0 {
+            extent = std.num.min(extent,(high.to_i64()-low.to_i64()).to_u32())
+        }
+        if near || (flags & 1) != 0 {
+            origin = std.num.max(low.to_i64(),std.num.min(origin,high.to_i64()-extent.to_i64()))
+        }
+        extent = std.num.min(extent,std.i32.MAX.to_u32())
+    }
+    .{ pos:origin.to_i32(),length:extent,flipped,slid:slid || origin != raw.to_i64(),
+        resized:resized || extent != pixels }
+}
+
+pub fn PopupPlacement.is_valid(p: PopupPlacement) -> bool {
+    let r = p.anchor_rect
+    r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite() &&
+        r.w >= 0.0 && r.h >= 0.0 &&
+        p.size.x.is_finite() && p.size.y.is_finite() && p.size.x > 0.0 && p.size.y > 0.0 &&
+        p.min_size.x.is_finite() && p.min_size.y.is_finite() && p.min_size.x >= 0.0 && p.min_size.y >= 0.0 &&
+        p.offset.x.is_finite() && p.offset.y.is_finite() &&
+        p.gap.x.is_finite() && p.gap.y.is_finite() && p.gap.x >= 0.0 && p.gap.y >= 0.0
+}
+
+pub fn resolve_desktop_popup_geometry(p: PopupPlacement, parent: DesktopPixelPoint,
+    work: DesktopWorkArea, scale_factor: f32, max_dim: u32) -> ResolvedDesktopPopup {
+    let scale = desktop_scale(scale_factor)
+    let cap = std.num.max(max_dim,1)
+    let r = p.anchor_rect
+    let gx = positive_size(p.gap.x)
+    let gy = positive_size(p.gap.y)
+    let x = resolve_popup_axis(r.x-gx,r.w+gx*2.0,p.size.x,p.min_size.x,p.anchor_x,p.gravity_x,
+        p.offset.x,p.constraints,parent.x,work.left,work.right,work.is_non_empty(),scale,cap)
+    let y = resolve_popup_axis(r.y-gy,r.h+gy*2.0,p.size.y,p.min_size.y,p.anchor_y,p.gravity_y,
+        p.offset.y,p.constraints >> 1,parent.y,work.top,work.bottom,work.is_non_empty(),scale,cap)
+    let logical = Rect.new((x.pos.to_i64()-parent.x.to_i64()).to_f32()/scale,
+        (y.pos.to_i64()-parent.y.to_i64()).to_f32()/scale,
+        std.num.max(x.length.to_f32()/scale,1.0),std.num.max(y.length.to_f32()/scale,1.0))
+    .{ physical_rect:.{ x:x.pos,y:y.pos,width:x.length,height:y.length },logical_rect:logical,
+        scale_factor:scale,flipped_x:x.flipped,flipped_y:y.flipped,slid_x:x.slid,slid_y:y.slid,
+        resized_x:x.resized,resized_y:y.resized }
+}
+
+pub fn resolve_x11_popup_geometry(p: PopupPlacement, parent: DesktopPixelPoint,
+    work: DesktopWorkArea, scale_factor: f32, max_dim: u32) -> Option<ResolvedDesktopPopup> {
+    if !p.is_valid() || max_dim == 0 { return .None }
+    .Some(resolve_desktop_popup_geometry(p,parent,work,scale_factor,std.num.min(max_dim,65535)))
+}
+
+/// Flip and slide the card before applying ARGB padding. Input coordinates
+/// remain relative to the unpadded logical card.
+pub fn resolve_x11_popup_geometry_with_shadow(p: PopupPlacement, parent: DesktopPixelPoint,
+    work: DesktopWorkArea, scale_factor: f32, max_dim: u32, requested: f32,
+    translucent: bool) -> Option<(ResolvedDesktopPopup,f32)> {
+    let .Some(resolved) = resolve_x11_popup_geometry(p,parent,work,scale_factor,max_dim) else { return .None }
+    let expanded = expand_physical_rect_for_shadow(resolved.physical_rect,
+        effective_shadow_insets(requested,translucent),resolved.scale_factor,std.num.min(max_dim,65535))
+    resolved.physical_rect = expanded.0
+    .Some((resolved,expanded.1))
+}
+
+/// Remove the old physical padding before resizing so the card origin stays fixed.
+pub fn rescale_x11_popup_rect_with_shadow(surface: DesktopPhysicalRect, logical_size: Point,
+    old_scale: f32, new_scale: f32, max_dim: u32, old_effective_bleed: f32,
+    requested_bleed: f32) -> (DesktopPhysicalRect,f32) {
+    let old_pad = shadow_bleed_px(old_effective_bleed,old_scale).to_i64()
+    let card = DesktopPhysicalRect { x:desktop_coordinate(surface.x.to_i64()+old_pad),
+        y:desktop_coordinate(surface.y.to_i64()+old_pad),width:surface.width,height:surface.height }
+    let scaled = rescale_x11_popup_rect(card,logical_size,new_scale,max_dim)
+    expand_physical_rect_for_shadow(scaled,requested_bleed,new_scale,std.num.clamp(max_dim,1,65535))
+}

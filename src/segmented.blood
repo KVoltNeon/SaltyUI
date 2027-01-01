@@ -56,7 +56,10 @@ priv struct SegmentGroup {
     priv enabled: Vec<u64>
     priv members: Vec<u64>
     priv horizontal_only: bool = false
+    priv manual: bool = false
+    priv rtl: bool = false
     priv pad: u64 = 0
+    priv pad_decimal: str = "."
 }
 
 // Keyboard, pointer or explicit focus can be on an unselected cell.
@@ -80,7 +83,7 @@ priv fn segment_step(f: Frame, code: u64) -> Option<u64> {
         if group.pad != 0 || !group.enabled.contains(f.focus) { continue }
         if group.horizontal_only && (code == 38 || code == 40) { return .None }
         let next = if code == 36 { group.enabled[0] } else if code == 35 { group.enabled[group.enabled.len()-1] }
-            else { focus_next(group.enabled, f.focus, code == 37 || code == 38) }
+            else { focus_next(group.enabled, f.focus, code == 38 || code == (if group.rtl { 39 } else { 37 })) }
         if next != f.focus { return .Some(next) }
     }
     .None
@@ -88,13 +91,14 @@ priv fn segment_step(f: Frame, code: u64) -> Option<u64> {
 
 // The unselected cell lights immediately. A release over the cell starts
 // selection, while leaving the cell fades both pointer layers independently.
-priv fn segment_ink(mut f: Frame, key: u64, cell: Rect, style: WidgetStyle) -> u32 {
+priv fn segment_ink(mut f: Frame, key: u64, cell: Rect, style: WidgetStyle, ink: u32) -> u32 {
     let t = style.theme
     let over = if style.selected { 0.0 } else { button_wash(mut f,key,cell,style) }
     // Rune's text spring takes half the default 0.30 s node duration.
     let active = f.animate_since(key,301,if style.selected { 1.0 } else { 0.0 },
         .Spring { seconds:0.15,bounce:0.0 },control_start(f))
-    control_color(t.muted,t.accent,active+(1.0-active)*over)
+    if ink == 0 { return control_color(t.muted,t.accent,active+(1.0-active)*over) }
+    control_color(control_color(t.muted,t.accent,over),ink,active)
 }
 
 priv fn segment_content(mut f: Frame, item: View, key: u64, cell: Rect, style: WidgetStyle) -> Option<TextFit> {
@@ -103,7 +107,7 @@ priv fn segment_content(mut f: Frame, item: View, key: u64, cell: Rect, style: W
     let hover = !style.disabled && f.hover == key
     let down = hover && f.pressed == key
     let color = if stock && !style.disabled {
-        segment_ink(mut f,key,cell,style)
+        segment_ink(mut f,key,cell,style,item.style.color)
     } else {
         let ink = if style.disabled { t.disabled } else if down { t.pressed } else if hover { t.hovered }
             else if style.selected { t.accent } else { t.muted }
@@ -141,14 +145,18 @@ priv fn segment_marker(mut f: Frame, v: View, key: u64, area: Rect, t: WidgetThe
         let start = control_start(f)
         f.animate_since(key,316,selected.to_f32(),Tempo.Snap.curve(),start)
     } else { f.animate(key,316,selected.to_f32(),.Tween { seconds: t.motion.tabs, easing: .EaseInOut }) }
-    let position = std.num.min(index,(v.children.len()-1).to_f32())
+    let last = (v.children.len()-1).to_f32()
+    let position = std.num.min(index,last)
+    if v.style.segment_rtl { position = last-position }
     let marker = Rect.new(area.x+position*width,area.y,width,area.h)
     // Cover the inner half of each stroke so the rim sits outside the fill.
     let rim = mix_color(0,t.track,0.5)
     f.scene.stroke(area,rim,t.radius,1.0)
     f.scene.fill(area,if v.style.fill != 0 { v.style.fill } else { t.subtle },t.radius)
-    f.scene.stroke(marker,rim,t.radius,1.0)
-    f.scene.fill(marker,t.surface,t.radius)
+    let active = v.children[selected].style
+    let typed = radio_choices(v)
+    f.scene.stroke(marker,if typed && active.border != 0 { active.border } else { rim },t.radius,1.0)
+    f.scene.fill(marker,if typed && active.fill != 0 { active.fill } else { t.surface },t.radius)
 }
 
 // Use live children when the focused option stays in place, or the published
@@ -202,19 +210,21 @@ priv fn draw_choices(mut f: Frame, v: View, key: u64, target: Rect, area: Rect, 
     let radios = radio_choices(v)
     if radios {
         let visible = area.intersect(f.bounds)
-        if !visible.is_empty() && !f.paint_only && !f.access.add(key,.RadioGroup,v.caption,"",visible,
+        if !visible.is_empty() && !f.paint_only && !f.access.add(key,.RadioGroup,v.caption,v.hint,visible,
             .{ disabled: widget.disabled }) { return false }
     }
     if v.kind is .RadioGroup(horizontal) {
         if !v.style.hide_label && area.h >= t.caption {
-            f.scene.text(Rect.new(area.x,area.y,area.w,t.caption),v.caption,t.caption,mix_color(0,t.muted,0.8),400)
+            radio_caption(mut f,Rect.new(area.x,area.y,area.w,t.caption),v.caption,t.caption,
+                mix_color(0,t.muted,0.8),v.style.segment_rtl)
         }
-        let rows = radio_rows(mut f,v,area,t,horizontal)
+        let rows = radio_rows(mut f,v,area,t,horizontal,true)
         cells = move rows.items
     } else { segment_marker(mut f,v,key,area,t,selected) }
 
     let step = target.w / v.children.len().to_f32()
     let radio = v.kind is .RadioGroup(_)
+    let rtl = v.style.segment_rtl
     let enabled: Vec<u64> = []
     let stop = 0u64
     let ids: Vec<u64> = []
@@ -226,10 +236,11 @@ priv fn draw_choices(mut f: Frame, v: View, key: u64, target: Rect, area: Rect, 
     for i in 0..v.children.len() {
         let item = v.children[i]
         let id = ids[i]
-        let x = i.to_f32()*width
+        let column = if rtl { v.children.len()-1-i } else { i }
+        let x = column.to_f32()*width
         let cell = if radio { cells[i].intersect(area) } else { Rect.new(area.x+x,area.y,width,area.h) }
         let destination = if radio { Rect.new(cell.x+target.x-area.x,cell.y+target.y-area.y,cell.w,cell.h) }
-            else { Rect.new(target.x+i.to_f32()*step,target.y,step,target.h) }
+            else { Rect.new(target.x+column.to_f32()*step,target.y,step,target.h) }
         let style = item.style.resolve(widget)
         // Distinguish disabled choices from the muted ink of idle choices.
         if style.disabled && !radio { style.theme.disabled = mix_color(0,style.theme.disabled,0.65) }
@@ -242,7 +253,7 @@ priv fn draw_choices(mut f: Frame, v: View, key: u64, target: Rect, area: Rect, 
             } else if !register_widget(mut f,id,cell,item.caption,style) { return false }
             if radio {
                 // Only color_picker creates label-free swatch children in a group.
-                fit = .Some(radio_content(mut f,item,id,cell,style,item.style.hide_label && item.style.fill != 0))
+                fit = .Some(radio_content(mut f,item,id,cell,style,rtl,item.style.hide_label && item.style.fill != 0))
             } else {
                 fit = segment_content(mut f,item,id,cell,style)
             }
@@ -259,7 +270,8 @@ priv fn draw_choices(mut f: Frame, v: View, key: u64, target: Rect, area: Rect, 
         for id in enabled { if id != stop { f.skip_tab(id) } }
         // Rune Kit's typed segmented row uses the horizontal axis. Radio
         // groups and View.segmented retain their four-arrow navigation.
-        f.segments.push(SegmentGroup { enabled: move enabled, members: move ids, horizontal_only: radios && !radio })
+        f.segments.push(SegmentGroup { enabled: move enabled, members: move ids, horizontal_only: radios && !radio,
+            manual: v.style.segment_manual, rtl })
     }
     true
 }

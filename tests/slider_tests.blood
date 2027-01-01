@@ -9,11 +9,12 @@ priv struct GainProbe {
     priv updates: u64 = 0
     priv action: GainAction = .Level
     priv disabled: bool = false
+    priv snap: bool = false
 }
 
 impl Application for GainProbe {
     fn view(app: GainProbe, mut f: Frame) {
-        let control = slider("gain","Gain",app.level,app.action,0.0,100.0,5.0,.{ disabled:app.disabled })
+        let control = slider("gain","Gain",app.level,app.action,0.0,100.0,5.0,.{ disabled:app.disabled },false,app.snap)
         assert f.show_actions<GainAction>(col().child(control.w(f.bounds.w).h(24.0)))
     }
     fn event(mut app: GainProbe, e: Event, f: Frame, mut _out: Commands) -> Update {
@@ -36,6 +37,7 @@ test "a slider captures the knob plus two DIPs and commits the release coordinat
     let size = Packet { width:118.0,height:24.0 }
     draw(app,mut f,size)
     gain_event(mut app,mut f,.Down,70.0)
+    assert !slider_dragging(f)
     assert app.level == 50.0 && app.updates == 0
     gain_event(mut app,mut f,.Move,85.0)
     assert app.level == 65.0 && app.updates == 1
@@ -44,7 +46,9 @@ test "a slider captures the knob plus two DIPs and commits the release coordinat
     gain_event(mut app,mut f,.Up,20.0,2)
     assert app.level == 65.0 && app.updates == 1
     draw(app,mut f,size)
+    assert slider_dragging(f)
     gain_event(mut app,mut f,.Up,76.0)
+    assert !slider_dragging(f)
     assert app.level == 56.0 && app.updates == 2 && f.pressed == 0
     gain_event(mut app,mut f,.Up,118.0)
     gain_event(mut app,mut f,.Move,1.0)
@@ -69,7 +73,9 @@ test "Escape, capture loss and blur restore the value before a drag and suppress
         assert app.level == 75.0
         gain_event(mut app,mut f,.Move,100.0)
         assert app.level == 91.0
+        assert slider_dragging(f)
         gain_event(mut app,mut f,kind,0.0,27)
+        assert !slider_dragging(f)
         assert app.level == 50.0 && f.pressed == 0
         gain_event(mut app,mut f,.Move,110.0)
         gain_event(mut app,mut f,.Up,110.0)
@@ -119,11 +125,21 @@ test "slider keys move the focus ring with the knob and drags take over the spri
     let rings = 0u64
     for cmd in f.scene.commands {
         if cmd is .Box { rect,stroke,.. } && stroke > 0.0 {
-            assert rect.w <= 24.0 && (rect.center().x-9.0-x*100.0).abs() < 0.001
+            assert rect.w <= 24.0 && rect.center().x == 59.0
             rings += 1
         }
     }
     assert rings == 2
+    // Rune 4db55851, 100 DIP travel. The first spring sample snaps,
+    // then the two outlines glide together at 1/64 pixel precision.
+    draw_at(app,mut f,size,1150000000)
+    for cmd in f.scene.commands {
+        if cmd is .Box { rect,stroke,.. } && stroke > 0.0 {
+            assert rect.w <= 24.0 && rect.center().x == 61.328125
+            rings += 1
+        }
+    }
+    assert rings == 4
     gain_event(mut app,mut f,.Down,80.0)
     draw_at(app,mut f,size,1150000000)
     assert app.level == 71.0 && f.animated_value(key,309) is .Some(y) && y < 0.71
@@ -316,4 +332,386 @@ test "a manual slider cannot inherit a held divider with the same key" {
     f.commit()
     assert f.pressed == 0
     assert f.slider_change(key,.{ kind:.Up,data:.{ key:1,x:201.0 } },0.5).is_none()
+}
+
+test "snapped El slider follows the Rune 180 DIP drag, Escape and release trace" {
+    let app = GainProbe { snap:true }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,24.0))
+    let size = Packet { width:180.0,height:24.0 }
+    draw(app,mut f,size)
+    gain_event(mut app,mut f,.Down,96.0)
+    gain_event(mut app,mut f,.Move,126.0)
+    assert app.level == 70.0 && app.updates == 1
+    draw(app,mut f,size)
+    gain_event(mut app,mut f,.KeyDown,0.0,27)
+    gain_event(mut app,mut f,.Up,126.0)
+    assert app.level == 50.0 && app.updates == 2
+    draw(app,mut f,size)
+    gain_event(mut app,mut f,.Down,130.0)
+    assert app.level == 75.0
+    gain_event(mut app,mut f,.Move,194.0)
+    assert app.level == 100.0
+    gain_event(mut app,mut f,.Up,93.0)
+    assert app.level == 50.0 && app.updates == 5
+}
+
+test "snapping preserves an off-grid grab across rebuild, return and capture loss" {
+    let app = GainProbe { level:52.0,snap:true }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,118.0,24.0))
+    let size = Packet { width:118.0,height:24.0 }
+    draw(app,mut f,size)
+    gain_event(mut app,mut f,.Down,65.0)
+    gain_event(mut app,mut f,.Up,65.0)
+    assert app.level == 52.0 && app.updates == 0
+    gain_event(mut app,mut f,.Down,65.0)
+    gain_event(mut app,mut f,.Move,71.0)
+    gain_event(mut app,mut f,.Move,72.0)
+    assert app.level == 60.0 && app.updates == 1
+    draw(app,mut f,size)
+    gain_event(mut app,mut f,.Move,65.0)
+    assert app.level == 52.0
+    gain_event(mut app,mut f,.Move,71.0)
+    gain_event(mut app,mut f,.Cancel,0.0)
+    assert app.level == 52.0 && app.updates == 4
+}
+
+test "slider marks use double precision from the minimum and keys respect a partial last step" {
+    assert slider_mark(-3.00000001,-5.0,4.0,4.0) == -5.0
+    assert slider_mark(-3.0,-5.0,4.0,4.0) == -1.0
+    assert slider_mark(200.0,-5.0,4.0,4.0) == 3.0
+    let s = Slider { key:7,rect:Rect.new(0.0,0.0,116.0,24.0),min:-5.0,max:4.0,step:4.0,snap:true }
+    let f = Frame.new(0,0,s.rect)
+    f.focus = 7
+    assert s.change(f,.{ kind:.KeyDown,data:.{ key:39 } },-4.0) == .Some(-1.0)
+    assert s.change(f,.{ kind:.KeyDown,data:.{ key:39 } },4.0).is_none()
+    assert s.change(f,.{ kind:.KeyDown,data:.{ key:35 } },3.0) == .Some(4.0)
+    assert s.change(f,.{ kind:.KeyDown,data:.{ key:36 } },3.0) == .Some(-5.0)
+    f.pressed = 7
+    assert s.change(f,.{ kind:.Move,data:.{ x:108.0 } },4.0) == .Some(3.0)
+}
+
+priv struct LevelTrace {
+    priv value: f32 = 50.0
+    priv options: SliderOptions = .{}
+    priv snap: bool = true
+    priv disabled: bool = false
+    priv seen: Vec<SliderEdit> = []
+}
+
+impl Application for LevelTrace {
+    fn view(s: LevelTrace, mut f: Frame) {
+        let bar = slider("level","Level",s.value,GainAction.Level,0.0,100.0,10.0,
+            .{ disabled:s.disabled },false,s.snap,s.options,"Volume in percent")
+        assert f.show_actions<GainAction>(col().child(bar))
+    }
+    fn event(mut s: LevelTrace, e: Event, f: Frame, mut _out: Commands) -> Update {
+        let edits = f.slider_edits(e,GainAction.Level,s.value)
+        for edit in edits {
+            s.value = edit.value
+            s.options.mixed = edit.mixed
+            s.seen.push(edit)
+        }
+        if edits.is_empty() { .Quiet } else { .Redraw }
+    }
+}
+
+priv fn level_event(mut s: LevelTrace, mut f: Frame, kind: Kind, x: f32, key: u64 = 1, delta: f32 = 0.0) {
+    let out = Commands.new()
+    let _ = dispatch(mut s,mut f,.{kind,data:.{key,x,y:12.0,delta}},mut out)
+}
+
+test "a final coordinate move precedes commit and a stationary grab sends nothing" {
+    let s = LevelTrace {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,48.0))
+    draw(s,mut f,.{width:180.0,height:48.0})
+    level_event(mut s,mut f,.Down,90.0)
+    level_event(mut s,mut f,.Up,90.0)
+    assert s.seen.is_empty()
+    level_event(mut s,mut f,.Down,90.0)
+    level_event(mut s,mut f,.Move,126.0)
+    level_event(mut s,mut f,.Up,93.0)
+    assert s.seen.len() == 3 && s.seen[0].phase == .Live && s.seen[0].value == 70.0
+    assert s.seen[1].phase == .Live && s.seen[1].value == 50.0
+    assert s.seen[2].phase == .Commit && s.seen[2].value == 50.0
+    level_event(mut s,mut f,.Down,174.0)
+    level_event(mut s,mut f,.Up,174.0)
+    assert s.seen.len() == 5 && s.seen[3].phase == .Live && s.seen[4].phase == .Commit
+    assert s.seen[3].value == 100.0 && s.seen[4].value == 100.0
+}
+
+test "mixed selection resolves at the same value then cancels through a rebuild" {
+    let s = LevelTrace { options:.{ mixed:true } }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,48.0))
+    let p = Packet { width:180.0,height:48.0 }
+    draw(s,mut f,p)
+    let key = f.hit(90.0,12.0)
+    let .Some(range) = f.access.range(key) else { assert false; return }
+    assert !range.current.is_finite() && range.min == 0.0 && range.max == 100.0 && range.step == 10.0
+    level_event(mut s,mut f,.Down,95.0)
+    assert !s.options.mixed && s.value == 50.0 && s.seen.len() == 1
+    draw(s,mut f,p)
+    level_event(mut s,mut f,.Move,100.0)
+    assert s.value == 60.0
+    level_event(mut s,mut f,.KeyDown,0.0,27)
+    level_event(mut s,mut f,.Up,100.0)
+    assert s.options.mixed && s.value == 50.0 && s.seen.len() == 3
+    assert s.seen[2].phase == .Cancel && s.seen[2].mixed
+}
+
+test "knobless RTL uses both ends and logical range actions do not mirror keyboard overrides" {
+    let s = LevelTrace { options:.{ rtl:true,knobless:true,keyboard_step:1.5 } }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,48.0))
+    let p = Packet { width:180.0,height:48.0 }
+    draw(s,mut f,p)
+    let key = f.hit(90.0,12.0)
+    let .Some(range) = f.access.range(key) else { assert false; return }
+    assert range.current == 50.0 && range.step == 1.5
+    level_event(mut s,mut f,.Down,9.0)
+    assert s.value == 100.0
+    level_event(mut s,mut f,.Move,180.0)
+    assert s.value == 0.0
+    level_event(mut s,mut f,.Up,135.0)
+    assert s.value == 30.0
+    level_event(mut s,mut f,.KeyDown,0.0,37)
+    assert s.value == 31.5
+    level_event(mut s,mut f,.KeyDown,0.0,39)
+    assert s.value == 30.0
+    level_event(mut s,mut f,.KeyDown,0.0,33)
+    assert s.value == 45.0
+    level_event(mut s,mut f,.Adjust,0.0,key,1.0)
+    assert s.value == 46.5
+    level_event(mut s,mut f,.Adjust,55.0,key)
+    assert s.value == 60.0 && s.seen[s.seen.len()-1].phase == .Commit
+    let n = s.seen.len()
+    level_event(mut s,mut f,.Adjust,std.f32.NAN,key)
+    level_event(mut s,mut f,.Adjust,42.0,key+1)
+    level_event(mut s,mut f,.Adjust,42.0,key,2.0)
+    s.disabled = true
+    draw(s,mut f,p)
+    level_event(mut s,mut f,.Adjust,3.0,key)
+    assert s.value == 60.0 && s.seen.len() == n
+}
+
+test "Kit slider sizes measure a 180 DIP rail and odd strokes snap to the physical grid" {
+    let s = LevelTrace {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,64.0))
+    for size in [SliderSize.Mini,.Small,.Regular,.Large,.ExtraLarge] {
+        s.options.size = size
+        draw(s,mut f,.{ width:320.0,height:64.0 })
+        let key = f.hit(90.0,12.0)
+        let .Some(n) = f.access.entry(key) else { assert false; return }
+        assert n.width == 180.0 && n.height == size.height()
+        let bar = Slider { key,rect:Rect.new(0.0,0.0,n.width,n.height),options:s.options }
+        let track = slider_track(bar,1.0)
+        assert track.y == track.y.round()
+        assert slider_track(bar,2.0).center().y == n.height*0.5
+    }
+}
+
+test "RTL drag ignores nonfinite logical coordinates and invalid rail geometry maps to minimum" {
+    let s = SliderSpec.new(50.0,10.0,100.0,0.0,0.0,16.0)
+    let outside = s.grab(0.0,116.0,true)
+    assert s.dragged(outside,-std.f32.MAX,std.f32.MAX,true) == 50.0
+    assert s.dragged(outside,std.f32.NAN,116.0,true) == 50.0
+    s.knob = std.f32.NAN
+    assert s.dragged(outside,58.0,116.0,true) == 10.0
+}
+
+test "headless slider revalidates public bounds when edited after construction" {
+    let s = SliderSpec.new(50.0,0.0,100.0,5.0,0.0,16.0)
+    s.min = 80.0
+    s.max = 20.0
+    assert s.snap(50.0) == 80.0 && s.step_by(50.0,1) == 80.0
+    assert s.limit(false) == 80.0 && s.limit(true) == 80.0
+    assert s.dragged(s.grab(8.0,116.0),12.0,116.0) == 80.0
+    s.min = std.f64.NAN
+    s.max = 100.0
+    assert s.snap(std.f64.NAN) == 0.0 && s.value_from_frac(std.f64.NAN) == 0.0
+    assert s.limit(true) == 1.0 && s.frac(0.5) == 0.5
+    s.kbd_step = std.f64.NAN
+    assert s.step_by(0.5,1) == 0.0
+}
+
+test "headless range normalization, mixed values and non-multiple keyboard steps" {
+    let bad = SliderSpec.new(20.0,std.f64.NAN,5.0)
+    assert bad.min == 0.0 && bad.max == 1.0 && bad.value == 1.0
+    let flat = SliderSpec.new(2.0,5.0,2.0)
+    assert flat.step_by(5.0,1) == 5.0 && flat.frac(5.0) == 0.0
+    let mixed = SliderSpec.new(std.f64.NAN,10.0,50.0,0.0,0.0,12.0,false,true)
+    assert mixed.value == 10.0 && mixed.a11y_value().is_nan() && mixed.kbd_step == 2.0
+    let grab = mixed.grab(6.0,112.0)
+    assert grab.mixed && grab.before.is_nan()
+    assert mixed.dragged(grab,56.0,112.0) == 30.0
+    let s = SliderSpec.new(10.0,0.0,20.0,1.0,0.4,16.0,true)
+    assert s.knob == 0.0 && s.step_by(10.0,1) == 10.4
+    assert s.value_from_a11y(10.0,10.6) == 11.0 && s.value_from_a11y(10.0,std.f64.NAN) == 10.0
+    assert s.limit(true) == 20.0 && s.limit(false) == 0.0
+    assert SliderSpec.new(10.0,0.0,10.0,3.0).step_by(10.0,1) == 10.0
+}
+
+test "headless slider keeps sub-f32 precision on stationary grabs, relative moves and rebuilds" {
+    let s = SliderSpec.new(16777216.5,0.0,33554432.0,0.0,0.0,16.0)
+    let grab = s.grab(112.0,216.0)
+    assert s.dragged(grab,112.0,216.0) == 16777216.5
+    assert s.dragged(grab,162.0,216.0) == 25165824.5
+    let next = SliderSpec.new(25165824.5,0.0,33554432.0,0.0,0.0,16.0)
+    assert next.dragged(grab,112.0,216.0) == grab.before
+    let collapsed = SliderSpec.new(3.0,3.0,3.0)
+    assert collapsed.dragged(grab,112.0,216.0) == 3.0
+    let tl = SliderSpec.new(16777216.5,16777216.0,16777218.0,0.5,0.0,0.0,true)
+    assert tl.step_by(tl.value,1) == 16777217.0
+    assert tl.dragged(tl.grab(0.0,200.0,true),50.0,200.0,true) == 16777217.5
+}
+
+test "the default El range uses a twentieth of the span without snapping pointer edits" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,40.0))
+    assert f.show_actions<GainAction>(col().child(slider("level","Gain",0.5,GainAction.Level)))
+    f.commit()
+    let key = f.hit(90.0,12.0)
+    assert f.access.range(key) is .Some(r) && r.step == 0.05
+    assert f.request_focus(key)
+    assert f.slider_change(key,.{kind:.KeyDown,data:.{ key:39 }},0.5) == .Some(0.55)
+    // Widening an already rounded f32 increment produces the next float above 0.06.
+    assert f.slider_change(key,.{kind:.KeyDown,data:.{ key:39 }},0.01) == .Some(0.06)
+    assert f.slider_change(key,.{kind:.Adjust,data:.{ key,delta:1.0 }},0.01) == .Some(0.06)
+}
+
+test "Escape does not restart thumb hover on the first frame of the return spring" {
+    let s = LevelTrace {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,48.0))
+    let p = Packet { width:180.0,height:48.0 }
+    draw_at(s,mut f,p,1000000000)
+    let key = f.hit(90.0,12.0)
+    level_event(mut s,mut f,.Move,90.0)
+    draw_at(s,mut f,p,1050000000)
+    assert f.animated_target(key,308) == .Some(1.0)
+    level_event(mut s,mut f,.Down,96.0)
+    level_event(mut s,mut f,.Move,126.0)
+    draw_at(s,mut f,p,1100000000)
+    assert f.animated_target(key,308) == .Some(0.0)
+    level_event(mut s,mut f,.KeyDown,0.0,27)
+    draw_at(s,mut f,p,1116666667)
+    assert s.value == 50.0 && f.animated_target(key,308) == .Some(0.0)
+    level_event(mut s,mut f,.Up,126.0)
+    level_event(mut s,mut f,.Move,90.0)
+    draw_at(s,mut f,p,1800000000)
+    assert f.animated_target(key,308) == .Some(1.0)
+}
+
+test "slider coverage keeps the soft edge, hollow stroke and interior shadow distinct" {
+    let white = box_ink(0xffffffff,0)
+    let black = box_ink(0x000000ff,0)
+    assert covered_box_pixel(white,black,.Distance,0.5,0.0) == 0
+    assert covered_box_pixel(white,black,.Distance,0.0,0.0) == 0x80808080
+    assert box_step(12.5) == 12 && box_step(13.5) == 14
+    assert covered_box_pixel(white,black,.Distance,-2.0,1.0) == 0
+    // Rune light thumb at rest and the interrupted hover at 1,100 ms.
+    assert covered_box_pixel(white,black,.Rim { color:0x000000ff,opacity:0.1 },-0.5,1.0) == 0xffe5e5e5
+    assert box_component(0.9902129*255.0,true) == 252
+    assert box_component(0.9902129*255.0,false) == 253
+    assert box_component(0.9354295*255.0,true) == 239
+    let pixels: Vec<u8> = []
+    shadow_pixels(mut pixels,black,8.5,9.5,1,9.0,9.0,9.0,1.5,0.0)
+    shadow_pixels(mut pixels,black,8.5,9.5,1,9.0,9.0,9.0,1.5,1.0)
+    assert pixels.len() == 8 && pixels[3] > 240 && pixels[7] == 0
+}
+
+test "slider tile reuse respects phase, color, opacity, scale and bounded eviction" {
+    let tiles = BoxTiles {}
+    let rect = Rect.new(0.25,0.0,1.0,1.0)
+    let key = TileKey { shape:.Box { rect,color:1,radius:0.5,stroke:0.0,detail:0,paint:.Distance,opacity:1.0 },
+        width:2,height:1,scale:1.0 }
+    for i in 1..18u32 {
+        let k = key
+        k.shape = .Box { rect,color:i,radius:0.5,stroke:0.0,detail:0,paint:.Distance,opacity:1.0 }
+        assert tile_index(tiles,k).is_none()
+        retain_tile(mut tiles,k,[0,0,0,0,0,0,0,0])
+        assert tile_index(tiles,k).is_some()
+        if i == 1 {
+            k.scale = 2.0
+            assert tile_index(tiles,k).is_none()
+            k.scale = 1.0
+            k.shape = .Box { rect,color:i,radius:0.5,stroke:0.0,detail:0,paint:.Distance,opacity:0.5 }
+            assert tile_index(tiles,k).is_none()
+            k.shape = .Box { rect:Rect.new(0.75,0.0,1.0,1.0),color:i,radius:0.5,stroke:0.0,detail:0,paint:.Distance,opacity:1.0 }
+            assert tile_index(tiles,k).is_none()
+        }
+    }
+    assert tiles.entries.len() == 16 && tiles.next == 1 && tile_index(tiles,key).is_none()
+    key.width = 4097
+    retain_tile(mut tiles,key,[])
+    assert tiles.next == 1 && tile_index(tiles,key).is_none()
+}
+
+test "resolving a mixed slider retains its shadow cutout through the last presence sample" {
+    let m = Motion.new(0.0)
+    m.to(1.0,Tempo.Settle.curve(),0,false)
+    let standard = m
+    assert !standard.tick(666666667)
+    assert tick_motion(mut m,666666667,true)
+    assert m.value() > 0.99998 && m.value() < 1.0
+    assert !tick_motion(mut m,716666667,true) && m.value() == 1.0
+}
+
+test "a knobless fill shrinking to zero keeps its moving edge on Rune's subpixel grid" {
+    let s = LevelTrace { value:35.0,options:.{ knobless:true } }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,180.0,48.0))
+    let packet = Packet { width:180.0,height:48.0 }
+    let now = 1000000000u64
+    draw_at(s,mut f,packet,now)
+    for value in [40.0f32,90.0,100.0,0.0] {
+        now += 100000000
+        s.value = value
+        draw_at(s,mut f,packet,now)
+    }
+    let fills = 0u64
+    for cmd in f.scene.commands {
+        if cmd is .Box { rect,stroke,.. } && stroke == 0.0 && rect.h == 4.0 && rect.w < 180.0 {
+            assert rect.w == 161.6875
+            fills += 1
+        }
+    }
+    assert fills == 1
+}
+
+test "fractional slider DPI snaps both thumb edges without changing the hit range" {
+    let s = Slider { key:7,rect:Rect.new(16.0,16.0,180.0,24.0) }
+    for scale in [1.25f32,1.5] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,212.0,120.0))
+        f.scale = scale
+        let (edge,thumb) = slider_geometry(mut f,s,0.35,false)
+        let p = Rect.new(thumb.x*scale,thumb.y*scale,thumb.w*scale,thumb.h*scale)
+        if scale == 1.25 {
+            assert (edge*scale-102.0).abs() < 0.001
+            assert (p.x-91.0).abs() < 0.001 && (p.y-24.0).abs() < 0.001
+            assert (p.w-22.0).abs() < 0.001 && (p.h-22.0).abs() < 0.001
+            assert slider_line(2.0,scale) == 2.0
+        } else {
+            assert (edge*scale-123.0).abs() < 0.001
+            assert (p.x-109.0).abs() < 0.001 && (p.y-29.0).abs() < 0.001
+            assert (p.w-27.0).abs() < 0.001 && (p.h-27.0).abs() < 0.001
+            assert slider_line(2.0,scale) == 3.0
+        }
+        assert slider_line(1.0,scale) == 1.0
+        let spec = slider_spec(s,0.0)
+        let drag = spec.grab(81.7-s.rect.x,s.rect.w)
+        assert !drag.grabbed && (spec.dragged(drag,drag.start,s.rect.w)-0.35).abs() < 0.000001
+    }
+}
+
+test "Linux label masks preserve coverage endpoints and follow the text color" {
+    let mask = LabelMask {}
+    label_mask(mut mask,0xffffffff)
+    assert mask.data.len() == 1024 && mask.data[3] == 0 && mask.data[1023] == 255
+    assert mask.data[515] > 128
+    for i in 1..256u64 { assert mask.data[4*i+3] >= mask.data[4*i-1] }
+    label_mask(mut mask,0x000000ff)
+    assert mask.data[515] < 128 && mask.data.len() == 1024
+    assert mask.data[512] == 0 && mask.data[513] == 0 && mask.data[514] == 0
+    label_mask(mut mask,0x1a1c1fff)
+    assert mask.data[1020] == 31 && mask.data[1021] == 28 && mask.data[1022] == 26
+    for i in 0..256u64 {
+        let a = mask.data[i*4+3]
+        assert mask.data[i*4] <= a && mask.data[i*4+1] <= a && mask.data[i*4+2] <= a
+    }
 }

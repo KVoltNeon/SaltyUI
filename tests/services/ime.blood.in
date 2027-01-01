@@ -1,13 +1,14 @@
 namespace salty.ime_probe
 
 priv extern service TestHost {
+    fn focus_probe(hwnd: u64) -> u32 = "sui_probe_focus"
     fn send(hwnd: u64, msg: u32, word: u32, param: u32) -> u32 = "sui_probe_send"
     fn release(hwnd: u64) -> u32 = "sui_probe_release"
     fn captured(hwnd: u64) -> u32 = "sui_probe_captured"
     fn dpichanged(hwnd: u64, with_rect: u32) -> u32 = "sui_probe_dpichanged"
     fn forms(hwnd: u64, x: f32, y: f32) -> u32 = "sui_probe_forms"
     fn preedit(hwnd: u64) -> u32 = "sui_probe_preedit"
-    fn result_commit(hwnd: u64) -> u32 = "sui_probe_result_commit"
+    fn result_commit(hwnd: u64, combined: u32) -> u32 = "sui_probe_result_commit"
     fn timer_spam(hwnd: u64, enable: u32) -> u32 = "sui_probe_timer_spam"
     fn passive_roles(hwnd: u64, phase: u32) -> u32 = "sui_probe_passive_roles"
 }
@@ -19,6 +20,17 @@ priv fn expect(h: u64, kind: salty.Kind, value: str = "") -> bool needs { salty.
         if e.data.window != h { continue }
         if e.kind == kind { return e.text == value }
         if e.kind == .Text { return false }
+    }
+    false
+}
+
+priv fn expect_button(h: u64, kind: salty.Kind, key: u64) -> bool needs { salty.Desktop } {
+    for _ in 0..128 {
+        let .Some(e) = salty.next_event(5) else { return false }
+        if e.kind == .Timeout { return false }
+        if e.data.window != h { continue }
+        if e.kind == .Cancel { return false }
+        if e.kind is .Down | .Up { return e.kind == kind && e.data.key == key && (e.data.modifiers & 8) == 0 }
     }
     false
 }
@@ -98,9 +110,12 @@ pub fn main() -> u8 {
         if TestHost.forms(h, 61.5, 102.875) != status { return 15 }
         let ready = TestHost.preedit(h)
         if ready == 1 {
-            if !expect(h, .Composition, "\u{754c}") { return 11 }
+            // The initial preedit and attribute-only and clause-only updates.
+            for _ in 0..3 {
+                if !expect(h, .Composition, "\u{754c}") { return 11 }
+            }
         } else {
-            if ready == 2 && !expect(h, .Composition) { return 16 }
+            if ready == 2 && (!expect(h, .Composition) || !expect_absent(h, .Composition)) { return 16 }
             std.sys.Stdio.eprintln("SKIP nonempty preedit unavailable")
         }
         drain()
@@ -134,6 +149,32 @@ pub fn main() -> u8 {
         send(h, 0x202, 0, 0x000a000a)
         if TestHost.captured(h) != 0 || !expect_absent(h, .Cancel) { return 21 }
         drain()
+        // Hold middle and both X buttons. Forward alone must retain capture.
+        send(h, 0x207, 0x10)
+        send(h, 0x20b, 0x10030)
+        send(h, 0x20b, 0x20070)
+        if !expect_button(h,.Down,3) || !expect_button(h,.Down,8) || !expect_button(h,.Down,9) { return 40 }
+        // A queued stale move must not interrupt a captured drag.
+        send(h, 0x200)
+        send(h, 0x208, 0x60)
+        send(h, 0x20c, 0x10040)
+        if !expect_button(h,.Up,3) || !expect_button(h,.Up,8) || TestHost.captured(h) != 1 { return 41 }
+        send(h, 0x20c, 0x20000)
+        if !expect_button(h,.Up,9) || TestHost.captured(h) != 0 || !expect_absent(h,.Cancel) { return 42 }
+        // Captured motion from x=10 to x=-1 must report Leave before the outside Move.
+        send(h, 0x201, 1, 0x000a000a)
+        send(h, 0x200, 1, 0x000a000a)
+        send(h, 0x200, 1, 0x000affff)
+        if !expect_button(h,.Down,1) || !expect(h,.Move) || !expect(h,.Leave) { return 45 }
+        let .Some(outside) = salty.next_event(5) else { return 46 }
+        if outside.kind != .Move || outside.data.window != h || outside.data.x >= 0.0 { return 46 }
+        send(h, 0x202, 0, 0x000affff)
+        if !expect_button(h,.Up,1) || TestHost.captured(h) != 0 { return 47 }
+        // A lost X-button capture cancels once, even with repeated notifications.
+        send(h, 0x20b, 0x10020)
+        if !expect_button(h,.Down,8) || TestHost.release(h) != 1 || !expect(h,.Cancel) { return 43 }
+        send(h, 0x215)
+        if !expect_absent(h,.Cancel) { return 44 }
         // Focus loss during active composition must clear preedit before Blur.
         send(h, 0x10d)
         send(h, 0x008)
@@ -150,24 +191,26 @@ pub fn main() -> u8 {
         if TestHost.forms(h, 61.5, 102.875) != status { return 24 }
         drain()
         // GCS_RESULTSTR clears preedit and emits one atomic Text event when available.
-        let committed = TestHost.result_commit(h)
-        if committed == 1 {
-            if !expect(h, .Composition) || !expect(h, .Text, "\u{4f60}\u{597d}") || !expect_absent(h, .Text) {
-                return 25
+        for combined in [0u32,1] {
+            let committed = TestHost.result_commit(h,combined)
+            if committed == 1 {
+                if !expect(h, .Composition) || !expect(h, .Text, "\u{4f60}\u{597d}") || !expect_absent(h, .Text) {
+                    return 25
+                }
+            } else {
+                let saw_comp = false
+                for _ in 0..64 {
+                    let .Some(e) = salty.next_event(5) else { break }
+                    if e.kind == .Timeout { break }
+                    if e.data.window != h { continue }
+                    if e.kind == .Composition && e.text.is_empty() { saw_comp = true; break }
+                    if e.kind == .Text || (e.kind == .Composition && e.text != "\u{4f60}\u{597d}") { return 25 }
+                }
+                if !saw_comp { return 25 }
+                std.sys.Stdio.eprintln("SKIP nonempty GCS_RESULTSTR unavailable")
             }
-        } else {
-            let saw_comp = false
-            for _ in 0..64 {
-                let .Some(e) = salty.next_event(5) else { break }
-                if e.kind == .Timeout { break }
-                if e.data.window != h { continue }
-                if e.kind == .Composition && e.text.is_empty() { saw_comp = true; break }
-                if e.kind == .Text || (e.kind == .Composition && e.text != "\u{4f60}\u{597d}") { return 25 }
-            }
-            if !saw_comp { return 25 }
-            std.sys.Stdio.eprintln("SKIP nonempty GCS_RESULTSTR unavailable")
+            drain()
         }
-        drain()
         // WM_SYSCHAR for non-space Alt shortcuts must be consumed without emitting Text or Menu.
         send(h, 0x106, 107)
         if !expect_absent(h, .Text, .Menu) { return 26 }
@@ -191,11 +234,11 @@ pub fn main() -> u8 {
         // Reuse the real host window and replace its snapshot without changing focus.
         for phase in [0u32,1,2] {
             let tree = salty.AccessibilityTree.new()
-            let busy = phase != 0
+            let indeterminate = phase != 0
             let value = if phase == 0 { "63%" } else if phase == 1 { "Indexing" } else { "" }
             if !tree.add(1,.Toolbar,"Actions","",salty.Rect.new(10.0,8.0,120.0,16.0),.{ disabled: true }) ||
                 !tree.add(2,.ProgressBar,"Transfer",value,salty.Rect.new(10.0,28.0,120.0,16.0),
-                    .{ indeterminate: busy,disabled: phase == 2 }) ||
+                    .{ indeterminate, busy: phase == 1, disabled: phase == 2 }) ||
                 !tree.add(3,.DescriptionList,"Details","",salty.Rect.new(10.0,48.0,120.0,16.0)) ||
                 !tree.add(4,.Term,"Folder","",salty.Rect.new(10.0,68.0,120.0,16.0)) ||
                 !tree.add(5,.Definition,"Shared","",salty.Rect.new(10.0,88.0,120.0,16.0)) ||
@@ -203,6 +246,7 @@ pub fn main() -> u8 {
             if TestHost.passive_roles(h,phase) != 1 { return 30 }
         }
         if !salty.AccessibilityTree.new().publish(h) || TestHost.passive_roles(h,3) != 1 { return 31 }
+        if TestHost.focus_probe(h) != 1 { return 48 }
         0
     }
 }

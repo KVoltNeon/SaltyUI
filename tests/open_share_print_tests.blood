@@ -1,0 +1,240 @@
+namespace salty
+
+// Source comparison with Rune 4db55851, rune-shell/src/print.rs:67-354.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+test "print defaults and bottom left coordinates follow the oriented paper" {
+    let opts = PrintOptions.new()
+    assert opts.job_name_str() == "Document" && opts.shows_dialog() && opts.copy_count() == 1
+    assert opts.page_orientation() == .Portrait && opts.page_paper_size() == .Letter
+    assert opts.page_margins().top_pt() == 36.0
+    assert opts.printable_rect_points() == Rect.new(36.0,36.0,540.0,720.0)
+    let legal = PrintOptions.new().paper_size(.Legal).orientation(.Landscape).margins(PrintMargins.new(10.0,20.0,30.0,40.0))
+    assert legal.printable_rect_points() == Rect.new(40.0,30.0,948.0,572.0)
+    let a4 = PrintOptions.new().paper_size(.A4).margins(PrintMargins.none())
+    assert a4.printable_rect_points() == Rect.new(0.0,0.0,595.28,841.89)
+}
+
+test "print custom dimensions sanitize each side before sorting" {
+    let paper: PaperSize = .Custom { width_pt:20000.0,height_pt:1.0 }
+    let (w,h) = paper.portrait_points()
+    assert w == 72.0 && h == 14400.0
+    let bad = PrintOptions.new().paper_size(.Custom { width_pt:std.f32.NAN,height_pt:-1.0 }).orientation(.Landscape)
+    let (wide,short) = bad.effective_page_points()
+    assert wide == 792.0 && short == 612.0
+    let mixed: PaperSize = .Custom { width_pt:std.f32.INFINITY,height_pt:300.0 }
+    let (a,b) = mixed.portrait_points()
+    assert a == 300.0 && b == 612.0
+}
+
+test "print margins shrink proportionally and independently without consuming the page" {
+    let bad = PrintMargins.new(-1.0,std.f32.INFINITY,std.f32.NAN,20000.0)
+    assert bad.top_pt() == 0.0 && bad.right_pt() == 0.0 && bad.bottom_pt() == 0.0 && bad.left_pt() == 14400.0
+    let m = PrintMargins.new(240.0,50.0,80.0,150.0)
+    let page = PrintOptions.new().paper_size(.Custom { width_pt:101.0,height_pt:161.0 }).margins(m)
+    assert page.printable_rect_points() == Rect.new(75.0,40.0,1.0,1.0)
+    let narrow = m.clamped(1.0,400.0)
+    assert narrow.left_pt() == 0.0 && narrow.right_pt() == 0.0
+    assert narrow.top_pt() == 240.0 && narrow.bottom_pt() == 80.0
+}
+
+test "print job control removal preserves interior spaces and applies copy limits" {
+    let named = PrintOptions.new().job_name("  A\nB\u{7f}\u{85}  Café  ").copies(1000).show_dialog(false)
+    assert named.job_name_str() == "AB  Café" && named.copy_count() == 999 && !named.shows_dialog()
+    let blank = PrintOptions.new().job_name(" \t\n ").copies(0)
+    assert blank.job_name_str() == "Document" && blank.copy_count() == 1
+    assert PrintOptions.new().copies(17).copy_count() == 17
+}
+
+// Adapted from crates/rune/src/print/tests.rs, print_options_defaults_and_clamping.
+test "Rune print defaults and clamping fixture" {
+    let opts = PrintOptions.new()
+    let (dw,dh) = opts.effective_page_points()
+    assert dw == 612.0 && dh == 792.0
+    assert opts.page_margins() == PrintMargins.uniform(36.0)
+    assert PrintOptions.new().job_name("  \n\t\u{0} ").job_name_str() == "Document"
+    assert PrintOptions.new().job_name("Recovery\u{0}\n Codes").job_name_str() == "Recovery Codes"
+    assert PrintOptions.new().copies(5).copy_count() == 5
+    assert PrintOptions.new().copies(50000).copy_count() == 999
+    let (w,h) = PrintOptions.new().paper_size(.A4).orientation(.Landscape).effective_page_points()
+    assert (w-841.89).abs() < 0.01 && (h-595.28).abs() < 0.01
+    let invalid: PaperSize = .Custom { width_pt:std.f32.NAN,height_pt:-10.0 }
+    let (a,b) = invalid.points(.Portrait)
+    assert a == 612.0 && b == 792.0
+    let extreme: PaperSize = .Custom { width_pt:10.0,height_pt:20000.0 }
+    let (c,d) = extreme.points(.Portrait)
+    assert c == 72.0 && d == 14400.0
+    let reversed: PaperSize = .Custom { width_pt:500.0,height_pt:300.0 }
+    let (e,f) = reversed.points(.Portrait)
+    let (g,h2) = reversed.points(.Landscape)
+    assert e == 300.0 && f == 500.0 && g == 500.0 && h2 == 300.0
+    let m = PrintMargins.new(-5.0,std.f32.NAN,std.f32.INFINITY,20.0)
+    assert m.top_pt() == 0.0 && m.right_pt() == 0.0 && m.bottom_pt() == 0.0 && m.left_pt() == 20.0
+    let r = PrintOptions.new().margins(PrintMargins.uniform(500.0)).printable_rect_points()
+    assert r.w >= 1.0 && r.h >= 1.0
+    assert (r.x-305.5).abs() < 0.05 && (r.y-395.5).abs() < 0.05
+}
+
+// Rune 4db55851, rune/src/share/tests.rs.
+test "share requires content beyond the title" {
+    assert Share.new().is_empty()
+    assert Share.new().title("Only title").is_empty()
+    assert Share.new().text("").url("").is_empty()
+    assert !Share.new().text("hello").is_empty()
+    assert !Share.new().url("https://example.com/").is_empty()
+    assert !Share.new().file("notes.pdf").is_empty()
+    assert !Share.new().text(" ").is_empty()
+    assert !Share.new().file("").is_empty()
+}
+
+test "share replaces optional fields and appends files in order" {
+    let s = Share.new().title("Notes").text("old").file("a.pdf").text("").file("b.pdf")
+    assert s.title is .Some(title) && title == "Notes"
+    assert s.text is .Some(body) && body.is_empty()
+    assert s.url.is_none()
+    assert s.files.len() == 2 && s.files[0] == "a.pdf" && s.files[1] == "b.pdf"
+}
+
+test "share ignores premature and stale answers and preserves the first sheet on busy" {
+    let s = ShareState {}
+    s.shown()
+    assert !s.showing && s.refused("no").is_none()
+    assert s.asked(PendingShare { id:1,share:Share.new().text("hello"),anchor:.Point(4.0,8.0) }).is_none()
+    assert s.answered(ShareAnswer { id:1,result:.Ok(.None) }).is_none()
+    s.shown()
+    assert s.answered(ShareAnswer { id:99,result:.Ok(.None) }).is_none()
+    let .Some(busy) = s.asked(PendingShare { id:2,share:Share.new(),anchor:.Key("share") }) else { assert false; return }
+    assert busy.id == 2 && busy.result is .Err(.Busy)
+    let .Some(cancel) = s.answered(ShareAnswer { id:1,result:.Ok(.None) }) else { assert false; return }
+    assert cancel.id == 1 && cancel.result is .Ok(.None)
+    assert !s.showing && s.pending.is_none()
+}
+
+test "share rejects empty requests and clears refused requests" {
+    let s = ShareState {}
+    let .Some(empty) = s.asked(PendingShare { id:1,share:Share.new(),anchor:.Key("share") }) else { assert false; return }
+    assert empty.result is .Err(.Empty)
+    assert s.asked(PendingShare { id:2,share:Share.new().file("notes.pdf"),anchor:.Key("share") }).is_none()
+    let .Some(no) = s.refused("nope") else { assert false; return }
+    assert no.id == 2 && s.pending.is_none()
+    assert no.result is .Err(e) && e.message() == "sharing is unsupported: nope"
+}
+
+test "share host takes once and delivers only the first matching answer next frame" {
+    let s = Sharing.new()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,120.0))
+    let id = s.request(Share.new().file("notes.pdf"),.Point(12.0,24.0))
+    assert s.is_requested()
+    let .Some(sheet) = s.take(f) else { assert false; return }
+    assert sheet.id == id && sheet.share.files[0] == "notes.pdf"
+    assert sheet.anchor is .Some(r) && r.x == 12.0 && r.y == 24.0 && r.w == 0.0 && r.h == 0.0
+    assert !s.is_requested() && s.take(f).is_none()
+    s.send(ShareAnswer { id,result:.Ok(.Some("Mail")) })
+    s.send(ShareAnswer { id,result:.Ok(.None) })
+    assert s.has_answers()
+    let busy = s.request(Share.new().text("second"),.Key("share"))
+    let answers = s.take_answers()
+    assert answers.len() == 2 && answers[0].id == busy && answers[0].result is .Err(.Busy)
+    assert answers[1].id == id && answers[1].result is .Ok(.Some(service)) && service == "Mail"
+    assert !s.has_answers() && s.take_answers().is_empty()
+    assert s.resolve(.Ok(.None)) is .Err(.Failed(why)) && why == "no share sheet is open"
+}
+
+test "missing anchor overlay refusal and late replies after teardown" {
+    let s = Sharing.new()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,120.0))
+    let first = s.request(Share.new().text("one"),.Key("missing"))
+    assert s.take(f) is .Some(shown) && shown.anchor.is_none()
+    s.drop_all()
+    let second = s.request(Share.new().text("two"),.Key("other"))
+    assert second != first && s.take(f).is_some()
+    s.send(ShareAnswer { id:first,result:.Ok(.None) })
+    assert s.take_answers().is_empty()
+    s.dismiss()
+    s.dismiss()
+    let overlay = s.request(Share.new().text("three"),.Key("other"),true)
+    assert !s.is_requested()
+    let answers = s.take_answers()
+    assert answers.len() == 2 && answers[0].id == second && answers[0].result is .Ok(.None)
+    assert answers[1].id == overlay && answers[1].result is .Err(.Unsupported(_))
+}
+
+// Rune 4db55851, rune/src/print/tests.rs.
+test "Linux print portal uses portrait media dimensions with oriented margins" {
+    assert !has_display_env(.None,.Some("")) && has_display_env(.Some(":0"),.None)
+    assert has_display_env(.None,.Some("wayland-0"))
+    let opts = PrintOptions.new().job_name("\u{2003}Recovery Codes\u{3000}").paper_size(.A4).orientation(.Landscape).copies(2)
+    let settings = portal_print_settings(opts)
+    assert settings == [("orientation","landscape"),("n-copies","2")]
+    let setup = PortalPageSetup.from_options(opts)
+    assert setup.ppd_name == "A4" && setup.orientation == "landscape"
+    assert (setup.width_mm-210.0).abs() < 0.1 && (setup.height_mm-297.0).abs() < 0.1
+    assert (setup.margin_left_mm-12.7).abs() < 0.0001
+    assert classify_portal_response(0) is .Ok(.Submitted)
+    assert classify_portal_response(1) is .Ok(.Cancelled)
+    assert classify_portal_response(2) is .Err(.Failed(msg)) && msg == "XDG Print portal failed with status 2"
+    assert build_lp_args(opts,"/tmp/job.pdf") == ["-t","Recovery Codes","-n","2","-o","media=A4","-o","landscape","--","/tmp/job.pdf"]
+    assert build_lpr_args(opts,"/tmp/job.pdf") == ["-T","Recovery Codes","-#","2","-o","landscape","--","/tmp/job.pdf"]
+    let custom = PrintOptions.new().paper_size(.Custom { width_pt:720.7,height_pt:99.1 })
+    assert build_lp_args(custom,"-a b.pdf") == ["-t","Document","-n","1","-o","media=Custom.99x721pt","--","-a b.pdf"]
+}
+
+test "print page rejects invalid dimensions overflow and incomplete pixels" {
+    assert PrintPage.from_rgba(0,4,[]) is .Err(.Invalid(_))
+    assert PrintPage.from_rgba(std.u32.MAX,std.u32.MAX,[]) is .Err(.Invalid(reason)) && reason == "print page dimensions overflow"
+    assert PrintPage.from_rgba(2,2,Vec.filled<u8>(12,0)) is .Err(.Invalid(why)) && why == "print page RGBA length 12 does not match 2x2x4 (16)"
+    let .Ok(page) = PrintPage.from_rgba(1,1,[10,20,30,255]) else { assert false; return }
+    assert page.width() == 1 && page.height() == 1 && page.rgba()[2] == 30
+}
+
+// Rune 4db55851, rune/src/print/tests.rs web_page_css_and_html_wrapping.
+test "web print wraps fragments and preserves existing document titles and Unicode offsets" {
+    let options = PrintOptions.new().job_name("Codes <A & B>").orientation(.Landscape).margins(PrintMargins.uniform(18.0))
+    let css = build_page_css(options)
+    assert css.starts_with("@page { size: 792.00pt 612.00pt; margin: 18.00pt 18.00pt 18.00pt 18.00pt; }")
+    assert escape_html("'\" & β") == "&#39;&quot; &amp; β"
+    let fragment = build_html_document("<p>Hi</p>",options)
+    assert fragment.contains("<title>Codes &lt;A &amp; B&gt;</title><style data-rune-print>")
+    assert fragment.ends_with("<body><p>Hi</p></body></html>")
+    let doc = build_html_document("<HTML><head><title>γ</title></HeAd><body>Y</body></HTML>",options)
+    assert doc.starts_with("<HTML><head><title>γ</title><style data-rune-print>")
+    assert doc.ends_with("</style></HeAd><body>Y</body></HTML>")
+    let headless = build_html_document("<HtMl lang='en'>body</html>",options)
+    assert headless.starts_with("<style data-rune-print>") && headless.ends_with("</style><HtMl lang='en'>body</html>")
+}
+
+priv fn request_again_on_share_cancel(mut s: Sharing, answer: ShareAnswer) {
+    assert answer.result is .Ok(.None)
+    let _ = s.request(Share.new().text("again"),.Key("share"))
+}
+
+test "window teardown bounds recursive share requests and ignores stale host answers" {
+    let s = Sharing.new()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,120.0))
+    let first = s.request(Share.new().text("first"),.Key("share"))
+    assert s.take(f).is_some()
+    s.cancel_shares(request_again_on_share_cancel)
+    assert !s.is_requested() && s.take_answers().is_empty()
+    let next = s.request(Share.new().text("next"),.Key("share"))
+    assert next == first+65 && s.take(f).is_some()
+    s.send(ShareAnswer { id:first,result:.Ok(.Some("Mail")) })
+    assert s.take_answers().is_empty()
+    s.dismiss()
+    let answers = s.take_answers()
+    assert answers.len() == 1 && answers[0].id == next && answers[0].result is .Ok(.None)
+}
+
+test "share cancellation drains already resolved callbacks before a waiting request" {
+    let s = Sharing.new()
+    let first = s.request(Share.new().text("one"),.Key("share"))
+    assert s.resolve(.Ok(.Some("Mail"))).is_ok()
+    let second = s.request(Share.new().text("two"),.Key("share"))
+    let seen: Vec<u64> = []
+    s.cancel_shares { (mut host: Sharing, answer: ShareAnswer) -> () =>
+        assert !host.is_requested()
+        if answer.id == first { assert answer.result is .Ok(.Some(service)) && service == "Mail" }
+        else { assert answer.result is .Ok(.None) }
+        seen.push(answer.id)
+    }
+    assert seen == [first,second] && s.take_answers().is_empty()
+}

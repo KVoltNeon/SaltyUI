@@ -56,8 +56,12 @@ Keep the document small and give it only controls the app permits an editor to r
 | --- | --- |
 | `Spacing` | Set gap and padding to 0 through 64 whole DIPs on a row, column, stack, toolbar or grid. |
 | `Move` | Append a non-root subtree to an identified group of those same kinds. Detaching before lookup makes self and descendant destinations unreachable. |
+| `MoveChild` | Reorder an identified direct child within its parent. The zero-based index must be less than the child count. |
+| `InsertChild` | Move an existing child to a group at an optional zero-based index. Omit the index with `.None` to append. An index equal to the original child count also appends. |
 | `Label` | Replace text, a badge caption or a simple button's name with a nonblank string up to 256 bytes. |
 | `Button` | Select a registered choice for a text or icon button. |
+
+A batch that only repeats existing spacing, labels or positions with `Spacing`, `Label`, `Move`, `MoveChild` or `InsertChild` keeps its revision.
 
 An edit names its target and any destination or choice with a nonblank string of up to 96 bytes. NUL is invalid. A batch has schema 1, the exact base revision and 1 to 32 ordered operations. The tree can contain up to 512 nodes and 24 levels below its root. The surface validates the source, applies edits to a bounded copy and calls `View.issue()` on the result. A failed child lookup, invalid move, duplicate sibling or unavailable choice discards the entire copy.
 

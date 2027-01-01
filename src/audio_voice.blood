@@ -1,0 +1,528 @@
+namespace salty
+
+// Rune Media AV 4db55851 voice/mod.rs and voice/machine.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Eq)
+pub enum VoiceState { Stopped, Starting, Running, Rebuilding, Interrupted, Failed(str) }
+
+@derive(Eq)
+pub enum VoiceEvent {
+    Started
+    Stopped
+    DeviceChanged
+    Interrupted
+    InterruptionEnded(bool)
+    MediaServerReset
+    Failed(str)
+}
+
+/// DeviceChanged takes monotonic nanoseconds. SettleDue takes the timer's
+/// attempt and the current monotonic time, even if the timer fired late.
+pub enum VoiceInput {
+    Start
+    Stop
+    StartSucceeded
+    StartFailed(str)
+    DeviceChanged(u64)
+    SettleDue(u32,u64)
+    InterruptionBegan
+    InterruptionEnded(bool)
+    MediaServerReset
+    EnterBackground
+    EnterForeground
+    SyncMute
+    SyncEchoCancellation
+    Shutdown
+}
+
+@derive(Eq)
+pub enum VoiceEffect {
+    StartDevice
+    StopDevice
+    RebuildDevice
+    DisposeDevice
+    ApplyMute
+    ApplyEchoCancellation
+    WaitUntil(u64)
+    Emit(VoiceEvent)
+}
+
+/// Pure duplex control state. The caller executes effects in order, outside
+/// the state lock, and feeds device results back through step.
+pub struct VoiceMachine {
+    priv phase: VoiceState = .Stopped
+    priv attempt: u32 = 0
+    priv due: Option<u64> = .None
+    priv server_reset: bool = false
+}
+
+pub fn VoiceMachine.state(v: VoiceMachine) -> VoiceState { v.phase.clone() }
+
+pub fn VoiceMachine.settle_deadline(v: VoiceMachine) -> Option<(u32,u64)> {
+    if v.phase == .Rebuilding && v.due is .Some(time) { return .Some((v.attempt,time)) }
+    .None
+}
+
+priv fn VoiceMachine.next_attempt(mut v: VoiceMachine) {
+    v.attempt = if v.attempt == std.u32.MAX { 0 } else { v.attempt+1 }
+}
+
+pub fn VoiceMachine.step(mut v: VoiceMachine, input: VoiceInput, settle_delay_ns: u64 = 200000000) -> Vec<VoiceEffect> {
+    let live = v.phase == .Running || v.phase == .Starting
+    let active = live || v.phase == .Rebuilding
+    match input {
+        .Start => {
+            if active { return [] }
+            v.phase = .Starting
+            return [.StartDevice]
+        }
+        .Stop => {
+            if v.phase == .Stopped { return [] }
+            let failed = v.phase is .Failed(_)
+            v.phase = .Stopped
+            if failed { return [.Emit(.Stopped)] }
+            return [.StopDevice,.Emit(.Stopped)]
+        }
+        .StartSucceeded => {
+            if v.phase == .Starting {
+                v.phase = .Running
+                return [.Emit(.Started)]
+            }
+            if v.phase == .Rebuilding && v.due.is_none() {
+                v.phase = .Running
+                if v.server_reset { return [.Emit(.MediaServerReset)] }
+                return [.Emit(.DeviceChanged)]
+            }
+        }
+        .StartFailed(reason) => {
+            if v.phase == .Starting || v.phase == .Rebuilding {
+                v.phase = .Failed(reason.clone())
+                return [.Emit(.Failed(reason.clone()))]
+            }
+        }
+        .DeviceChanged(now) => {
+            if !active { return [] }
+            // A route change during a reset retains the original rebuild reason.
+            if live { v.server_reset = false }
+            v.next_attempt()
+            v.phase = .Rebuilding
+            let due = now.saturating_add(settle_delay_ns)
+            v.due = .Some(due)
+            return [.WaitUntil(due)]
+        }
+        .SettleDue(fired,now) => {
+            if v.settle_deadline() is .Some((attempt,due)) && fired == attempt && now >= due {
+                v.due = .None
+                return [.RebuildDevice]
+            }
+        }
+        .InterruptionBegan => {
+            if active {
+                v.phase = .Interrupted
+                return [.StopDevice,.Emit(.Interrupted)]
+            }
+        }
+        .InterruptionEnded(resume) => {
+            if v.phase != .Interrupted { return [] }
+            if resume {
+                v.phase = .Starting
+                return [.Emit(.InterruptionEnded(true)),.StartDevice]
+            }
+            v.phase = .Stopped
+            return [.Emit(.InterruptionEnded(false))]
+        }
+        .MediaServerReset => {
+            if active {
+                v.next_attempt()
+                v.phase = .Rebuilding
+                v.server_reset = true
+                v.due = .None
+                return [.RebuildDevice]
+            }
+            if v.phase == .Interrupted {
+                v.phase = .Stopped
+                return [.DisposeDevice,.Emit(.MediaServerReset)]
+            }
+            return [.DisposeDevice]
+        }
+        .EnterBackground => {}
+        .EnterForeground => {}
+        .SyncMute => { if live { return [.ApplyMute] } }
+        .SyncEchoCancellation => { if live { return [.ApplyEchoCancellation] } }
+        .Shutdown => {
+            v.phase = .Stopped
+            return [.DisposeDevice]
+        }
+    }
+    []
+}
+
+/// Duplex PCM configuration. Buffer durations use monotonic nanoseconds.
+pub struct VoiceSpec {
+    pub sample_rate: u32 = 48000
+    pub channels: u16 = 1
+    pub echo_cancellation: bool = true
+    pub muted: bool = false
+    pub mic_buffer_ns: u64 = 500000000
+    pub speaker_buffer_ns: u64 = 2000000000
+}
+
+@derive(Eq)
+pub enum VoiceError { InvalidSpec(str) }
+
+pub struct ValidatedVoiceSpec {
+    pub sample_rate: u32
+    pub channels: u16
+    pub echo_cancellation: bool
+    pub muted: bool
+    pub mic_frames: u64
+    pub speaker_frames: u64
+}
+
+priv fn voice_buffer_frames(spec: VoiceSpec, ns: u64, max_samples: u64) -> u64 {
+    // Clamp before multiplying so even the largest input fits u64.
+    let bounded = std.num.clamp(ns,50000000,10000000000)
+    let frames = (bounded*spec.sample_rate.to_u64()+999999999)/1000000000
+    std.num.min(frames,max_samples/spec.channels.to_u64())
+}
+
+pub fn VoiceSpec.validate(spec: VoiceSpec) -> Result<ValidatedVoiceSpec,VoiceError> {
+    let rate = spec.sample_rate
+    let channels = spec.channels
+    if rate < 8000 || rate > 192000 {
+        return .Err(.InvalidSpec("sample rate $rate Hz is outside 8000..=192000 Hz"))
+    }
+    if channels < 1 || channels > 2 {
+        return .Err(.InvalidSpec("channel count $channels is outside 1..=2"))
+    }
+    .Ok(ValidatedVoiceSpec {
+        sample_rate: rate, channels, echo_cancellation: spec.echo_cancellation, muted: spec.muted,
+        mic_frames: voice_buffer_frames(spec,spec.mic_buffer_ns,1048576),
+        speaker_frames: voice_buffer_frames(spec,spec.speaker_buffer_ns,4194304)
+    })
+}
+
+// Rune Media AV 4db55851 voice/{mod,ring,fake}.rs.
+@derive(Copy, Eq)
+pub enum VoicePushError { Closed, Unaligned, Full }
+
+// Single-owner counterpart to Rune's SPSC ring. Only complete frames
+// enter the queue, and each transfer spans at most two contiguous ranges.
+priv struct VoiceRing {
+    priv rate: u32
+    priv width: u64
+    priv slots: Vec<f32>
+    priv head: u64 = 0
+    priv queued: u64 = 0
+    priv closed: bool = false
+}
+
+priv fn voice_ring(config: ValidatedVoiceSpec, minimum: u64) -> VoiceRing {
+    let capacity = 1u64
+    while capacity < minimum { capacity *= 2 }
+    let width = config.channels.to_u64()
+    VoiceRing { rate: config.sample_rate, width, slots: Vec.filled<f32>(capacity*width,0.0) }
+}
+
+priv fn VoiceRing.capacity_frames(s: VoiceRing) -> u64 { s.slots.len()/s.width }
+
+priv fn VoiceRing.append(mut s: VoiceRing, samples: [f32], frames: u64) {
+    let size = s.slots.len()
+    let start = ((s.head+s.queued)*s.width)%size
+    let count = frames*s.width
+    let first = std.num.min(count,size-start)
+    let _ = std.slice.copy_from(mut s.slots[start..start+first],samples[..first])
+    if first < count {
+        let _ = std.slice.copy_from(mut s.slots[..count-first],samples[first..count])
+    }
+    s.queued += frames
+}
+
+priv fn VoiceRing.discard(mut s: VoiceRing, frames: u64) {
+    s.head = (s.head+frames)%s.capacity_frames()
+    s.queued -= frames
+}
+
+priv fn VoiceRing.pop(mut s: VoiceRing, mut dst: [f32]) -> u64 {
+    let frames = std.num.min(dst.len()/s.width,s.queued)
+    let filled = frames*s.width
+    let start = s.head*s.width
+    let first = std.num.min(filled,s.slots.len()-start)
+    let _ = std.slice.copy_from(mut dst[..first],s.slots[start..start+first])
+    if first < filled {
+        let _ = std.slice.copy_from(mut dst[first..filled],s.slots[..filled-first])
+    }
+    s.discard(frames)
+    frames
+}
+
+/// Fake output callback and speaker endpoint share a single owner.
+pub struct VoiceSpeaker {
+    priv ring: VoiceRing
+    priv played: u64 = 0
+}
+
+pub fn VoiceSpeaker.open_fake(spec: VoiceSpec) -> Result<VoiceSpeaker,VoiceError> {
+    let config = spec.validate()?
+    .Ok(VoiceSpeaker { ring: voice_ring(config,config.speaker_frames) })
+}
+
+pub fn VoiceSpeaker.sample_rate(s: VoiceSpeaker) -> u32 { s.ring.rate }
+pub fn VoiceSpeaker.channels(s: VoiceSpeaker) -> u16 { s.ring.width.to_u16() }
+pub fn VoiceSpeaker.capacity_frames(s: VoiceSpeaker) -> u64 { s.ring.capacity_frames() }
+pub fn VoiceSpeaker.queued_frames(s: VoiceSpeaker) -> u64 { s.ring.queued }
+pub fn VoiceSpeaker.free_frames(s: VoiceSpeaker) -> u64 { s.capacity_frames()-s.ring.queued }
+pub fn VoiceSpeaker.played_frames(s: VoiceSpeaker) -> u64 { s.played }
+pub fn VoiceSpeaker.is_closed(s: VoiceSpeaker) -> bool { s.ring.closed }
+
+pub fn VoiceSpeaker.push(mut s: VoiceSpeaker, samples: [f32]) -> Result<u64,VoicePushError> {
+    if s.ring.closed { return .Err(.Closed) }
+    if samples.len()%s.ring.width != 0 { return .Err(.Unaligned) }
+    if samples.len() == 0 { return .Ok(0) }
+    let frames = std.num.min(samples.len()/s.ring.width,s.free_frames())
+    if frames == 0 { return .Err(.Full) }
+    s.ring.append(samples,frames)
+    .Ok(frames)
+}
+
+pub fn VoiceSpeaker.clear(mut s: VoiceSpeaker) { s.ring.queued = 0 }
+
+pub fn VoiceSpeaker.close(mut s: VoiceSpeaker) {
+    s.clear()
+    s.ring.closed = true
+}
+
+/// Underrun samples and incomplete trailing frames are silenced.
+pub fn VoiceSpeaker.drain_speaker(mut s: VoiceSpeaker, mut dst: [f32]) -> u64 {
+    let frames = s.ring.pop(mut dst)
+    for i in (frames*s.ring.width)..dst.len() { dst[i] = 0.0 }
+    s.played += frames
+    frames
+}
+
+/// Fake interleaved microphone capture. Overflow keeps the newest frames.
+pub struct VoiceMic {
+    priv ring: VoiceRing
+    priv silent: bool
+    priv dropped: u64 = 0
+}
+
+pub fn VoiceMic.open_fake(spec: VoiceSpec) -> Result<VoiceMic,VoiceError> {
+    let config = spec.validate()?
+    .Ok(VoiceMic { ring: voice_ring(config,config.mic_frames), silent: config.muted })
+}
+
+pub fn VoiceMic.sample_rate(m: VoiceMic) -> u32 { m.ring.rate }
+pub fn VoiceMic.channels(m: VoiceMic) -> u16 { m.ring.width.to_u16() }
+pub fn VoiceMic.capacity_frames(m: VoiceMic) -> u64 { m.ring.capacity_frames() }
+pub fn VoiceMic.available_frames(m: VoiceMic) -> u64 { m.ring.queued }
+pub fn VoiceMic.dropped_frames(m: VoiceMic) -> u64 { m.dropped }
+pub fn VoiceMic.is_closed(m: VoiceMic) -> bool { m.ring.closed }
+pub fn VoiceMic.close(mut m: VoiceMic) { m.ring.closed = true }
+pub fn VoiceMic.set_muted(mut m: VoiceMic, muted: bool) { m.silent = muted }
+
+priv fn mic_capture(mut m: VoiceMic, samples: [f32]) -> u64 {
+    let total = samples.len()/m.ring.width
+    let capacity = m.capacity_frames()
+    let frames = std.num.min(total,capacity)
+    let skip = (total-frames)*m.ring.width
+    let remove = (m.ring.queued+frames).saturating_sub(capacity)
+    m.ring.discard(remove)
+    m.dropped += total-frames+remove
+    m.ring.append(samples[skip..],frames)
+    frames
+}
+
+pub fn VoiceMic.push_mic(mut m: VoiceMic, samples: [f32]) -> u64 {
+    if m.ring.closed { return 0 }
+    if !m.silent { return mic_capture(mut m,samples) }
+    // Rune's muted fake callback submits 256-sample chunks, so even
+    // oversized muted writes count each accepted chunk before overflow.
+    let zeros = [0.0f32;256]
+    let remaining = samples.len()-samples.len()%m.ring.width
+    let written = 0u64
+    while remaining > 0 {
+        let count = std.num.min(remaining,256)
+        written += mic_capture(mut m,zeros[..count])
+        remaining -= count
+    }
+    written
+}
+
+pub fn VoiceMic.read(mut m: VoiceMic, mut dst: [f32]) -> u64 {
+    m.ring.pop(mut dst)
+}
+
+pub fn VoiceMic.clear(mut m: VoiceMic) -> u64 {
+    let skipped = m.ring.queued
+    m.ring.discard(skipped)
+    skipped
+}
+
+// Rune 4db55851 rune-media-av/src/recorder/{control,container,pcm,meter}.rs.
+@derive(Copy, Eq)
+pub enum RecorderState { Idle, Recording, Paused, Stopped }
+
+@derive(Copy)
+pub struct Level {
+    priv peak: f32 = -160.0
+    priv rms: f32 = -160.0
+}
+
+pub fn Level.peak_db(l: Level) -> f32 { l.peak }
+pub fn Level.rms_db(l: Level) -> f32 { l.rms }
+pub fn Level.meter(l: Level) -> f32 { std.num.clamp((l.rms+60.0)/60.0,0.0,1.0) }
+
+pub struct AudioRecording {
+    pub path: str = ""
+    pub duration: f64
+    pub bytes: Option<Vec<u8>>
+}
+
+/// In-memory WAV capture from caller-supplied interleaved PCM blocks.
+/// The same validated rate and channels can be used with VoiceMic.
+pub struct Recorder {
+    priv rate: u32
+    priv channels: u16
+    priv phase: RecorderState = .Idle
+    priv frames: u64 = 0
+    priv data: Vec<u8> = []
+    priv peak: f64 = -160.0
+    priv mean_square: f64 = 0.0
+    priv raw: Level = .{}
+}
+
+pub fn Recorder.to_memory(spec: VoiceSpec = .{}) -> Result<Recorder,VoiceError> {
+    let config = spec.validate()?
+    .Ok(Recorder { rate:config.sample_rate,channels:config.channels })
+}
+
+pub fn Recorder.state(r: Recorder) -> RecorderState { r.phase }
+pub fn Recorder.is_recording(r: Recorder) -> bool { r.phase == .Recording }
+pub fn Recorder.elapsed(r: Recorder) -> f64 { r.frames.to_f64()/r.rate.to_f64() }
+
+pub fn Recorder.start(mut r: Recorder) {
+    if r.phase == .Recording || r.phase == .Paused { return }
+    r.phase = .Recording
+    r.frames = 0
+    r.data = Vec.filled<u8>(44,0)
+    r.mean_square = 0.0
+    r.peak = -160.0
+    r.raw = .{}
+}
+
+pub fn Recorder.pause(mut r: Recorder) {
+    if r.phase == .Recording {
+        r.phase = .Paused
+        r.mean_square = 0.0
+        r.peak = -160.0
+        r.raw = .{}
+    }
+}
+
+pub fn Recorder.resume(mut r: Recorder) {
+    if r.phase == .Paused { r.phase = .Recording }
+}
+
+pub fn Recorder.cancel(mut r: Recorder) {
+    if r.phase == .Recording || r.phase == .Paused {
+        r.data = []
+        r.phase = .Idle
+    }
+}
+
+priv fn recorder_db(value: f64, factor: f64) -> f64 {
+    if value > 0.0 { std.num.max(-160.0,factor*value.log10()) } else { -160.0 }
+}
+
+priv fn recorder_level(peak: f64, ms: f64) -> Level {
+    Level { peak:std.num.min(0.0,peak).to_f32(), rms:std.num.min(0.0,recorder_db(ms,10.0)).to_f32() }
+}
+
+pub fn Recorder.level(r: Recorder) -> Level {
+    if r.is_recording() { recorder_level(r.peak,r.mean_square) } else { Level {} }
+}
+
+pub fn Recorder.raw_level(r: Recorder) -> Level {
+    if r.is_recording() { r.raw } else { Level {} }
+}
+
+/// Consume only complete frames. Paused blocks contribute neither time nor data.
+pub fn Recorder.write_pcm(mut r: Recorder, samples: [f32]) -> Result<u64,str> {
+    let frames = samples.len()/r.channels.to_u64()
+    if !r.is_recording() || frames == 0 { return .Ok(0) }
+    let count = frames*r.channels.to_u64()
+    if count > (4294967295u64-(r.data.len()-8))/2 {
+        return .Err("the recording is too long for a WAV file")
+    }
+    let peak = 0.0f64
+    let sum = 0.0f64
+    for i in 0..count {
+        let sample = if samples[i].is_finite() { samples[i] } else { 0.0f32 }
+        let value = sample.to_f64()
+        peak = std.num.max(peak,value.abs())
+        sum += value*value
+        let scaled = (std.num.clamp(sample,-1.0,1.0)*32767.0).round().to_i32()
+        let bits = (scaled+65536).to_u32() & 65535
+        r.data.push((bits & 255).to_u8())
+        r.data.push((bits >> 8).to_u8())
+    }
+    let dt = frames.to_f64()/r.rate.to_f64()
+    let ms = sum/count.to_f64()
+    let tau = if ms > r.mean_square { 0.03f64 } else { 0.3f64 }
+    r.mean_square += (ms-r.mean_square)*(1.0-(-dt/tau).exp())
+    let db = recorder_db(peak,20.0)
+    r.peak = std.num.max(db,r.peak-20.0*dt)
+    r.raw = recorder_level(db,ms)
+    r.frames += frames
+    .Ok(frames)
+}
+
+priv fn wav_word(mut data: Vec<u8>, at: u64, value: u32) {
+    data[at] = (value & 255).to_u8()
+    data[at+1] = ((value >> 8) & 255).to_u8()
+    data[at+2] = ((value >> 16) & 255).to_u8()
+    data[at+3] = (value >> 24).to_u8()
+}
+
+pub fn Recorder.stop(mut r: Recorder) -> Result<AudioRecording,str> {
+    if r.phase != .Recording && r.phase != .Paused { return .Err("not recording") }
+    let bytes: Vec<u8> = []
+    std.mem.swap(mut bytes,mut r.data)
+    let size = (bytes.len()-44).to_u32()
+    let align = r.channels.to_u32()*2
+    wav_word(mut bytes,0,0x46464952)
+    wav_word(mut bytes,4,36+size)
+    wav_word(mut bytes,8,0x45564157)
+    wav_word(mut bytes,12,0x20746d66)
+    wav_word(mut bytes,16,16)
+    wav_word(mut bytes,20,1 | (r.channels.to_u32() << 16))
+    wav_word(mut bytes,24,r.rate)
+    wav_word(mut bytes,28,r.rate*align)
+    wav_word(mut bytes,32,align | (16u32 << 16))
+    wav_word(mut bytes,36,0x61746164)
+    wav_word(mut bytes,40,size)
+    r.phase = .Stopped
+    .Ok(AudioRecording { duration:r.elapsed(),bytes:.Some(move bytes) })
+}
+
+/// Drain whole frames in Rune's 4096-sample recorder blocks. A paused drain
+/// discards queued input so it cannot appear in the next recording interval.
+pub fn Recorder.drain_stream(mut r: Recorder, mut mic: VoiceMic) -> Result<u64,str> {
+    if mic.channels() != r.channels || mic.sample_rate() != r.rate {
+        return .Err("microphone format does not match recording")
+    }
+    if r.phase == .Paused {
+        let _ = mic.clear()
+        return .Ok(0)
+    }
+    if !r.is_recording() { return .Err("not recording") }
+    let scratch = [0.0f32;4096]
+    let written = 0u64
+    while mic.available_frames() != 0 {
+        let frames = mic.read(mut scratch)
+        let count = r.write_pcm(scratch[..frames*r.channels.to_u64()])?
+        written += count
+    }
+    .Ok(written)
+}

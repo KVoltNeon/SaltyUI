@@ -24,6 +24,7 @@ _Static_assert(sizeof(SuiEvent) == 48, "Packet ABI");
 @property(nonatomic, copy) NSString *marked;
 @property(nonatomic) NSRange markedSelection;
 @property(nonatomic) BOOL controlClick;
+- (void)clearMarkedText;
 @property(nonatomic, strong) NSTrackingArea *tracker;
 @property(nonatomic, strong) CALayer *surface;
 @property(nonatomic) CGContextRef drawing;
@@ -39,6 +40,18 @@ static NSMutableDictionary<NSNumber *, NSWindow *> *windows;
 static NSMutableArray<SuiMessage *> *queue;
 static uint64_t nextToken;
 static BOOL waiting;
+static BOOL pendingLaunchActivation;
+
+// Rune defers launch activation until a window has actually been ordered in.
+// Only launch may fall back to ignoring other apps after cooperative activation.
+static void activateForFocus(void) {
+    BOOL launch = pendingLaunchActivation;
+    pendingLaunchActivation = NO;
+    if (launch && NSApp.active) return;
+    if (@available(macOS 14.0, *)) [NSApp activate];
+    else if (!launch) [NSApp activateIgnoringOtherApps:NO];
+    if (launch && !NSApp.active) [NSApp activateIgnoringOtherApps:YES];
+}
 
 static SuiView *viewFor(uint64_t token) {
     return (SuiView *)windows[@(token)].contentView;
@@ -62,11 +75,11 @@ static uint32_t modifiers(NSEventModifierFlags f) {
            ((f & NSEventModifierFlagOption) ? 4 : 0);
 }
 
-static void enqueue(SuiView *view, uint32_t kind, uint64_t key,
-                    NSPoint point, float delta, NSString *text) {
+static void enqueueWithFlags(SuiView *view, uint32_t kind, uint64_t key, NSPoint point,
+                             float delta, NSString *text, NSEventModifierFlags flags) {
     if (!view || !view.token || !view.window) return;
     NSSize size = view.bounds.size;
-    SuiEvent packet = {view.token, key, kind, modifiers(NSEvent.modifierFlags),
+    SuiEvent packet = {view.token, key, kind, modifiers(flags),
                        point.x, point.y, size.width, size.height,
                        view.window.backingScaleFactor, delta};
     SuiMessage *tail = queue.lastObject;
@@ -87,6 +100,13 @@ static void enqueue(SuiView *view, uint32_t kind, uint64_t key,
                                        windowNumber:0 context:nil subtype:0 data1:0 data2:0];
         [NSApp postEvent:wake atStart:YES];
     }
+}
+
+// Delegate callbacks without an originating input event use the current flags.
+// Pointer and keyboard callbacks preserve the snapshot taken at event creation.
+static void enqueue(SuiView *view, uint32_t kind, uint64_t key,
+                    NSPoint point, float delta, NSString *text) {
+    enqueueWithFlags(view, kind, key, point, delta, text, NSEvent.modifierFlags);
 }
 
 static uint64_t keyFor(NSEvent *event) {
@@ -133,6 +153,19 @@ static NSString *plain(id value) {
     return [value isKindOfClass:NSAttributedString.class] ? [value string] : value;
 }
 
+// AppKit can deliver command characters through insertText. Rune accepts
+// line breaks only within content and rejects other C0 and C1 controls.
+static BOOL textInsertion(NSString *string) {
+    BOOL lineBreak = NO;
+    for (NSUInteger i = 0; i < string.length; ++i) {
+        unichar c = [string characterAtIndex:i];
+        if (c == '\n' || c == '\r') lineBreak = YES;
+        else if (c < 32 || (c >= 127 && c <= 159)) return NO;
+    }
+    return string.length && (!lineBreak ||
+        [string stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length);
+}
+
 @implementation SuiView
 - (BOOL)isFlipped { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
@@ -154,8 +187,8 @@ static NSString *plain(id value) {
 }
 - (void)windowDidResignKey:(NSNotification *)notification {
     self.controlClick = NO;
+    [self clearMarkedText];
     [self.inputContext discardMarkedText];
-    [self unmarkText];
     enqueue(self, CANCEL_POINTER, 0, NSZeroPoint, 0, nil);
     enqueue(self, FOCUS_OUT, 0, NSZeroPoint, 0, nil);
 }
@@ -175,7 +208,7 @@ static NSString *plain(id value) {
         key = 1;
         delta /= 40.0;
     }
-    enqueue(self, kind, key, p, delta, nil);
+    enqueueWithFlags(self, kind, key, p, delta, nil, event.modifierFlags);
 }
 - (void)mouseDown:(NSEvent *)e {
     self.controlClick = (e.modifierFlags & NSEventModifierFlagControl) != 0;
@@ -188,24 +221,38 @@ static NSString *plain(id value) {
 }
 - (void)rightMouseDown:(NSEvent *)e { [self pointer:e kind:POINTER_DOWN button:2]; }
 - (void)rightMouseUp:(NSEvent *)e { [self pointer:e kind:POINTER_UP button:2]; }
+- (void)otherMouse:(NSEvent *)e kind:(uint32_t)kind {
+    // Match the desktop packet numbers for middle, back and forward.
+    switch (e.buttonNumber) {
+        case 2: [self pointer:e kind:kind button:3]; break;
+        case 3: [self pointer:e kind:kind button:8]; break;
+        case 4: [self pointer:e kind:kind button:9]; break;
+    }
+}
+- (void)otherMouseDown:(NSEvent *)e { [self otherMouse:e kind:POINTER_DOWN]; }
+- (void)otherMouseUp:(NSEvent *)e { [self otherMouse:e kind:POINTER_UP]; }
 - (void)mouseMoved:(NSEvent *)e { [self pointer:e kind:POINTER_MOVE button:0]; }
 - (void)mouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 - (void)rightMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
+- (void)otherMouseDragged:(NSEvent *)e { [self mouseMoved:e]; }
 - (void)mouseExited:(NSEvent *)e { [self pointer:e kind:POINTER_LEAVE button:0]; }
 - (void)scrollWheel:(NSEvent *)e { [self pointer:e kind:WHEEL button:0]; }
 - (void)keyDown:(NSEvent *)event {
     // Candidate navigation belongs to the active input method.
-    if (!self.hasMarkedText) enqueue(self, KEY_DOWN, keyFor(event), NSZeroPoint, [event isARepeat] ? 1.0f : 0.0f, nil);
+    if (!self.hasMarkedText) {
+        enqueueWithFlags(self, KEY_DOWN, keyFor(event), NSZeroPoint,
+                         [event isARepeat] ? 1.0f : 0.0f, nil, event.modifierFlags);
+    }
     if (!(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) {
         [self interpretKeyEvents:@[event]];
     }
 }
 - (void)keyUp:(NSEvent *)event {
-    enqueue(self, KEY_UP, keyFor(event), NSZeroPoint, 0, nil);
+    enqueueWithFlags(self, KEY_UP, keyFor(event), NSZeroPoint, 0, nil, event.modifierFlags);
 }
 - (void)doCommandBySelector:(SEL)selector {
     // Editing commands travel through KEY_DOWN. Prevent a duplicate insert or alert sound.
-    if (selector == @selector(cancelOperation:)) [self unmarkText];
+    if (selector == @selector(cancelOperation:)) [self clearMarkedText];
 }
 - (BOOL)hasMarkedText { return self.marked.length > 0; }
 - (NSRange)markedRange {
@@ -226,17 +273,22 @@ static NSString *plain(id value) {
     enqueue(self, COMPOSING, key, NSZeroPoint, 0, self.marked);
 }
 - (void)unmarkText {
+    // AppKit confirms the current preedit when it unmarks without a replacement.
+    NSString *confirmed = self.marked;
+    [self clearMarkedText];
+    if (textInsertion(confirmed)) enqueue(self, TEXT_INPUT, 0, NSZeroPoint, 0, confirmed);
+}
+- (void)clearMarkedText {
     if (self.hasMarkedText) enqueue(self, COMPOSING, 0, NSZeroPoint, 0, nil);
     self.marked = nil;
     self.markedSelection = NSMakeRange(0, 0);
 }
 - (NSArray<NSAttributedStringKey> *)validAttributesForMarkedText { return @[]; }
 - (void)insertText:(id)text replacementRange:(NSRange)range {
-    [self unmarkText];
     NSString *string = plain(text);
-    if (string.length && !(string.length == 1 && [string characterAtIndex:0] < 32)) {
-        enqueue(self, TEXT_INPUT, 0, NSZeroPoint, 0, string);
-    }
+    if (!textInsertion(string)) return;
+    [self clearMarkedText];
+    enqueue(self, TEXT_INPUT, 0, NSZeroPoint, 0, string);
 }
 - (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range
                                                actualRange:(NSRangePointer)actual {
@@ -252,14 +304,30 @@ static NSString *plain(id value) {
     return [self.window convertRectToScreen:[self convertRect:r toView:nil]];
 }
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    if (![sender.draggingPasteboard availableTypeFromArray:@[NSPasteboardTypeFileURL, NSPasteboardTypeString]])
+        return NSDragOperationNone;
     return sender.draggingSourceOperationMask & NSDragOperationCopy;
 }
-- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
-    NSPoint p = [self convertPoint:sender.draggingLocation fromView:nil];
-    NSArray *urls = [sender.draggingPasteboard readObjectsForClasses:@[NSURL.class]
+- (BOOL)receiveDrop:(NSPasteboard *)board atPoint:(NSPoint)p {
+    NSArray *urls = [board readObjectsForClasses:@[NSURL.class]
         options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
-    for (NSURL *url in urls) enqueue(self, DROP_PATH, 0, p, 0, url.path);
-    return urls.count > 0;
+    BOOL accepted = NO;
+    for (NSURL *url in urls) {
+        if (!url.isFileURL || !url.path.length ||
+            (url.host.length && [url.host caseInsensitiveCompare:@"localhost"] != NSOrderedSame)) continue;
+        enqueue(self, DROP_PATH, 0, p, 0, url.path);
+        accepted = YES;
+    }
+    if (accepted) return YES;
+    NSString *text = [board stringForType:NSPasteboardTypeString];
+    if (!text.length) return NO;
+    enqueue(self, DROP_TEXT, 0, p, 0, text);
+    return YES;
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    if (!(sender.draggingSourceOperationMask & NSDragOperationCopy)) return NO;
+    NSPoint p = [self convertPoint:sender.draggingLocation fromView:nil];
+    return [self receiveDrop:sender.draggingPasteboard atPoint:p];
 }
 - (void)chooseItem:(NSMenuItem *)item { self.selectedItem = item.tag; }
 @end
@@ -291,7 +359,7 @@ int32_t sui_start(void) {
         entry.submenu = menu;
         NSApp.mainMenu = bar;
         [NSApp finishLaunching];
-        [NSApp activateIgnoringOtherApps:YES];
+        pendingLaunchActivation = YES;
         return 1;
     }
 }
@@ -320,10 +388,11 @@ uint64_t sui_open(const char *title, size_t len, int32_t width, int32_t height) 
         view.surface.frame = view.bounds;
         view.surface.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         [view.layer addSublayer:view.surface];
-        [view registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+        [view registerForDraggedTypes:@[NSPasteboardTypeFileURL, NSPasteboardTypeString]];
         [window center];
         [window makeFirstResponder:view];
         [window makeKeyAndOrderFront:nil];
+        if (pendingLaunchActivation && window.visible) activateForFocus();
         enqueue(view, PAINT_FRAME, 0, NSZeroPoint, 0, nil);
         return view.token;
     }
@@ -354,7 +423,17 @@ uint32_t sui_refresh_hz(uint64_t token) {
 void sui_window_action(uint64_t token, uint32_t action) {
     @autoreleasepool {
         NSWindow *window = windows[@(token)];
-        if (action == 1) [window miniaturize:nil]; else [window zoom:nil];
+        if (action == 3) [NSApp hide:nil];
+        else if (action == 4) [NSApp unhide:nil];
+        else if (action == 5) {
+            if (!window || NSApp.hidden) return;
+            if (window.miniaturized) [window deminiaturize:nil];
+            if (!window.visible || window.miniaturized) return;
+            activateForFocus();
+            [window makeKeyAndOrderFront:nil];
+        }
+        else if (action == 1) [window miniaturize:nil];
+        else [window zoom:nil];
     }
 }
 void sui_close(uint64_t token) {
@@ -379,6 +458,7 @@ void sui_stop(void) {
         NSApp.delegate = nil;
         NSApp.mainMenu = nil;
         delegate = nil;
+        pendingLaunchActivation = NO;
         windows = nil;
         queue = nil;
     }

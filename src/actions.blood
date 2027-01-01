@@ -103,9 +103,15 @@ priv fn accepted_press(f: Frame, e: Event) -> bool {
     e.kind == .Activate && e.data.key != 0 && (f.stepping == e.data.key || f.access.actionable(e.data.key))
 }
 
-/// Match only semantic activation. Raw pointer and key events cannot trigger it twice.
+// Numeric element keys can coincide across windows. Tape and synthetic
+// events omit the host handle and already belong to the supplied frame.
+priv fn action_window(f: Frame, e: Event) -> bool {
+    e.data.window == 0 || e.data.window == f.handle
+}
+
+/// Match only semantic activation for this window. Raw pointer and key events cannot trigger it twice.
 pub fn Frame.action<T: std.Json>(f: Frame, e: Event) -> Option<T> {
-    if !accepted_press(f,e) { return .None }
+    if !action_window(f,e) || !accepted_press(f,e) { return .None }
     if f.hold.fired {
         for target in f.holds {
             if target.key == e.data.key && f.hold.key == target.key { return try std.json.decode<T>(target.message) }
@@ -133,6 +139,7 @@ pub fn Frame.change_from<T: std.Json>(f: Frame, e: Event, action: T, current: Ch
 }
 
 priv fn resolve_change<T: std.Json>(f: Frame, e: Event, message: str, current: Change) -> Option<ActionEvent<T>> {
+    if !action_window(f,e) { return .None }
     if f.hold.fired {
         if message.is_empty() && f.action<T>(e) is .Some(action) {
             return .Some(ActionEvent<T> { action:move action,key:e.data.key,change:.Press })
@@ -172,7 +179,10 @@ priv fn resolve_change<T: std.Json>(f: Frame, e: Event, message: str, current: C
 
 priv fn bind_action(mut f: Frame, v: View, key: u64) {
     if v.message.is_empty() { return }
-    let route = Route { key, message: v.message.clone(), boolean: v.kind is .Checkbox(_) | .Switch(_) }
+    // Rune Kit ActionCommon::finish_with_shortcut builds a headless Toggle
+    // for a pressed icon. A selected plain button is still an ordinary press.
+    let toggle = (v.kind is .Icon) && v.alternate.present()
+    let route = Route { key, message: v.message.clone(), boolean: toggle || (v.kind is .Checkbox(_) | .Switch(_)) }
     if v.field_data is .Some(field) && !field.read_only && !field.masked { route.multiline = .Some(field.rows > 0) }
     if v.kind is .Slider { value, .. } { route.range = .Some(value) }
     f.routes.push(move route)
@@ -188,6 +198,7 @@ priv struct HoldTarget {
 
 @derive(Copy)
 priv struct PressHold {
+    priv pointer: HoldPointer = .Mouse
     priv key: u64 = 0
     priv trigger: u64 = 0
     priv x: f32 = 0.0
@@ -207,6 +218,7 @@ priv fn arm_hold(mut f: Frame, e: Event, trigger: u64) -> bool {
         if trigger != 0 && f.pressed != 0 { return true }
         if !e.key_repeat() {
             f.hold = .{ key:h.key,trigger,x:e.data.x,y:e.data.y,popup:f.popup_trigger(),depth:f.modal_depth,
+                pointer:if trigger == 0 && (e.data.modifiers & 32) != 0 { .Touch } else { .Mouse },
                 due:std.num.max(f.time_ns,e.time_ns).saturating_add(h.delay_ms.to_u64()*1000000) }
         }
         return true
@@ -233,7 +245,9 @@ priv fn hold_live(f: Frame) -> bool {
     let h = f.hold
     if !f.has_focus(h.key) || f.pending_focus.is_some() || f.modal_depth != h.depth ||
         f.popup_trigger() != h.popup || !f.access.actionable(h.key) { return false }
-    if h.trigger == 0 { f.pressed == h.key && f.pointer is .Some(p) && f.hit(p.x,p.y) == h.key }
+    // Rune long_press::fire_long_press_target checks the captured path.
+    // A small drift across its painted edge does not change ownership.
+    if h.trigger == 0 { f.pressed == h.key && f.pointer.is_some() && f.order.contains(h.key) }
     else { f.pressed == 0 && f.order.contains(h.key) }
 }
 
@@ -254,8 +268,7 @@ priv fn cancel_stale_hold(mut f: Frame, e: Event) {
     if hold_live(f) {
         match e.kind {
             .Move => {
-                if h.trigger != 0 || (e.data.x-h.x).abs() <= 4.0 && (e.data.y-h.y).abs() <= 4.0 &&
-                    f.hit(e.data.x,e.data.y) == h.key { return }
+                if h.trigger != 0 || hold_within_slop(h.pointer,e.data.x-h.x,e.data.y-h.y,4.0) { return }
             }
             .Text => {
                 if h.trigger == 32 && e.text == " " && (f.space_echoes ?? 0) > 0 { return }

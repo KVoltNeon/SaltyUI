@@ -5,6 +5,8 @@ priv struct CalendarTrial {
     priv labels: DateLabels = .{}
     priv picks: u64 = 0
     priv dismiss: u64 = 0
+    priv popup: bool = false
+    priv open: bool = false
 }
 
 priv fn feb(day: i32) -> CivilDate { CivilDate { y:2024,m:2,d:day } }
@@ -20,16 +22,29 @@ priv fn trial_calendar(range: bool = true) -> CalendarTrial {
 
 impl Application for CalendarTrial {
     fn view(app: CalendarTrial, mut f: Frame) {
+        if app.popup {
+            assert f.show_actions<u64>(col().pad(8.0).child(button("picker","Choose date",1u64).size(120.0,28.0)))
+            assert f.calendar_popover<u64>(["picker"],app.open,app.grid,7u64,.{},app.labels)
+            return
+        }
         let root = col().pad(16.0).gap(12.0).child(calendar(app.grid,7u64,.{},app.labels))
             .child(text("Other").named("other").press("Other",8u64))
         assert f.show_actions<u64>(move root)
     }
     fn event(mut app: CalendarTrial, e: Event, f: Frame, mut out: Commands) -> Update {
+        if app.popup && !app.open {
+            if f.action<u64>(e) != .Some(1) { return .Quiet }
+            app.open = true
+            return .Redraw
+        }
         match app.grid.handle(e,f,mut out) {
-            .Ignored => return .Quiet
+            .Ignored => {
+                if !app.popup || !f.dismiss_popup(f.path(["picker"]),e) { return .Quiet }
+                app.open = false
+            }
             .Changed => {}
-            .Picked(_) => app.picks += 1
-            .Dismiss => app.dismiss += 1
+            .Picked(_) => { app.picks += 1; app.open = false }
+            .Dismiss => { app.dismiss += 1; app.open = false }
         }
         .Redraw
     }
@@ -293,4 +308,156 @@ test "date labels reject C1 controls and invisible isolates but preserve marked 
     assert date_word(title,"fallback") == title
     title.push("月")
     assert date_word(title,"fallback") == "fallback"
+}
+
+test "calendar validates inclusive span and blocked interiors without consuming the anchor" {
+    let app = trial_calendar()
+    app.grid.min_span = .Some(3)
+    app.grid.max_span = .Some(5)
+    app.grid.allow_disabled_in_range = false
+    let old = DateRange.new(feb(15),feb(18))
+    app.grid.selected = .Some(old)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,268.0,400.0))
+    f.focused = true
+    calendar_draw(app,mut f)
+    let start = f.path(["due","grid","day-2024-02-11"])
+    calendar_event(mut app,mut f,.{ kind:.Activate,data:.{ key:start } })
+    for name in ["day-2024-02-12","day-2024-02-17","day-2024-02-08"] {
+        calendar_draw(app,mut f)
+        let key = f.path(["due","grid",name.clone()])
+        calendar_event(mut app,mut f,.{ kind:.Activate,data:.{ key } })
+        assert app.grid.preview() == .Some(DateRange.new(feb(11),feb(11)))
+        assert app.picks == 0 && app.grid.selected == .Some(old)
+    }
+    app.grid.allow_disabled_in_range = true
+    app.grid.min_span = .Some(4)
+    app.grid.max_span = .Some(2)
+    calendar_draw(app,mut f)
+    let end = f.path(["due","grid","day-2024-02-08"])
+    calendar_event(mut app,mut f,.{ kind:.Activate,data:.{ key:end } })
+    assert app.picks == 1 && app.grid.selected == .Some(DateRange.new(feb(8),feb(11)))
+    assert app.grid.preview().is_none()
+}
+
+test "strict calendar range scan is bounded only with blocked days" {
+    let start = feb(1)
+    let .Some(edge) = start.add_days(3659) else { assert false; return }
+    let .Some(over) = start.add_days(3660) else { assert false; return }
+    let grid = Calendar.new("dates",start,true)
+    grid.allow_disabled_in_range = false
+    assert calendar_pick(mut grid,start) == .Changed
+    grid.blocked = [CivilDate { y:2023,m:12,d:31 }]
+    assert calendar_pick(mut grid,over) == .Changed
+    assert calendar_pick(mut grid,edge) == .Picked(DateRange.new(start,edge))
+    grid.blocked = []
+    assert calendar_pick(mut grid,over) == .Changed
+    assert calendar_pick(mut grid,start) == .Picked(DateRange.new(start,over))
+}
+
+test "calendar exposes localized range descriptions for anchor, preview, single and interval" {
+    let app = trial_calendar()
+    app.labels = .{
+        range_anchor_status_pattern:"Début {start}, choisissez la fin",
+        range_selected_pattern:"Du {start} au {end}",range_selected_single_pattern:"Jour {start}",
+        range_single_preview:"Premier choix",range_end_preview:"Fin provisoire",range_middle:"Milieu"
+    }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,268.0,400.0))
+    f.focused = true
+    assert calendar_pick(mut app.grid,feb(12)) == .Changed
+    calendar_draw(app,mut f)
+    let anchor = std.text.from_utf8_lossy(f.access.strings.view_of())
+    assert anchor.contains("Premier choix") && anchor.contains("Début Monday, February 12, 2024, choisissez la fin")
+    assert f.request_focus(f.path(["due","grid","day-2024-02-12"]))
+    calendar_press(mut app,mut f,39)
+    calendar_press(mut app,mut f,39)
+    calendar_draw(app,mut f)
+    assert std.text.from_utf8_lossy(f.access.strings.view_of()).contains("Fin provisoire")
+    assert calendar_pick(mut app.grid,feb(14)) == .Picked(DateRange.new(feb(12),feb(14)))
+    calendar_draw(app,mut f)
+    let selected = std.text.from_utf8_lossy(f.access.strings.view_of())
+    assert selected.contains("Milieu") && selected.contains("Du Monday, February 12, 2024 au Wednesday, February 14, 2024")
+    app.grid.selected = .Some(DateRange.new(feb(12),feb(12)))
+    calendar_draw(app,mut f)
+    let single = std.text.from_utf8_lossy(f.access.strings.view_of())
+    assert single.contains("Jour Monday, February 12, 2024") && single.contains("Range start and end")
+    assert range_status_text("{end} / {start}","fallback","{end}","B") == "B / {end}"
+    assert range_status_text("{start} {other}","fallback","A") == "fallback"
+}
+
+test "range keyboard preview survives an invalid hover and header paging until Escape" {
+    let app = trial_calendar()
+    app.grid.cursor = feb(12)
+    app.grid.max_span = .Some(4)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,268.0,400.0))
+    f.focused = true
+    calendar_draw(app,mut f)
+    let cursor = f.path(["due","grid","day-2024-02-12"])
+    assert f.request_focus(cursor)
+    for key in [13u64,39,39] { calendar_press(mut app,mut f,key) }
+    let valid = DateRange.new(feb(12),feb(14))
+    assert app.grid.preview() == .Some(valid)
+    calendar_draw(app,mut f)
+    let invalid = f.path(["due","grid","day-2024-02-22"])
+    let .Some(bounds) = f.target_bounds(invalid) else { assert false; return }
+    let p = bounds.center()
+    calendar_event(mut app,mut f,.{ kind:.Move,data:.{x:p.x,y:p.y} })
+    assert f.hover == invalid && app.grid.preview() == .Some(valid)
+    let next = f.path(["due","next-month"])
+    calendar_event(mut app,mut f,.{ kind:.Activate,data:.{key:next} })
+    assert app.grid.cursor.m == 3 && app.grid.preview() == .Some(valid)
+    calendar_draw(app,mut f)
+    assert f.has_focus(cursor)
+    calendar_press(mut app,mut f,27)
+    assert app.grid.preview().is_none() && app.grid.selected.is_none() && app.dismiss == 0
+    calendar_press(mut app,mut f,27)
+    assert app.dismiss == 1 && app.picks == 0
+}
+
+test "calendar header reaches a fully unavailable month without skipping it" {
+    let app = trial_calendar()
+    app.grid.cursor = CivilDate { y:2024,m:1,d:31 }
+    for day in 1..30 { app.grid.blocked.push(feb(day.to_i32())) }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,268.0,400.0))
+    f.focused = true
+    calendar_draw(app,mut f)
+    let next = f.path(["due","next-month"])
+    calendar_event(mut app,mut f,.{kind:.Activate,data:.{key:next}})
+    assert app.grid.cursor == feb(29)
+    app.grid.min = .Some(feb(1))
+    app.grid.max = .Some(feb(29))
+    calendar_draw(app,mut f)
+    let last = f.path(["due","grid","day-2024-02-29"])
+    assert f.access.find(last,.GridCell,.{disabled:true}).is_some()
+    assert f.tab_order() == [f.path(["other"])]
+    calendar_event(mut app,mut f,.{kind:.Activate,data:.{key:last}})
+    assert app.grid.preview().is_none() && app.grid.selected.is_none() && app.picks == 0
+}
+
+test "calendar popup focuses its day and returns to the trigger after pick or Escape" {
+    for width in [268.0f32,640.0] {
+        let app = trial_calendar(false)
+        app.popup = true
+        app.grid.cursor = feb(15)
+        let size = Packet {width,height:420.0}
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,420.0))
+        f.focused = true
+        f.set_reduced_motion(true)
+        draw(app,mut f,size)
+        let trigger = f.path(["picker"])
+        assert f.request_focus(trigger)
+        for key in [13u64,27] {
+            calendar_press(mut app,mut f,13)
+            draw(app,mut f,size)
+            let cursor = f.identified(calendar_cursor(app.grid))
+            assert app.open && f.popup_trigger() == trigger && f.has_focus(cursor)
+            assert f.access.find(cursor,.GridCell,.{focused:true,selected:key == 27}).is_some()
+            calendar_press(mut app,mut f,39)
+            draw(app,mut f,size)
+            calendar_press(mut app,mut f,key)
+            draw(app,mut f,size)
+            assert !app.open && f.popup_trigger() == 0 && f.has_focus(trigger)
+            assert app.picks == 1 && app.grid.selected == .Some(DateRange.new(feb(16),feb(16)))
+        }
+        assert app.dismiss == 1
+    }
 }

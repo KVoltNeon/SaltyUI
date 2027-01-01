@@ -1,0 +1,145 @@
+namespace salty
+
+test "X11 wheel buttons produce lines only on press" {
+    for (button,x,y) in [(4u32,0.0f32,1.0f32),(5u32,0.0f32,-1.0f32),
+                         (6u32,1.0f32,0.0f32),(7u32,-1.0f32,0.0f32)] {
+        assert x11_wheel_button(button,false) is .None
+        assert x11_wheel_button(button,true) is .Some(e) && e.source == .Wheel &&
+            e.phase == .Moved && e.delta is .LineDelta(dx,dy) && dx == x && dy == y
+    }
+    assert x11_wheel_button(8,true) is .None
+}
+
+// rune-window/src/unix/wayland/seat/tests.rs
+test "Wayland uses the highest resolution in the frame and retains device identity" {
+    let phase = TouchPhase.Ended
+    let frame = PendingAxisFrame { source:.WheelTilt }
+    frame.horizontal.add_value120(15)
+    frame.vertical.add_discrete(1)
+    frame.vertical.add_absolute(10.0)
+    assert translate_axis_frame(frame,2.0,true,mut phase) is .Some(e) &&
+        e.delta is .LineDelta(x,y) && x == -0.125 && y == 0.0 && e.source == .Wheel && e.phase == .Moved
+    assert phase == .Ended
+    frame.source = .Finger
+    frame.horizontal.add_value120(-15)
+    assert translate_axis_frame(frame,2.0,true,mut phase) is .Some(d) &&
+        d.delta is .LineDelta(h,v) && h == 0.0 && v == -1.0 && d.source == .Touchpad
+    assert phase == .Ended
+}
+
+test "Wayland stops once after the last moving axis and ignores invalid motion" {
+    let phase = TouchPhase.Ended
+    let frame = PendingAxisFrame { source:.Continuous, vertical:AxisFrame { absolute:1.0 } }
+    assert translate_axis_frame(frame,1.5,true,mut phase) is .Some(e) &&
+        e.delta is .PixelDelta(x,y) && x == 0.0 && y == -3.75 && e.phase == .Started
+    frame.vertical.absolute = 1e308
+    assert translate_axis_frame(frame,1.0,true,mut phase) is .None
+    assert phase == .Started
+    frame.horizontal.stop = true
+    frame.vertical.absolute = 1.0
+    assert translate_axis_frame(frame,std.f64.NAN,true,mut phase) is .Some(m) &&
+        m.delta is .PixelDelta(dx,dy) && dy == -2.5 && m.phase == .Moved
+    frame.vertical.absolute = 0.0
+    assert translate_axis_frame(frame,1.0,true,mut phase) is .Some(end_event) && end_event.phase == .Ended
+    assert translate_axis_frame(frame,1.0,true,mut phase) is .None
+    assert phase == .Ended
+}
+
+test "Wayland accumulator saturates detents and discards nonfinite input" {
+    let axis = AxisFrame { discrete:std.i32.MIN, value120:std.i32.MAX }
+    axis.add_discrete(-1)
+    axis.add_value120(1)
+    assert axis.discrete == std.i32.MIN && axis.value120 == std.i32.MAX
+    axis.add_absolute(1e308)
+    axis.add_absolute(std.f64.INFINITY)
+    assert axis.absolute == 1e308
+    axis.add_absolute(1e308)
+    assert axis.absolute == 0.0
+    let phase = TouchPhase.Started
+    let legacy = PendingAxisFrame { vertical:AxisFrame { absolute:2.0 } }
+    assert translate_axis_frame(legacy,0.0,false,mut phase) is .Some(e) &&
+        e.source == .Unknown && e.phase == .Moved && e.delta is .PixelDelta(_,dy) && dy == -2.0
+    assert phase == .Ended
+}
+
+// rune-window/src/unix/x11/events/tests.rs
+test "XI2 consumes unknown axes without wrapping a high mask bit into axis zero" {
+    let axes: Map<u32,XiScrollValuator> = Map.new()
+    axes.insert(0,.{ horizontal:false,increment:10.0,last_value:.Some(100.0) })
+    axes.insert(65535,.{ horizontal:true,increment:5.0,last_value:.Some(20.0) })
+    axes.insert(2,.{ horizontal:false,increment:0.0,last_value:.Some(10.0) })
+    axes.insert(3,.{ horizontal:true,increment:std.f64.NAN,last_value:.Some(10.0) })
+    axes.insert(4,.{ horizontal:true,increment:std.f64.INFINITY,last_value:.Some(10.0) })
+    let mask: Vec<u32> = []
+    for i in 0..2050 { mask.push(0) }
+    mask[0] = 31
+    mask[2047] = 0x80000000
+    mask[2048] = 1
+    mask[2049] = 0x80000000
+    let values: Vec<(i32,u32)> = [(120,0),(777,0),(50,0),(60,0),(70,0),(35,0),(999,0),(888,0)]
+    let (x,y) = decode_xi_scroll_valuators(mask,values,mut axes)
+    assert x == -3.0 && y == -2.0
+    assert axes.lookup(3) is .Some(invalid) && invalid.last_value == .Some(60.0)
+    let (sx,sy) = decode_xi_scroll_valuators(mask,[(130,0)],mut axes)
+    assert sx == 0.0 && sy == -1.0
+    assert axes.lookup(65535) is .Some(high) && high.last_value == .Some(35.0)
+}
+
+test "XI2 first value seeds the baseline across signed fractional positions" {
+    let axes: Map<u32,XiScrollValuator> = Map.new()
+    axes.insert(1,.{ horizontal:true,increment:2.0 })
+    let (x,y) = decode_xi_scroll_valuators([2],[(-1,0x80000000)],mut axes)
+    assert x == 0.0 && y == 0.0
+    let (dx,dy) = decode_xi_scroll_valuators([2],[(0,0x40000000)],mut axes)
+    assert dx == -0.375 && dy == 0.0
+}
+
+test "Wayland stale leave preserves a live grab and capture loss drains it once" {
+    let p = WaylandPointer {}
+    p.record_button(0x111,true)
+    assert p.held.is_empty()
+    assert p.enter(17) is .None
+    p.record_button(0x110,true)
+    p.record_button(0x110,true)
+    p.record_button(0x111,true)
+    assert p.held.len() == 2
+    p.record_button(0x110,false)
+    assert !p.leave(12,true) && p.held.len() == 1
+    assert p.enter(19) == .Some(17)
+    assert p.held.is_empty()
+    p.record_button(0x110,true)
+    p.pending_axis.vertical.add_absolute(5.0)
+    assert p.leave(19,true)
+    assert !p.leave(19,true)
+    assert p.enter(21) is .None
+    assert p.flush_axis_frame(5,1.0,true) is .None
+    assert !p.leave(12,false) && p.surface is .None
+}
+
+test "Wayland frame flush follows protocol version and consumes closed surface motion" {
+    let p = WaylandPointer { surface:.Some(42) }
+    p.pending_axis.vertical.add_absolute(1.0)
+    assert p.flush_axis_frame(4,1.0,true) is .Some(old) && old.phase == .Moved
+    assert p.scroll_phase == .Ended
+    p.pending_axis.vertical.add_absolute(1.0)
+    assert p.flush_axis_frame(5,1.0,true) is .Some(first) && first.phase == .Started
+    p.pending_axis.vertical.add_absolute(1.0)
+    assert p.flush_axis_frame(5,1.0,false) is .None
+    assert p.flush_axis_frame(5,1.0,true) is .None
+}
+
+test "Wayland v4 emits immediately and v8 uses the last timed event per frame" {
+    let p = WaylandPointer { surface:.Some(42) }
+    assert p.axis(false,1.0,17,4,1.0,true) is .Some(old) && old.time_ms == .Some(17)
+    assert p.flush_axis_frame(4,1.0,true) is .None
+    assert p.axis(false,3.0,18,8,1.0,true) is .None
+    p.pending_axis.vertical.add_value120(30)
+    assert p.flush_axis_frame(8,1.0,true) is .Some(e) && e.time_ms == .Some(18) &&
+        e.delta is .LineDelta(_,dy) && dy == -0.25
+    p.pending_axis.vertical.add_value120(30)
+    assert p.flush_axis_frame(8,1.0,true) is .Some(untimed) && untimed.time_ms is .None
+    assert p.axis(true,2.0,19,8,1.0,true) is .None
+    p.axis_stop(true,20)
+    assert p.flush_axis_frame(8,1.0,true) is .Some(stop) && stop.time_ms == .Some(20) && stop.phase == .Ended
+    assert x11_wheel_button(4,true,.Some(21)) is .Some(button) && button.time_ms == .Some(21)
+}

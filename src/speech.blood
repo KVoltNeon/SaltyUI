@@ -1,0 +1,361 @@
+namespace salty
+
+// rune-speech 4db55851 model, machine, fake and utf16.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+pub enum SpeechState { Idle, Speaking, Paused, Interrupted }
+@derive(Copy, Eq)
+pub enum SpeechVoiceQuality { Standard, Enhanced, Premium }
+@derive(Copy, Eq)
+pub enum SpeechAudioSession { DuckOthers, MixWithOthers, InterruptSpokenAudio, Exclusive, Unmanaged }
+
+pub struct SpeechVoice {
+    pub id: str
+    pub name: str
+    pub language: str
+    pub quality: SpeechVoiceQuality = .Standard
+    pub is_default: bool = false
+    pub local_service: bool = true
+}
+
+pub struct SpeechOptions {
+    pub voice: str = ""
+    pub language: str = ""
+    pub rate: f32 = 1.0
+    pub pitch: f32 = 1.0
+    pub volume: f32 = 1.0
+    pub audio_session: SpeechAudioSession = .DuckOthers
+}
+
+/// Empty selections use the backend default. A catalog refresh does not
+/// rewrite the voice or language requested by a queued utterance.
+pub fn SpeechOptions.voice_id(options: SpeechOptions) -> Option<str> {
+    if options.voice.is_empty() { .None } else { .Some(options.voice.clone()) }
+}
+
+pub fn SpeechOptions.language_tag(options: SpeechOptions) -> Option<str> {
+    if options.language.is_empty() { .None } else { .Some(options.language.clone()) }
+}
+
+pub fn SpeechOptions.rate_value(options: SpeechOptions) -> f32 {
+    if options.rate.is_finite() { std.num.clamp(options.rate,0.1,4.0) } else { 1.0 }
+}
+
+pub fn SpeechOptions.pitch_value(options: SpeechOptions) -> f32 {
+    if options.pitch.is_finite() { std.num.clamp(options.pitch,0.5,2.0) } else { 1.0 }
+}
+
+pub fn SpeechOptions.volume_value(options: SpeechOptions) -> f32 {
+    if options.volume.is_finite() { std.num.clamp(options.volume,0.0,1.0) } else { 1.0 }
+}
+
+pub fn SpeechOptions.audio_session_policy(options: SpeechOptions) -> SpeechAudioSession {
+    options.audio_session
+}
+
+pub struct FakeUtterance {
+    pub id: u64
+    pub text: str
+    pub options: SpeechOptions
+}
+
+pub enum SpeechError { Unsupported, Unavailable(str), InvalidInput(str), Backend(str) }
+
+@derive(Copy, Eq)
+pub struct SpeechRange {
+    pub start: u64
+    pub end: u64
+}
+
+pub enum SpeechEvent {
+    VoicesChanged, Started(u64), Word(u64,SpeechRange), Sentence(u64,SpeechRange),
+    Paused(u64), Interrupted(u64), Resumed(u64), Finished(u64), Cancelled(u64), Failed(u64,SpeechError)
+}
+
+/// Deterministic, single-owner speech driver. No native audio is produced.
+/// The last spoken entry is active while state is non-idle.
+pub struct FakeSpeech {
+    pub available: bool = true
+    pub voices_loaded: bool = true
+    priv inventory: Vec<SpeechVoice> = []
+    priv history: Vec<FakeUtterance> = []
+    priv pending: Vec<FakeUtterance> = []
+    priv ready: Vec<FakeUtterance> = []
+    priv events: Vec<SpeechEvent> = []
+    priv stops: u64 = 0
+    priv issued: u64 = 0
+    priv status: SpeechState = .Idle
+    priv started: bool = false
+    priv utf16: Vec<u32> = []
+    priv cursor: u64 = 0
+    priv word: Option<SpeechRange> = .None
+    priv sentence: Option<SpeechRange> = .None
+}
+
+pub fn FakeSpeech.state(s: FakeSpeech) -> SpeechState { s.status }
+// rune-speech/lib.rs treats interruption as active until explicit
+// cancellation or completion, even though no audio is playing.
+pub fn FakeSpeech.is_active(s: FakeSpeech) -> bool { s.status != .Idle }
+pub fn FakeSpeech.is_speaking(s: FakeSpeech) -> bool { s.status == .Speaking }
+pub fn FakeSpeech.is_paused(s: FakeSpeech) -> bool { s.status == .Paused }
+pub fn FakeSpeech.is_interrupted(s: FakeSpeech) -> bool { s.status == .Interrupted }
+pub fn FakeSpeech.queued_count(s: FakeSpeech) -> u64 { s.ready.len()+s.pending.len() }
+pub fn FakeSpeech.stop_count(s: FakeSpeech) -> u64 { s.stops }
+pub fn FakeSpeech.voices(s: FakeSpeech) -> Vec<SpeechVoice> { s.inventory.clone() }
+pub fn FakeSpeech.spoken(s: FakeSpeech) -> Vec<FakeUtterance> { s.history.clone() }
+pub fn FakeSpeech.active_word(s: FakeSpeech) -> Option<SpeechRange> { s.word }
+pub fn FakeSpeech.active_sentence(s: FakeSpeech) -> Option<SpeechRange> { s.sentence }
+pub fn FakeSpeech.active_utterance(s: FakeSpeech) -> Option<u64> {
+    if !s.is_active() { return .None }
+    .Some(s.history[s.history.len()-1].id)
+}
+
+priv fn speech_boundary(e: SpeechEvent) -> bool { e is .Word(_,_) || e is .Sentence(_,_) }
+
+priv fn speech_push(mut s: FakeSpeech, move e: SpeechEvent) {
+    if s.events.len() == 256 {
+        if s.events.find_index({ old => speech_boundary(old) }) is .Some(i) {
+            let _ = s.events.try_remove(i)
+        } else if speech_boundary(e) { return }
+        else { let _ = s.events.try_remove(0) }
+    }
+    s.events.push(move e)
+}
+
+pub fn FakeSpeech.take_events(mut s: FakeSpeech) -> Vec<SpeechEvent> {
+    let events: Vec<SpeechEvent> = []
+    std.mem.swap(mut events,mut s.events)
+    move events
+}
+
+pub fn FakeSpeech.refresh_voices(mut s: FakeSpeech) {
+    s.voices_loaded = true
+    speech_push(mut s,.VoicesChanged)
+}
+
+pub fn FakeSpeech.set_voices(mut s: FakeSpeech, move voices: Vec<SpeechVoice>) {
+    s.inventory = move voices
+    s.refresh_voices()
+}
+
+priv fn speech_idle(mut s: FakeSpeech) {
+    s.status = .Idle
+    s.started = false
+    s.cursor = 0
+    s.utf16 = []
+    s.word = .None
+    s.sentence = .None
+}
+
+// Transfer each request once, oldest at the back of ready. Draining a
+// backlog then takes linear work and moves each spoken text into history.
+priv fn speech_dequeue(mut s: FakeSpeech) -> Option<FakeUtterance> {
+    if s.ready.is_empty() {
+        while !s.pending.is_empty() {
+            let item: Option<FakeUtterance> = try s.pending.pop()
+            if move item is .Some(request) { s.ready.push(move request) }
+            else { return .None }
+        }
+    }
+    try s.ready.pop()
+}
+
+priv fn speech_advance(mut s: FakeSpeech) {
+    speech_idle(mut s)
+    while s.queued_count() > 0 {
+        let item = speech_dequeue(mut s)
+        if move item is .Some(request) {
+            let id = request.id
+            if request.text.trim().is_empty() { speech_push(mut s,.Finished(id)) }
+            else if !s.available { speech_push(mut s,.Failed(id,.Unavailable("fake speech unavailable"))) }
+            else {
+                s.utf16 = speech_utf16_units(request.text)
+                s.history.push(move request)
+                s.status = .Speaking
+                return
+            }
+        } else { break }
+    }
+}
+
+pub fn FakeSpeech.enqueue(mut s: FakeSpeech, text: str, options: SpeechOptions = .{}) -> u64 {
+    s.issued = if s.issued == std.u64.MAX { 1 } else { s.issued+1 }
+    let id = s.issued
+    if text.len() > 1048576 {
+        speech_push(mut s,.Failed(id,.InvalidInput("utterance length ${text.len()} bytes exceeds maximum 1048576 bytes")))
+        return id
+    }
+    let opts = options.clone()
+    opts.rate = options.rate_value()
+    opts.pitch = options.pitch_value()
+    opts.volume = options.volume_value()
+    s.pending.push(.{ id,text:text.clone(),options:move opts })
+    if s.status == .Idle { speech_advance(mut s) }
+    id
+}
+
+pub fn FakeSpeech.stop(mut s: FakeSpeech) {
+    if s.active_utterance() is .Some(id) {
+        s.stops += 1
+        speech_push(mut s,.Cancelled(id))
+    }
+    while speech_dequeue(mut s) is .Some(request) {
+        let id = request.id
+        speech_push(mut s,.Cancelled(id))
+    }
+    speech_idle(mut s)
+}
+
+pub fn FakeSpeech.speak(mut s: FakeSpeech, text: str, options: SpeechOptions = .{}) -> u64 {
+    s.stop()
+    s.enqueue(text,options)
+}
+
+pub fn FakeSpeech.cancel(mut s: FakeSpeech, id: u64) -> bool {
+    if s.active_utterance() == .Some(id) {
+        s.stops += 1
+        speech_push(mut s,.Cancelled(id))
+        speech_advance(mut s)
+        return true
+    }
+    if s.ready.find_index({ item => item.id == id }) is .Some(i) {
+        let _ = s.ready.try_remove(i)
+    } else {
+        let .Some(index) = s.pending.find_index({ item => item.id == id }) else { return false }
+        let _ = s.pending.try_remove(index)
+    }
+    speech_push(mut s,.Cancelled(id))
+    true
+}
+
+pub fn FakeSpeech.finish_active(mut s: FakeSpeech) -> bool {
+    let .Some(id) = s.active_utterance() else { return false }
+    speech_push(mut s,.Finished(id))
+    speech_advance(mut s)
+    true
+}
+
+pub fn FakeSpeech.fail_active(mut s: FakeSpeech, move error: SpeechError) -> bool {
+    let .Some(id) = s.active_utterance() else { return false }
+    speech_push(mut s,.Failed(id,move error))
+    speech_advance(mut s)
+    true
+}
+
+pub fn FakeSpeech.emit_started(mut s: FakeSpeech) -> bool {
+    let .Some(id) = s.active_utterance() else { return false }
+    if !s.started {
+        s.started = true
+        s.status = .Speaking
+        speech_push(mut s,.Started(id))
+    }
+    true
+}
+
+pub fn FakeSpeech.pause(mut s: FakeSpeech) {
+    if s.is_speaking() && s.active_utterance() is .Some(id) {
+        s.status = .Paused
+        speech_push(mut s,.Paused(id))
+    }
+}
+
+pub fn FakeSpeech.interrupt_active(mut s: FakeSpeech) -> bool {
+    let .Some(id) = s.active_utterance() else { return false }
+    if s.status == .Speaking {
+        s.status = .Interrupted
+        speech_push(mut s,.Interrupted(id))
+    }
+    true
+}
+
+pub fn FakeSpeech.resume(mut s: FakeSpeech) {
+    if (s.is_paused() || s.is_interrupted()) && s.active_utterance() is .Some(id) {
+        s.status = .Speaking
+        speech_push(mut s,.Resumed(id))
+    }
+}
+
+priv fn speech_emit(mut s: FakeSpeech, first: u64, last: u64, sentence: bool) -> bool {
+    let .Some(id) = s.active_utterance() else { return false }
+    let i = s.history.len()-1
+    let n = s.history[i].text.len()
+    let start = std.num.min(n,first)
+    let end = std.num.max(start,std.num.min(n,last))
+    // The fake reports delivery even when the engine discards a split scalar.
+    if !s.history[i].text.is_char_boundary(start) || !s.history[i].text.is_char_boundary(end) { return true }
+    let span = SpeechRange { start,end }
+    if sentence {
+        s.sentence = .Some(span)
+        speech_push(mut s,.Sentence(id,span))
+    } else {
+        s.word = .Some(span)
+        speech_push(mut s,.Word(id,span))
+    }
+    true
+}
+
+pub fn FakeSpeech.emit_word(mut s: FakeSpeech, start: u64, end: u64) -> bool {
+    speech_emit(mut s,start,end,false)
+}
+
+pub fn FakeSpeech.emit_sentence(mut s: FakeSpeech, start: u64, end: u64) -> bool {
+    speech_emit(mut s,start,end,true)
+}
+
+// One byte offset per code unit plus a sentinel. Both halves of a
+// surrogate pair point at the same scalar. The utterance cap fits u32.
+priv fn speech_utf16_units(text: str) -> Vec<u32> {
+    let units = Vec.with_capacity<u32>(text.len()+1)
+    let chars = std.text.chars(text)
+    let at = 0u32
+    while chars.next() is .Some(c) {
+        units.push(at)
+        if c > 0xffff { units.push(at) }
+        at = chars.at.to_u32()
+    }
+    units.push(at)
+    move units
+}
+
+pub fn FakeSpeech.emit_word_utf16(mut s: FakeSpeech, offset: u64, length: u64) -> bool {
+    if s.status == .Idle { return false }
+    let total = s.utf16.len()-1
+    let first = std.num.min(offset,total)
+    let last = std.num.min(offset.saturating_add(length),total)
+    if last > first && last < total && s.utf16[last] == s.utf16[last-1] { last += 1 }
+    let start = s.utf16[first].to_u64()
+    let end = s.utf16[last].to_u64()
+    s.emit_word(start,end)
+}
+
+priv fn speech_core(c: std.text.Char) -> bool { c == 95 || std.text.is_alphanumeric(c) }
+
+priv fn speech_next(text: str, cursor: u64) -> Option<SpeechRange> {
+    let chars = std.text.chars(text)
+    chars.at = cursor
+    let start = cursor
+    while chars.next() is .Some(c) {
+        if std.text.is_whitespace(c) { start = chars.at; continue }
+        let end = chars.at
+        if speech_core(c) {
+            while chars.next() is .Some(ch) {
+                if ch == 39 || ch == 0x2019 || ch == 45 {
+                    let .Some(next) = chars.next() else { break }
+                    if !speech_core(next) { break }
+                } else if !speech_core(ch) { break }
+                end = chars.at
+            }
+        }
+        return .Some(.{ start,end })
+    }
+    .None
+}
+
+pub fn FakeSpeech.step_word(mut s: FakeSpeech) -> Option<SpeechRange> {
+    if !s.is_active() { return .None }
+    let .Some(span) = speech_next(s.history[s.history.len()-1].text,s.cursor) else { return .None }
+    s.cursor = span.end
+    let _ = s.emit_started()
+    let _ = s.emit_word(span.start,span.end)
+    .Some(span)
+}

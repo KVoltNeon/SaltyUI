@@ -1,0 +1,198 @@
+namespace salty
+
+// Rune Kit 4db55851, MIT copyright 2026 Anomaly, see NOTICE.md.
+
+// Adapted from Rune 4db55851, rune-el/flight and runtime/motion/{flights,launches}.
+pub struct TextFlight {
+    priv source: Rect
+    priv born: u64
+    priv growth: Motion
+}
+
+@derive(Copy)
+pub struct TextFlightSample {
+    pub presented: Rect
+    pub progress: f32
+    pub source_alpha: f32
+    pub target_alpha: f32
+    pub settled: bool
+}
+
+pub fn TextFlight.new(source: Rect, now_ns: u64) -> TextFlight {
+    let growth = Motion.new(0.0)
+    growth.to(1.0, .Spring { seconds: 0.32, bounce: 0.0 }, now_ns, false)
+    TextFlight { source, born: now_ns, growth }
+}
+
+/// Measure after scroll and layout. A repaint can change the destination without
+/// restarting the spring. Reduced motion places the incoming copy at the destination.
+pub fn TextFlight.measure(f: TextFlight, target: Rect, now_ns: u64, reduced: bool) -> TextFlightSample {
+    if reduced {
+        let age = now_ns.saturating_sub(f.born)
+        let p = std.num.min(1.0f32, (age.to_f64() / 150000000.0).to_f32())
+        return TextFlightSample { presented: target, progress: p, source_alpha: 1.0-p, target_alpha: p, settled: p >= 1.0 }
+    }
+    let growth = f.growth
+    let _ = growth.tick(now_ns)
+    // Rune animated.rs uses PropClass.Opacity. This unit step is critically
+    // damped, so once position reaches this band velocity is already falling.
+    let settled = (1.0-growth.sample.x).abs() <= 1.0/1024.0 && growth.sample.v.abs() <= 10.0/1024.0
+    if settled { growth.finish() }
+    let p = std.num.clamp(growth.value(), 0.0, 1.0)
+    let s = f.source
+    let presented = Rect.new(s.x+(target.x-s.x)*p, s.y+(target.y-s.y)*p,
+        s.w+(target.w-s.w)*p, s.h+(target.h-s.h)*p)
+    let wrap = (target.h-s.h).abs() > 2.0
+    let fade: f32 = if wrap { 0.25 } else { 0.4 }
+    let source_alpha = std.num.clamp(1.0f32-p / fade, 0.0, 1.0)
+    let incoming = if wrap { (p-0.1)/0.3 } else { p/0.5 }
+    TextFlightSample { presented, progress: p, source_alpha, target_alpha: std.num.clamp(incoming,0.0,1.0), settled }
+}
+
+// Rune runtime/paint/text_flights.rs. The moving overlay can leave the
+// receiving panel's mask. Reduced motion keeps both clips independent.
+@derive(Copy)
+pub struct TextFlightPaint {
+    pub sample: TextFlightSample
+    pub source_rect: Rect
+    pub source_clip: Rect
+    pub target_clip: Rect
+}
+
+priv fn flight_grid(v: f32, q: f32) -> f32 {
+    if !v.is_finite() { return 0.0 }
+    // Rune SnapScale disables the grid for missing or invalid scales.
+    if !q.is_finite() || q <= 0.0 { return v }
+    let scaled = v*q
+    if !scaled.is_finite() { return v }
+    let snapped = scaled.round()/q
+    if snapped.is_finite() { snapped } else { v }
+}
+
+/// Resolve both text copies in logical points after layout and scrolling.
+/// Use the unscaled source clip and the current destination ancestor clip.
+pub fn TextFlight.paint_sample(f: TextFlight, target: Rect, now_ns: u64, reduced: bool,
+    scale: f32, source_clip: Rect, parent_clip: Rect, viewport: Rect) -> TextFlightPaint {
+    let sample = f.measure(target,now_ns,reduced)
+    let q = scale*64.0
+    let quantum = if q > 0.0 { 1.0f32/q } else if q == 0.0 { std.f32.MAX } else { 0.0f32 }
+    let r = sample.presented
+    if (r.w-target.w).abs() < quantum { r.w = target.w }
+    if (r.h-target.h).abs() < quantum { r.h = target.h }
+    let x = flight_grid(r.x,q)
+    let y = flight_grid(r.y,q)
+    let current = Rect.new(x,y,flight_grid(r.right(),q)-x,flight_grid(r.bottom(),q)-y)
+    sample.presented = current
+    let s = f.source
+    if reduced {
+        return TextFlightPaint { sample,source_rect:s,source_clip,target_clip:parent_clip.intersect(viewport) }
+    }
+    let zoom = if s.w > 0.0 { current.w/s.w } else { 1.0 }
+    let left = x+(source_clip.x-s.x)*zoom
+    let top = y+(source_clip.y-s.y)*zoom
+    let right = x+(source_clip.right()-s.x)*zoom
+    let bottom = y+(source_clip.bottom()-s.y)*zoom
+    let p = sample.progress
+    let l = left+(viewport.x-left)*p
+    let t = top+(viewport.y-top)*p
+    let clip = Rect.new(l,t,right+(viewport.right()-right)*p-l,bottom+(viewport.bottom()-bottom)*p-t)
+    TextFlightPaint { sample,source_rect:current,source_clip:clip,target_clip:clip }
+}
+
+@derive(Copy)
+priv struct FlightPass {
+    priv drawn: bool = false
+    priv at: u64 = 0
+    priv commit: u64 = 0
+    priv offset: Point = .{ x: 0.0, y: 0.0 }
+    priv shift: Point
+    priv drift: Point = .{ x: 0.0, y: 0.0 }
+}
+
+pub struct ItemFlight {
+    pub start: Rect
+    priv slot: Option<Rect>
+    priv hidden_top: f32
+    priv previous: FlightPass
+    priv current: FlightPass
+}
+
+/// The pen and slot are in screen coordinates. Inset and shift precede
+/// ancestor zoom, which maps anchor to anchor_to.
+pub fn ItemFlight.new(pen: Point, inset: Point, destination: Rect, shift: Point, slot: Option<Rect>,
+    zoom: f32 = 1.0, anchor: Point = .{ x: 0.0,y: 0.0 }, anchor_to: Point = .{ x: 0.0,y: 0.0 }) -> ItemFlight {
+    let k = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 }
+    let from_y = pen.y
+    let hidden = 0.0f32
+    if slot is .Some(clip) {
+        let top = pen.y-inset.y*k
+        if top+destination.h*k <= clip.y+24.0 { from_y = clip.y+inset.y*k }
+        else { hidden = std.num.max(0.0f32, clip.y-top) }
+    }
+    let start = Rect.new(anchor.x+(pen.x-anchor_to.x)/k-inset.x-shift.x,
+        anchor.y+(from_y-anchor_to.y)/k-inset.y-shift.y,destination.w,destination.h)
+    let pass = FlightPass { shift }
+    ItemFlight { start, slot, hidden_top: hidden, previous: pass, current: pass }
+}
+
+// On a commit only keep motion consistent with the last observed scroll speed.
+priv fn flight_ride(moved: f32, expected: f32, same: bool) -> f32 {
+    if same { return moved }
+    if moved*expected <= 0.0 { return 0.0 }
+    if moved.abs() < expected.abs() { moved } else { expected }
+}
+
+/// Add the returned correction to the current parent translation. Repaints
+/// share a pre-frame snapshot. Isolated captures pass live=false.
+pub fn ItemFlight.offset_fix(mut f: ItemFlight, now_ns: u64, commit: u64, offset: Point, travel: Point, live: bool) -> Point {
+    let base = if f.current.drawn && f.current.at == now_ns && f.current.commit == commit { f.previous } else { f.current }
+    let shift = base.shift
+    let drift = base.drift
+    if base.drawn {
+        let dt = now_ns.saturating_sub(base.at).to_f32()/1000000000.0
+        let dx = flight_ride(offset.x-base.offset.x, drift.x*dt, base.commit == commit)
+        let dy = flight_ride(offset.y-base.offset.y, drift.y*dt, base.commit == commit)
+        shift.x += dx
+        shift.y += dy
+        if dt > 0.000001 { drift = Point { x: dx/dt, y: dy/dt } }
+    }
+    if live {
+        f.previous = base
+        f.current = FlightPass { drawn: true, at: now_ns, commit, offset, shift, drift }
+    }
+    Point { x: (shift.x-offset.x)*(1.0-travel.x), y: (shift.y-offset.y)*(1.0-travel.y) }
+}
+
+/// Clip in physical pixels. The slower axis controls how much hidden text emerges.
+pub fn ItemFlight.slot_clip(f: ItemFlight, drawn_top: f32, dest_top: f32, travel: Point, scale: f32, rising: bool) -> Option<Rect> {
+    if f.slot.is_none() { return .None }
+    let (top,bottom) = flight_clip_edges(f,drawn_top,dest_top,travel,scale,rising)
+    .Some(Rect.new(-1000000.0,top,2000000.0,bottom-top))
+}
+
+// Keep both edges until the inherited header is applied. Subtracting the
+// no-clip sentinel from a fractional slot bottom loses subpixel precision.
+priv fn flight_clip_edges(f: ItemFlight, drawn_top: f32, dest_top: f32, travel: Point,
+    scale: f32, rising: bool) -> (f32,f32) {
+    let .Some(slot) = f.slot else { return (-1000000.0,1000000.0) }
+    let hidden = f.hidden_top*(1.0-std.num.clamp(std.num.min(travel.x,travel.y),0.0,1.0))
+    let top = if hidden*scale > 0.5 { (drawn_top+hidden)*scale } else { -1000000.0 }
+    let bottom = if rising || dest_top < slot.bottom() { slot.bottom()*scale } else { 1000000.0 }
+    (top,bottom)
+}
+
+/// Rune runtime/motion/flights.rs presented_node_clip_px for a launched item.
+/// Parent clips are physical pixels. Source top and optional rise spill are
+/// logical points. Pass the original source box top, not the departing pen.
+pub fn ItemFlight.presented_clip_px(f: ItemFlight, drawn_top: f32, dest_top: f32, travel: Point,
+    scale: f32, source_top: f32, parent: Rect, paint: Rect, rising: bool = false,
+    spill: Option<f32> = .None, rise_bottom_px: Option<f32> = .None) -> Rect {
+    let (top,bottom) = flight_clip_edges(f,drawn_top,dest_top,travel,scale,rising)
+    let header = std.num.max(parent.y,paint.y)
+    if source_top*scale >= header-1.0 { top = std.num.max(top,header) }
+    if spill is .Some(extra) {
+        let edge = rise_bottom_px ?? std.num.min(parent.bottom(),paint.bottom())
+        bottom = std.num.min(bottom,edge+extra*scale)
+    }
+    Rect.new(-1000000.0,top,2000000.0,bottom-top)
+}

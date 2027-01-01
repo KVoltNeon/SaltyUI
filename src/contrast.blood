@@ -1,0 +1,359 @@
+namespace salty
+
+// Port of Rune 4db55851 rune-kit-core/src/tokens/legible.rs.
+// Reuse the controls' linear RGB and cube-root LMS conversions.
+priv fn to_oklab(color: u32) -> (f32,f32,f32) {
+    let (x,y,z) = root_lms(color)
+    (0.210454255*x+0.793617785*y-0.004072047*z,
+     1.977998495*x-2.428592205*y+0.450593710*z,
+     0.025904037*x+0.782771766*y-0.808675766*z)
+}
+
+priv fn from_oklab(l: f32, a: f32, b: f32) -> u32 {
+    encode_lms(l+0.396337778*a+0.215803757*b,
+        l-0.105561346*a-0.063854173*b,l-0.089484178*a-1.291485548*b,255)
+}
+
+priv fn ink_in_gamut(l: f32, a: f32, b: f32, tolerance: f32) -> bool {
+    let (r,g,blue) = lms_rgb(l+0.396337778*a+0.215803757*b,
+        l-0.105561346*a-0.063854173*b,l-0.089484178*a-1.291485548*b)
+    std.num.min(r,std.num.min(g,blue)) >= -tolerance && std.num.max(r,std.num.max(g,blue)) <= 1.0+tolerance
+}
+
+// Shrink chroma at constant lightness and hue instead of clipping saturated channels.
+priv fn ink_toward(l: f32, a: f32, b: f32, pole: f32, t: f32) -> u32 {
+    let light = l+(pole-l)*t
+    let hi = 1.0-t
+    if ink_in_gamut(light,a*hi,b*hi,0.00001) { return from_oklab(light,a*hi,b*hi) }
+    let lo = 0.0f32
+    for _ in 0..24 {
+        let mid = (lo+hi)*0.5
+        if ink_in_gamut(light,a*mid,b*mid,0.0) { lo = mid } else { hi = mid }
+    }
+    from_oklab(light,a*lo,b*lo)
+}
+
+priv fn ink_over(fg: u32, fill: u32) -> u32 {
+    mix_color(fill | 255,fg | 255,(fg & 255).to_f32()/255.0)
+}
+
+priv fn surface_ratio(x: f32, y: f32) -> f32 {
+    (std.num.max(x,y)+0.05)/(std.num.min(x,y)+0.05)
+}
+
+priv fn ink_ratio(fg: u32, surfaces: [f64]) -> f32 {
+    let alpha = (fg & 255).to_f32()/255.0
+    let y = luminance(fg)
+    let worst = 21.0f32
+    for surface in surfaces {
+        let base = surface.to_f32()
+        worst = std.num.min(worst,surface_ratio(base+(y-base)*alpha,base))
+    }
+    worst
+}
+
+priv fn ink_boundary(fg: u32, surfaces: [f64], target: f64, dark: bool, tight: bool) -> u32 {
+    let (l,a,b) = to_oklab(fg)
+    let pole: f32 = if dark { 0.0 } else { 1.0 }
+    let lo = 0.0f32
+    let hi = 1.0f32
+    for _ in 0..24 {
+        let mid = (lo+hi)*0.5
+        let y = luminance(ink_toward(l,a,b,pole,mid)).to_f64()
+        if (dark && y <= target) || (!dark && y >= target) { hi = mid } else { lo = mid }
+    }
+    let held = ink_toward(l,a,b,pole,hi)
+    if tight {
+        let near = ink_toward(l,a,b,pole,lo)
+        if ink_ratio(near,surfaces) > ink_ratio(held,surfaces) { return near }
+    }
+    held
+}
+
+/// Opaque text on one surface. Preserve the foreground's side of the surface
+/// luminance when that side can meet the requested WCAG ratio.
+pub fn legible(fg: u32, fill: u32, min: f32) -> u32 {
+    let start = ink_over(fg,fill)
+    let base = luminance(fill)
+    let y = luminance(start)
+    if !min.is_finite() || min <= 1.0 || surface_ratio(y,base) >= min { return start }
+    let black = surface_ratio(0.0,base)
+    let white = surface_ratio(1.0,base)
+    let dark = if y <= base { black >= std.num.min(min,white) } else { white < std.num.min(min,black) }
+    let reach = if dark { black } else { white }
+    if reach < min { return if dark { 0x000000ff } else { 0xffffffff } }
+    let goal = std.num.min(min*1.01,reach)
+    let target = if dark { (base+0.05)/goal-0.05 } else { (base+0.05)*goal-0.05 }
+    ink_boundary(start,[base.to_f64()],target.to_f64(),dark,false)
+}
+
+// Return the nearest lower and upper feasible luminance. A negative value
+// means there is no window on that side. Surfaces must be sorted ascending.
+priv fn ink_windows(surfaces: [f64], goal: f64, y: f64) -> (f64,f64) {
+    let lower = -1.0f64
+    let lo = 0.0f64
+    for base in surfaces {
+        let hi = (base+0.05)/goal-0.05
+        if lo <= hi {
+            if y < lo { return (lower,lo) }
+            if y <= hi { return (y,y) }
+            lower = hi
+        }
+        lo = std.num.max(lo,(base+0.05)*goal-0.05)
+    }
+    if lo <= 1.0 {
+        if y >= lo { return (y,y) }
+        return (lower,lo)
+    }
+    (lower,-1.0)
+}
+
+priv fn ink_distance(start: u32, end: u32) -> f32 {
+    let (l,a,b) = to_oklab(start)
+    let (x,y,z) = to_oklab(end)
+    (l-x)*(l-x)+(a-y)*(a-y)+(b-z)*(b-z)
+}
+
+priv fn ink_surfaces(fills: [u32]) -> Vec<f64> {
+    let base = luminance(fills[0])
+    let surfaces: Vec<f64> = []
+    for fill in fills {
+        let alpha = (fill & 255).to_f32()/255.0
+        surfaces.push((base+(luminance(fill)-base)*alpha).to_f64())
+    }
+    surfaces.sort_by(|a: f64,b: f64| -> std.Ordering {
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    })
+    move surfaces
+}
+
+/// Hold one ink across multiple surfaces. Later translucent fills composite
+/// over the first. When no common WCAG window exists, maximize the worst ratio.
+pub fn legible_on_all(fg: u32, fills: [u32], min: f32) -> u32 {
+    if fills.is_empty() || !min.is_finite() || min <= 1.0 { return fg }
+    let surfaces = ink_surfaces(fills)
+    hold_ink(fg,fills[0],surfaces,min)
+}
+
+// Reuse one sorted set of composited luminances across the entire palette.
+priv fn hold_ink(fg: u32, base: u32, surfaces: [f64], min: f32) -> u32 {
+    if ink_ratio(fg,surfaces) >= min { return fg }
+    let cur = ink_over(fg,base)
+    let goal = std.num.min(min.to_f64()*1.01,21.21)
+    let (below,above) = ink_windows(surfaces,goal,0.0)
+    let tight = below < 0.0 && above < 0.0
+    if tight {
+        let low = 1.0f64
+        for _ in 0..36 {
+            let mid = (low+goal)*0.5
+            let (d,u) = ink_windows(surfaces,mid,0.0)
+            if d < 0.0 && u < 0.0 { goal = mid } else { low = mid }
+        }
+        goal = low
+    }
+    loop {
+        let y = luminance(cur).to_f64()
+        let (lower,upper) = ink_windows(surfaces,goal,y)
+        if lower == y || (lower < 0.0 && upper < 0.0) { return cur }
+        let darker = if lower >= 0.0 { ink_boundary(cur,surfaces,lower,true,tight) } else { cur }
+        let lighter = if upper >= 0.0 { ink_boundary(cur,surfaces,upper,false,tight) } else { cur }
+        let next = if upper < 0.0 || (lower >= 0.0 && ink_distance(cur,darker) <= ink_distance(cur,lighter)) {
+            darker
+        } else { lighter }
+        if !tight { return next }
+        if ink_ratio(next,surfaces) <= ink_ratio(cur,surfaces) { return cur }
+        cur = next
+    }
+}
+
+// Rune 4db55851 tokens/contrast.rs and tokens/kit.rs (MIT, Anomaly).
+/// Unset text roles inherit from their corresponding palette tokens.
+@derive(Copy)
+pub struct TextRoles {
+    pub meta: Option<u32> = .None
+    pub link: Option<u32> = .None
+    pub code: Option<u32> = .None
+    pub added: Option<u32> = .None
+    pub removed: Option<u32> = .None
+    pub error: Option<u32> = .None
+}
+
+/// Semantic ink is independent of the Body, Heading and Caption font roles.
+@derive(Copy, Eq)
+pub enum TextColorRole { Meta, Link, Code, Added, Removed, Error }
+
+/// Resolve explicit role overrides first, then inherit the current token.
+pub fn SeededPalette.role_color(p: SeededPalette, role: TextColorRole) -> u32 {
+    match role {
+        .Meta => p.roles.meta ?? p.theme.muted
+        .Link => p.roles.link ?? p.text_accent
+        .Code => p.roles.code ?? p.theme.text
+        .Added => p.roles.added ?? p.success.icon
+        .Removed => p.roles.removed ?? p.danger.icon
+        .Error => p.roles.error ?? p.danger.fg
+    }
+}
+
+/// The lowest ratio observed across the supplied surfaces for one token or role.
+pub struct TextShortfall {
+    pub name: str
+    pub color: u32
+    pub lowest: f32
+    pub floor: f32
+}
+
+// Color.mix interpolates unassociated linear channels and alpha separately.
+priv fn contrast_mix(a: u32, b: u32, t: f32) -> u32 {
+    let rgb = mix_color(a | 255,b | 255,t)
+    let alpha = (a & 255).to_f32()
+    (rgb & 0xffffff00) | (alpha+((b & 255).to_f32()-alpha)*t).round().to_u32()
+}
+
+pub fn SeededPalette.is_increased_contrast(p: SeededPalette) -> bool { p.high_contrast }
+
+/// Opt into 7:1 body and 4.5:1 faint text. Call legible_text after custom overrides.
+pub fn SeededPalette.increased_contrast(p: SeededPalette) -> SeededPalette {
+    let k = p
+    k.high_contrast = true
+    let base = p.theme.text
+    k.theme.muted = contrast_mix(p.theme.muted,base,0.5)
+    k.text_faint = contrast_mix(p.text_faint,base,0.5)
+    if p.roles.meta is .Some(meta) { k.roles.meta = .Some(contrast_mix(meta,base,0.5)) }
+    k.border_muted = contrast_mix(p.border_muted,base,1.0/3.0)
+    k.border_weak = contrast_mix(p.border_weak,base,1.0/3.0)
+    k.border_base = contrast_mix(p.border_base,base,1.0/3.0)
+    k.border_strong = contrast_mix(p.border_strong,base,1.0/3.0)
+    // Neutral dividers track the muted border and seeded dividers the base.
+    // Preserve independent control overrides, including a custom disabled ink.
+    if p.theme.divider == p.border_muted { k.theme.divider = k.border_muted }
+    else if p.theme.divider == p.border_base { k.theme.divider = k.border_base }
+    if p.theme.disabled == p.text_faint { k.theme.disabled = k.text_faint }
+    k
+}
+
+priv fn text_floors(p: SeededPalette) -> (f32,f32) {
+    if p.high_contrast { (7.0,4.5) } else { (4.5,3.0) }
+}
+
+priv fn held_role(ink: Option<u32>, fallback: Option<u32>, base: u32, surfaces: [f64], floor: f32) -> Option<u32> {
+    if ink is .Some(c) { return .Some(hold_ink(c,base,surfaces,floor)) }
+    if fallback is .Some(c) {
+        let held = hold_ink(c,base,surfaces,floor)
+        if held != c { return .Some(held) }
+    }
+    .None
+}
+
+pub fn SeededPalette.legible_text(p: SeededPalette) -> SeededPalette {
+    p.legible_text_on([p.theme.surface,p.theme.canvas,p.layer_01])
+}
+
+/// Preserve inherited roles. Only add an override if the status ink needs adjustment.
+pub fn SeededPalette.legible_text_on(p: SeededPalette, fills: [u32]) -> SeededPalette {
+    if fills.is_empty() { return p }
+    let (body,faint) = text_floors(p)
+    let base = fills[0]
+    let surfaces = ink_surfaces(fills)
+    let k = p
+    k.text_strong = hold_ink(p.text_strong,base,surfaces,body)
+    k.theme.text = hold_ink(p.theme.text,base,surfaces,body)
+    k.text_weak = hold_ink(p.text_weak,base,surfaces,body)
+    k.theme.muted = hold_ink(p.theme.muted,base,surfaces,body)
+    k.text_accent = hold_ink(p.text_accent,base,surfaces,body)
+    k.text_faint = hold_ink(p.text_faint,base,surfaces,faint)
+    if p.theme.disabled == p.text_faint { k.theme.disabled = k.text_faint }
+    k.roles.meta = held_role(p.roles.meta,.None,base,surfaces,body)
+    k.roles.link = held_role(p.roles.link,.None,base,surfaces,body)
+    k.roles.code = held_role(p.roles.code,.None,base,surfaces,body)
+    k.roles.added = held_role(p.roles.added,.Some(p.success.icon),base,surfaces,body)
+    k.roles.removed = held_role(p.roles.removed,.Some(p.danger.icon),base,surfaces,body)
+    k.roles.error = held_role(p.roles.error,.Some(p.danger.fg),base,surfaces,body)
+    k
+}
+
+priv fn audit_ink(mut out: Vec<TextShortfall>, surfaces: [f64], name: str, color: u32, floor: f32) {
+    let lowest = ink_ratio(color,surfaces)
+    if lowest < floor { out.push(TextShortfall { name:name.clone(),color,lowest,floor }) }
+}
+
+pub fn SeededPalette.text_short_of_floor(p: SeededPalette) -> Vec<TextShortfall> {
+    p.text_short_of_floor_on([p.theme.surface,p.theme.canvas,p.layer_01])
+}
+
+/// Report unmet floors in deterministic token then role order, including inherited colors.
+pub fn SeededPalette.text_short_of_floor_on(p: SeededPalette, fills: [u32]) -> Vec<TextShortfall> {
+    if fills.is_empty() { return [] }
+    let (body,faint) = text_floors(p)
+    let surfaces = ink_surfaces(fills)
+    let out: Vec<TextShortfall> = []
+    audit_ink(mut out,surfaces,"text_strong",p.text_strong,body)
+    audit_ink(mut out,surfaces,"text_base",p.theme.text,body)
+    audit_ink(mut out,surfaces,"text_weak",p.text_weak,body)
+    audit_ink(mut out,surfaces,"text_muted",p.theme.muted,body)
+    audit_ink(mut out,surfaces,"text_accent",p.text_accent,body)
+    audit_ink(mut out,surfaces,"text_faint",p.text_faint,faint)
+    audit_ink(mut out,surfaces,"meta",p.role_color(.Meta),body)
+    audit_ink(mut out,surfaces,"link",p.role_color(.Link),body)
+    audit_ink(mut out,surfaces,"code",p.role_color(.Code),body)
+    audit_ink(mut out,surfaces,"added",p.role_color(.Added),body)
+    audit_ink(mut out,surfaces,"removed",p.role_color(.Removed),body)
+    audit_ink(mut out,surfaces,"error",p.role_color(.Error),body)
+    move out
+}
+
+// Rune 4db55851 rune-kit-core/src/tokens/find_highlight.rs.
+/// Backgrounds for ordinary and active matches, and the active inset ring
+/// for surfaces that can paint range outlines.
+@derive(Copy)
+pub struct FindHighlightColors {
+    pub bg: u32
+    pub current_bg: u32
+    pub current_ring: (u32,f32)
+}
+
+pub fn SeededPalette.find_highlight_colors(p: SeededPalette) -> FindHighlightColors {
+    if p.dark {
+        let warn = p.warning.icon
+        return FindHighlightColors {
+            bg:seed_overlay(warn,p.theme.surface,0.24,p.linear_blend),
+            current_bg:seed_overlay(warn,p.theme.surface,0.40,p.linear_blend),
+            current_ring:(warn,1.0)
+        }
+    }
+    FindHighlightColors {
+        bg:neutral_ink(0.86,0.15,85.0,0.42).0,
+        current_bg:neutral_ink(0.82,0.17,75.0,0.58).0,
+        current_ring:(neutral_ink(0.66,0.16,70.0,1.0).0,1.0)
+    }
+}
+
+/// Apply a source byte range from Fold.find to a shaped label. TextMark
+/// currently supports background paint only for find results.
+pub fn FindHighlightColors.highlight(colors: FindHighlightColors, range: (u64,u64), current: bool) -> TextMark {
+    TextMark { first:range.0,last:range.1,background:if current { colors.current_bg } else { colors.bg } }
+}
+
+// Composite in encoded sRGB for windows where a translucent hint may be
+// dimmer than its linear-light equivalent. The backdrop is already opaque.
+priv fn srgb_ink_over(fg: u32, bg: u32) -> u32 {
+    let a = fg & 255
+    let b = 255-a
+    let red = ((fg >> 24)*a+(bg >> 24)*b+127)/255
+    let green = (((fg >> 16) & 255)*a+((bg >> 16) & 255)*b+127)/255
+    let blue = (((fg >> 8) & 255)*a+((bg >> 8) & 255)*b+127)/255
+    (red << 24) | (green << 16) | (blue << 8) | 255
+}
+
+/// Preserve authored hints at normal contrast. Under increased contrast
+/// hold them to the body floor on both the card and the page in both blends.
+pub fn SeededPalette.field_placeholder_color(p: SeededPalette) -> u32 {
+    let ink = p.text_faint
+    if !p.high_contrast { return ink }
+    let base = p.theme.surface | 255
+    let page = ink_over(p.theme.canvas,base)
+    let (floor,_) = text_floors(p)
+    let on_card = srgb_ink_over(ink,base)
+    let both = surface_ratio(luminance(on_card),luminance(base)) >= floor &&
+        surface_ratio(luminance(srgb_ink_over(ink,page)),luminance(page)) >= floor
+    legible_on_all(if both { ink } else { on_card },[base,page],floor)
+}

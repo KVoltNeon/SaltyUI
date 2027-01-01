@@ -1,0 +1,255 @@
+namespace salty
+
+// Rune 4db55851, rune-base64/src/lib.rs (MIT, copyright 2026 Anomaly, see NOTICE.md).
+/// RFC 4648 standard or URL alphabet. Unpadded engines reject trailing '='.
+@derive(Copy, Eq)
+pub struct Base64 {
+    pub url_safe: bool = false
+    pub pad: bool = true
+}
+
+/// Invalid byte and trailing-bit errors carry the byte offset and original symbol.
+@derive(Copy, Eq)
+pub enum Base64Result {
+    Written(u64)
+    OutputSliceTooSmall
+    InvalidLength(u64)
+    InvalidPadding
+    InvalidByte(u64,u8)
+    InvalidLastSymbol(u64,u8)
+}
+
+/// Exact output size, or None on overflow.
+pub fn Base64.encoded_len(engine: Base64, size: u64) -> Option<u64> {
+    let rem = size%3
+    let tail = if rem == 0 { 0u64 } else if engine.pad { 4 } else { rem+1 }
+    if size/3 > (18446744073709551615u64-tail)/4 { return .None }
+    .Some(size/3*4+tail)
+}
+
+pub fn Base64.decoded_len_estimate(size: u64) -> u64 {
+    let rem = size%4
+    size/4*3 + (if rem == 0 { 0u64 } else if rem == 3 { 2 } else { 1 })
+}
+
+/// Writes ASCII into a caller-owned byte slice. Leaves a short buffer untouched.
+pub fn Base64.encode_slice(engine: Base64, input: [u8], mut output: [u8]) -> Base64Result {
+    let .Some(size) = engine.encoded_len(input.len()) else { return .OutputSliceTooSmall }
+    if output.len() < size { return .OutputSliceTooSmall }
+    let alphabet = if engine.url_safe { "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" }
+        else { "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" }
+    let i = 0u64
+    let j = 0u64
+    while i < input.len() {
+        let left = input.len()-i
+        let bits = input[i].to_u64() << 16
+        if left >= 2 { bits |= input[i+1].to_u64() << 8 }
+        if left >= 3 { bits |= input[i+2].to_u64() }
+        output[j] = alphabet.byte(bits >> 18)
+        output[j+1] = alphabet.byte((bits >> 12) & 63)
+        if left >= 2 { output[j+2] = alphabet.byte((bits >> 6) & 63) }
+        else if engine.pad { output[j+2] = 61 }
+        if left >= 3 { output[j+3] = alphabet.byte(bits & 63) }
+        else if engine.pad { output[j+3] = 61 }
+        if left <= 3 { break }
+        i += 3
+        j += 4
+    }
+    .Written(size)
+}
+
+priv fn base64_digit(b: u8, url: bool) -> u32 {
+    if b >= 65 && b <= 90 { return b.to_u32()-65 }
+    if b >= 97 && b <= 122 { return b.to_u32()-97+26 }
+    if b >= 48 && b <= 57 { return b.to_u32()-48+52 }
+    if b == (if url { 45u8 } else { 43 }) { return 62 }
+    if b == (if url { 95u8 } else { 47 }) { return 63 }
+    64
+}
+
+priv fn Base64.data_end(engine: Base64, input: [u8]) -> Result<u64,Base64Result> {
+    let n = input.len()
+    if n == 0 { return .Ok(0) }
+    let padded = input[n-1] == 61
+    if n%4 == 1 && !padded { return .Err(.InvalidLength(n)) }
+    if engine.pad && n%4 != 0 || !engine.pad && padded { return .Err(.InvalidPadding) }
+    let end = n
+    if padded {
+        end -= 1
+        if input[end-1] == 61 { end -= 1 }
+    }
+    .Ok(end)
+}
+
+/// Layout errors precede capacity errors, then invalid symbols. As in Rune,
+/// the output prefix may already be written on a symbol error.
+pub fn Base64.decode_slice(engine: Base64, input: [u8], mut output: [u8]) -> Base64Result {
+    match engine.data_end(input) {
+        .Err(error) => error
+        .Ok(end) => engine.decode_data(input, end, mut output)
+    }
+}
+
+/// Append decoded bytes atomically. Error offsets are relative to input.
+pub fn Base64.decode_vec(engine: Base64, input: [u8], mut output: Vec<u8>) -> Base64Result {
+    let end = match engine.data_end(input) {
+        .Err(error) => return error
+        .Ok(length) => length
+    }
+    let start = output.len()
+    let size = Base64.decoded_len_estimate(end)
+    if size > 18446744073709551615u64-start { return .OutputSliceTooSmall }
+    output.resize_u8(start+size,0)
+    let result = engine.decode_data(input,end,mut output[start..])
+    if result != .Written(size) { output.truncate(start) }
+    result
+}
+
+pub fn Base64.decode(engine: Base64, input: [u8]) -> Result<Vec<u8>,Base64Result> {
+    let bytes: Vec<u8> = []
+    let result = engine.decode_vec(input,mut bytes)
+    let .Written(_) = result else { return .Err(result) }
+    .Ok(move bytes)
+}
+
+priv fn Base64.decode_data(engine: Base64, input: [u8], end: u64, mut output: [u8]) -> Base64Result {
+    let size = Base64.decoded_len_estimate(end)
+    if output.len() < size { return .OutputSliceTooSmall }
+    let j = 0u64
+    let i = 0u64
+    while i < end {
+        let width = std.num.min(4u64,end-i)
+        let bits = 0u32
+        for offset in 0..width {
+            let b = input[i+offset]
+            let digit = base64_digit(b,engine.url_safe)
+            if digit == 64 { return .InvalidByte(i+offset,b) }
+            bits = (bits << 6) | digit
+        }
+        // Validate the whole tail before copying even its first byte.
+        if width == 2 {
+            if bits%16 != 0 { return .InvalidLastSymbol(end-1,input[end-1]) }
+            bits = bits << 12
+        } else if width == 3 {
+            if bits%4 != 0 { return .InvalidLastSymbol(end-1,input[end-1]) }
+            bits = bits << 6
+        }
+        output[j] = (bits >> 16).to_u8()
+        if width >= 3 { output[j+1] = ((bits >> 8) & 255).to_u8() }
+        if width == 4 { output[j+2] = (bits & 255).to_u8() }
+        i += width
+        j += width-1
+    }
+    .Written(size)
+}
+
+/// Append complete 192-byte blocks as in Rune. Only the final block may pad.
+pub fn Base64.encode_string(engine: Base64, input: [u8], mut output: str) {
+    if input.is_empty() { return }
+    let size = engine.encoded_len(input.len()) ?? std.u64.MAX
+    std.text.reserve(mut output,size)
+    let scratch = [0u8; 256]
+    let start = 0u64
+    while start < input.len() {
+        let count = std.num.min(192u64,input.len()-start)
+        let .Written(n) = engine.encode_slice(input[start..start+count],mut scratch) else { return }
+        std.text.push_utf8(mut output,scratch[..n]) ?? ()
+        start += count
+    }
+}
+
+pub fn Base64.encode(engine: Base64, input: [u8]) -> str {
+    let output = ""
+    engine.encode_string(input,mut output)
+    move output
+}
+
+// Rune 4db55851, rune-deflate/src/adler32.rs (MIT, see NOTICE.md).
+/// Incremental RFC 1950 checksum for zlib payloads.
+@derive(Copy, Eq)
+pub struct Adler32 {
+    priv a: u32 = 1
+    priv b: u32 = 0
+}
+
+pub fn Adler32.new() -> Adler32 { Adler32 {} }
+
+pub fn Adler32.from_checksum(value: u32) -> Adler32 {
+    Adler32 { a: (value & 65535)%65521, b: (value >> 16)%65521 }
+}
+
+pub fn Adler32.reset(mut sum: Adler32) { sum = Adler32.new() }
+
+pub fn Adler32.update(mut sum: Adler32, bytes: [u8]) {
+    let pos = 0u64
+    while pos < bytes.len() {
+        // Rune's 4096-byte reduction interval keeps both sums within u32.
+        let end = pos + std.num.min(4096u64,bytes.len()-pos)
+        for i in pos..end {
+            sum.a += bytes[i].to_u32()
+            sum.b += sum.a
+        }
+        sum.a = sum.a%65521
+        sum.b = sum.b%65521
+        pos = end
+    }
+}
+
+pub fn Adler32.checksum(sum: Adler32) -> u32 { (sum.b << 16) | sum.a }
+
+pub fn Adler32.finalize(sum: Adler32) -> u32 { sum.checksum() }
+
+pub fn adler32(bytes: [u8]) -> u32 {
+    let sum = Adler32.new()
+    sum.update(bytes)
+    sum.finalize()
+}
+
+// Rune 4db55851, rune-deflate/src/{deflate,zlib}.rs (MIT, see NOTICE.md).
+/// Append one RFC 1951 stream. Level zero uses Rune's stored block boundaries.
+/// BLOOD selects matches and Huffman codes for levels 1 through 9.
+pub fn compress_raw_into(input: [u8], level: u8, mut out: Vec<u8>) {
+    if level != 0 {
+        if input.is_empty() { out.push(3); out.push(0); return }
+        let bytes = std.compress.deflate.deflate_level(input,std.num.min(9u8,level))
+        out.push_bytes(bytes)
+        return
+    }
+    let start = 0u64
+    loop {
+        let count = std.num.min(65535u64,input.len()-start)
+        let end = start+count
+        out.push(if end == input.len() { 1u8 } else { 0 })
+        out.push_u16_le(count.to_u16())
+        out.push_u16_le((65535u64-count).to_u16())
+        out.push_bytes(input[start..end])
+        if end == input.len() { break }
+        start = end
+    }
+}
+
+pub fn compress_raw(input: [u8], level: u8) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    compress_raw_into(input,level,mut bytes)
+    move bytes
+}
+
+/// RFC 1950 header with Rune's FLEVEL thresholds and big-endian Adler trailer.
+pub fn compress_zlib(input: [u8], level: u8) -> Vec<u8> {
+    let flags = if level <= 1 { 1u8 } else if level <= 5 { 94 } else if level <= 7 { 156 } else { 218 }
+    let bytes: Vec<u8> = [120,flags]
+    compress_raw_into(input,level,mut bytes)
+    bytes.push_u32_be(adler32(input))
+    move bytes
+}
+
+// Rune 4db55851, rune-deflate/src/gzip.rs (MIT, see NOTICE.md).
+/// Single deterministic RFC 1952 member with zero mtime and Unix OS marker.
+pub fn compress_gzip(input: [u8], level: u8) -> Vec<u8> {
+    let xfl = if level >= 9 { 2u8 } else if level <= 1 { 4 } else { 0 }
+    let bytes: Vec<u8> = [31,139,8,0,0,0,0,0,xfl,3]
+    compress_raw_into(input,level,mut bytes)
+    bytes.push_u32_le(std.hash.crc32(input))
+    bytes.push_u32_le((input.len() & 0xffffffff).to_u32())
+    move bytes
+}

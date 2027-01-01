@@ -627,7 +627,7 @@ def _extract_validators(fns_by_key: dict[tuple[str | None, str], _FnDef], src_te
     segmented_curve = _resolve_curve_expr(m_seg_anim.group(2), motion_defaults)
     form_field_control_kinds = _extract_kinds(
         _require_match(
-            r"v\.children\[1\]\.kind\s+is\s+([^\n)]+)",
+            r"v\.children\[(?:1|i)\]\.kind\s+is\s+([^\n)]+)",
             form_field_check_fn.body,
             "form_field_control_kinds",
         ).group(1)
@@ -711,7 +711,7 @@ def _extract_validators(fns_by_key: dict[tuple[str | None, str], _FnDef], src_te
     ).group(1), motion_defaults)
 
     m_hz = _require_match(
-        r"hz\s*>=\s*(\d+)\s*&&\s*hz\s*<=\s*(\d+).*?else\s*\{\s*(\d+)",
+        r"hz\s*>=\s*(\d+)\s*&&\s*hz\s*<=\s*(\d+).*?else\s*\{\s*(\d+)u64\s*\}",
         refresh_fn.body,
         "refresh_hz",
         flags=re.DOTALL,
@@ -770,7 +770,8 @@ def _extract_validators(fns_by_key: dict[tuple[str | None, str], _FnDef], src_te
         "layout_curve": layout_curve,
         "refresh_hz_min": int(m_hz.group(1)),
         "refresh_hz_max": int(m_hz.group(2)),
-        "refresh_hz_fallback": int(m_hz.group(3)),
+        # Frame stores the fallback period in nanoseconds, the catalog reports Hz.
+        "refresh_hz_fallback": round(1_000_000_000 / int(m_hz.group(3))),
         "spring_seconds_min": float(m_spring.group(1)),
         "spring_seconds_max": float(m_spring.group(2)),
         "spring_bounce_min": float(m_spring.group(3)),
@@ -1030,7 +1031,7 @@ def _analyze_recipes(
 
         # Map each helper function and Application impl to the test(s) that exercise it.
         fn_to_tests: dict[str, list[str]] = {name: [] for name in top_fns}
-        app_tests: dict[str, str] = {}
+        app_tests: dict[str, list[str]] = {}
         for test in tests:
             queue: list[str] = []
             for name in top_fns:
@@ -1057,7 +1058,9 @@ def _analyze_recipes(
                 name = arg or receiver
                 origin = bindings.get(name, name)
                 kind = top_fns[origin].return_type if origin in top_fns else origin
-                app_tests.setdefault(kind, test["name"])
+                owners = app_tests.setdefault(kind, [])
+                if test["name"] not in owners:
+                    owners.append(test["name"])
 
         # Validate explicit salty.Style { ... } literals anywhere in the recipe file.
         for m_style in _STYLE_LIT.finditer(clean):
@@ -1083,10 +1086,10 @@ def _analyze_recipes(
                 f"{recipe_path}:{line_no}",
             )
 
-        def _locate_owner(offset: int, line_no: int, what: str) -> tuple[str, str | None]:
+        def _locate_owners(offset: int, line_no: int, what: str) -> tuple[list[str], str | None]:
             for test in tests:
                 if test["start"] <= offset < test["end"]:
-                    return test["name"], None
+                    return [test["name"]], None
             for fn_name, fn in top_fns.items():
                 if fn.start <= offset < fn.end:
                     matched_tests = fn_to_tests[fn_name]
@@ -1094,7 +1097,7 @@ def _analyze_recipes(
                         raise ValueError(
                             f"Stale recipe {recipe_path}:{line_no}: helper '{fn_name}' calling {what} is not exercised by any test"
                         )
-                    return matched_tests[0], fn_name
+                    return matched_tests, fn_name
             for impl in app_impls:
                 if impl["start"] <= offset < impl["end"]:
                     if impl["type"] not in app_tests:
@@ -1183,12 +1186,12 @@ def _analyze_recipes(
             if is_negative:
                 negative_spans.append((m_call.start(), pos))
 
-            test_name, symbol = _locate_owner(m_call.start(), line_no, f"salty.View.{name}")
+            owners, symbol = _locate_owners(m_call.start(), line_no, f"salty.View.{name}")
             view_occurrences.append({
                 "name": name,
                 "start": m_call.start(),
                 "line": line_no,
-                "test": test_name,
+                "tests": owners,
                 "symbol": symbol,
                 "negative": is_negative,
             })
@@ -1211,7 +1214,7 @@ def _analyze_recipes(
                 raise ValueError(
                     f"Stale recipe {where}: salty.Icon.{name} expects {min_args}..{max_args} args, got {len(args)}"
                 )
-            _locate_owner(m_icon.start(), line_no, f"salty.Icon.{name}")
+            _locate_owners(m_icon.start(), line_no, f"salty.Icon.{name}")
             if name in builtin_icons and not any(a <= m_icon.start() < b for a, b in negative_spans):
                 covered_icons.add(name)
 
@@ -1221,14 +1224,15 @@ def _analyze_recipes(
         for occ in view_occurrences:
             if occ["negative"] or any(a < occ["start"] < b for a, b in negative_spans):
                 continue
-            per_test_controls[occ["test"]].add(occ["name"])
-            if occ["symbol"] and per_test_symbol[occ["test"]] is None:
-                per_test_symbol[occ["test"]] = occ["symbol"]
+            for owner in occ["tests"]:
+                per_test_controls[owner].add(occ["name"])
+                if occ["symbol"] and per_test_symbol[owner] is None:
+                    per_test_symbol[owner] = occ["symbol"]
             if occ["name"] not in control_pointers:
                 pointer: dict[str, Any] = {
                     "file": recipe_path,
                     "line": occ["line"],
-                    "test": occ["test"],
+                    "test": occ["tests"][0],
                 }
                 if occ["symbol"]:
                     pointer["symbol"] = occ["symbol"]
@@ -1242,10 +1246,11 @@ def _analyze_recipes(
                 continue
             line_no = clean.count("\n", 0, call.start()) + 1
             _validate_call(call, name, element_ctors[name].params, f"{recipe_path}:{line_no}")
-            owner, symbol = _locate_owner(call.start(), line_no, f"salty.{name}")
-            per_test_elements[owner].add(name)
-            if symbol and not per_test_symbol[owner]:
-                per_test_symbol[owner] = symbol
+            owners, symbol = _locate_owners(call.start(), line_no, f"salty.{name}")
+            for owner in owners:
+                per_test_elements[owner].add(name)
+                if symbol and not per_test_symbol[owner]:
+                    per_test_symbol[owner] = symbol
 
         for test in tests:
             entry: dict[str, Any] = {
@@ -1293,11 +1298,15 @@ def build(
     if expected_version != version:
         raise ValueError(f"Catalog version {version} does not match package.blood ({expected_version})")
 
-    toolchain = "0.0.27"
+    lock = Path(__file__).resolve().parents[2] / "upstream.lock.json"
+    toolchain = json.loads(lock.read_bytes())["blood"]["version"]
     if workspace is not None:
-        m_tc = re.search(r'toolchain:\s*"([^"]+)"', _normalize_text(workspace))
-        if m_tc:
-            toolchain = m_tc.group(1)
+        manifest = _strip_comments(_normalize_text(workspace))
+        pins = re.findall(r'\btoolchain\s*:\s*"([^"]*)"', manifest)
+        if len(pins) != 1 or not pins[0].strip():
+            raise ValueError("Expected one toolchain pin in workspace.blood")
+        if pins[0] != toolchain:
+            raise ValueError(f"workspace.blood toolchain {pins[0]} does not match pinned BLOOD {toolchain}")
 
     src_texts = {
         path: _normalize_text(blob)
@@ -1521,10 +1530,14 @@ def build(
         "modifiers": {fn.name: describe("El", fn.name) for fn in all_fns
                       if fn.vis == "pub" and fn.owner == "El"},
     }
-    for group, entries in elements.items():
-        for name, entry in entries.items():
-            if not entry["doc"].strip():
-                raise ValueError(f"Missing element documentation for {group}.{name} in {entry['source']}")
+    undocumented = [
+        f"{group}.{name} in {entry['source']}"
+        for group, entries in elements.items()
+        for name, entry in entries.items()
+        if not entry["doc"].strip()
+    ]
+    if undocumented:
+        raise ValueError("Missing element documentation for " + "\n".join(undocumented))
     preview = next((entry for entry in recipe_entries if entry.get("symbol") == "CardPreview.view"), None)
     if not preview or "visual_button" not in preview["controls"]:
         raise ValueError("Missing typed element preview recipe for CardPreview.view")
@@ -1739,7 +1752,9 @@ def verify_starter(work: Path, version: str, tar_bytes: bytes) -> dict[str, Any]
         recipe_files[rel] = file_path.read_bytes()
 
     workspace_path = work / "workspace.blood"
-    workspace_bytes = workspace_path.read_bytes() if workspace_path.is_file() else None
+    if not workspace_path.is_file():
+        raise ValueError("Starter is missing workspace.blood")
+    workspace_bytes = workspace_path.read_bytes()
     expected_bytes = build_bytes(version, tar_bytes, recipe_files, workspace=workspace_bytes)
     if raw != expected_bytes:
         raise ValueError("components.json does not match the shipped runtime and recipes")

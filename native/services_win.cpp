@@ -370,6 +370,7 @@ public:
             if (item.state & 64) state |= STATE_SYSTEM_MIXED;
             if (item.state & 256) state |= STATE_SYSTEM_READONLY;
             if (item.state & SUI_MASKED) state |= STATE_SYSTEM_PROTECTED;
+            if (item.state & SUI_BUSY) state |= STATE_SYSTEM_BUSY;
             if (item.state & 512) state |= STATE_SYSTEM_MULTISELECTABLE;
             if (item.state & SUI_OFFSCREEN) state |= STATE_SYSTEM_OFFSCREEN;
             if (item.state & 8) state |= STATE_SYSTEM_SELECTED;

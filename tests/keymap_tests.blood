@@ -523,3 +523,100 @@ test "frame keymap drops an expired prefix when the editor consumed preedit firs
     }
     assert app.editor.document.text() == "かか"
 }
+
+test "chord timeout replays buffered suffix without firing unrelated shortcuts" {
+    let tree = keymap_tree(10)
+    let map = Keymap.new(100)
+    let a = Keystroke.new(65,0)
+    let b = Keystroke.new(66,0)
+    assert map.bind(KeyBinding.new(0,65,0,1),[b,Keystroke.new(67,0)],0)
+    assert map.bind(KeyBinding.new(0,66,0,2),[],0)
+    assert map.press(tree,20,a,1).is_empty()
+    assert map.press(tree,20,b,2).is_empty()
+    let expired = map.tick(tree,20,102)
+    assert expired.len() == 2 && expired[0] == .Replay(a) && expired[1] == .Replay(b)
+    assert map.bind(KeyBinding.new(0,65,0,3),[],0)
+    assert map.press(tree,20,a,103).is_empty()
+    assert map.press(tree,20,b,104).is_empty()
+    let exact = map.tick(tree,20,204)
+    assert exact.len() == 2 && exact[0] == .Action(3) && exact[1] == .Replay(b)
+    assert map.press(tree,20,b,205)[0] == .Action(2)
+}
+
+test "host mismatch retries only the current key after buffered replay" {
+    let tree = keymap_tree(10)
+    let map = Keymap.new(100)
+    let a = Keystroke.new(65,0)
+    let b = Keystroke.new(66,0)
+    let d = Keystroke.new(68,0)
+    assert map.bind(KeyBinding.new(0,65,0,1),[b,Keystroke.new(67,0)],0)
+    assert map.bind(KeyBinding.new(0,66,0,2),[d],0)
+    assert map.bind(KeyBinding.new(0,68,0,3),[],0)
+    let first = Event { kind:.KeyDown,data:.{ key:65 },time_ns:1 }
+    let second = Event { kind:.KeyDown,data:.{ key:66 },time_ns:2 }
+    let last = Event { kind:.KeyDown,data:.{ key:68 },time_ns:3 }
+    assert map.handle_event(tree,20,first).is_empty()
+    assert map.handle_event(tree,20,second).is_empty()
+    let r = map.handle_event(tree,20,last)
+    assert r.len() == 3 && r[0] == .Replay(a) && r[1] == .Replay(b) && r[2] == .Action(3)
+    assert map.suppress_text(.{ kind:.Text,data:.{},text:"d" })
+    assert map.bind(KeyBinding.new(0,65,0,4),[],0)
+    assert map.handle_event(tree,20,first).is_empty()
+    assert map.handle_event(tree,20,second).is_empty()
+    let exact = map.handle_event(tree,20,last)
+    assert exact.len() == 3 && exact[0] == .Action(4) && exact[1] == .Replay(b) && exact[2] == .Action(3)
+    assert map.pending_len() == 0
+}
+
+test "repeat cannot extend a prefix or reset its deadline and cancellation is observable once" {
+    let tree = InputTree.new()
+    let map = Keymap.new(100)
+    let b = Keystroke.new(66,0)
+    assert map.bind(KeyBinding.new(0,65,0,1),[b,Keystroke.new(67,0)],0)
+    assert map.bind(KeyBinding.new(0,65,0,2),[b],0)
+    assert map.pending_key_sequence() is .None
+    assert map.handle_event(tree,0,.{ kind:.KeyDown,data:.{ key:65 },time_ns:1 }).is_empty()
+    assert map.handle_event(tree,0,.{ kind:.KeyDown,data:.{ key:66,delta:1.0 },time_ns:30 }).is_empty()
+    assert map.pending_len() == 1 && map.pending_deadline() == .Some(101)
+    assert map.suppress_text(.{ kind:.Text,data:.{},text:"b" })
+    assert map.handle_event(tree,0,.{ kind:.KeyDown,data:.{ key:66 },time_ns:40 }).is_empty()
+    assert map.pending_deadline() == .Some(140)
+    let snapshot = map.pending_key_sequence()
+    assert map.cancel_pending_key_sequence()
+    assert !map.cancel_pending_key_sequence()
+    assert map.pending_key_sequence() is .None && map.pending_deadline() is .None
+    assert map.suppress_text(.{ kind:.Text,data:.{},text:"b" })
+    assert map.tick(tree,0,140).is_empty()
+    if snapshot is .Some(keys) {
+        assert keys.len() == 2 && keys[0] == Keystroke.new(65,0) && keys[1] == b
+    } else { assert false }
+}
+
+test "a direct commit cancels the chord after paired text without losing editor input" {
+    let app = keymap_editor_app()
+    let f = keymap_editor_frame(app)
+    let out = Commands.new()
+    assert app.map.bind(KeyBinding.new(40,71,0,7),[],0)
+    assert app.map.bind(KeyBinding.new(40,71,0,9),[Keystroke.new(72,0)],0)
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:71 },time_ns:1 },mut out)
+    let _ = dispatch(mut app,mut f,.{ kind:.Text,data:.{},text:"g",time_ns:2 },mut out)
+    assert app.map.pending_len() == 1 && app.editor.document.text().is_empty()
+    let _ = dispatch(mut app,mut f,.{ kind:.Text,data:.{},text:"か",time_ns:3 },mut out)
+    assert app.editor.document.text() == "か" && app.map.pending_len() == 0
+    assert app.map.tick(app.tree,40,201).is_empty() && app.shortcuts == 0
+}
+
+test "empty IME replies leave pending printable key text paired" {
+    let tree = InputTree.new()
+    let map = Keymap.new(100)
+    assert map.bind(KeyBinding.new(0,71,0,1),[Keystroke.new(72,0)],0)
+    assert map.handle_event(tree,0,.{ kind:.KeyDown,data:.{ key:71 },time_ns:1 }).is_empty()
+    for kind in [Kind.Composition,Kind.Text] {
+        let empty = Event { kind,data:.{},time_ns:2 }
+        assert !map.suppress_text(empty)
+        assert map.handle_event(tree,0,empty).is_empty()
+    }
+    assert map.suppress_text(.{ kind:.Text,data:.{},text:"g",time_ns:3 })
+    assert map.pending_deadline() == .Some(101)
+    assert map.handle_event(tree,0,.{ kind:.KeyDown,data:.{ key:72 },time_ns:4 })[0] == .Action(1)
+}

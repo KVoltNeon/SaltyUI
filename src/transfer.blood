@@ -1,0 +1,331 @@
+namespace salty
+
+// Rune 4db55851 rune-transfer/clipboard/uri_list.rs and rune-el/el/drop.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+priv fn uri_letter(b: u8) -> bool { b >= 65 && b <= 90 || b >= 97 && b <= 122 }
+
+priv fn uri_digit(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { return b-48 }
+    if b >= 65 && b <= 70 { return b-55 }
+    if b >= 97 && b <= 102 { return b-87 }
+    255
+}
+
+/// Encode local UTF-8 paths for a clipboard or drag text/uri-list offer.
+pub fn encode_uri_list(paths: [str]) -> str {
+    let out: Vec<u8> = []
+    let hex = "0123456789ABCDEF"
+    for path in paths {
+        if path.is_empty() || path.contains("\u{0}") { continue }
+        let drive = false
+        if std.os.target() is .Windows {
+            drive = path.len() >= 3 && uri_letter(path.byte(0)) && path.byte(1) == 58 &&
+                (path.byte(2) == 47 || path.byte(2) == 92)
+            if !drive && (path.byte(0) != 47 && path.byte(0) != 92 ||
+                path.len() > 1 && (path.byte(1) == 47 || path.byte(1) == 92)) { continue }
+        } else if path.byte(0) != 47 { continue }
+        for i in 0..7u64 { out.push("file://".byte(i)) }
+        if drive { out.push(47) }
+        for i in 0..path.len() {
+            let b = path.byte(i)
+            if std.os.target() is .Windows && b == 92 { b = 47 }
+            if uri_letter(b) || b >= 48 && b <= 57 || b == 47 || b == 45 || b == 46 ||
+                b == 95 || b == 126 || b == 58 {
+                out.push(b)
+            } else {
+                out.push(37)
+                out.push(hex.byte(b.to_u64()/16))
+                out.push(hex.byte(b.to_u64()%16))
+            }
+        }
+        out.push(13)
+        out.push(10)
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+priv fn uri_space(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 12 || b == 13 }
+
+priv fn local_uri_path(line: str, start: u64, stop: u64) -> Option<str> {
+    let i = start
+    let end = stop
+    while i < end && uri_space(line.byte(i)) { i += 1 }
+    while i < end && uri_space(line.byte(end-1)) { end -= 1 }
+    if i+8 > end { return .None }
+    // Locate the authority boundary before slicing a possibly non-ASCII string.
+    let slash = i+7
+    while slash < end && line.byte(slash) != 47 { slash += 1 }
+    if slash == end || slash-i != 7 && slash-i != 16 { return .None }
+    let prefix = std.text.ascii_lower_str(line[i..slash].clone())
+    if prefix != "file://" && prefix != "file://localhost" { return .None }
+    i = slash
+    let bytes: Vec<u8> = []
+    while i < end {
+        let b = line.byte(i)
+        if b == 63 || b == 35 { break }
+        i += 1
+        if b == 37 {
+            if i+2 > end { return .None }
+            let hi = uri_digit(line.byte(i))
+            let lo = uri_digit(line.byte(i+1))
+            if hi > 15 || lo > 15 { return .None }
+            b = hi*16+lo
+            i += 2
+        }
+        if b == 0 { return .None }
+        bytes.push(b)
+    }
+    let path = std.text.from_utf8(bytes) ?? ""
+    if path.is_empty() { return .None }
+    if std.os.target() is .Windows && path.len() >= 3 && uri_letter(path.byte(1)) &&
+        path.byte(2) == 58 && (path.len() == 3 || path.byte(3) == 47) {
+        return .Some(path[1..path.len()].clone())
+    }
+    .Some(move path)
+}
+
+/// Accept local UTF-8 file URIs in offer order. A malformed entry only rejects its own line.
+pub fn parse_uri_list(payload: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    let end = payload.len()
+    while end > 0 && payload.byte(end-1) == 0 { end -= 1 }
+    let start = 0u64
+    while start < end {
+        let stop = start
+        while stop < end && payload.byte(stop) != 10 { stop += 1 }
+        if local_uri_path(payload,start,stop) is .Some(path) { paths.push(path.clone()) }
+        start = stop+1
+    }
+    move paths
+}
+
+/// Match a dropped file's last extension, ignoring leading dots in filters and ASCII case.
+pub fn Event.accepts_extensions(e: Event, extensions: [str]) -> bool {
+    if e.kind != .DropFile { return false }
+    let dot = e.text.len()
+    while dot > 0 {
+        dot -= 1
+        let b = e.text.byte(dot)
+        if b == 47 || std.os.target() is .Windows && b == 92 { return false }
+        if b != 46 { continue }
+        if dot == 0 || e.text.byte(dot-1) == 47 || std.os.target() is .Windows && e.text.byte(dot-1) == 92 { return false }
+        let ext = std.text.ascii_lower_str(e.text[dot+1..e.text.len()].clone())
+        for filter in extensions {
+            let start = 0u64
+            while start < filter.len() && filter.byte(start) == 46 { start += 1 }
+            if std.text.ascii_lower_str(filter[start..filter.len()].clone()) == ext { return true }
+        }
+        return false
+    }
+    false
+}
+
+/// Use press routing for external drops. Passive hover can include moving rows
+/// that are not yet valid destinations for a committed payload.
+pub fn Frame.drop_target(f: Frame, e: Event) -> u64 {
+    if e.kind != .DropFile && e.kind != .DropText { return 0 }
+    if e.data.window != 0 && e.data.window != f.handle { return 0 }
+    pointer_hit(f,e.data.x,e.data.y) ?? 0
+}
+
+// Rune 4db55851 rune-transfer/clipboard/{offer,mime}.rs. Clipboard names
+// disallow all spaces and the limit is per form, unlike outbound drag data.
+priv struct ClipboardForm {
+    priv name: str
+    priv bytes: Vec<u8>
+}
+
+pub struct ClipboardOffer {
+    priv entries: Vec<ClipboardForm> = []
+    priv title: Option<str> = .None
+}
+
+pub fn ClipboardOffer.new() -> ClipboardOffer { ClipboardOffer {} }
+pub fn ClipboardOffer.is_empty(o: ClipboardOffer) -> bool { o.entries.is_empty() }
+
+pub fn ClipboardOffer.formats(o: ClipboardOffer) -> Vec<str> {
+    let names: Vec<str> = []
+    for entry in o.entries { names.push(entry.name.clone()) }
+    move names
+}
+
+pub fn ClipboardOffer.has_mime(o: ClipboardOffer, name: str) -> bool {
+    for entry in o.entries { if entry.name == name { return true } }
+    false
+}
+
+priv fn insert_form(mut o: ClipboardOffer, name: str, bytes: [u8]) {
+    if name.is_empty() || name.len() > 255 || bytes.len() > 32*1024*1024 { return }
+    for i in 0..name.len() { if name.byte(i) < 33 || name.byte(i) > 126 { return } }
+    let data: Vec<u8> = []
+    data.push_bytes(bytes)
+    for i in 0..o.entries.len() {
+        if o.entries[i].name == name {
+            o.entries[i].bytes = move data
+            return
+        }
+    }
+    o.entries.push(ClipboardForm { name:name.clone(), bytes:move data })
+}
+
+/// Add or replace an eager form without changing its order.
+pub fn ClipboardOffer.mime(move o: ClipboardOffer, name: str, bytes: [u8]) -> ClipboardOffer {
+    insert_form(mut o,name,bytes)
+    move o
+}
+
+pub fn ClipboardOffer.text(move o: ClipboardOffer, value: str) -> ClipboardOffer {
+    insert_form(mut o,"text/plain;charset=utf-8",value)
+    insert_form(mut o,"text/plain",value)
+    move o
+}
+
+pub fn ClipboardOffer.html(move o: ClipboardOffer, value: str) -> ClipboardOffer {
+    insert_form(mut o,"text/html",value)
+    move o
+}
+
+pub fn ClipboardOffer.rtf(move o: ClipboardOffer, value: str) -> ClipboardOffer {
+    insert_form(mut o,"text/rtf",value)
+    move o
+}
+
+pub fn ClipboardOffer.files(move o: ClipboardOffer, paths: [str]) -> ClipboardOffer {
+    let payload = encode_uri_list(paths)
+    if !payload.is_empty() { insert_form(mut o,"text/uri-list",payload) }
+    move o
+}
+
+// First charset parameter wins. An escaped quote or semicolon in a quoted
+// value must not manufacture another parameter.
+priv fn clipboard_text_rank(raw: str) -> u8 {
+    let name = std.text.ascii_lower_str(raw.trim())
+    if name == "utf8_string" { return 1 }
+    if name == "text/plain" { return 2 }
+    if name == "string" { return 3 }
+    if name == "text" { return 4 }
+    let i = 0u64
+    while i < name.len() && name.byte(i) != 59 { i += 1 }
+    if name[0..i].trim() != "text/plain" { return 255 }
+    while i < name.len() {
+        i += 1
+        let key = i
+        while i < name.len() && name.byte(i) != 61 && name.byte(i) != 59 { i += 1 }
+        if i == name.len() || name.byte(i) == 59 { continue }
+        let charset = name[key..i].trim() == "charset"
+        i += 1
+        while i < name.len() && uri_space(name.byte(i)) { i += 1 }
+        let start = i
+        if i < name.len() && name.byte(i) == 34 {
+            i += 1
+            while i < name.len() {
+                let b = name.byte(i)
+                i += 1
+                if b == 34 { break }
+                if b == 92 && i < name.len() { i += 1 }
+            }
+        }
+        while i < name.len() && name.byte(i) != 59 { i += 1 }
+        if charset {
+            let value = name[start..i].trim()
+            return if value == "utf-8" || value == "\"utf-8\"" { 0 } else { 255 }
+        }
+    }
+    5
+}
+
+/// Exact target names win, including X11 atoms. Only plain-text requests
+/// may fall back to compatible aliases.
+priv fn clipboard_match(o: ClipboardOffer, name: str) -> Option<u64> {
+    let plain = clipboard_text_rank(name) != 255
+    let rank = 255u8
+    let best = o.entries.len()
+    for i in 0..o.entries.len() {
+        if o.entries[i].name == name { return .Some(i) }
+        if !plain { continue }
+        let candidate = clipboard_text_rank(o.entries[i].name)
+        if candidate < rank { rank = candidate; best = i }
+    }
+    if best == o.entries.len() { return .None }
+    .Some(best)
+}
+
+pub fn ClipboardOffer.resolve(o: ClipboardOffer, name: str) -> Option<Vec<u8>> {
+    let .Some(best) = clipboard_match(o,name) else { return .None }
+    .Some(o.entries[best].bytes.clone())
+}
+
+pub fn ClipboardOffer.resolve_text(o: ClipboardOffer) -> Option<str> {
+    let .Some(best) = clipboard_match(o,"text/plain;charset=utf-8") else { return .None }
+    let decoded: Option<str> = try std.text.from_utf8_slice(o.entries[best].bytes.view_of())
+    move decoded
+}
+
+priv fn put_clipboard_url(mut o: ClipboardOffer, raw: str, move title: Option<str>) {
+    let .Some(url) = sanitize_url(raw) else { return }
+    insert_form(mut o,"text/uri-list","${url}\r\n")
+    o.title = move title
+    for entry in o.entries {
+        if clipboard_text_rank(entry.name) != 255 { return }
+    }
+    insert_form(mut o,"text/plain;charset=utf-8",url)
+    insert_form(mut o,"text/plain",url)
+}
+
+/// Keep any existing plain-text label when adding a non-file URI.
+pub fn ClipboardOffer.url(move o: ClipboardOffer, raw: str) -> ClipboardOffer {
+    put_clipboard_url(mut o,raw,.None)
+    move o
+}
+
+pub fn ClipboardOffer.url_with_title(move o: ClipboardOffer, raw: str, title: str) -> ClipboardOffer {
+    put_clipboard_url(mut o,raw,sanitize_url_title(title))
+    move o
+}
+
+pub fn ClipboardOffer.url_title(o: ClipboardOffer) -> Option<str> { o.title.clone() }
+
+// Rune 4db55851 rune-edit/src/drag.rs insert_text_at.
+/// Insert an external drop at a hit-tested UTF-8 offset without replacing
+/// the old selection. Undo and redo retain both selection directions.
+pub fn Field.insert_text_at(mut field: Field, dst: u64, text: str) -> bool {
+    if field.read_only || text.is_empty() { return false }
+    let value = if field.masked {
+        text.replace("\r","").replace("\n","").replace("\u{2028}","").replace("\u{2029}","").replace("\u{0}","")
+    } else { field_text(text,field.rows > 0) }
+    if value.is_empty() { return false }
+    let at = safe_edge(field.document.text(),dst,false)
+    field.cancel_composition()
+    field.upstream = .None
+    field.goal_x = .None
+    field.detached = false
+    field.document.cut_pending = false
+    field.document.undo_group { mut d =>
+        document_replace_span(mut d,at,at,value)
+        let end = d.caret()
+        d.select(at,false)
+        d.select(end,true)
+    }
+    true
+}
+
+/// Publish an eager offer as one GTK ownership change. Other desktop hosts
+/// currently support only the plain-text projection.
+pub fn clipboard_write_formats(hwnd: u64, offer: ClipboardOffer) -> bool needs { Services } {
+    if offer.is_empty() { return false }
+    if !(std.os.target() is .Linux) {
+        let .Some(text) = offer.resolve_text() else { return false }
+        return clipboard_write(hwnd,text)
+    }
+    // Each pair describes one name followed by its exact binary payload.
+    let lengths: Vec<u64> = []
+    let forms: Vec<u8> = []
+    for entry in offer.entries {
+        lengths.push(entry.name.len())
+        lengths.push(entry.bytes.len())
+        forms.push_bytes(entry.name)
+        forms.push_bytes(entry.bytes)
+    }
+    let plain = clipboard_match(offer,"text/plain;charset=utf-8") ?? offer.entries.len()
+    Services.write_formats(hwnd,lengths,forms,plain) != 0
+}

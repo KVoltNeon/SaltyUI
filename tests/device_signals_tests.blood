@@ -1,0 +1,248 @@
+namespace salty
+
+// Rune 4db55851, rune-core/src/network.rs and rune/src/runtime/cx/network_status_tests.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+test "network defaults and sanitization preserve only meaningful path properties" {
+    let w = NetworkWatch.new()
+    let unknown = w.network_status()
+    assert unknown.is_online() && !unknown.is_offline() && !unknown.is_metered()
+    assert unknown.kind == .Unknown
+    let offline = NetworkStatus.offline()
+    assert offline.is_offline() && !offline.is_metered() && offline.kind == .Offline
+    assert NetworkStatus.new(false,true,true,.Cellular) == offline
+    let dirty = NetworkStatus { expensive:true,kind:.Offline }
+    assert dirty.sanitized() == NetworkStatus { expensive:true }
+    assert dirty.sanitized().is_metered()
+    assert NetworkStatus.online_with(.Offline) == unknown
+    let limited = NetworkStatus.new(true,false,true,.Wifi)
+    assert limited.is_metered() && !limited.expensive && limited.constrained
+}
+
+test "network interest and sanitized transitions separate view and handler effects" {
+    let w = NetworkWatch.new()
+    assert !w.wants_network_watch()
+    assert !w.apply_network_watch_snapshot(NetworkStatus {}).advanced
+    let offline = NetworkStatus.offline()
+    let initial = w.apply_network_watch_snapshot(offline)
+    assert initial.advanced && !initial.dirty && initial.notify.is_none()
+    w.interest(false,true)
+    assert w.wants_network_watch()
+    let dirty = NetworkStatus { online:false,expensive:true,constrained:true,kind:.Wifi }
+    assert w.apply_network_watch_snapshot(dirty) == NetworkChange {}
+    assert w.network_status() == offline
+    let wifi = NetworkStatus.online_with(.Wifi)
+    let connected = w.apply_network_watch_snapshot(wifi)
+    assert connected.notify == .Some(wifi) && !connected.dirty
+    w.interest(true,false)
+    assert w.wants_network_watch()
+    let limited = NetworkStatus.new(true,false,true,.Wifi)
+    let constrained = w.apply_network_watch_snapshot(limited)
+    assert constrained.dirty && constrained.notify.is_none()
+    assert w.apply_network_watch_snapshot(limited) == NetworkChange {}
+    w.interest(false,false)
+    assert !w.wants_network_watch() && w.network_path_generation() == 3
+}
+
+test "wifi roaming deduplicates desktop generations without invalidating status readers" {
+    let w = NetworkWatch.new()
+    w.interest(true,true)
+    let wifi = NetworkStatus.online_with(.Wifi)
+    let offline = NetworkStatus.offline()
+    let start = w.apply_network_watch_snapshot(wifi)
+    assert start.notify == .Some(wifi) && start.dirty && w.network_path_generation() == 1
+    let roam = w.notify_network_path_change()
+    assert roam.advanced && !roam.dirty && roam.notify == .Some(wifi)
+    assert w.network_path_generation() == 2
+    assert !w.apply_network_watch_snapshot(wifi,1).advanced
+    assert !w.apply_network_watch_snapshot(offline,1).advanced
+    assert w.apply_network_watch_snapshot(wifi,2) == roam
+    assert !w.apply_network_watch_snapshot(offline,1).advanced
+    assert w.network_path_generation() == 3 && w.network_status() == wifi
+    assert w.apply_network_watch_snapshot(offline,0).dirty
+    assert !w.apply_network_watch_snapshot(wifi,2).advanced
+    assert w.network_status() == offline && w.network_path_generation() == 4
+}
+
+// rune/src/power/tests.rs
+test "macOS wake ordering and background wake upgrade" {
+    let state = MacWakeState.Awake
+    assert step_mac(mut state,.WillSleep) == .Some(.WillSleep)
+    assert step_mac(mut state,.DidWake(false)) == .Some(.DidWake(true))
+    assert step_mac(mut state,.ScreensDidWake).is_none()
+    assert step_mac(mut state,.WillSleep) == .Some(.WillSleep)
+    assert step_mac(mut state,.ScreensDidWake).is_none()
+    assert step_mac(mut state,.DidWake(true)) == .Some(.DidWake(true))
+    assert step_mac(mut state,.WillSleep) == .Some(.WillSleep)
+    assert step_mac(mut state,.DidWake(true)) == .Some(.DidWake(false))
+    assert step_mac(mut state,.ScreenLocked) == .Some(.ScreenLocked)
+    assert step_mac(mut state,.SessionInactive) == .Some(.SessionInactive)
+    assert step_mac(mut state,.SessionActive) == .Some(.SessionActive)
+    assert step_mac(mut state,.ScreenUnlocked) == .Some(.ScreenUnlocked)
+    assert state == .DarkAwake
+    assert step_mac(mut state,.ScreensDidWake) == .Some(.DidWake(true))
+    assert step_mac(mut state,.ScreensDidWake).is_none()
+    assert state == .Awake
+}
+
+priv fn unexpected_resume_query() -> bool { assert false; false }
+priv fn automatic_resume() -> bool { true }
+priv fn user_resume() -> bool { false }
+
+test "Windows resume deduplicates only paired user wakes" {
+    let state = WinWakeState.Awake
+    assert step_win_power(mut state,4,unexpected_resume_query) == .Some(.WillSleep)
+    assert step_win_power(mut state,18,user_resume) == .Some(.DidWake(true))
+    assert step_win_power(mut state,0,unexpected_resume_query).is_none()
+    assert step_win_power(mut state,7,unexpected_resume_query).is_none()
+    assert state == .Awake
+    assert step_win_power(mut state,4,unexpected_resume_query) == .Some(.WillSleep)
+    assert step_win_power(mut state,18,automatic_resume) == .Some(.DidWake(false))
+    assert state == .DarkAwake
+    assert step_win_power(mut state,7,unexpected_resume_query) == .Some(.DidWake(true))
+    assert step_win_power(mut state,7,unexpected_resume_query) == .Some(.DidWake(true))
+    assert map_win_session_change(7) == .Some(.ScreenLocked)
+    assert map_win_session_change(8) == .Some(.ScreenUnlocked)
+    assert map_win_session_change(0).is_none()
+}
+
+test "logind reports initial lock and suppresses repeated hints" {
+    assert map_logind_prepare_for_sleep(true) == .WillSleep
+    assert map_logind_prepare_for_sleep(false) == .DidWake(true)
+    let last: Option<bool> = .None
+    assert step_logind_locked_hint(mut last,false) == .Some(.ScreenUnlocked)
+    assert step_logind_locked_hint(mut last,false).is_none()
+    assert step_logind_locked_hint(mut last,true) == .Some(.ScreenLocked)
+    assert step_logind_locked_hint(mut last,true).is_none()
+    assert step_logind_locked_hint(mut last,false) == .Some(.ScreenUnlocked)
+}
+
+// rune/src/user_presence/tests.rs
+test "user presence suppresses cancel only for device credential fallback" {
+    let defaults = UserPresenceOptions {}
+    assert defaults.reason.is_empty() && defaults.allow_device_credential
+    assert defaults.cancel.is_none() && defaults.effective_cancel().is_none()
+    let fallback = UserPresenceOptions.new("Unlock").cancel("Cancel")
+    assert fallback.cancel == .Some("Cancel") && fallback.effective_cancel().is_none()
+    assert fallback.validate().is_ok()
+    let bio = UserPresenceOptions.new("Unlock").allow_device_credential(false).cancel("\u{2003} Use password  ")
+    assert bio.effective_cancel() == .Some("Use password")
+    assert bio.validate().is_ok()
+    let localized = UserPresenceOptions.new("Unlock").allow_device_credential(false)
+    assert localized.effective_cancel().is_none() && localized.validate().is_ok()
+}
+
+test "user presence rejects invalid text before prompting" {
+    assert UserPresenceOptions.new("").validate() is .Err(.Failed("user presence reason must not be empty"))
+    assert UserPresenceOptions.new(" \t\n\u{2003}").validate() is .Err(.Failed("user presence reason must not be empty"))
+    assert UserPresenceOptions.new("Unlock\u{0}now").validate() is .Err(.Failed("user presence reason must not contain NUL bytes"))
+    assert UserPresenceOptions.new("Unlock").cancel("No\u{0}way").validate() is .Err(.Failed("user presence cancel label must not contain NUL bytes"))
+    let blank = UserPresenceOptions.new("Unlock").allow_device_credential(false).cancel("   ")
+    assert blank.validate() is .Err(.Failed("user presence cancel label must not be empty"))
+    assert blank.effective_cancel().is_none()
+    assert UserPresenceOptions.new("Unlock").cancel("  ").validate().is_ok()
+    assert UserPresenceError.Unavailable.message() == "user presence verification is unavailable"
+    assert UserPresenceError.NotEnrolled.message() == "no biometric or device credential is enrolled"
+    assert UserPresenceError.Cancelled.message() == "user presence verification was cancelled"
+    assert UserPresenceError.LockedOut.message() == "user presence verification is locked out"
+    assert UserPresenceError.Failed("busy").message() == "busy"
+}
+
+test "presence answers are fenced by id and queued only once" {
+    let s = UserPresence {}
+    assert s.resolve_user_presence(.Ok(())) is .Err(.Failed("no user-presence request is open"))
+    let id = s.request_user_presence(UserPresenceOptions.new("Unlock"))
+    assert s.user_presence().is_some()
+    let .Some(shown) = s.take_user_presence() else { assert false; return }
+    assert shown.id == id && shown.options.reason == "Unlock"
+    assert s.take_user_presence().is_none() && !s.refuse_user_presence()
+    assert !s.answer_user_presence(id+1,.Ok(()))
+    assert s.take_answers().is_empty()
+    assert s.answer_user_presence(id,.Ok(()))
+    assert !s.answer_user_presence(id,.Err(.Cancelled))
+    assert s.user_presence().is_none()
+    let next = s.request_user_presence(UserPresenceOptions.new("Again"))
+    assert next > id && !s.answer_user_presence(id,.Ok(()))
+    s.cancel_user_presence()
+    s.cancel_user_presence()
+    let answers = s.take_answers()
+    assert answers.len() == 2 && answers[0].id == id && answers[0].result.is_ok()
+    assert answers[1].id == next && answers[1].result is .Err(.Cancelled)
+    assert s.take_answers().is_empty()
+}
+
+test "presence validation precedes overlay and busy rejection without disturbing the active prompt" {
+    let s = UserPresence {}
+    let active = s.request_user_presence(UserPresenceOptions.new("First"))
+    let invalid = s.request_user_presence(UserPresenceOptions.new(""),true)
+    let overlay = s.request_user_presence(UserPresenceOptions.new("Overlay"),true)
+    let busy = s.request_user_presence(UserPresenceOptions.new("Second"))
+    assert s.refuse_user_presence() && !s.refuse_user_presence()
+    let answers = s.take_answers()
+    assert answers.len() == 4
+    assert answers[0].id == invalid && answers[0].result is .Err(.Failed("user presence reason must not be empty"))
+    assert answers[1].id == overlay && answers[1].result is .Err(.Unavailable)
+    assert answers[2].id == busy && answers[2].result is .Err(.Failed("a user-presence request is already open"))
+    assert answers[3].id == active && answers[3].result is .Err(.Unavailable)
+    let next = s.request_user_presence(UserPresenceOptions.new("Retry"))
+    assert s.resolve_user_presence(.Err(.LockedOut)).is_ok()
+    let retry = s.take_answers()
+    assert retry.len() == 1 && retry[0].id == next && retry[0].result is .Err(.LockedOut)
+}
+
+priv fn request_again_on_cancel(mut s: UserPresence, answer: UserPresenceAnswer) {
+    assert answer.result is .Err(.Cancelled)
+    let _ = s.request_user_presence(UserPresenceOptions.new("Again"))
+}
+
+test "presence teardown bounds repeated requests and ignores late host callbacks" {
+    let s = UserPresence {}
+    let id = s.request_user_presence(UserPresenceOptions.new("Leaving"))
+    assert s.take_user_presence().is_some()
+    s.teardown(request_again_on_cancel)
+    assert s.user_presence().is_none() && s.take_answers().is_empty()
+    assert !s.answer_user_presence(id,.Ok(()))
+    let next = s.request_user_presence(UserPresenceOptions.new("Reopened"))
+    assert next == id+65
+    assert s.take_user_presence().is_some()
+    assert !s.answer_user_presence(next-1,.Ok(()))
+    assert s.answer_user_presence(next,.Ok(()))
+}
+
+test "presence teardown delivers pending results before cancellation" {
+    let s = UserPresence {}
+    let first = s.request_user_presence(UserPresenceOptions.new("A"))
+    assert s.resolve_user_presence(.Ok(())).is_ok()
+    let second = s.request_user_presence(UserPresenceOptions.new("B"))
+    let seen: Vec<u64> = []
+    s.teardown { (mut host: UserPresence, answer: UserPresenceAnswer) -> () =>
+        assert host.user_presence().is_none()
+        if answer.id == first { assert answer.result.is_ok() }
+        else { assert answer.result is .Err(.Cancelled) }
+        seen.push(answer.id)
+    }
+    assert seen.len() == 2 && seen[0] == first && seen[1] == second
+    assert s.take_answers().is_empty()
+}
+
+test "presence teardown limits the whole queue and clears any undispatched cancellation" {
+    for count in [62u64,63,64] {
+        let s = UserPresence {}
+        for _ in 0..count {
+            let _ = s.request_user_presence(UserPresenceOptions.new("Queued"))
+            assert s.resolve_user_presence(.Ok(())).is_ok()
+        }
+        let pending = s.request_user_presence(UserPresenceOptions.new("Pending"))
+        let seen: Vec<u64> = []
+        s.teardown { (mut host: UserPresence, answer: UserPresenceAnswer) -> () =>
+            assert host.user_presence().is_none()
+            assert answer.id == seen.len()+1
+            if answer.id == pending { assert answer.result is .Err(.Cancelled) }
+            else { assert answer.result.is_ok() }
+            seen.push(answer.id)
+        }
+        assert seen.len() == std.num.min(count+1,64u64)
+        assert s.user_presence().is_none() && s.take_answers().is_empty()
+        assert !s.answer_user_presence(pending,.Ok(()))
+    }
+}

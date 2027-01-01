@@ -1,5 +1,68 @@
 namespace salty
 
+// Rune 4db55851, rune/src/runtime/virtual_list/visible_rows_tests.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+test "visible row detail keeps partial overlap separate from one point containment" {
+    let rows = RowHeights.new(10,56.0)
+    let start = rows.visible_rows_with_inset(0.0,200.0)
+    assert start.overlapping.first == 0 && start.overlapping.end == 4
+    assert start.fully_visible.first == 0 && start.fully_visible.end == 3
+    let clipped = rows.visible_rows_with_inset(4.0,200.0)
+    assert clipped.overlapping.first == 0 && clipped.overlapping.end == 4
+    assert clipped.fully_visible.first == 1 && clipped.fully_visible.end == 3
+    let edge = rows.visible_rows_with_inset(24.0,200.0)
+    assert edge.overlapping.end == 4 && edge.fully_visible.end == 4
+    let sliver = rows.visible_rows_with_inset(25.0,200.0)
+    assert sliver.overlapping.end == 5 && sliver.fully_visible.first == 1 && sliver.fully_visible.end == 4
+    let tolerance = rows.visible_rows_with_inset(0.0,112.0,1.0,1.0)
+    assert tolerance.fully_visible.first == 0 && tolerance.fully_visible.end == 2
+    let over = rows.visible_rows_with_inset(0.0,112.0,1.001,1.001)
+    assert over.overlapping.end == 2 && over.fully_visible.first == 0 && over.fully_visible.end == 0
+}
+
+test "visible rows use list-relative origins and never double count sticky cover" {
+    let rows = RowHeights.new(40,56.0)
+    let inset = rows.visible_rows_with_inset(56.0,200.0,32.0,24.0)
+    assert inset.overlapping.first == 1 && inset.overlapping.end == 5
+    assert inset.fully_visible.first == 2 && inset.fully_visible.end == 4
+    let sticky = rows.visible_rows_with_inset(56.0,200.0,32.0,0.0,false,.{ top:32.0,sticky_leading:32.0 })
+    assert sticky.overlapping.first == 1 && sticky.overlapping.end == 4
+    assert sticky.fully_visible.first == 1 && sticky.fully_visible.end == 4
+    let footer = rows.visible_rows_with_inset(0.0,200.0,0.0,24.0,false,.{ sticky_trailing:32.0 })
+    assert footer.overlapping.end == 3 && footer.fully_visible.end == 3
+    let pinned = rows.visible_rows_with_inset(0.0,120.0,0.0,0.0,true,.{ top:32.0,tail:64.0,end_inset:8.0 })
+    assert pinned.overlapping.first == 39 && pinned.overlapping.end == 40
+    assert pinned.fully_visible.first == 0 && pinned.fully_visible.end == 0
+}
+
+test "pinned sole children ignore stale trailing content while nested lists include it" {
+    let rows = RowHeights.new(50,20.0)
+    let placement = RowViewport { top:32.0,tail:350.0,sole_scroll_child:true }
+    let sole = rows.visible_rows_with_inset(0.0,100.0,0.0,0.0,true,placement)
+    assert sole.overlapping.first == 45 && sole.overlapping.end == 50
+    placement.nested = true
+    let nested = rows.visible_rows_with_inset(0.0,100.0,0.0,0.0,true,placement)
+    assert nested.overlapping.first == 0 && nested.overlapping.end == 0
+    let padded = RowViewport { top:12.0,pad_start:16.0,pad_end:28.0 }
+    let before = rows.visible_rows_with_inset(0.0,28.0,0.0,0.0,false,padded)
+    assert before.overlapping.end == 0
+    let after = rows.visible_rows_with_inset(0.0,48.0,0.0,0.0,true,padded)
+    assert after.fully_visible.first == 49 && after.fully_visible.end == 50
+}
+
+test "visible row detail preserves overscroll, pinning and normalized empty ranges" {
+    let rows = RowHeights.new(2,50.0)
+    let rubber = rows.visible_rows_with_inset(-20.0,100.0)
+    assert rubber.overlapping.first == 0 && rubber.overlapping.end == 2
+    assert rubber.fully_visible.first == 0 && rubber.fully_visible.end == 1
+    let tail = rows.visible_rows_with_inset(0.0,50.0,0.0,0.0,true)
+    assert tail.overlapping.first == 1 && tail.fully_visible.end == 2
+    let covered = rows.visible_rows_with_inset(50.0,50.0,32.0,18.0)
+    assert covered.overlapping.first == 0 && covered.overlapping.end == 0
+    let outside = rows.visible_rows_with_inset(100.0,50.0)
+    assert outside.overlapping.first == 0 && outside.overlapping.end == 0
+}
+
 test "equal-length row edits reuse the tree and update both boundary paths" {
     for count in [1u64, 7, 8, 9, 65] {
         let heights = Vec.filled<f32>(count, 2.0)
@@ -201,4 +264,31 @@ test "sub-ulp viewport keeps a right-biased interior anchor" {
     let range = rows.visible(rows.top(2),1.0,0)
     assert range.first == 2 && range.end == 3
     assert rows.anchor(rows.top(2),1.0) is .Some(anchor) && anchor.index == 2
+}
+
+test "unmeasured section rows use bounded per-item estimates then measured overrides" {
+    let estimates = [48.0f32,0.0,-1.0,std.f32.NAN,std.f32.INFINITY,1000001.0,1000000.0]
+    let rows = RowHeights.from_estimates(8,24.0) { i =>
+        if i < estimates.len() { .Some(estimates[i]) } else { .None }
+    }
+    assert rows.top(6) == 168.0 && rows.total() == 1000192.0
+    assert rows.visible(48.0,24.0,0).first == 1
+    assert rows.set(0,0.0) && rows.top(6) == 120.0
+    assert rows.visible(48.0,24.0,0).first == 3
+}
+
+test "one point tail rows beyond 2 to the 24 match fixed windows at every step" {
+    // Rune virtual_list/precision_tests.rs, issue 4690.
+    let base = 524288u64
+    let rows = RowHeights.new(base+64,32.0)
+    for i in base..base+64 { assert rows.set(i,1.0) }
+    assert rows.total() == 16777280.0
+    for step in 0u64..55 {
+        let top = 16777216.0+step.to_f64()
+        let window = rows.visible(top,10.0,0)
+        let fixed = visible_rows_at(16777280,1.0,top,10.0,0)
+        assert window.first == base+step && window.end == base+step+10
+        assert rows.top(window.first) == fixed.origin
+        assert rows.top(window.end) == fixed.end.to_f64()
+    }
 }

@@ -1,0 +1,246 @@
+namespace salty
+
+// Rune Headless 4db55851 dock_tests.rs, MIT copyright 2026 Anomaly, see NOTICE.md.
+test "dock leaf zones use normalized corners and inclusive bounds" {
+    assert hit_test_leaf(20.0,100.0,400.0,200.0,0.25) == .Some(.Left)
+    assert hit_test_leaf(380.0,100.0,400.0,200.0,0.25) == .Some(.Right)
+    assert hit_test_leaf(200.0,20.0,400.0,200.0,0.25) == .Some(.Top)
+    assert hit_test_leaf(200.0,180.0,400.0,200.0,0.25) == .Some(.Bottom)
+    assert hit_test_leaf(200.0,100.0,400.0,200.0,0.25) == .Some(.Center)
+    assert hit_test_leaf(10.0,40.0,200.0,200.0,0.25) == .Some(.Left)
+    assert hit_test_leaf(40.0,10.0,200.0,200.0,0.25) == .Some(.Top)
+    assert hit_test_leaf(190.0,40.0,200.0,200.0,0.25) == .Some(.Right)
+    assert hit_test_leaf(160.0,190.0,200.0,200.0,0.25) == .Some(.Bottom)
+    assert hit_test_leaf(0.0,0.0,200.0,200.0,0.25) == .Some(.Left)
+    assert hit_test_leaf(400.0,200.0,400.0,200.0,0.25) == .Some(.Right)
+    assert hit_test_leaf(100.0,100.0,400.0,200.0,0.25) == .Some(.Center)
+    assert hit_test_leaf(100.0,100.0,200.0,200.0,0.5) == .Some(.Left)
+    assert hit_test_leaf(1.0,1.0,200.0,200.0,0.0) == .Some(.Center)
+    assert hit_test_leaf(-1.0,50.0,400.0,200.0,0.25).is_none()
+    assert hit_test_leaf(401.0,50.0,400.0,200.0,0.25).is_none()
+    assert hit_test_leaf(50.0,std.f32.NAN,400.0,200.0,0.25).is_none()
+    assert hit_test_leaf(0.0,0.0,0.0,200.0,0.25).is_none()
+    assert hit_test_leaf(0.0,0.0,400.0,-10.0,0.25).is_none()
+}
+
+test "dock outer band uses points and clamps in small workspaces" {
+    assert hit_test_outer_edge(2.0,100.0,400.0,300.0,0.0).is_none()
+    assert hit_test_outer_edge(10.0,150.0,400.0,300.0,20.0) == .Some(.Left)
+    assert hit_test_outer_edge(390.0,150.0,400.0,300.0,20.0) == .Some(.Right)
+    assert hit_test_outer_edge(200.0,10.0,400.0,300.0,20.0) == .Some(.Top)
+    assert hit_test_outer_edge(200.0,290.0,400.0,300.0,20.0) == .Some(.Bottom)
+    assert hit_test_outer_edge(200.0,150.0,400.0,300.0,20.0).is_none()
+    assert hit_test_outer_edge(20.0,150.0,400.0,300.0,20.0).is_none()
+    assert hit_test_outer_edge(5.0,10.0,20.0,20.0,100.0) == .Some(.Left)
+    assert hit_test_outer_edge(10.0,10.0,20.0,20.0,100.0).is_none()
+    assert hit_test_outer_edge(0.0,0.0,20.0,20.0,std.f32.INFINITY).is_none()
+}
+
+test "dock targets prioritize empty root then outer band then visible panes" {
+    let root = Rect.new(10.0,20.0,400.0,200.0)
+    let c = DockZoneConfig.new().outer_edge_band(16.0)
+    let panes: Vec<(str,Rect)> = []
+    assert resolve_drop_target(panes,root,.{ x:5.0,y:100.0 },c).is_none()
+    let .Some(empty) = resolve_drop_target(panes,root,.{ x:100.0,y:100.0 },c) else { assert false; return }
+    assert empty.is_empty_target() && empty.edge().is_center() && empty.leaf().is_none()
+    panes.push(("a",Rect.new(10.0,20.0,200.0,200.0)))
+    panes.push(("b",Rect.new(210.0,20.0,200.0,200.0)))
+    let .Some(outer) = resolve_drop_target(panes,root,.{ x:14.0,y:120.0 },c) else { assert false; return }
+    assert outer.is_outer() && outer.edge() == .Left && c.split_ratio_for(outer) == 0.25
+    let .Some(left) = resolve_drop_target(panes,root,.{ x:35.0,y:120.0 },c) else { assert false; return }
+    assert left.leaf() == .Some("a") && left.edge() == .Left && c.split_ratio_for(left) == 0.5
+    let .Some(seam) = resolve_drop_target(panes,root,.{ x:210.0,y:120.0 },c) else { assert false; return }
+    assert seam.leaf() == .Some("a") && seam.edge() == .Right
+    let .Some(right) = resolve_drop_target(panes,root,.{ x:310.0,y:120.0 },c) else { assert false; return }
+    assert right.leaf() == .Some("b") && right.edge() == .Center
+    let maximized: Vec<(str,Rect)> = [("a",root)]
+    let .Some(full) = resolve_drop_target(maximized,root,.{ x:310.0,y:120.0 },.{}) else { assert false; return }
+    assert full.leaf() == .Some("a") && full.edge() == .Center
+}
+
+test "dock ratios sanitize invalid and inverted bounds" {
+    assert clamp_dock_ratio(std.f32.NAN,0.05,0.95) == 0.5
+    assert clamp_dock_ratio(std.f32.INFINITY,0.05,0.95) == 0.5
+    assert clamp_dock_ratio(-std.f32.INFINITY,0.1,0.9) == 0.5
+    assert clamp_dock_ratio(-2.0,0.05,0.95) == 0.05
+    assert clamp_dock_ratio(4.0,0.05,0.95) == 0.95
+    assert clamp_dock_ratio(0.2,0.6,0.4) == 0.6
+    assert clamp_dock_ratio(1.0,std.f32.NAN,std.f32.NAN) == 0.95
+    let c = DockZoneConfig.new().edge_fraction(std.f32.NAN).outer_edge_band(-1.0).outer_edge_fraction(1.0).leaf_split_ratio(0.0)
+    assert c.effective_edge_fraction() == 0.25 && c.outer_edge_band == 0.0
+    assert c.outer_edge_fraction == 0.95 && c.leaf_split_ratio == 0.05
+    assert c.allow_center(false).effective_edge_fraction() == 0.5
+}
+
+test "dock previews give the incoming pane its requested share" {
+    let b = Rect.new(10.0,20.0,200.0,100.0)
+    assert preview_rect(b,.Left,0.5) == Rect.new(10.0,20.0,100.0,100.0)
+    assert preview_rect(b,.Right,0.25) == Rect.new(160.0,20.0,50.0,100.0)
+    assert preview_rect(b,.Top,0.4) == Rect.new(10.0,20.0,200.0,40.0)
+    assert preview_rect(b,.Bottom,0.5) == Rect.new(10.0,70.0,200.0,50.0)
+    assert preview_rect(b,.Center,0.25) == b
+    assert preview_rect(Rect.new(10.0,20.0,-2.0,std.f32.NAN),.Center,1.0) == Rect.new(10.0,20.0,0.0,0.0)
+    assert DockEdge.Left.is_first() && DockEdge.Top.is_first() && !DockEdge.Right.is_first()
+    assert DockEdge.Right.axis() == .Some(.Horizontal) && DockEdge.Bottom.axis() == .Some(.Vertical)
+    assert DockEdge.Center.axis().is_none() && !DockEdge.Center.is_edge()
+}
+
+test "dock paths preserve parent addresses and stable nested element keys" {
+    let root = DockPath.root()
+    assert root.is_root() && root.depth() == 0 && root.key_suffix() == "root"
+    let split = root.with(.Second).with(.First)
+    split.push(.Second)
+    let bottom = split.with(.Second)
+    assert root.is_root() && split.key_suffix() == "1-0-1"
+    assert bottom.depth() == 4 && bottom.key_suffix() == "1-0-1-1"
+    assert bottom.branches()[1] == .First && bottom.branches()[3] == .Second
+    let direct = DockPath.from_branches([DockBranch.Second,DockBranch.First,DockBranch.Second,DockBranch.Second])
+    assert direct.key_suffix() == bottom.key_suffix()
+}
+
+test "dock layout splits all four edges and resolves nested ratios in pane order" {
+    let d = DockLayout.single<str>("main")
+    assert d.dock_at_leaf("left","main",.Left,0.25) is .Inserted
+    assert d.dock_at_leaf("right","main",.Right,0.30) is .Inserted
+    assert d.dock_at_leaf("top","main",.Top,0.20) is .Inserted
+    assert d.dock_at_leaf("bottom","main",.Bottom,0.40) is .Inserted
+    let ids = d.panes()
+    assert d.pane_count() == 5 && ids[0] == "left" && ids[1] == "top" && ids[2] == "main"
+    assert ids[3] == "bottom" && ids[4] == "right"
+    let .Some(bottom) = d.find_pane("bottom") else { assert false; return }
+    assert bottom.key_suffix() == "1-0-1-1"
+    let path = DockPath.root()
+    assert d.split_ratio(path.branches()) == .Some(0.25)
+    path.push(.Second)
+    assert ((d.split_ratio(path.branches()) ?? 0.0)-0.7).abs() < 0.00001
+    path.push(.First)
+    assert d.split_ratio(path.branches()) == .Some(0.2)
+    path.push(.Second)
+    assert ((d.split_ratio(path.branches()) ?? 0.0)-0.6).abs() < 0.00001
+    assert d.set_ratio(path.branches(),1.0) && d.split_ratio(path.branches()) == .Some(0.95)
+    assert d.reset_ratio(path.branches()) && d.split_ratio(path.branches()) == .Some(0.5)
+    assert !d.set_ratio(bottom.branches(),0.4)
+    assert d.remove("right") && d.remove("bottom") && d.remove("top")
+    assert d.pane_count() == 2 && d.panes()[1] == "main"
+}
+
+test "dock geometry drives drops and maximization preserves the hidden tree" {
+    let d = DockLayout.empty<str>()
+    assert d.apply_drop("a",.Empty,0.5).changed()
+    assert d.apply_drop("b",.Empty,0.5).is_noop()
+    assert d.apply_drop("b",.Outer(.Right),0.25) is .Inserted
+    let r = Rect.new(10.0,20.0,400.0,200.0)
+    let leaves = d.leaf_rects(r)
+    assert leaves[0].1 == Rect.new(10.0,20.0,300.0,200.0)
+    assert leaves[1].1 == Rect.new(310.0,20.0,100.0,200.0)
+    let .Some(target) = resolve_drop_target(leaves,r,.{ x:360.0,y:120.0 },.{}) else { assert false; return }
+    assert d.would_drop_be_noop("b",target) && !d.would_drop_be_noop("a",target)
+    assert d.apply_drop("a",target,0.5) is .Swapped
+    assert d.maximize("a") && d.leaf_rects(r)[0].1 == r
+    assert d.all_leaf_rects(r)[1].0 == "a" && d.restore() == .Some("a")
+    assert d.toggle_maximize("a")
+    assert d.dock_at_leaf("c","a",.Center,0.5) is .Replaced { previous } && previous == "a"
+    assert d.maximized().is_none()
+    assert d.dock_at_leaf("b","missing",.Top,0.25) is .TargetNotFound(id) && id == "b"
+    assert d.dock_at_root("b",.Bottom,0.25) is .Moved
+    assert d.leaf_rects(r)[1].1 == Rect.new(10.0,170.0,400.0,50.0)
+    assert d.remove("b") && d.remove("c") && d.is_empty()
+}
+
+test "dock self drops preserve ratios and maximize across every edge" {
+    let single = DockLayout.single<u64>(7)
+    let d = DockLayout.single<u64>(7)
+    assert d.dock_at_leaf(8,7,.Right,0.5).changed()
+    let root = DockPath.root()
+    assert d.set_ratio(root.branches(),0.3) && d.maximize(7)
+    for edge in [DockEdge.Left,DockEdge.Right,DockEdge.Top,DockEdge.Bottom,DockEdge.Center] {
+        let target: DockDropTarget<u64> = .Leaf { pane:7,edge }
+        assert d.would_drop_be_noop(7,target)
+        assert d.apply_drop(7,target,0.25).is_noop()
+        assert d.split_ratio(root.branches()) == .Some(0.3) && d.is_maximized(7)
+        assert single.would_drop_be_noop(7,.Outer(edge))
+        assert single.apply_drop(7,.Outer(edge),0.25).is_noop()
+    }
+    assert !single.would_drop_be_noop(8,.Outer(.Center))
+    assert single.apply_drop(8,.Outer(.Center),0.5) is .Replaced { previous } && previous == 7
+    assert d.would_drop_be_noop(9,.Outer(.Center))
+    assert d.apply_drop(9,.Outer(.Center),0.5).is_noop()
+    assert d.would_drop_be_noop(8,.Leaf { pane:9,edge:.Left })
+    let missing = d.apply_drop(8,.Leaf { pane:9,edge:.Left },0.5)
+    assert !missing.changed() && !missing.is_noop() && missing is .TargetNotFound(8)
+    assert d.is_maximized(7) && d.contains(8) && d.pane_count() == 2
+}
+
+test "dock retain promotes surviving subtrees without losing the maximized pane" {
+    let d = DockLayout.single<u64>(1)
+    assert d.dock_at_leaf(2,1,.Right,0.5).changed()
+    assert d.dock_at_leaf(3,2,.Bottom,0.25).changed()
+    assert d.dock_at_leaf(4,3,.Left,0.5).changed()
+    assert d.maximize(3) && d.remove(3) && d.maximized().is_none()
+    assert d.maximize(2)
+    assert d.retain({ id => id%2 == 0 }) == 1
+    let panes = d.panes()
+    assert panes.len() == 2 && panes[0] == 2 && panes[1] == 4 && d.is_maximized(2)
+    let r = Rect.new(10.0,20.0,200.0,100.0)
+    let leaves = d.all_leaf_rects(r)
+    assert leaves[1].1 == Rect.new(10.0,95.0,200.0,25.0)
+    assert d.retain({ id => id == 4 }) == 1 && d.maximized().is_none()
+    assert d.leaf_rects(r)[0].1 == r
+    assert d.retain({ id => id == 2 }) == 1 && d.is_empty()
+}
+
+test "dock sanitize keeps the first pane and repairs stale maximize and invalid ratios" {
+    let d = DockLayout.empty<str>()
+    d.nodes.push(.Split { axis:.Horizontal,ratio:std.f32.NAN })
+    d.nodes.push(.Leaf("a"))
+    d.nodes.push(.Split { axis:.Vertical,ratio:9.0 })
+    d.nodes.push(.Leaf("a"))
+    d.nodes.push(.Leaf("b"))
+    d.zoom = .Some("ghost")
+    let r = Rect.new(0.0,0.0,200.0,100.0)
+    let before = d.leaf_rects(r)
+    assert before.len() == 3 && before[0].1 == Rect.new(0.0,0.0,100.0,100.0)
+    assert before[1].1 == Rect.new(100.0,0.0,100.0,100.0)
+    d.sanitize()
+    let root = DockPath.root()
+    assert d.maximized().is_none() && d.split_ratio(root.branches()) == .Some(0.5)
+    let leaves = d.leaf_rects(r)
+    assert leaves.len() == 2 && leaves[0].0 == "a" && leaves[1].0 == "b"
+    assert leaves[1].1 == Rect.new(100.0,0.0,100.0,100.0)
+    assert d.set_ratio_in(root.branches(),0.02,0.0,1.0)
+    d.sanitize_with_bounds(0.25,0.8)
+    assert d.split_ratio(root.branches()) == .Some(0.25)
+}
+
+test "dock hover suppresses self drops and resolves release at the live pane edge" {
+    let d = DockLayout.single<u64>(1)
+    assert d.dock_at_leaf(2,1,.Right,0.5).changed()
+    let root = Rect.new(0.0,0.0,400.0,200.0)
+    let measured: Vec<(u64,Rect)> = [(1,Rect.new(0.0,0.0,199.0,200.0)),(2,Rect.new(201.0,0.0,199.0,200.0))]
+    assert d.resolve_effective_target(measured,root,.{ x:110.0,y:100.0 },.{},.Some(1)).is_none()
+    let hover = d.resolve_effective_target(measured,root,.{ x:300.0,y:180.0 },.{},.Some(1))
+    assert hover is .Some(h) && h.leaf() == .Some(2) && h.edge() == .Bottom
+    let release = d.resolve_effective_target(measured,root,.{ x:305.0,y:182.0 },.{},.Some(1))
+    let .Some(target) = release else { assert false; return }
+    assert d.apply_drop(1,target,0.5) is .Moved
+    let leaves = d.leaf_rects(root)
+    assert leaves[0].0 == 2 && leaves[1].0 == 1 && leaves[1].1 == Rect.new(0.0,100.0,400.0,100.0)
+}
+
+test "dock measured bounds override ratios and stale or missing panes fall back to the tree" {
+    let d = DockLayout.single<u64>(1)
+    let root = Rect.new(10.0,20.0,400.0,200.0)
+    let measured: Vec<(u64,Rect)> = [(7,root),(1,Rect.new(10.0,20.0,260.0,200.0))]
+    assert d.dock_at_leaf(2,1,.Right,0.5).changed()
+    let live = d.resolve_effective_target(measured,root,.{ x:260.0,y:120.0 },.{},.None)
+    assert live is .Some(a) && a.leaf() == .Some(1) && a.edge() == .Right
+    let gap = d.resolve_effective_target(measured,root,.{ x:300.0,y:120.0 },.{},.None)
+    assert gap is .Some(b) && b.leaf() == .Some(2) && b.edge() == .Center
+    assert d.maximize(2)
+    let full = d.resolve_effective_target(measured,root,.{ x:160.0,y:120.0 },.{},.None)
+    assert full is .Some(c) && c.leaf() == .Some(2)
+    let zones = DockZoneConfig.new().outer_edge_band(10.0)
+    assert d.resolve_effective_target(measured,root,.{ x:15.0,y:120.0 },zones,.None) is .Some(.Outer(.Left))
+    d.clear()
+    assert d.resolve_effective_target(measured,root,.{ x:15.0,y:120.0 },zones,.None) is .Some(.Empty)
+}

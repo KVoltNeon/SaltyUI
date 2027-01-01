@@ -10,6 +10,8 @@ blood build desk.main -o counter.exe
 
 Run `./counter.exe` here. On Linux and macOS use `-o counter` and run `./counter`. In [desk/main.blood](desk/main.blood), keep state in `Library`, render it in `view` and handle `Intent` in `event`. Both methods are pure. Send host requests through `out`.
 
+Run `python -B tools/recipes.py mixer slider` to find tests by name, symbol or component. Every word must match, in any order and ignoring ASCII case. Omit the words to list all examples. Use `python -B tools/recipes.py --run mixer slider` to run a single match with BLOOD. If several tests match, add another term.
+
 Copy the declarations you need from [desk/recipes.blood](desk/recipes.blood) under `namespace desk` in `desk/main.blood`. Recipes live in `desk.recipes`, so names can overlap. Look up parameters in [components.json](components.json) and follow `source` under `salty/`.
 
 Captions need owned strings. Clone borrowed slices as in `salty.text(item.day[0..3].clone())` for ASCII weekdays. Use `Vec<salty.El>` for growing lists since `[move child]` infers a fixed array. Separate `match` arms with commas or newlines. Parenthesize struct literals in conditions like `if value == (Selection {}) { ... }`.

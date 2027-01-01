@@ -89,8 +89,9 @@ test "a short revision 12 batch paints and routes like the typed declaration" {
     for i in 0..expected.scene.len() {
         let cmd = f.scene.commands[i]
         match expected.scene.commands[i] {
-            .Box { rect, color, radius, stroke, detail } =>
-                assert cmd is .Box { rect: b, color: c, radius: r, stroke: w, detail: d } && detail == d &&
+            .Box { rect, color, radius, stroke, detail, paint, opacity } =>
+                assert cmd is .Box { rect: b, color: c, radius: r, stroke: w, detail: d, paint: k, opacity: a } &&
+                    paint == k && opacity == a && detail == d &&
                     same_box(rect,b) && c == color && r == radius && w == stroke
             .Text { rect, first, last, size, color, weight, detail } =>
                 assert cmd is .Text { rect: b, first: start, last: end, size: s, color: c, weight: w, detail: d } && d == detail &&
@@ -261,4 +262,129 @@ test "moving a field keeps the app's editor slot and contents" {
     assert f.path(["queue","header","filter"]) == 31 && f.identified("filter") == 31
     let .Some(editor) = surface.tree.children[0].children[0].field_data else { assert false; return }
     assert editor.document.text() == "Fjord"
+}
+
+test "indexed moves preserve siblings, reject nonchildren and skip unchanged revisions" {
+    let surface = EditSurface.new(View.column("list",[
+        View.text("a","A").identified("a"),
+        View.text("b","B").identified("b"),
+        View.text("c","C").identified("c")
+    ]).identified("list"))
+    let first = EditBatch { base: 0, edits: [.MoveChild { parent: "list", child: "c", index: 0 }] }
+    assert surface.apply(first).is_none()
+    assert surface.revision() == 1
+    assert surface.tree.children[0].logical == "c"
+    assert surface.tree.children[1].logical == "a"
+    assert surface.tree.children[2].logical == "b"
+    assert surface.apply(EditBatch { base: 1, edits: [.MoveChild { parent: "list", child: "c", index: 0 }] }).is_none()
+    assert surface.revision() == 1
+    assert surface.apply(EditBatch { base: 1, edits: [
+        .MoveChild { parent: "list", child: "c", index: 2 },
+        .MoveChild { parent: "list", child: "a", index: 3 }
+    ] }).is_some()
+    assert surface.tree.children[0].logical == "c" && surface.revision() == 1
+    assert surface.apply(EditBatch { base: 1, edits: [.MoveChild { parent: "list", child: "list", index: 1 }] }).is_some()
+    assert surface.apply(EditBatch { base: 1, edits: [.MoveChild { parent: "list", child: "c", index: 2 }] }).is_none()
+    assert surface.tree.children[2].logical == "c" && surface.revision() == 2
+}
+
+test "insert child reparents at a bounded index and permits same-parent append" {
+    let surface = EditSurface.new(queue_fixture())
+    assert surface.apply(EditBatch { base: 0, edits: [
+        .InsertChild { parent: "header", child: "queue/save", index: .Some(0) }
+    ] }).is_none()
+    assert surface.tree.children[0].children[0].logical == "queue/save"
+    assert surface.tree.children[1].children.len() == 1
+    assert surface.apply(EditBatch { base: 1, edits: [
+        .InsertChild { parent: "header", child: "queue/save", index: .Some(2) }
+    ] }).is_none()
+    assert surface.tree.children[0].children[1].logical == "queue/save"
+    assert surface.apply(EditBatch { base: 2, edits: [
+        .InsertChild { parent: "header", child: "queue/save", index: .None }
+    ] }).is_none()
+    assert surface.revision() == 2
+    let rejected: Vec<ViewEdit> = [
+        .InsertChild { parent: "items", child: "queue/save", index: .Some(2) },
+        .InsertChild { parent: "header", child: "queue/save", index: .Some(3) },
+        .InsertChild { parent: "header", child: "header", index: .None },
+        .MoveChild { parent: "items", child: "queue/save", index: 0 }
+    ]
+    for edit in rejected {
+        assert surface.apply(EditBatch { base: 2, edits: [edit.clone()] }).is_some()
+        assert surface.revision() == 2
+        assert surface.tree.children[0].children[1].logical == "queue/save"
+    }
+}
+
+test "an invalid hierarchy rolls back earlier indexed edits and a retry uses the original revision" {
+    let surface = EditSurface.new(queue_fixture(),12)
+    assert surface.apply(EditBatch { base: 12, edits: [
+        .Move { target: "queue/save", into: "items" },
+        .Label { target: "title", text: "Up next" }
+    ] }).is_none()
+    assert surface.revision() == 12
+    let invalid: Vec<ViewEdit> = [
+        .InsertChild { parent: "header", child: "items", index: .None },
+        .InsertChild { parent: "title", child: "queue/save", index: .Some(0) }
+    ]
+    for edit in invalid {
+        let issue = surface.apply(EditBatch { base: 12, edits: [
+            .InsertChild { parent: "items", child: "header", index: .Some(0) },
+            .Label { target: "title", text: "Discard" },
+            edit.clone()
+        ] })
+        assert issue is .Some(error) && error.path == "edits[2]"
+        assert surface.revision() == 12
+        assert surface.tree.children[0].logical == "header"
+        assert surface.tree.children[0].children[0].caption == "Up next"
+        assert surface.tree.children[1].children[1].logical == "queue/save"
+    }
+    assert surface.apply(queue_edits()).is_none()
+    assert surface.revision() == 13
+}
+
+test "unchanged spacing does not advance or erase an earlier change" {
+    let surface = EditSurface.new(queue_fixture())
+    let spacing = ViewEdit.Spacing { target: "queue", gap: 7, padding: 3 }
+    assert surface.apply(EditBatch { base: 0, edits: [spacing.clone(),spacing.clone()] }).is_none()
+    assert surface.revision() == 1
+    assert surface.apply(EditBatch { base: 1, edits: [spacing.clone()] }).is_none()
+    assert surface.revision() == 1
+    assert surface.apply(EditBatch { base: 1, edits: [
+        .Label { target: "title", text: "Changed" },spacing.clone()
+    ] }).is_none()
+    assert surface.revision() == 2 && surface.tree.children[0].children[0].caption == "Changed"
+}
+
+test "depth failure reports the first offending operation and drops earlier changes" {
+    let nested = View.row("bottom",[]).identified("bottom")
+    for _i in 0..23 { nested = View.row("wrap",[move nested]) }
+    let surface = EditSurface.new(View.column("root",[
+        move nested,View.text("title","Old").identified("title")
+    ]))
+    let result = surface.apply(EditBatch { base: 0, edits: [
+        .Label { target: "title", text: "New" },
+        .InsertChild { parent: "bottom", child: "title", index: .None },
+        .Label { target: "missing", text: "Later" }
+    ] })
+    assert result is .Some(issue) && issue.path == "edits[1]" && issue.property == "tree"
+    assert surface.revision() == 0 && surface.tree.children[1].caption == "Old"
+}
+
+test "schema one decodes legacy button choices and ordered indexed operations together" {
+    let surface = EditSurface.new(queue_fixture())
+    assert surface.allow_button("queue/save","remove","Remove",Icon.play(),QueueAction.Remove { item: 7 })
+    let batch = EditBatch { base: 0, edits: [
+        .Button { target: "queue/save", choice: "remove" },
+        .InsertChild { parent: "header", child: "queue/save", index: .None },
+        .MoveChild { parent: "header", child: "queue/save", index: 0 },
+        .InsertChild { parent: "header", child: "title", index: .Some(1) }
+    ] }
+    let encoded = std.json.encode(batch)
+    let decoded: Option<EditBatch> = try std.json.decode<EditBatch>(encoded)
+    let .Some(request) = decoded else { assert false; return }
+    assert surface.apply(request).is_none()
+    assert surface.revision() == 1
+    assert surface.tree.children[0].children[0].caption == "Remove"
+    assert surface.tree.children[0].children[1].logical == "title"
 }

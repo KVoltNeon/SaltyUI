@@ -25,15 +25,114 @@ static void control_click(SuiView *view, BOOL controlAtPress) {
         SuiEvent packet = queue.lastObject.packet;
         CHECK(packet.window == view.token && packet.key == (controlAtPress ? 2 : 1));
         CHECK(packet.kind == (release ? POINTER_UP : POINTER_DOWN));
+        CHECK(packet.modifiers == (flag ? 2 : 0));
     }
+}
+
+// Construct local events without posting to the system event stream.
+static void auxiliary_drag(SuiView *view, CGMouseButton button, uint64_t key) {
+    const CGEventType types[] = {kCGEventOtherMouseDown, kCGEventOtherMouseDragged, kCGEventOtherMouseUp};
+    const uint32_t kinds[] = {POINTER_DOWN, POINTER_MOVE, POINTER_UP};
+    for (unsigned i = 0; i < 3; ++i) {
+        CGEventRef raw = CGEventCreateMouseEvent(NULL, types[i], CGPointMake(12 + i, 12), button);
+        CHECK(raw);
+        CGEventSetFlags(raw, i == 1 ? kCGEventFlagMaskShift | kCGEventFlagMaskAlternate : 0);
+        NSEvent *event = [NSEvent eventWithCGEvent:raw];
+        CFRelease(raw);
+        CHECK(event && event.buttonNumber == button);
+        if (i == 0) [view otherMouseDown:event];
+        else if (i == 1) [view otherMouseDragged:event];
+        else [view otherMouseUp:event];
+        SuiEvent packet = queue.lastObject.packet;
+        CHECK(packet.window == view.token && packet.kind == kinds[i]);
+        CHECK(packet.key == (i == 1 ? 0 : key));
+        CHECK(packet.modifiers == (i == 1 ? 5 : 0));
+    }
+}
+
+static void modified_key(SuiView *view) {
+    for (unsigned release = 0; release < 2; ++release) {
+        NSEvent *event = [NSEvent keyEventWithType:release ? NSEventTypeKeyUp : NSEventTypeKeyDown
+            location:NSZeroPoint modifierFlags:release ? 0 : NSEventModifierFlagCommand | NSEventModifierFlagShift
+            timestamp:0 windowNumber:view.window.windowNumber context:nil characters:@"K"
+            charactersIgnoringModifiers:@"K" isARepeat:!release keyCode:40];
+        if (release) [view keyUp:event];
+        else [view keyDown:event];
+        SuiEvent packet = queue.lastObject.packet;
+        CHECK(packet.window == view.token && packet.key == 'K');
+        CHECK(packet.kind == (release ? KEY_UP : KEY_DOWN));
+        CHECK(packet.modifiers == (release ? 0 : 3));
+        CHECK(packet.delta == (release ? 0 : 1));
+    }
+}
+
+static void text_insertion(SuiView *view) {
+    NSRange none = NSMakeRange(NSNotFound, 0);
+    [view setMarkedText:@"候補" selectedRange:NSMakeRange(2, 0) replacementRange:none];
+    NSUInteger before = queue.count;
+    for (NSString *command in @[@"\r\n", @"  \n", @"a\tb", @"a\177", @"\302\237"]) {
+        [view insertText:command replacementRange:none];
+        CHECK(view.hasMarkedText && queue.count == before);
+    }
+    NSString *commit = @"候補\r\nnext";
+    [view insertText:commit replacementRange:none];
+    CHECK(!view.hasMarkedText && queue.count == before + 2);
+    CHECK(queue[before].packet.kind == COMPOSING && !queue[before].payload.length);
+    CHECK(queue.lastObject.packet.kind == TEXT_INPUT);
+    CHECK([queue.lastObject.payload isEqualToData:[commit dataUsingEncoding:NSUTF8StringEncoding]]);
+    [view insertText:@" " replacementRange:none];
+    CHECK(queue.count == before + 3 && queue.lastObject.packet.kind == TEXT_INPUT);
+    [view setMarkedText:@"確定" selectedRange:NSMakeRange(2, 0) replacementRange:none];
+    before = queue.count;
+    [view unmarkText];
+    [view unmarkText];
+    CHECK(queue.count == before + 2 && !view.hasMarkedText);
+    CHECK(queue[before].packet.kind == COMPOSING && !queue[before].payload.length);
+    CHECK(queue.lastObject.packet.kind == TEXT_INPUT);
+    CHECK([queue.lastObject.payload isEqualToData:[@"確定" dataUsingEncoding:NSUTF8StringEncoding]]);
+    [view setMarkedText:@"取消" selectedRange:NSMakeRange(2, 0) replacementRange:none];
+    before = queue.count;
+    [view doCommandBySelector:@selector(cancelOperation:)];
+    CHECK(queue.count == before + 1 && !view.hasMarkedText);
+    CHECK(queue.lastObject.packet.kind == COMPOSING && !queue.lastObject.payload.length);
+}
+
+static void drop_payloads(SuiView *view) {
+    NSPasteboard *board = [NSPasteboard pasteboardWithUniqueName];
+    NSPoint p = NSMakePoint(12, 9);
+    CHECK(![view receiveDrop:board atPoint:p]);
+    CHECK([board setString:@"文" forType:NSPasteboardTypeString]);
+    CHECK([view receiveDrop:board atPoint:p]);
+    SuiMessage *m = queue.lastObject;
+    CHECK(m.packet.kind == DROP_TEXT && m.packet.x == 12 && m.packet.y == 9);
+    CHECK([m.payload isEqualToData:[@"文" dataUsingEncoding:NSUTF8StringEncoding]]);
+    [queue removeLastObject];
+    [board clearContents];
+    NSPasteboardItem *item = [NSPasteboardItem new];
+    CHECK([item setString:@"file:///tmp/one%20two" forType:NSPasteboardTypeFileURL]);
+    CHECK([item setString:@"fallback" forType:NSPasteboardTypeString]);
+    CHECK([board writeObjects:@[item]]);
+    NSUInteger before = queue.count;
+    CHECK([view receiveDrop:board atPoint:p] && queue.count == before + 1);
+    m = queue.lastObject;
+    CHECK(m.packet.kind == DROP_PATH && [m.payload isEqualToData:[@"/tmp/one two" dataUsingEncoding:NSUTF8StringEncoding]]);
+    [queue removeLastObject];
+    [board releaseGlobally];
 }
 
 int main(void) {
     @autoreleasepool {
         uint64_t token = publish_picker();
+        CHECK(!pendingLaunchActivation);
         SuiView *view = viewFor(token);
+        drop_payloads(view);
         control_click(view, YES);
         control_click(view, NO);
+        auxiliary_drag(view, 2, 3);
+        auxiliary_drag(view, 3, 8);
+        auxiliary_drag(view, 4, 9);
+        modified_key(view);
+        text_insertion(view);
         NSArray<SuiNode *> *children = [view accessibilityChildren];
         CHECK(children.count == 5);
         CHECK([children[0].accessibilityRole isEqualToString:NSAccessibilityListRole]);
@@ -144,6 +243,28 @@ int main(void) {
         children = [view accessibilityChildren];
         CHECK(children.count == 1 && [children[0].accessibilityRole isEqualToString:NSAccessibilityProgressIndicatorRole]);
         CHECK([children[0].accessibilityValue isEqual:@"63%"] && ![children[0] accessibilityPerformPress]);
+        NSWindow *window = view.window;
+        uint64_t peer = sui_open("Focus peer", 10, 240, 140);
+        CHECK(peer && peer != token);
+        if (NSApp.active) {
+            CHECK(NSApp.keyWindow == windows[@(peer)]);
+            sui_window_action(token, 5);
+            CHECK(NSApp.keyWindow == window && window.firstResponder == view);
+        } else {
+            puts("SKIP key window transfer while AppKit is inactive");
+        }
+        sui_close(peer);
+        sui_window_action(token, 1);
+        CHECK(window.miniaturized);
+        sui_window_action(token, 5);
+        CHECK(!window.miniaturized && window.visible);
+        [window orderOut:nil];
+        sui_window_action(token, 5);
+        CHECK(!window.visible);
+        sui_close(token);
+        sui_window_action(token, 5);
+        CHECK(!windows[@(token)]);
+        CHECK(!pendingLaunchActivation);
         sui_stop();
         puts("PASS AppKit picker roles, state, activation, stale action rejection, mixed checkboxes, dialogs and switches");
     }

@@ -2,6 +2,8 @@
 
 Keep a `PullToRefresh` in the model for each refreshable list. Use `handle` for a desktop scroll pane or `step` for an input source that already reports signed overscroll. Choose one path per gesture. Both use the same busy guard as the explicit Refresh action.
 
+For an initially busy list, use `PullToRefresh.new(64.0,true)` and enable requests with `set_disabled(false)` once loading completes. `threshold()` returns the effective threshold after validation. Use `armed()` to distinguish a pull ready for release from a refresh already in progress. Both report progress of one.
+
 ## Desktop pane
 
 The following inbox counts requests so the input path can be exercised without a network service. In an application, start work when the count advances. On completion or error, call `pull.finish()` and redraw. A second request cannot start while refreshing. Keep the button available to keyboard and assistive technology users, including users who cannot drag.
@@ -43,6 +45,10 @@ impl salty.Application for Inbox {
 ~~~
 
 Only a primary drag captured by the viewport at its top can arm a refresh. The pointer must move down at least 64 DIP by default. Pulling back below the threshold before releasing disarms. A child button, the thumb, a queued reveal or lost capture prevents the pull. Desktop wheel events cancel an active pointer pull. The desktop packet has no reliable momentum phase.
+
+For desktop feedback, replace the call to `handle` with `let (reply,change) = app.pull.handle_with_effects(event,f,f.path(["Inbox"]))`. Send selection feedback to the host when `change.effect == .ArmedHaptic`, then match on `reply` as above. A reversal below the threshold disarms the pull so a new crossing can signal again. The `.Refresh` reply and effect describe the same request. Start work only once.
+
+A queued reveal can take over before release. In that case the viewport's release returns `.Changed` so the app can clear the indicator. An armed cancellation waits for the edge to reset. Disabling an active pull instead clears it to idle. Disabling during an existing reset wait preserves that wait.
 
 ## Signed offsets
 

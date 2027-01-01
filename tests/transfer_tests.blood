@@ -1,0 +1,149 @@
+namespace salty
+
+// Rune 4db55851 rune-transfer/clipboard/uri_list_tests.rs, MIT copyright 2026 Anomaly.
+test "clipboard file lists quote unsafe UTF-8 bytes and skip invalid paths" {
+    let encoded = encode_uri_list(["/home/user/My File #1?.txt","/tmp/100%_done.png","/tmp/café.txt","relative","","/bad\u{0}"])
+    assert encoded == "file:///home/user/My%20File%20%231%3F.txt\r\nfile:///tmp/100%25_done.png\r\nfile:///tmp/caf%C3%A9.txt\r\n"
+    let decoded = parse_uri_list(encoded)
+    assert decoded.len() == 3
+    assert decoded[0] == "/home/user/My File #1?.txt" && decoded[1] == "/tmp/100%_done.png" && decoded[2] == "/tmp/café.txt"
+}
+
+test "mixed URI drops keep local paths in order and reject bad lines independently" {
+    let paths = parse_uri_list("# comment\r\nfile:///one?x\nfile://remote/name\nfile:///a%0\nfile:///b%gg\nfile:///c%00\nhttps://example.com\n FILE://LOCALHOST/two%23#x\r\nfile:///three\u{0}\u{0}")
+    assert paths.len() == 3 && paths[0] == "/one" && paths[1] == "/two#" && paths[2] == "/three"
+}
+
+test "extension filters skip dotfiles and apply only to inbound files" {
+    let e = Event { kind:.DropFile, data:Packet {}, text:"/dir.name/文.tar.GZ" }
+    assert e.accepts_extensions(["..gz","txt"]) && !e.accepts_extensions(["tar"])
+    e.text = "/dir.name/.gz"
+    assert !e.accepts_extensions(["GZ"])
+    e.text = "/dir.name/file"
+    assert !e.accepts_extensions(["name/file"])
+    e.kind = .DropText
+    e.text = "report.gz"
+    assert !e.accepts_extensions(["gz"])
+}
+
+// Rune 4db55851 rune-transfer/clipboard/offer_tests.rs.
+test "clipboard offers replace eager forms in place and keep MIME names distinct from aliases" {
+    let o = ClipboardOffer.new().mime("x-special/gnome-copied-files","cut\nfile:///a")
+        .mime("application/x-kde-cutselection","1").mime("","ignored")
+        .mime("bad mime","ignored").mime("bad\u{0}mime","ignored")
+        .mime("x-special/gnome-copied-files","copy\nfile:///b").text("/b")
+    let names = o.formats()
+    assert names.len() == 4 && names[0] == "x-special/gnome-copied-files"
+    assert names[1] == "application/x-kde-cutselection"
+    assert names[2] == "text/plain;charset=utf-8" && names[3] == "text/plain"
+    assert !o.has_mime("UTF8_STRING") && o.resolve("application/missing").is_none()
+    assert o.resolve("UTF8_STRING") is .Some(text) && (std.text.from_utf8_slice(text) ?? "") == "/b"
+    assert o.resolve(names[0]) is .Some(bytes) && (std.text.from_utf8_slice(bytes) ?? "") == "copy\nfile:///b"
+}
+
+test "clipboard plain requests respect charset, quoted parameters and exact matches" {
+    let o = ClipboardOffer.new().mime("STRING","legacy").mime("text/plain","plain")
+        .mime("text/plain;charset=utf-16","other").mime("UTF8_STRING","x11")
+        .mime("TEXT/PLAIN;note=\"x;charset=bad\";charset=\"UTF-8\"","unicode")
+    assert (o.resolve_text() ?? "") == "unicode"
+    assert o.resolve("text/plain") is .Some(bytes) && (std.text.from_utf8_slice(bytes) ?? "") == "plain"
+    assert o.resolve("text/plain;charset=latin1").is_none()
+    assert ClipboardOffer.new().mime("text/plain;charset=utf-16","other").resolve_text().is_none()
+}
+
+test "rich clipboard offers retain HTML, RTF, file paths and binary forms" {
+    let o = ClipboardOffer.new().html("<b>文</b>").rtf("{rtf}").files(["/a b"]).files(["relative"])
+        .mime("image/png",[137u8,80,0,71])
+    assert o.has_mime("text/html") && o.has_mime("text/rtf") && o.resolve_text().is_none()
+    assert o.resolve("text/uri-list") is .Some(bytes) && (std.text.from_utf8_slice(bytes) ?? "") == "file:///a%20b\r\n"
+    assert o.resolve("image/png") is .Some(png) && png.len() == 4 && png[2] == 0
+}
+
+test "drop routing respects visible hit order, window identity and payload kind" {
+    let area = Rect.new(0.0,0.0,240.0,140.0)
+    let f = Frame.new(0,12,area)
+    assert f.control_target(1,area,"Background")
+    assert f.control_target(2,Rect.new(10.0,10.0,50.0,50.0),"Foreground")
+    let e = Event { kind:.DropFile, data:Packet { window:12,x:15.0,y:21.0 }, text:"/a.png" }
+    assert f.drop_target(e) == 2
+    e.kind = .DropText
+    e.data.x = 62.0
+    assert f.drop_target(e) == 1
+    e.data.window = 13
+    assert f.drop_target(e) == 0
+    e.data.window = 12
+    e.kind = .Text
+    assert f.drop_target(e) == 0
+}
+
+test "clipboard target names are bounded ASCII and malformed UTF-8 remains binary" {
+    let name = ""
+    for i in 0..255 { name.push("a") }
+    let o = ClipboardOffer.new().mime(name,"allowed").mime("${name}a","too long")
+        .mime("text/é","bad").mime("text/plain",[255u8])
+    assert o.formats().len() == 2 && o.has_mime(name)
+    assert o.resolve_text().is_none()
+    assert o.resolve("text/plain") is .Some(raw) && raw.len() == 1 && raw[0] == 255
+}
+
+test "clipboard URLs preserve explicit labels, sanitize titles and reject unsafe schemes" {
+    let o = ClipboardOffer.new().url_with_title("  https://example.com/docs  ","  Example\nDocs  ")
+    assert (o.url_title() ?? "") == "Example Docs"
+    assert (o.resolve_text() ?? "") == "https://example.com/docs"
+    assert o.resolve("text/uri-list") is .Some(data) && (std.text.from_utf8_slice(data) ?? "") == "https://example.com/docs\r\n"
+    let before = ClipboardOffer.new().text("Label").url("https://example.com/b")
+    let after = ClipboardOffer.new().url("https://example.com/c").text("After")
+    assert (before.resolve_text() ?? "") == "Label" && (after.resolve_text() ?? "") == "After"
+    assert ClipboardOffer.new().url("file:///tmp/a.txt").url("javascript:alert(1)").is_empty()
+}
+
+// Rune 4db55851 rune-edit/src/drag_tests.rs.
+test "external drops select the insertion and retain the old selection for undo" {
+    let field = Field.new(7,"hello world")
+    field.document.select(6,true)
+    assert field.insert_text_at(6,"big\n")
+    assert field.document.text() == "hello bigworld" && field.document.selected() == "big"
+    field.document.undo()
+    assert field.document.text() == "hello world" && field.document.selected() == "world"
+    assert field.document.caret() == 6
+    field.document.redo()
+    assert field.document.selected() == "big" && field.document.caret() == 9
+    field.read_only = true
+    assert !field.insert_text_at(0,"ignored") && field.document.selected() == "big"
+}
+
+test "text drops use the destination line policy and ignore empty input" {
+    let single = Field.new(8)
+    assert single.insert_text_at(0,"12 Harbor Street\r\nBoston\n")
+    assert single.document.selected() == "12 Harbor Street Boston"
+    assert !single.insert_text_at(0,"\n")
+    let area = Field.multiline(9)
+    assert area.insert_text_at(0,"a\r\nb\n") && area.document.selected() == "a\nb\n"
+}
+
+test "field drop requests focus and a shaped hit before inserting at the dropped byte" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,260.0))
+    f.focused = true
+    let model = Field.multiline(10,"Aé\nB🍵\n\nlast",1,4)
+    f.begin(.{ width:180.0,height:340.0 })
+    assert f.show(col().child(field("notes",model,"Notes")),WidgetTheme.dark())
+    f.commit()
+    let out = Commands.new()
+    let e = Event { kind:.DropText,data:.{ kind:21,x:17.0,y:32.0 },text:"字" }
+    model.read_only = true
+    assert !model.handle(e,f,mut out) && out.items.is_empty()
+    model.read_only = false
+    assert model.handle(e,f,mut out) && out.items.len() == 2
+    assert out.items[0] is .Focus(10)
+    assert out.items[1] is .Hit { value,x,start,.. } && value == "B🍵" && x == 9.0 && start == 4
+    assert model.document.text() == "Aé\nB🍵\n\nlast"
+    f.focus = 10
+    let reply = Event { kind:.Hit,data:.{ kind:21,key:5,x:17.0,y:32.0 },text:"字" }
+    assert model.handle(reply,f,mut out)
+    assert model.document.text() == "Aé\nB字🍵\n\nlast" && model.document.selected() == "字"
+    model.document.undo()
+    assert model.document.text() == "Aé\nB🍵\n\nlast"
+    f.focus = 0
+    assert !model.handle(reply,f,mut out)
+    assert model.document.text() == "Aé\nB🍵\n\nlast"
+}

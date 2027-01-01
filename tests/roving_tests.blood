@@ -1,0 +1,195 @@
+namespace salty
+
+priv fn roving_key(key: u64, modifiers: u32 = 0) -> Event {
+    Event { kind:.KeyDown,data:.{ key,modifiers } }
+}
+
+test "horizontal toolbar skips disabled actions and mirrors arrows but not paging" {
+    let items: Vec<RovingItem> = [.{ label:"Copy" },.{ label:"Cut",disabled:true },.{ label:"Paste" }]
+    let r = RovingFocus { axis:.Horizontal,page_size:1,space_activates:true }
+    assert r.handle_key(roving_key(39),items,0) == .Moved(0)
+    assert r.handle_key(roving_key(39),items,0) == .Moved(2)
+    assert r.handle_key(roving_key(37),items,0,true) == .Moved(0)
+    assert r.handle_key(roving_key(34),items,0,true) == .Moved(2)
+    assert r.handle_key(roving_key(33),items,0,true) == .Moved(0)
+    assert r.handle_key(roving_key(38),items,0) == .Ignored
+    assert r.handle_key(roving_key(39,1),items,0) == .Ignored
+    r.wrap = false
+    assert r.handle_key(roving_key(37),items,0) == .Moved(0)
+    r.set_active(.Some(1))
+    r.require_active = true
+    assert r.handle_key(roving_key(13),items,0) == .Ignored
+    r.require_active = false
+    assert r.handle_key(roving_key(32),items,0) == .Activate(0)
+    assert r.current() == .Some(0)
+}
+
+test "toolbar type selection cycles initials and keeps live spaces separate from activation" {
+    let items: Vec<RovingItem> = [.{ label:"Save" },.{ label:"Save As",disabled:true },.{ label:"Send To" }]
+    let r = RovingFocus { axis:.Horizontal,space_activates:true }
+    let typed = Event { kind:.Text,data:.{ modifiers:1 },text:"S" }
+    assert r.handle_key(typed,items,0) == .Moved(0)
+    assert r.handle_key(typed,items,1000000000) == .Moved(2)
+    assert r.handle_key(roving_key(27),items,1000000001) == .Escape
+    typed.text = "send"
+    assert r.handle_key(typed,items,1000000002) == .Moved(2)
+    assert r.handle_key(roving_key(32),items,1000000003) == .Ignored
+    typed.text = " "
+    assert r.handle_key(typed,items,1000000004) == .Moved(2)
+    assert r.handle_key(roving_key(32),items,2000000005) == .Activate(2)
+}
+
+test "kit toolbar glyphs keep their native box and toggles own a single target" {
+    for glyph in [Icon.copy_glyph(),Icon.check_small(),Icon.caret_right(),Icon.triangle_down(),
+        Icon.chevrons_left(),Icon.chevrons_right()] {
+        assert glyph.valid() && glyph.diameter() == 16.0 && glyph.style.view_box.w == 16.0
+    }
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,156.0,48.0))
+    for selected in [false,true] {
+        f.begin_at(.{ width:if selected { 780.0 } else { 156.0 },height:48.0 },if selected { 40000001 } else { 1 })
+        assert f.icon_toggle(9,Rect.new(12.0,10.0,28.0,28.0),"Copy",selected,Icon.copy_glyph(),Icon.check_small())
+        f.commit()
+        assert f.hit(26.0,24.0) == 9 && f.access.actionable(9) && f.tab_order().len() == 1
+        assert f.access.entry(9) is .Some(node) && ((node.state & 8) != 0) == selected
+    }
+}
+
+test "roving focus ignores empty groups and clamps stale indices at enabled edges" {
+    let items: Vec<RovingItem> = [.{ label:"A",disabled:true },.{ label:"B" },.{ label:"C",disabled:true }]
+    let r = RovingFocus { axis:.Both,wrap:false }
+    r.set_active(.Some(99))
+    assert r.handle_key(roving_key(40),[],0) == .Ignored && r.current() == .Some(99)
+    assert r.handle_key(roving_key(35),items,0) == .Moved(1)
+    assert r.handle_key(roving_key(36),items,0) == .Moved(1)
+    r.set_active(.Some(2))
+    assert r.handle_key(roving_key(40),items,0) == .Moved(1)
+    items[1].disabled = true
+    assert r.handle_key(roving_key(38),items,0) == .Ignored
+    assert r.handle_key(roving_key(13),items,0) == .Ignored
+}
+
+test "opted in icons reflect curves around the view box while unmirrored icons keep their path" {
+    let right = Icon.chevrons_right()
+    assert Icon.chevrons_right().mirror_in_rtl(false).data == right.data
+    let reflected = kit_glyph("M11.5 5L8.5 8L11.5 11M8.5 5L5.5 8L8.5 11")
+    assert Icon.chevrons_right().mirror_in_rtl(true).data == reflected.data
+    let style = IconStyle { view_box:Rect.new(10.0,5.0,20.0,12.0),offset_x:0.125 }
+    let curve = Icon.new("M12 6C14 8 18 10 20 12Z",style).mirror_in_rtl(true)
+    assert curve.data == Icon.new("M28 6C26 8 22 10 20 12Z",style).data
+    assert curve.style.offset_x == 0.125
+    assert !Icon.outline("invalid").mirror_in_rtl(true).valid()
+}
+
+test "toolbar focus moves between icon actions with one tab stop and two accessible targets" {
+    let items: Vec<RovingItem> = [.{ label:"Back" },.{ label:"Copy",disabled:true },.{ label:"Forward" }]
+    let r = RovingFocus { axis:.Horizontal }
+    r.set_active(RovingFocus.first_enabled(items))
+    assert r.current() == .Some(0) && RovingFocus.last_enabled(items) == .Some(2)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,156.0,48.0))
+    f.focused = true
+    for wide in [false,true] {
+        let width: f32 = if wide { 780.0 } else { 156.0 }
+        f.begin_at(.{ width,height:48.0 },if wide { 100000001 } else { 1 })
+        for i in 0..items.len() {
+            let icon = if i == 0 { Icon.chevrons_left() } else if i == 1 { Icon.copy_glyph() } else { Icon.chevrons_right() }
+            let rect = Rect.new(12.0+32.0*i.to_f32(),10.0,28.0,28.0)
+            assert f.icon_action(i+1,rect,items[i].label,icon,.{ disabled:items[i].disabled })
+            if r.current() != .Some(i) { f.skip_tab(i+1) }
+        }
+        f.commit()
+        assert f.access.actionable(1) && !f.access.actionable(2) && f.access.actionable(3)
+        assert f.hit(26.0,24.0) == 1 && f.hit(90.0,24.0) == 3
+        assert f.tab_order().len() == 1
+        if !wide {
+            assert f.tab_order()[0] == 1 && f.request_focus(1)
+            let next = r.handle_key(roving_key(39),items,2)
+            assert next is .Moved(i) && i == 2 && f.request_focus(i+1)
+        } else {
+            assert f.tab_order()[0] == 3 && f.has_focus(3)
+            assert r.handle_key(roving_key(13),items,100000002) == .Activate(2)
+        }
+    }
+}
+
+test "logical steps reset type selection and clamp a disabled page landing" {
+    let items: Vec<RovingItem> = [.{ label:"Save" },.{ label:"Send",disabled:true },.{ label:"Open" }]
+    let r = RovingFocus { axis:.Horizontal }
+    assert r.type_ahead("S",1,items) == .Some(0) && r.is_type_ahead_active(2)
+    assert r.step(.PageDown(0),items) == .Some(2) && !r.is_type_ahead_active(3)
+    assert r.step(.PageUp(1),items) == .Some(0)
+    assert r.type_ahead("o",4,items) == .Some(2)
+    r.reset_type_ahead()
+    assert !r.is_type_ahead_active(5) && r.current() == .Some(2)
+}
+
+test "a custom toolbar roves between icon toggles without losing their typed changes" {
+    let items: Vec<RovingItem> = [.{ label:"Pin" },.{ label:"Star" }]
+    let r = RovingFocus { axis:.Horizontal }
+    r.set_active(RovingFocus.first_enabled(items))
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,156.0,92.0))
+    f.focused = true
+    for wide in [false,true] {
+        let width: f32 = if wide { 780.0 } else { 156.0 }
+        f.begin_at(.{ width,height:92.0 },if wide { 100000001 } else { 1 })
+        let pin = icon(Icon.pin(),16.0).size(28.0,28.0).named("pin").press("Pin",1u64)
+            .as_toggle(false).tab_stop(r.current() == .Some(0))
+        let star = icon(Icon.star_filled(),16.0).size(28.0,28.0).named("star").press("Star",2u64)
+            .as_toggle(true).tab_stop(r.current() == .Some(1))
+        let band = window_toolbar("bar","Actions",move pin,move star,.Some(text("Documents")))
+        assert f.show_actions<u64>(col().child(move band),WidgetTheme.light())
+        f.commit()
+        let left = f.path(["bar","pin"])
+        let right = f.path(["bar","star"])
+        assert f.tab_order().len() == 1 && f.tab_order()[0] == (if wide { right } else { left })
+        assert f.hit(26.0,24.0) == left && f.hit(width-26.0,24.0) == right
+        let event = Event { kind:.Activate,data:.{ key:right } }
+        assert f.change<u64>(event) is .Some(next) && next.action == 2 && next.change is .Checked(false)
+        if !wide {
+            assert f.request_focus(left) && r.handle_key(roving_key(39),items,2) == .Moved(1)
+            assert f.request_focus(right)
+        } else {
+            assert f.has_focus(right) && r.handle_key(roving_key(13),items,100000002) == .Activate(1)
+        }
+    }
+}
+
+test "direct type selection remains available when toolbar keyboard matching is disabled" {
+    let items: Vec<RovingItem> = [.{ label:"Copy" },.{ label:"Open Recent" },.{ label:"Éditer" },.{ label:"Épingler" }]
+    let r = RovingFocus { axis:.Horizontal,type_ahead_enabled:false }
+    assert r.handle_key(.{ kind:.Text,data:.{},text:"o" },items,1) == .Ignored
+    assert r.type_ahead("Open",2,items) == .Some(1)
+    assert !r.is_type_ahead_active(3) && r.type_ahead(" ",3,items) == .Some(1)
+    assert r.type_ahead("r",4,items) == .Some(1)
+    r.type_ahead_enabled = true
+    assert r.type_ahead("é",1000000005,items) == .Some(2)
+    assert r.type_ahead("É",1000000006,items) == .Some(3)
+    assert r.type_ahead("Copy",1,items) == .Some(0)
+}
+
+test "stock icon toggles retain selection and offer checked changes before repaint" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,220.0,92.0))
+    for selected in [false,true] {
+        for disabled in [false,true] {
+            f.begin(.{ width:220.0,height:92.0 })
+            assert f.show_actions<u64>(row()
+                .child(icon_toggle("pin","Pin",selected,Icon.star(),Icon.star_filled(),1u64).disabled(disabled))
+                .child(icon_button("plain","Open",Icon.folder(),2u64,.{ selected:true })))
+            f.commit()
+            let key = f.path(["pin"])
+            let event = Event { kind:.Activate,data:.{ key } }
+            assert f.access.find(key,.Button,.{ checked:selected,selected,disabled }).is_some()
+            if disabled {
+                assert f.action<u64>(event).is_none() && f.change<u64>(event).is_none()
+                assert f.change_from(event,1u64,.Checked(false)).is_none()
+            } else {
+                assert f.action<u64>(event) == .Some(1)
+                assert f.change<u64>(event) is .Some(next) && next.change is .Checked(value) && value != selected
+                assert f.change_from(event,1u64,.Checked(!selected)) is .Some(back) &&
+                    back.change is .Checked(previous) && previous == selected
+            }
+            let plain = f.path(["plain"])
+            assert f.access.find(plain,.Button,.{ selected:true }).is_some()
+            assert f.change<u64>(.{ kind:.Activate,data:.{ key:plain } }) is .Some(click) && click.change is .Press
+        }
+    }
+}

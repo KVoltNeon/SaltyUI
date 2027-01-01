@@ -1,0 +1,383 @@
+namespace salty
+
+// Rune Image 4db55851 from_url.rs and from_url/path.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Eq)
+pub struct ImageUrl {
+    pub source_url: str
+    pub source_set: Option<str> = .None
+    pub pixels: u32
+}
+
+pub fn ImageUrl.url(url: str, size_pt: f32, scale: f32) -> ImageUrl {
+    let pixels = icon_ceil(size_pt*scale,1024.0)
+    ImageUrl { source_url:url.clone(), pixels }
+}
+
+/// Keep every descriptor for export. The chosen file's width fixes SVG
+/// rasterization even when a resize changes the requested point size.
+pub fn ImageUrl.url_set(sources: [(str,u32)], size_pt: f32, scale: f32) -> ImageUrl {
+    if sources.len() == 0 { return ImageUrl.url("",size_pt,scale) }
+    let need = (size_pt*scale).ceil()
+    let order: Vec<(u32,u64)> = []
+    for i in 0..sources.len() { order.push((sources[i].1,i)) }
+    order.sort_by_key { item => item.0 }
+    let descriptors = ""
+    let chosen = order[order.len()-1].1
+    let found = false
+    for item in order {
+        let width = item.0
+        if !found && width.to_f32() >= need { chosen = item.1; found = true }
+        if !descriptors.is_empty() { descriptors.push(", ") }
+        descriptors.push(sources[item.1].0)
+        descriptors.push(" ${width}w")
+    }
+    ImageUrl { source_url:sources[chosen].0.clone(), pixels:std.num.max(1u32,sources[chosen].1),
+        source_set:.Some(move descriptors) }
+}
+
+priv fn image_url_letter(b: u8) -> bool { b >= 65 && b <= 90 || b >= 97 && b <= 122 }
+
+priv fn image_url_scheme(s: str) -> u64 {
+    if s.len() < 3 || !image_url_letter(s.byte(0)) { return 0 }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if b == 58 && i > 1 { return i }
+        if !image_url_letter(b) && !(b >= 48 && b <= 57) && b != 43 && b != 45 && b != 46 { break }
+    }
+    0
+}
+
+priv fn image_url_device(path: str) -> bool {
+    let normalized = std.text.ascii_lower_str(path).replace("\\","/")
+    if normalized.starts_with("//") || normalized.starts_with("/??/") { return true }
+    for part in normalized.split("/") {
+        let stem = part.split(".")[0].clone()
+        if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return true }
+        if stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) &&
+            stem.byte(3) >= 49 && stem.byte(3) <= 57 { return true }
+    }
+    false
+}
+
+priv fn image_url_digit(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { return b-48 }
+    if b >= 65 && b <= 70 { return b-55 }
+    if b >= 97 && b <= 102 { return b-87 }
+    255
+}
+
+priv fn image_url_decode(s: str, start: u64) -> Option<str> {
+    let bytes: Vec<u8> = []
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if b != 37 { bytes.push(b); continue }
+        if i+2 > s.len() { return .None }
+        let hi = image_url_digit(s.byte(i))
+        let lo = image_url_digit(s.byte(i+1))
+        if hi > 15 || lo > 15 { return .None }
+        bytes.push(hi*16+lo)
+        i += 2
+    }
+    // The required leading slash makes an empty result impossible on success.
+    let path = std.text.from_utf8(bytes) ?? ""
+    if path.is_empty() { return .None }
+    .Some(move path)
+}
+
+/// Resolve locally before passing the result to image() or Frame.image().
+/// Leave the original URL available for export even on native failure.
+pub fn ImageUrl.file_path(source: ImageUrl) -> Option<str> {
+    if source.file_path_result() is .Ok(path) { return .Some(path.clone()) }
+    .None
+}
+
+priv fn image_url_unsupported(s: str) -> str {
+    "${s}: only web fetches URLs; on native fetch the bytes and call ImageCache::load"
+}
+
+/// Resolve a native path with Rune's URL-qualified failure reason.
+pub fn ImageUrl.file_path_result(source: ImageUrl) -> Result<str,str> {
+    let s = source.source_url.clone()
+    let colon = image_url_scheme(s)
+    if colon == 0 {
+        if image_url_device(s) { return .Err("${s}: UNC and device paths are disallowed") }
+        return .Ok(move s)
+    }
+    if colon != 4 || std.text.ascii_lower_str(s[..colon].clone()) != "file" { return .Err(image_url_unsupported(s)) }
+    let start = colon+1
+    if s[start..s.len()].starts_with("//") {
+        start += 2
+        if std.text.ascii_lower_str(s[start..s.len()].clone()).starts_with("localhost/") { start += 9 }
+    }
+    if start >= s.len() || s.byte(start) != 47 { return .Err(image_url_unsupported(s)) }
+    if image_url_decode(s,start) is .Some(path) {
+        if image_url_device(path) { return .Err("${s}: UNC and device paths are disallowed") }
+        if std.os.target() is .Windows && path.len() >= 3 && image_url_letter(path.byte(1)) && path.byte(2) == 58 {
+            return .Ok(path[1..path.len()].clone())
+        }
+        return .Ok(path.clone())
+    }
+    .Err("${s}: not a valid file URL")
+}
+
+// Rune 4db55851 rune-image/src/{from_url.js,header.rs,limits.rs}.
+// The transport supplies response headers and chunks. A failed response
+// discards accumulated bytes and cannot be revived by later chunks.
+@derive(Copy)
+pub struct ImageLimits {
+    pub max_encoded_bytes: u64 = 268435456
+    pub max_side: u32 = 8192
+    pub max_pixels: u64 = 67108864
+    pub max_alloc: u64 = 268435456
+}
+
+pub struct ImageResponse {
+    priv limits: ImageLimits
+    priv bytes: Vec<u8> = []
+    priv failure: str = ""
+    priv mime: str
+    priv svg: bool
+}
+
+pub struct FetchedImage {
+    pub mime: str
+    pub svg: bool
+    pub bytes: Vec<u8>
+}
+
+// Browser headers may combine multiple lengths. Any malformed value means
+// unknown length, so the running byte count remains authoritative.
+priv fn image_length_over(raw: str, cap: u64) -> bool {
+    if raw.is_empty() || raw.ends_with(",") { return false }
+    let over = false
+    for part in raw.split(",") {
+        let digits = part.trim()
+        if digits.is_empty() { return false }
+        let n = 0u64
+        for i in 0..digits.len() {
+            let b = digits.byte(i)
+            if b < 48 || b > 57 { return false }
+            if n <= cap { n = n*10+(b-48).to_u64() }
+        }
+        if n > cap { over = true }
+    }
+    over
+}
+
+/// Pass the final response URL's pathname after any browser redirects.
+pub fn ImageResponse.new(status: u32, pathname: str, content_type: str, content_length: str,
+    limits: ImageLimits = .{}) -> ImageResponse {
+    let mime = std.text.ascii_lower_str(content_type.split(";")[0].trim())
+    let path = std.text.ascii_lower_str(pathname)
+    let svg = mime == "image/svg+xml" || path.ends_with(".svg") || path.ends_with(".svgz")
+    let cap = std.num.min(limits.max_encoded_bytes,268435456u64)
+    let failure = if status < 200 || status >= 300 { "HTTP ${status}" }
+        else if image_length_over(content_length,cap) { "response exceeds maximum size of ${cap} bytes" }
+        else { "" }
+    ImageResponse { limits,mime:move mime,svg,failure:move failure }
+}
+
+pub fn ImageResponse.cancel(mut r: ImageResponse) {
+    if r.failure.is_empty() { r.bytes = []; r.failure = "fetch aborted" }
+}
+
+/// False asks the transport to cancel the reader, including on header failure.
+pub fn ImageResponse.push(mut r: ImageResponse, chunk: [u8]) -> bool {
+    if !r.failure.is_empty() { return false }
+    let cap = std.num.min(r.limits.max_encoded_bytes,268435456u64)
+    if chunk.len() > cap-r.bytes.len() {
+        r.bytes = []
+        r.failure = "response exceeds maximum size of ${cap} bytes"
+        return false
+    }
+    r.bytes.push_bytes(chunk)
+    true
+}
+
+priv fn image_dimensions(w: u32, h: u32, limits: ImageLimits) -> Result<(),str> {
+    let side = std.num.min(limits.max_side,8192u32)
+    if w == 0 || h == 0 { return .Err("${w}×${h} has zero dimension") }
+    if w > side || h > side { return .Err("${w}×${h} is over ${side} pixels a side") }
+    let count = w.to_u64()*h.to_u64()
+    if count > limits.max_pixels || count*4 > limits.max_alloc {
+        return .Err("${w}×${h} exceeds maximum decoded size")
+    }
+    .Ok(())
+}
+
+priv fn image_be16(b: [u8], i: u64) -> u32 { b[i].to_u32()*256+b[i+1].to_u32() }
+
+priv fn image_jpeg_header(b: [u8], limits: ImageLimits) -> Result<(),str> {
+    let i = 2u64
+    while i < b.len() && b[i] == 255 {
+        while i < b.len() && b[i] == 255 { i += 1 }
+        if i == b.len() { break }
+        let marker = b[i]
+        i += 1
+        if marker == 1 || marker >= 208 && marker <= 216 { continue }
+        if marker == 0 || marker == 217 || marker == 218 || b.len()-i < 2 { break }
+        let n = image_be16(b,i).to_u64()
+        if marker >= 192 && marker <= 207 && marker != 196 && marker != 200 && marker != 204 {
+            if n < 8 || b.len()-i < 7 { break }
+            return image_dimensions(image_be16(b,i+5),image_be16(b,i+3),limits)
+        }
+        if n < 2 || n > b.len()-i { break }
+        i += n
+    }
+    .Err("invalid JPEG header")
+}
+
+priv fn image_le16(b: [u8], i: u64) -> u32 { b[i].to_u32()+256*b[i+1].to_u32() }
+
+priv fn image_le32(b: [u8], i: u64) -> u64 {
+    image_le16(b,i).to_u64()+65536*image_le16(b,i+2).to_u64()
+}
+
+priv fn image_gif_size(b: [u8], i: u64, limits: ImageLimits) -> Result<(),str> {
+    image_dimensions(image_le16(b,i),image_le16(b,i+2),limits)
+}
+
+// A small logical screen can hide an oversized later frame. Follow local
+// palettes, extensions and compressed sub-blocks up to the first unknown tag.
+priv fn image_gif_header(b: [u8], limits: ImageLimits) -> Result<(),str> {
+    if b.len() < 10 { return .Err("invalid GIF header") }
+    if image_gif_size(b,6,limits) is .Err(error) { return .Err(error.clone()) }
+    if b.len() < 13 { return .Ok(()) }
+    let i = 13u64+gif_palette_bytes(b[10])
+    while i < b.len() {
+        if b[i] == 0 { i += 1; continue }
+        if b[i] == 33 { i = gif_blocks(b,i+2); continue }
+        if b[i] != 44 { break }
+        if b.len()-i < 10 { return .Err("invalid GIF header") }
+        if image_gif_size(b,i+5,limits) is .Err(error) { return .Err(error.clone()) }
+        i += 10+gif_palette_bytes(b[i+9])
+        if i >= b.len() { break }
+        i = gif_blocks(b,i+1)
+    }
+    .Ok(())
+}
+
+priv fn image_png_header(b: [u8], limits: ImageLimits) -> Result<(),str> {
+    if b.len() < 24 || image_word(b,8) != 13 || image_word(b,12) != 0x49484452 {
+        return .Err("invalid PNG header")
+    }
+    image_dimensions(image_word(b,16).to_u32(),image_word(b,20).to_u32(),limits)
+}
+
+priv fn image_dib(b: [u8], icon: bool, limits: ImageLimits) -> Result<(),str> {
+    if b.len() < 8 { return .Err("invalid BMP header") }
+    let size = image_le32(b,0)
+    let w = image_le16(b,4)
+    let h = image_le16(b,6)
+    if size != 12 {
+        if size < 16 || b.len() < 12 { return .Err("invalid BMP header") }
+        w = image_le32(b,4).to_u32()
+        if w == 0 || w > 2147483647 { return .Err("invalid BMP header") }
+        let signed_height = image_le32(b,8)
+        h = if signed_height > 2147483647 { (4294967296u64-signed_height).to_u32() }
+            else { signed_height.to_u32() }
+    }
+    // An icon DIB stores the color image and its mask stacked vertically.
+    if icon { h = h/2 }
+    image_dimensions(w,h,limits)
+}
+
+priv fn image_icon_header(b: [u8], limits: ImageLimits) -> Result<(),str> {
+    let count = image_le16(b,4).to_u64()
+    if count == 0 || 6+16*count > b.len() { return .Err("invalid ICO header") }
+    for i in 0..count {
+        let entry = 6+16*i
+        let n = image_le32(b,entry+8)
+        let pos = image_le32(b,entry+12)
+        if n == 0 || pos+n > b.len() { return .Err("invalid ICO header") }
+        let payload = b[pos..pos+n]
+        let result = if png_signature(payload) { image_png_header(payload,limits) }
+            else { image_dib(payload,true,limits) }
+        if result is .Err(error) { return .Err(error.clone()) }
+    }
+    .Ok(())
+}
+
+priv fn image_le24(b: [u8], i: u64) -> u32 {
+    image_le16(b,i)+65536*b[i+2].to_u32()
+}
+
+priv fn image_webp_bits(kind: u64, data: [u8], limits: ImageLimits) -> Result<(),str> {
+    if kind == 0x56503820 {
+        if data.len() < 10 || (data[0] & 1) != 0 || data[3] != 157 || data[4] != 1 || data[5] != 42 {
+            return .Err("invalid WebP VP8 header")
+        }
+        return image_dimensions(image_le16(data,6) & 16383,image_le16(data,8) & 16383,limits)
+    }
+    if kind == 0x5650384C {
+        if data.len() < 5 || data[0] != 47 { return .Err("invalid WebP VP8L header") }
+        let bits = image_le32(data,1).to_u32()
+        return image_dimensions((bits & 16383)+1,((bits >> 14) & 16383)+1,limits)
+    }
+    .Err("invalid WebP header")
+}
+
+// An extended WebP may contain both a canvas and independent bitstreams.
+// Only the outer container can introduce ANMF, so nesting is bounded.
+priv fn image_webp_chunks(b: [u8], start: u64, frames: bool, limits: ImageLimits) -> Result<(),str> {
+    let pos = start
+    while pos+8 <= b.len() {
+        let kind = image_word(b,pos)
+        let n = image_le32(b,pos+4)
+        pos += 8
+        let data = b[pos..std.num.min(pos+n,b.len())]
+        if kind == 0x56503820 || kind == 0x5650384C {
+            if image_webp_bits(kind,data,limits) is .Err(e) { return .Err(e.clone()) }
+        } else if frames && kind == 0x414E4D46 {
+            if data.len() < 16 { return .Err("invalid WebP ANMF chunk") }
+            if image_dimensions(image_le24(data,6)+1,image_le24(data,9)+1,limits) is .Err(e) { return .Err(e.clone()) }
+            if image_webp_chunks(data,16,false,limits) is .Err(e) { return .Err(e.clone()) }
+        }
+        pos += n+n%2
+    }
+    .Ok(())
+}
+
+priv fn image_webp_header(b: [u8], limits: ImageLimits) -> Result<(),str> {
+    if b.len() < 20 { return .Err("invalid WebP header") }
+    let kind = image_word(b,12)
+    let n = image_le32(b,16)
+    let data = b[20..std.num.min(20+n,b.len())]
+    if kind != 0x56503858 { return image_webp_bits(kind,data,limits) }
+    if data.len() < 10 { return .Err("invalid WebP VP8X header") }
+    if image_dimensions(image_le24(data,4)+1,image_le24(data,7)+1,limits) is .Err(e) { return .Err(e.clone()) }
+    image_webp_chunks(b,20+n+n%2,true,limits)
+}
+
+/// Preflight the currently supported browser raster headers before decoding.
+/// This checks declared dimensions, without validating compressed pixels.
+pub fn ImageLimits.check_header(limits: ImageLimits, b: [u8]) -> Result<(),str> {
+    if png_signature(b) { return image_png_header(b,limits) }
+    if b.len() >= 12 && image_word(b,0) == 0x52494646 && image_word(b,8) == 0x57454250 {
+        return image_webp_header(b,limits)
+    }
+    if b.len() >= 2 && b[0] == 66 && b[1] == 77 {
+        if b.len() < 14 { return .Err("invalid BMP header") }
+        return image_dib(b[14..b.len()],false,limits)
+    }
+    if b.len() >= 6 && b[0] == 0 && b[1] == 0 && (b[2] == 1 || b[2] == 2) && b[3] == 0 {
+        return image_icon_header(b,limits)
+    }
+    if b.len() >= 2 && b[0] == 255 && b[1] == 216 { return image_jpeg_header(b,limits) }
+    if b.len() >= 6 && image_word(b,0) == 0x47494638 && (b[4] == 55 || b[4] == 57) && b[5] == 97 {
+        return image_gif_header(b,limits)
+    }
+    .Err("unsupported image format (web accepts only formats Chrome decodes)")
+}
+
+pub fn ImageResponse.finish(move r: ImageResponse) -> Result<FetchedImage,str> {
+    let ImageResponse { limits,bytes,failure,mime,svg } = move r
+    if !failure.is_empty() { return .Err(move failure) }
+    if !svg {
+        if limits.check_header(bytes) is .Err(error) { return .Err(error.clone()) }
+    }
+    .Ok(FetchedImage { mime:move mime,svg,bytes:move bytes })
+}

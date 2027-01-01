@@ -1,0 +1,165 @@
+namespace salty
+
+// Rune 4db55851, rune-host/src/window/{spec/display,placement,placement/visibility}.rs.
+// MIT, 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+pub struct WindowPlacement {
+    pub position: DesktopPixelPoint
+    pub content_position: DesktopPixelPoint
+    pub content_size: (u32,u32)
+    pub scale: f64
+    pub maximized: bool = false
+    pub minimized: bool = false
+    pub full_screen: bool = false
+    pub restore: Option<DesktopPhysicalRect> = .None
+    pub display: Option<DesktopPhysicalRect> = .None
+    pub work_area: Option<DesktopPhysicalRect> = .None
+}
+
+priv fn placement_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 { scale } else { 1.0 }
+}
+
+pub fn WindowPlacement.logical_position(p: WindowPlacement) -> (f64,f64) {
+    let scale = placement_scale(p.scale)
+    (p.position.x.to_f64()/scale,p.position.y.to_f64()/scale)
+}
+
+pub fn WindowPlacement.logical_content_size(p: WindowPlacement) -> (f32,f32) {
+    let scale = placement_scale(p.scale)
+    ((p.content_size.0.to_f64()/scale).to_f32(),(p.content_size.1.to_f64()/scale).to_f32())
+}
+
+pub fn WindowPlacement.logical_work_area(p: WindowPlacement) -> Option<((f64,f64),(f32,f32))> {
+    if p.work_area is .Some(area) {
+        let scale = placement_scale(p.scale)
+        return .Some(((area.x.to_f64()/scale,area.y.to_f64()/scale),
+            ((area.width.to_f64()/scale).to_f32(),(area.height.to_f64()/scale).to_f32())))
+    }
+    .None
+}
+
+/// Unified desktop coordinates are logical points on macOS and pixels on Windows and X11.
+@derive(Copy)
+pub struct DesktopRect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+@derive(Copy)
+pub struct DisplayArea {
+    pub bounds: DesktopRect
+    pub work_area: DesktopRect
+    pub threshold_scale: f64
+    pub backing_scale: f64
+}
+
+priv fn valid_desktop_rect(r: DesktopRect) -> bool {
+    r.x.is_finite() && r.y.is_finite() && r.width > 0.0 && r.height > 0.0 &&
+        (r.x+r.width).is_finite() && (r.y+r.height).is_finite()
+}
+
+priv fn visible_on_display(frame: DesktopRect, display: DisplayArea, full_screen: bool) -> bool {
+    let target = if full_screen || !valid_desktop_rect(display.work_area) {
+        display.bounds
+    } else { display.work_area }
+    if !valid_desktop_rect(frame) || !valid_desktop_rect(target) { return false }
+    let scale = placement_scale(display.threshold_scale)
+    let h = if full_screen { frame.height } else { std.num.min(frame.height,32.0*scale) }
+    let w_overlap = std.num.min(frame.x+frame.width,target.x+target.width)-std.num.max(frame.x,target.x)
+    let h_overlap = std.num.min(frame.y+h,target.y+target.height)-std.num.max(frame.y,target.y)
+    w_overlap >= std.num.min(frame.width,64.0*scale) && h_overlap >= std.num.min(h,16.0*scale)
+}
+
+/// Keep a saved physical frame origin only when one display can show enough of
+/// the title bar to drag it. Full-screen windows may overlap anywhere.
+/// Pass the planned logical inner size when the saved frame has no size.
+/// Wayland omits the position. On macOS, invalid saved scales leave a
+/// physical frame for the host to convert using the current display scale.
+pub fn WindowPlacement.reopen_position(p: WindowPlacement, displays: Vec<DisplayArea>, macos: bool,
+    fallback_size: Option<(f64,f64)> = .None, fallback_scale: f64 = 1.0, wayland: bool = false) -> Option<DesktopPixelPoint> {
+    if wayland { return .None }
+    let origin = p.position
+    let size = p.content_size
+    if !macos && p.restore is .Some(r) {
+        origin = .{ x:r.x,y:r.y }
+        size = (r.width,r.height)
+    }
+    let saved_logical = macos && p.scale.is_finite() && p.scale > 0.0
+    let divisor = if saved_logical { p.scale } else if macos { placement_scale(fallback_scale) } else { 1.0f64 }
+    for display in displays {
+        let width = size.0.to_f64()/divisor
+        let height = size.1.to_f64()/divisor
+        if size.0 == 0 || size.1 == 0 {
+            if fallback_size is .Some(logical) {
+                let scale = if macos { 1.0f64 } else { placement_scale(display.backing_scale) }
+                width = logical.0*scale
+                height = logical.1*scale
+            }
+        } else if saved_logical {
+            // Rune stores the restored logical size as f32 before testing visibility.
+            width = width.to_f32().to_f64()
+            height = height.to_f32().to_f64()
+        }
+        if width <= 0.0 || height <= 0.0 || !width.is_finite() || !height.is_finite() {
+            width = 1.0
+            height = 1.0
+        }
+        let frame = DesktopRect { x:origin.x.to_f64()/divisor,y:origin.y.to_f64()/divisor,width,height }
+        if visible_on_display(frame,display,p.full_screen) { return .Some(origin) }
+    }
+    .None
+}
+
+/// One per watched window. Multiple move and resize events share one idle sample.
+pub struct PlacementWatch {
+    priv dirty: bool = false
+    priv previous: Option<WindowPlacement> = .None
+}
+
+pub fn PlacementWatch.new() -> PlacementWatch { PlacementWatch {} }
+
+pub fn PlacementWatch.mark_dirty(mut watch: PlacementWatch) { watch.dirty = true }
+
+pub fn PlacementWatch.last(watch: PlacementWatch) -> Option<WindowPlacement> { watch.previous }
+
+/// The sampler is lazy. A missing native frame leaves the last observation intact.
+pub fn PlacementWatch.poll_if_watched(mut watch: PlacementWatch, watches: bool, force_dirty: bool,
+    sample: fn() -> Option<WindowPlacement>) -> Option<WindowPlacement> {
+    let dirty = watch.dirty
+    watch.dirty = false
+    if !watches || (!dirty && !force_dirty) { return .None }
+    let current = sample()
+    if current.is_none() || current == watch.previous { return .None }
+    watch.previous = current
+    current
+}
+
+/// Decode the GTK placement payload. X11 exposes logical integer coordinates
+/// to GTK. Rune placement uses physical pixels including negative origins.
+pub fn Event.window_placement(e: Event) -> Option<WindowPlacement> {
+    if e.kind != .Placement || e.text.len() > 256 || !e.data.scale.is_finite() ||
+        e.data.scale < 1.0 || e.data.scale > 2147483647.0 || e.data.scale.floor() != e.data.scale { return .None }
+    let decoded: Option<Vec<i32>> = try std.json.decode<Vec<i32>>(e.text)
+    let .Some(v) = move decoded else { return .None }
+    if v.len() != 15 || v[14] < 0 || v[14] > 7 { return .None }
+    let scale = e.data.scale.to_i64()
+    for i in 0..14 {
+        let px = v[i].to_i64()*scale
+        if i == 4 || i == 5 || i == 8 || i == 9 || i == 12 || i == 13 {
+            if px <= 0 || px > std.u32.MAX.to_i64() { return .None }
+        } else if px < std.i32.MIN.to_i64() || px > std.i32.MAX.to_i64() { return .None }
+    }
+    .Some(.{
+        position:.{ x:(v[0].to_i64()*scale).to_i32(),y:(v[1].to_i64()*scale).to_i32() },
+        content_position:.{ x:(v[2].to_i64()*scale).to_i32(),y:(v[3].to_i64()*scale).to_i32() },
+        content_size:((v[4].to_i64()*scale).to_u32(),(v[5].to_i64()*scale).to_u32()),
+        scale:e.data.scale.to_f64(),
+        display:.Some(.{ x:(v[6].to_i64()*scale).to_i32(),y:(v[7].to_i64()*scale).to_i32(),
+            width:(v[8].to_i64()*scale).to_u32(),height:(v[9].to_i64()*scale).to_u32() }),
+        work_area:.Some(.{ x:(v[10].to_i64()*scale).to_i32(),y:(v[11].to_i64()*scale).to_i32(),
+            width:(v[12].to_i64()*scale).to_u32(),height:(v[13].to_i64()*scale).to_u32() }),
+        maximized:(v[14]&1) != 0,minimized:(v[14]&2) != 0,full_screen:(v[14]&4) != 0 })
+}

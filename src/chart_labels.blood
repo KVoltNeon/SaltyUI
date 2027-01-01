@@ -1,0 +1,154 @@
+namespace salty
+
+// Rune Kit 4db55851 chart/mod.rs, MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+priv enum ChartLabelAlign { Start, Center, End }
+
+@derive(Copy, Eq)
+priv struct ChartPlacedLabel {
+    pub index: u64
+    pub align: ChartLabelAlign
+}
+
+priv fn chart_label_stride(n: u64, max: u64) -> u64 {
+    if n == 0 { return 1 }
+    1+(n-1)/std.num.max(max,1)
+}
+
+// Logical inline coordinates. Only oversize labels on the outer bands align flush.
+priv fn chart_x_label_span(i: u64, bands: u64, width: f32, pw: f32) -> (ChartLabelAlign,f32,f32) {
+    let band = pw/std.num.max(bands,1).to_f32()
+    let w = if width.is_finite() { std.num.max(width,0.0) } else { 0.0f32 }
+    if bands > 1 && w > band {
+        if i == 0 { return (.Start,0.0,w) }
+        if i+1 == bands { return (.End,pw-w,pw) }
+    }
+    let center = (i.to_f32()+0.5)*band
+    (.Center,center-w*0.5,center+w*0.5)
+}
+
+priv fn chart_stride_over(width: f32, gap: f32, band: f32, bands: u64) -> u64 {
+    let raw = (std.num.max(width+gap-0.001,0.0)/band).ceil()
+    if raw >= bands.to_f32() { bands } else { std.num.max(raw.to_u64(),1) }
+}
+
+priv fn chart_labels_fit(mut placed: Vec<ChartPlacedLabel>, widths: [Option<f32>], bands: u64,
+    stride: u64, pw: f32, cap: u64, gap: f32) -> bool {
+    placed.clear()
+    let end = 0.0f32
+    let i = 0u64
+    while i < widths.len() {
+        if widths[i] is .Some(w) {
+            let (align,left,right) = chart_x_label_span(i,bands,w,pw)
+            if placed.len() >= cap || (!placed.is_empty() &&
+                (left < end+gap-0.001 || (i+1 < bands && right > pw+0.5))) { return false }
+            placed.push(ChartPlacedLabel { index:i,align })
+            end = right
+        }
+        i = i.saturating_add(stride)
+    }
+    true
+}
+
+priv fn chart_plan_labels(bands: u64, widths: [Option<f32>], plot_width: Option<f32>,
+    max_labels: Option<u64>, min_gap: f32) -> Vec<ChartPlacedLabel> {
+    let cap = max_labels ?? 12u64
+    let count = std.num.min(widths.len(),bands)
+    if count == 0 || cap == 0 { return [] }
+    let first = count
+    let last = 0u64
+    let full = count == bands
+    let narrowest = std.f32.INFINITY
+    let widest = 0.0f32
+    for i in 0..count {
+        if widths[i] is .Some(w) {
+            if first == count { first = i }
+            last = i
+            if w.is_finite() {
+                narrowest = std.num.min(narrowest,std.num.max(w,0.0))
+                widest = std.num.max(widest,w)
+            }
+        } else { full = false }
+    }
+    if first == count { return [] }
+
+    let placed: Vec<ChartPlacedLabel> = []
+    let stride = chart_label_stride(bands,cap)
+    let pw = plot_width ?? 0.0f32
+    if !pw.is_finite() || pw <= 0.0 {
+        let i = 0u64
+        while i < count {
+            if widths[i].is_some() { placed.push(ChartPlacedLabel { index:i,align:.Center }) }
+            i = i.saturating_add(stride)
+        }
+        if placed.is_empty() { placed.push(ChartPlacedLabel { index:first,align:.Center }) }
+        return placed
+    }
+
+    let (a,left,right) = chart_x_label_span(first,bands,widths[first] ?? 0.0,pw)
+    let head = ChartPlacedLabel { index:first,align:a }
+    if first == last || cap == 1 { return [head] }
+    let gap = if min_gap.is_finite() { std.num.max(min_gap,0.0) } else { 0.0f32 }
+    let band = pw/bands.to_f32()
+    if full && band > 0.0 && narrowest.is_finite() {
+        stride = std.num.max(stride,chart_stride_over(narrowest,gap,band,bands))
+    }
+    // After 64 failed probes, skip ahead using the widest finite label.
+    let probes = 0u64
+    while !chart_labels_fit(mut placed,widths[0..count],bands,stride,pw,cap,gap) {
+        probes += 1
+        stride += 1
+        if probes == 64 && band > 0.0 {
+            stride = std.num.max(stride,chart_stride_over(1.5*widest,gap,band,bands))
+        }
+    }
+    if placed.is_empty() { placed.push(head) }
+
+    let (b,start,finish) = chart_x_label_span(last,bands,widths[last] ?? 0.0,pw)
+    let tail = ChartPlacedLabel { index:last,align:b }
+    if placed.len() <= 2 {
+        if (first == 0 || left >= -0.5) && (last+1 == bands || finish <= pw+0.5) &&
+            start >= right+gap-0.001 { return [head,tail] }
+    } else if placed.len() < cap && last+1 == bands {
+        let prev = placed[placed.len()-1].index
+        // Require at least two thirds of a stride before the final label.
+        if prev < last && last-prev >= stride-stride/3 {
+            let prev_end = chart_x_label_span(prev,bands,widths[prev] ?? 0.0,pw).2
+            if start >= prev_end+gap-0.001 { placed.push(tail) }
+        }
+    }
+    placed
+}
+
+// Rune Kit chart/cold.rs uses unshrunk fitted labels. Ordinary bars keep
+// centered single-line slots and the default stride from chart/mod.rs.
+priv fn paint_chart_labels(mut f: Frame, area: Rect, labels: Vec<str>, bands: u64,
+    cap: Option<u64>, auto_fit: bool, ink: u32, size: f32) {
+    let count = std.num.min(bands,labels.len())
+    if count == 0 || area.w <= 0.0 || area.h <= 0.0 { return }
+    if !auto_fit {
+        let band = area.w/bands.to_f32()
+        let stride = chart_label_stride(bands,12)
+        let i = 0u64
+        while i < count {
+            if !labels[i].is_empty() {
+                let slot = Rect.new(area.x+i.to_f32()*band,area.y,band,area.h)
+                centered_label(mut f,slot,labels[i],size,ink,400)
+            }
+            i += stride
+        }
+        return
+    }
+    if cap == .Some(0) { return }
+    let widths: Vec<Option<f32>> = []
+    for i in 0..count {
+        if labels[i].is_empty() { widths.push(.None) }
+        else { widths.push(.Some(f.label_width(labels[i],size,400))) }
+    }
+    for label in chart_plan_labels(bands,widths,.Some(area.w),cap,8.0) {
+        let i = label.index
+        let w = widths[i] ?? 0.0
+        let x = chart_x_label_span(i,bands,w,area.w).1
+        f.scene.text(Rect.new(area.x+x,area.y,w,area.h),labels[i],size,ink,400)
+    }
+}

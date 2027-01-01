@@ -1,0 +1,114 @@
+namespace salty
+
+priv fn placement_sample() -> WindowPlacement {
+    .{ position:.{ x:-1500,y:15 },content_position:.{ x:-1500,y:60 },
+       content_size:(900,600),scale:1.5,
+       work_area:.Some(.{ x:-1920,y:15,width:1920,height:1050 }) }
+}
+
+test "window placement keeps fractional desktop origins and sanitizes invalid scale" {
+    let p = placement_sample()
+    let pos = p.logical_position()
+    let size = p.logical_content_size()
+    assert pos.0 == -1000.0 && pos.1 == 10.0 && size.0 == 600.0 && size.1 == 400.0
+    let area = p.logical_work_area()
+    assert area.is_some()
+    if area is .Some(bounds) {
+        let origin = bounds.0
+        let extent = bounds.1
+        assert origin.0 == -1280.0 && origin.1 == 10.0 && extent.0 == 1280.0 && extent.1 == 700.0
+    }
+    p.scale = 2.0
+    assert p.logical_position().1 == 7.5
+    p.scale = std.f64.NAN
+    p.work_area = .None
+    assert p.logical_position().0 == -1500.0 && p.logical_content_size().1 == 600.0
+    assert p.logical_work_area().is_none()
+}
+
+test "reopen requires a draggable title bar on one display except in full screen" {
+    let p = placement_sample()
+    let screen = DisplayArea {
+        bounds:.{ x:0.0,y:0.0,width:1920.0,height:1080.0 },
+        work_area:.{ x:0.0,y:40.0,width:1920.0,height:1040.0 },
+        threshold_scale:2.0,backing_scale:2.0 }
+    assert p.reopen_position([screen],false).is_none()
+    p.restore = .Some(.{ x:-772,y:8,width:900,height:600 })
+    assert p.reopen_position([screen],false) == .Some(.{ x:-772,y:8 })
+    p.restore = .Some(.{ x:-772,y:7,width:900,height:600 })
+    assert p.reopen_position([screen],false).is_none()
+    p.full_screen = true
+    assert p.reopen_position([screen],false).is_some()
+    assert p.reopen_position([],false).is_none()
+    assert p.reopen_position([screen],true).is_none()
+}
+
+test "missing saved size resolves the logical fallback at each candidate DPI" {
+    let p = placement_sample()
+    p.content_size = (0,0)
+    let bounds = DesktopRect { x:0.0,y:0.0,width:1920.0,height:1080.0 }
+    let screen = DisplayArea { bounds,work_area:bounds,threshold_scale:1.0,backing_scale:1.0 }
+    assert p.reopen_position([screen],false,.Some((820.0,600.0))).is_none()
+    screen.threshold_scale = 2.0
+    screen.backing_scale = 2.0
+    assert p.reopen_position([screen],false,.Some((820.0,600.0))).is_some()
+}
+
+priv fn observed_placement() -> Option<WindowPlacement> { .Some(placement_sample()) }
+priv fn unavailable_placement() -> Option<WindowPlacement> { .None }
+priv fn changed_placement() -> Option<WindowPlacement> {
+    let p = placement_sample()
+    p.scale = 2.0
+    .Some(p)
+}
+
+test "placement watch consumes dirtiness and retains the last valid sample" {
+    let watch = PlacementWatch.new()
+    watch.mark_dirty()
+    assert watch.poll_if_watched(false,false,observed_placement).is_none()
+    assert watch.poll_if_watched(true,false,observed_placement).is_none()
+    watch.mark_dirty()
+    watch.mark_dirty()
+    assert watch.poll_if_watched(true,false,observed_placement) == observed_placement()
+    assert watch.poll_if_watched(true,false,changed_placement).is_none()
+    assert watch.poll_if_watched(true,true,unavailable_placement).is_none()
+    assert watch.last() == observed_placement()
+    assert watch.poll_if_watched(true,true,observed_placement).is_none()
+    assert watch.poll_if_watched(true,true,changed_placement) == changed_placement()
+}
+
+test "macOS converts a physical restore using current scale only when the saved scale is invalid" {
+    let p = placement_sample()
+    p.position = .{ x:1800,y:20 }
+    p.scale = std.f64.NAN
+    let bounds = DesktopRect { x:0.0,y:0.0,width:1000.0,height:700.0 }
+    let screen = DisplayArea { bounds,work_area:bounds,threshold_scale:1.0,backing_scale:2.0 }
+    assert p.reopen_position([screen],true,.None,2.0).is_some()
+    p.scale = 1.0
+    assert p.reopen_position([screen],true,.None,2.0).is_none()
+    p.position = .{ x:100,y:100 }
+    assert p.reopen_position([screen],false).is_some()
+    assert p.reopen_position([screen],false,.None,1.0,true).is_none()
+}
+
+test "X11 placement event maps negative origins and GTK work area to physical pixels" {
+    let e = Event { kind:.Placement,data:.{ scale:2.0 },
+        text:"[-900,30,-892,62,640,480,-960,0,960,540,-960,24,960,516,5]" }
+    let observed = e.window_placement()
+    assert observed.is_some()
+    if observed is .Some(p) {
+        assert p.position.x == -1800 && p.content_position.y == 124
+        assert p.content_size.0 == 1280 && p.content_size.1 == 960
+        assert p.maximized && !p.minimized && p.full_screen
+        assert p.work_area is .Some(area) && area.y == 48 && area.height == 1032
+        assert p.display is .Some(display) && display.x == -1920
+    }
+    e.data.scale = 1.5
+    assert e.window_placement().is_none()
+    e.data.scale = 2.0
+    e.kind = .Text
+    assert e.window_placement().is_none()
+    e.kind = .Placement
+    e.text = "[1,2]"
+    assert e.window_placement().is_none()
+}

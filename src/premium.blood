@@ -237,6 +237,7 @@ pub fn Frame.shadow(mut f: Frame, rect: Rect, color: u32, radius: f32, blur: f32
 // backends only need absolute moves, lines, cubic Beziers and close commands.
 @derive(Copy)
 priv struct VectorMap {
+    priv document: bool = false
     priv rect: Rect
     priv sx: f32
     priv sy: f32
@@ -256,72 +257,137 @@ priv fn VectorMap.curve(map: VectorMap, mut data: Vec<u8>, a: Point, b: Point, c
     map.point(mut data, a) && map.point(mut data, b) && map.point(mut data, c)
 }
 
-// SVG endpoint-to-center conversion followed by cubics spanning at most 90 degrees.
+priv fn VectorMap.line(map: VectorMap, mut data: Vec<u8>, end: Point) -> bool {
+    data.push('L')
+    map.point(mut data, end)
+}
+
+// Rune 4db55851, rune-shape/src/svg_path.rs and rune-svg/src/compile/shapes.rs.
+// Keep the ellipse and control points in f64 up to the path storage boundary.
 priv fn VectorMap.arc(map: VectorMap, mut data: Vec<u8>, start: Point, end: Point, args: [f32; 7]) -> bool {
-    if start.x == end.x && start.y == end.y { return true }
-    let rx = args[0].abs()
-    let ry = args[1].abs()
-    if rx == 0.0 || ry == 0.0 { data.push('L'); return map.point(mut data, end) }
-    let pi: f32 = 3.14159265
-    let (sin, cos) = (args[2] * (pi / 180.0)).sin_cos()
-    let dx = (start.x - end.x) * 0.5
-    let dy = (start.y - end.y) * 0.5
-    let x = (cos * dx + sin * dy) / rx
-    let y = (cos * dy - sin * dx) / ry
-    let len = x*x + y*y
-    if !len.is_finite() || len == 0.0 { return false }
-    if len > 1.0 {
-        let k = len.sqrt()
-        rx *= k
-        ry *= k
-        x /= k
-        y /= k
-        len = 1.0
+    let dx = (start.x.to_f64() - end.x.to_f64()) * 0.5
+    let dy = (start.y.to_f64() - end.y.to_f64()) * 0.5
+    let rx = args[0].abs().to_f64()
+    let ry = args[1].abs().to_f64()
+    if map.document && dx.abs() < 5.0e-10 && dy.abs() < 5.0e-10 { return true }
+    if rx == 0.0 || ry == 0.0 || (map.document && (rx < 1.0e-9 || ry < 1.0e-9)) {
+        return map.line(mut data, end)
     }
-    let sign: f32 = if args[3] == args[4] { -1.0 } else { 1.0 }
-    let factor = sign * ((1.0 - len) / len).sqrt()
-    let ox = factor * y
-    let oy = -factor * x
-    let u = Point { x: rx * cos, y: rx * sin }
-    let v = Point { x: -ry * sin, y: ry * cos }
-    let cx = (start.x + end.x) * 0.5 + ox * u.x + oy * v.x
-    let cy = (start.y + end.y) * 0.5 + ox * u.y + oy * v.y
-    let angle = (y - oy).atan2(x - ox)
-    let delta = (-y - oy).atan2(-x - ox) - angle
-    if args[4] == 1.0 && delta < 0.0 { delta += 2.0 * pi }
-    if args[4] == 0.0 && delta > 0.0 { delta -= 2.0 * pi }
-    if !delta.is_finite() { return false }
-    // Opposite quadrants can round a quarter turn a few f32 ulps above 1.
-    let n = std.num.max(1.0, (delta.abs() * 2.0 / pi - 0.000001).ceil()).to_u64()
-    let step = delta / n.to_f32()
-    let (half_s, half_c) = (step * 0.5).sin_cos()
-    let k = 4.0 * half_s / (3.0 * (1.0 + half_c))
-    let point = start
+    if dx == 0.0 && dy == 0.0 { return true }
+    let (sn, cs) = (args[2].to_f64() * (std.f64.TAU / 360.0)).sin_cos()
+    let x = cs * dx + sn * dy
+    let y = cs * dy - sn * dx
+    let lambda = x*x/(rx*rx) + y*y/(ry*ry)
+    if lambda > 1.0 {
+        let scale = lambda.sqrt()
+        rx *= scale
+        ry *= scale
+    }
+    let prod = rx*rx * (ry*ry)
+    let den = rx*rx * (y*y) + ry*ry * (x*x)
+    if !prod.is_finite() || !den.is_finite() || den <= 0.0 { return map.line(mut data, end) }
+    let factor: f64 = 0.0
+    if !map.document || den > 1.0e-18 {
+        factor = (std.num.max(0.0, prod - den) / den).sqrt()
+        if args[3] == args[4] { factor = -factor }
+    }
+    let ox = factor * (rx*y/ry)
+    let oy = -factor * (ry*x/rx)
+    let cx = cs*ox - sn*oy + (start.x.to_f64() + end.x.to_f64())*0.5
+    let cy = sn*ox + cs*oy + (start.y.to_f64() + end.y.to_f64())*0.5
+    let bound = std.f32.from_bits(0x7f7fffff).to_f64() * 0.25
+    if !map.document && (rx > bound || ry > bound || cx.abs() > bound || cy.abs() > bound) {
+        return map.line(mut data, end)
+    }
+    let ux = (x-ox)/rx
+    let uy = (y-oy)/ry
+    let vx = (-x-ox)/rx
+    let vy = (-y-oy)/ry
+    let angle = uy.atan2(ux)
+    let delta = (ux*vy-uy*vx).atan2(ux*vx+uy*vy)
+    if args[4] == 1.0 && delta < 0.0 { delta += std.f64.TAU }
+    if args[4] == 0.0 && delta > 0.0 { delta -= std.f64.TAU }
+    if !delta.is_finite() || (!map.document && delta.abs() < 1.0e-9) { return map.line(mut data, end) }
+    let n = std.num.max(1.0, (delta.abs() / (std.f64.TAU * 0.25)).ceil()).to_u64()
+    let step = delta / n.to_f64()
+    let k = (4.0 / 3.0) * (step * 0.25).tan()
     for i in 0..n {
         let (sa, ca) = angle.sin_cos()
         angle += step
         let (sb, cb) = angle.sin_cos()
-        let next = if i + 1 == n { end } else {
-            Point { x: cx + u.x * cb + v.x * sb, y: cy + u.y * cb + v.y * sb }
+        let ax = ca - k*sa
+        let ay = sa + k*ca
+        let bx = cb + k*sb
+        let by = sb - k*cb
+        let a = Point { x: (cx + cs*rx*ax - sn*ry*ay).to_f32(), y: (cy + sn*rx*ax + cs*ry*ay).to_f32() }
+        let b = Point { x: (cx + cs*rx*bx - sn*ry*by).to_f32(), y: (cy + sn*rx*bx + cs*ry*by).to_f32() }
+        let next = if i+1 == n { end } else {
+            Point { x: (cx + cs*rx*cb - sn*ry*sb).to_f32(), y: (cy + sn*rx*cb + cs*ry*sb).to_f32() }
         }
-        let a = Point { x: point.x + k * (v.x * ca - u.x * sa), y: point.y + k * (v.y * ca - u.y * sa) }
-        let b = Point { x: next.x - k * (v.x * cb - u.x * sb), y: next.y - k * (v.y * cb - u.y * sb) }
         if !map.curve(mut data, a, b, next) { return false }
-        point = next
     }
     true
 }
 
-priv fn vector_skip(value: str, mut pos: u64) {
+priv fn svg_space(c: u8) -> bool {
+    c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 12
+}
+
+priv fn vector_skip(value: str, mut pos: u64, commas: u64) {
+    let left = commas
     while pos < value.len() {
         let c = value.byte(pos)
-        if c != ' ' && c != ',' && c != '\n' && c != '\r' && c != '\t' { break }
+        if c == ',' && left > 0 { left -= 1 }
+        else if !svg_space(c) { break }
         pos += 1
     }
 }
 
-priv fn vector_number(value: str, mut pos: u64, flag: bool) -> Option<f32> {
-    vector_skip(value, mut pos)
+// Rune 4db55851, rune-shape/src/svg_path.rs. Icons accumulate decimal
+// places in f32. The SVG document cursor instead rounds the whole number.
+priv fn icon_decimal(value: str, first: u64, dot: u64, end: u64, limit: u64) -> Option<f32> {
+    let negative = value.byte(first) == '-'
+    let start = first
+    if negative || value.byte(first) == '+' { start += 1 }
+    if start == dot && dot + 1 >= end { return .None }
+    let whole: f32 = 0.0
+    let place: f32 = 1.0
+    let i = dot
+    while i > start {
+        i -= 1
+        let digit = value.byte(i) - 48
+        if digit != 0 { whole += digit.to_f32() * place }
+        place *= 10.0
+    }
+    let fraction: f32 = 0.0
+    place = 1.0
+    for j in dot+1..end {
+        place *= 0.1
+        fraction += (value.byte(j) - 48).to_f32() * place
+    }
+    let result = whole + fraction
+    if !result.is_finite() || result < std.f32.from_bits(0x00800000) { return .None }
+    if end < limit {
+        let at = end + 1
+        if at == limit { return .None }
+        let inverse = value.byte(at) == '-'
+        if inverse || value.byte(at) == '+' { at += 1 }
+        if at == limit { return .None }
+        let power: u64 = 0
+        for j in at..limit {
+            power = power * 10 + (value.byte(j) - 48).to_u64()
+            if power > 38 || (inverse && power > 37) { return .None }
+        }
+        let scale: f64 = 1.0
+        for _ in 0..power { scale *= 10.0 }
+        if inverse { scale = 1.0 / scale }
+        result *= scale.to_f32()
+        if !result.is_finite() { return .None }
+    }
+    if negative { .Some(-result) } else { .Some(result) }
+}
+
+priv fn vector_number(value: str, mut pos: u64, flag: bool, document: bool) -> Option<f32> {
     if pos == value.len() { return .None }
     let first = pos
     if flag {
@@ -332,16 +398,26 @@ priv fn vector_number(value: str, mut pos: u64, flag: bool) -> Option<f32> {
         return .None
     }
     let dot = false
+    let decimal = first
     let exponent = false
+    let mark = first
     if value.byte(pos) == '-' || value.byte(pos) == '+' { pos += 1 }
     while pos < value.len() {
         let c = value.byte(pos)
         if c >= '0' && c <= '9' { pos += 1 }
-        else if c == '.' && !dot && !exponent { dot = true; pos += 1 }
+        else if c == '.' && !dot && !exponent { dot = true; decimal = pos; pos += 1 }
         else if (c == 'e' || c == 'E') && !exponent {
+            mark = pos
             exponent = true
             pos += 1
             if pos < value.len() && (value.byte(pos) == '-' || value.byte(pos) == '+') { pos += 1 }
+            // Leave an incomplete exponent for the command scanner. The
+            // preceding number may already complete a valid segment.
+            if pos == value.len() || value.byte(pos) < '0' || value.byte(pos) > '9' {
+                pos = mark
+                exponent = false
+                break
+            }
         } else { break }
     }
     if first == pos || pos - first > 64 { return .None }
@@ -351,12 +427,43 @@ priv fn vector_number(value: str, mut pos: u64, flag: bool) -> Option<f32> {
         if first + 1 == pos { return .Some(tens.to_f32()) }
         return .Some((tens * 10 + value.byte(first + 1) - 48).to_f32())
     }
+    if !document && (dot || exponent || pos - first >= 8) {
+        let end = if exponent { mark } else { pos }
+        if !dot { decimal = end }
+        if icon_decimal(value, first, decimal, end, pos) is .Some(v) { return .Some(v) }
+    }
     let number: Option<f32> = try std.num.parse_f32(value[first..pos])
     if number is .Some(v) && v.is_finite() { return number }
     .None
 }
 
+priv fn svg_reflect(center: Point, control: Point) -> Point {
+    // The intermediate doubling can exceed f32 even for a finite result.
+    Point {
+        x: (2.0 * center.x.to_f64() - control.x.to_f64()).to_f32(),
+        y: (2.0 * center.y.to_f64() - control.y.to_f64()).to_f32(),
+    }
+}
+
+priv fn svg_quad_control(end: Point, control: Point) -> Point {
+    Point {
+        x: ((end.x.to_f64() + 2.0 * control.x.to_f64()) / 3.0).to_f32(),
+        y: ((end.y.to_f64() + 2.0 * control.y.to_f64()) / 3.0).to_f32(),
+    }
+}
+
 priv fn path_segments(value: str, map: VectorMap, mut data: Vec<u8>) -> bool {
+    let complete = data.len()
+    let drawn = false
+    if scan_path(value, map, mut data, mut complete, mut drawn) { return drawn }
+    if !map.document || !drawn { return false }
+    data.truncate(complete)
+    true
+}
+
+// Track the last complete command so Path::from_svg can retain a valid
+// prefix while icon callers still reject invalid data atomically.
+priv fn scan_path(value: str, map: VectorMap, mut data: Vec<u8>, mut complete: u64, mut drawn: bool) -> bool {
     let pos: u64 = 0
     let op: u8 = 0
     let prev: u8 = 0
@@ -366,9 +473,11 @@ priv fn path_segments(value: str, map: VectorMap, mut data: Vec<u8>) -> bool {
     let origin = zero
     let control = zero
     let open = false
-    let drawn = false
     loop {
-        vector_skip(value, mut pos)
+        complete = data.len()
+        // Rune consumes a separator after each number and after each command.
+        let commas: u64 = if map.document { value.len() } else if prev == 0 { 0 } else if prev == 'Z' { 1 } else { 2 }
+        vector_skip(value, mut pos, commas)
         if pos == value.len() { return drawn }
         let c = value.byte(pos)
         if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') {
@@ -377,7 +486,11 @@ priv fn path_segments(value: str, map: VectorMap, mut data: Vec<u8>) -> bool {
             pos += 1
         }
         if op == 'Z' {
-            if !open { return false }
+            if !open {
+                if prev != 'Z' { return false }
+                op = 0
+                continue
+            }
             data.push('Z')
             current = origin
             open = false
@@ -398,15 +511,15 @@ priv fn path_segments(value: str, map: VectorMap, mut data: Vec<u8>) -> bool {
         }
         let args: [f32; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         for i in 0..n {
+            vector_skip(value, mut pos, if map.document { value.len() } else if i == 0 { 0 } else { 1 })
             let flag = op == 'A' && (i == 3 || i == 4)
-            let .Some(v) = vector_number(value, mut pos, flag) else { return false }
+            let .Some(v) = vector_number(value, mut pos, flag, map.document) else { return false }
             args[i] = v
         }
         let base = if relative { current } else { zero }
         let end = if op == 'H' { Point { x: base.x + args[0], y: current.y } }
             else if op == 'V' { Point { x: current.x, y: base.y + args[0] } }
             else { Point { x: base.x + args[n-2], y: base.y + args[n-1] } }
-        let reflected = Point { x: 2.0 * current.x - control.x, y: 2.0 * current.y - control.y }
         if op == 'M' {
             data.push('M')
             if !map.point(mut data, end) { return false }
@@ -414,33 +527,241 @@ priv fn path_segments(value: str, map: VectorMap, mut data: Vec<u8>) -> bool {
             open = true
         } else if op == 'C' || op == 'S' {
             let a = if op == 'C' { Point { x: base.x + args[0], y: base.y + args[1] } }
-                else if prev == 'C' || prev == 'S' { reflected } else { current }
+                else if prev == 'C' || prev == 'S' { svg_reflect(current, control) } else { current }
             control = Point { x: base.x + args[n-4], y: base.y + args[n-3] }
             if !map.curve(mut data, a, control, end) { return false }
         } else if op == 'Q' || op == 'T' {
             control = if op == 'Q' { Point { x: base.x + args[0], y: base.y + args[1] } }
-                else if prev == 'Q' || prev == 'T' { reflected } else { current }
-            let a = Point { x: (current.x + 2.0 * control.x) / 3.0, y: (current.y + 2.0 * control.y) / 3.0 }
-            let b = Point { x: (end.x + 2.0 * control.x) / 3.0, y: (end.y + 2.0 * control.y) / 3.0 }
+                else if prev == 'Q' || prev == 'T' { svg_reflect(current, control) } else { current }
+            let a = svg_quad_control(current, control)
+            let b = svg_quad_control(end, control)
             if !map.curve(mut data, a, b, end) { return false }
         } else if op == 'A' {
+            let before = data.len()
             if !map.arc(mut data, current, end, args) { return false }
-        } else {
-            data.push('L')
-            if !map.point(mut data, end) { return false }
-        }
+            if data.len() > before { drawn = true }
+            else if prev == 'Z' {
+                // A coincident arc emits no segment in Rune. Keep the
+                // contour closed until a drawing command actually arrives.
+                data.truncate(complete)
+                open = false
+                current = end
+                continue
+            }
+        } else if !map.line(mut data, end) { return false }
         current = end
         prev = op
-        if op == 'M' { op = 'L' } else { drawn = true }
+        if op == 'M' { op = 'L' } else if op != 'A' { drawn = true }
     }
+}
+
+// Rune 4db55851, rune-svg/src/xml/mod.rs. A viewBox is four separate
+// tokens. Unlike path data a sign alone does not separate coordinates.
+pub fn parse_view_box(value: str) -> Option<Rect> {
+    let pos = 0u64
+    let parts: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for i in 0..4 {
+        vector_skip(value, mut pos, value.len())
+        let start = pos
+        while pos < value.len() && !svg_space(value.byte(pos)) && value.byte(pos) != ',' { pos += 1 }
+        if start == pos { return .None }
+        let number: Option<f32> = try std.num.parse_f32(value[start..pos])
+        let .Some(v) = number else { return .None }
+        if !v.is_finite() { return .None }
+        parts[i] = v
+    }
+    vector_skip(value, mut pos, value.len())
+    if pos != value.len() || parts[2] <= 0.0 || parts[3] <= 0.0 { return .None }
+    .Some(Rect.new(parts[0], parts[1], parts[2], parts[3]))
+}
+
+// Rune resolves root font-relative lengths at 12 CSS pixels. Missing or
+// unsupported attributes participate in aspect inference, unlike percentages.
+@derive(Copy)
+priv struct SvgRootLength {
+    priv absolute: Option<f32> = .None
+    priv percent: Option<f32> = .None
+}
+
+priv fn svg_root_length(raw: str) -> SvgRootLength {
+    let value = raw.trim()
+    let end = value.len()
+    if end == 0 { return SvgRootLength {} }
+    if value.byte(end-1) == '%' { end -= 1 }
+    else {
+        while end > 0 {
+            let c = value.byte(end-1)
+            if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') { break }
+            end -= 1
+        }
+    }
+    if end == 0 { return SvgRootLength {} }
+    let parsed: Option<f32> = try std.num.parse_f32(value[0..end].trim())
+    let .Some(v) = parsed else { return SvgRootLength {} }
+    if !v.is_finite() { return SvgRootLength {} }
+    let unit = std.text.lower(value[end..value.len()])
+    if unit == "%" { return SvgRootLength { percent: .Some(v/100.0) } }
+    if unit == "em" || unit == "rem" { return SvgRootLength { absolute: .Some(v*12.0) } }
+    if unit == "ex" { return SvgRootLength { absolute: .Some(v*12.0*0.5) } }
+    let scale: f32 = match unit {
+        "" => 1.0, "px" => 1.0, "in" => 96.0, "cm" => 96.0/2.54,
+        "mm" => 96.0/25.4, "pt" => 96.0/72.0, "pc" => 16.0,
+        _ => return SvgRootLength {}
+    }
+    let px = v*scale
+    if !px.is_finite() { return SvgRootLength {} }
+    SvgRootLength { absolute: .Some(px) }
+}
+
+/// Resolve the root SVG width and height attributes to a viewport in CSS
+/// pixels. Pass the result of parse_view_box for proportional sizing.
+pub fn resolve_root_viewport(width: str, height: str, view_box: Option<Rect> = .None) -> Option<Rect> {
+    let x = svg_root_length(width)
+    let y = svg_root_length(height)
+    let box = view_box ?? Rect.new(0.0, 0.0, 100.0, 100.0)
+    let w = x.absolute ?? (box.w * (x.percent ?? 1.0))
+    let h = y.absolute ?? (box.h * (y.percent ?? 1.0))
+    if view_box is .Some(_) {
+        if x.absolute is .Some(_) && y.absolute is .None && y.percent is .None { h = w * (box.h/box.w) }
+        if y.absolute is .Some(_) && x.absolute is .None && x.percent is .None { w = h * (box.w/box.h) }
+    }
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 { return .None }
+    .Some(Rect.new(0.0, 0.0, w, h))
+}
+
+priv fn svg_word(value: str, mut pos: u64) -> str {
+    vector_skip(value, mut pos, 0)
+    let start = pos
+    while pos < value.len() && !svg_space(value.byte(pos)) { pos += 1 }
+    value[start..pos].clone()
+}
+
+/// Map a parsed SVG viewBox to a viewport using the preserveAspectRatio
+/// attribute. Invalid geometry falls back to identity as in Rune.
+pub fn view_box_transform(box: Rect, viewport: Rect, preserve: str = "") -> Transform2D {
+    if !box.x.is_finite() || !box.y.is_finite() || !box.w.is_finite() || !box.h.is_finite() ||
+        box.w <= 0.0 || box.h <= 0.0 || viewport.w <= 0.0 || viewport.h <= 0.0 { return Transform2D {} }
+    let sx = viewport.w / box.w
+    let sy = viewport.h / box.h
+    if !sx.is_finite() || !sy.is_finite() { return Transform2D {} }
+    let pos = 0u64
+    let align = svg_word(preserve, mut pos)
+    if std.text.lower(align) == "defer" { align = svg_word(preserve, mut pos) }
+    let tx = viewport.x
+    let ty = viewport.y
+    if align != "none" {
+        let scale = if svg_word(preserve, mut pos) == "slice" { std.num.max(sx, sy) } else { std.num.min(sx, sy) }
+        let ax: f32 = if align == "xMinYMin" || align == "xMinYMid" || align == "xMinYMax" { 0.0 }
+            else if align == "xMaxYMin" || align == "xMaxYMid" || align == "xMaxYMax" { 1.0 } else { 0.5 }
+        let ay: f32 = if align == "xMinYMin" || align == "xMidYMin" || align == "xMaxYMin" { 0.0 }
+            else if align == "xMinYMax" || align == "xMidYMax" || align == "xMaxYMax" { 1.0 } else { 0.5 }
+        tx += (viewport.w - box.w * scale) * ax
+        ty += (viewport.h - box.h * scale) * ay
+        sx = scale
+        sy = scale
+    }
+    let m = Transform2D { xx: sx, yy: sy, tx: tx - box.x * sx, ty: ty - box.y * sy }
+    if valid_matrix(m) { m } else { Transform2D {} }
+}
+
+// rune-svg/src/compile/shapes.rs composes each child before its parent.
+/// Parse an SVG transform attribute. Unknown operations and unsupported
+/// arities are ignored. Invalid arguments reset the result to identity.
+pub fn Transform2D.from_svg(value: str) -> Transform2D {
+    let result = Transform2D {}
+    let pos = 0u64
+    while pos < value.len() {
+        vector_skip(value, mut pos, value.len())
+        let start = pos
+        while pos < value.len() {
+            let c = value.byte(pos)
+            if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') { break }
+            pos += 1
+        }
+        let name = value[start..pos]
+        vector_skip(value, mut pos, 0)
+        if pos == value.len() || value.byte(pos) != '(' { break }
+        pos += 1
+        let end = pos
+        while end < value.len() && value.byte(end) != ')' { end += 1 }
+        if end == value.len() { break }
+        let args: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let count = 0u64
+        while pos < end {
+            vector_skip(value, mut pos, value.len())
+            if pos == end { break }
+            let .Some(v) = vector_number(value, mut pos, false, true) else { return Transform2D {} }
+            if count < 6 { args[count] = v }
+            count += 1
+        }
+        pos = end + 1
+        let child = Transform2D {}
+        if name == "matrix" && count == 6 {
+            child = Transform2D { xx: args[0], yx: args[1], xy: args[2], yy: args[3], tx: args[4], ty: args[5] }
+        } else if name == "translate" && (count == 1 || count == 2) {
+            child = child.translate(args[0], args[1])
+        } else if name == "scale" && (count == 1 || count == 2) {
+            child = child.scale(args[0], if count == 1 { args[0] } else { args[1] })
+        } else if name == "rotate" && (count == 1 || count == 3) {
+            let (s, c) = (args[0] * 0.01745329252).sin_cos()
+            let x = args[1]
+            let y = args[2]
+            child = Transform2D { xx: c, xy: -s, yx: s, yy: c, tx: x - c*x + s*y, ty: y - s*x - c*y }
+        } else if (name == "skewX" || name == "skewY") && count == 1 {
+            let slope = (args[0] * 0.01745329252).tan()
+            if name == "skewX" { child.xy = slope } else { child.yx = slope }
+        } else { continue }
+        result = child.then(result)
+        if !valid_matrix(child) || !valid_matrix(result) { return Transform2D {} }
+    }
+    result
+}
+
+priv fn vector_read_point(data: [u8], at: u64) -> Point {
+    Point {
+        x: std.f32.from_bits(std.bytes.load_u32_le(data, at)),
+        y: std.f32.from_bits(std.bytes.load_u32_le(data, at + 4)),
+    }
+}
+
+/// Parse SVG path data through the last complete command. Curves share
+/// the same cubic representation used for drawing and morphing.
+pub fn VectorPath.from_svg(value: str) -> VectorPath {
+    let path = VectorPath.new()
+    let data: Vec<u8> = []
+    let complete = 0u64
+    let map = VectorMap { rect: Rect.new(0.0,0.0,1.0,1.0), sx: 1.0, sy: 1.0 }
+    let drawn = false
+    scan_path(value, map, mut data, mut complete, mut drawn)
+    let at = 0u64
+    while at < complete {
+        let op = data[at]
+        at += 1
+        if op == 'Z' { path.close(); continue }
+        let p = vector_read_point(data, at)
+        if op == 'M' {
+            // Path::push_move_to replaces a preceding unclosed lone move.
+            if at + 8 == complete || data[at+8] != 'M' { path.move_to(p.x, p.y) }
+        } else if op == 'C' {
+            path.cubic_to(p, vector_read_point(data, at+8), vector_read_point(data, at+16))
+            at += 16
+        } else { path.line_to(p.x, p.y) }
+        at += 8
+    }
+    move path
 }
 
 /// Map SVG path data from a square view box onto rect. Use transparent colors
 /// to disable either paint. Stroke width is in logical DIPs.
 pub fn Frame.vector(mut f: Frame, rect: Rect, path: str, fill: u32, stroke: u32, width: f32, view_size: f32) {
+    f.vector_data(rect, path, fill, stroke, width, view_size, true)
+}
+
+priv fn Frame.vector_data(mut f: Frame, rect: Rect, path: str, fill: u32, stroke: u32, width: f32,
+    view_size: f32, document: bool) {
     if !paintable(rect, width) || !view_size.is_finite() || view_size <= 0.0 || path.len() > 65536 { return }
     if (fill & 255) == 0 && ((stroke & 255) == 0 || width <= 0.0) { return }
-    let map = VectorMap { rect, sx: rect.w / view_size, sy: rect.h / view_size }
+    let map = VectorMap { rect, document, sx: rect.w / view_size, sy: rect.h / view_size }
     let first = f.scene.bytes.len()
     if path_segments(path, map, mut f.scene.bytes) {
         f.scene.decorated(rect, 4, first, fill, stroke, 0.0, std.num.max(0.0, width))
@@ -449,8 +770,8 @@ pub fn Frame.vector(mut f: Frame, rect: Rect, path: str, fill: u32, stroke: u32,
 
 /// A 24 by 24 path. Zero stroke selects a filled silhouette.
 pub fn Frame.icon(mut f: Frame, rect: Rect, path: str, color: u32, stroke: f32) {
-    if stroke > 0.0 { f.vector(rect, path, 0, color, stroke, 24.0) }
-    else if stroke == 0.0 { f.vector(rect, path, color, 0, 0.0, 24.0) }
+    if stroke > 0.0 { f.vector_data(rect, path, 0, color, stroke, 24.0, false) }
+    else if stroke == 0.0 { f.vector_data(rect, path, color, 0, 0.0, 24.0, false) }
 }
 
 /// Paint a prevalidated path through the same scene protocol as vector.

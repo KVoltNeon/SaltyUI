@@ -11,12 +11,38 @@ priv struct CueMove {
     priv end_ms: f32 = 0.0
 }
 
+/// ASS font and decoration flags retained across inline overrides.
+@derive(Copy, Eq)
+pub struct SubtitleStyle {
+    pub bold: bool = false
+    pub font_weight: Option<u16> = .None
+    pub italic: bool = false
+    pub underline: bool = false
+    pub strikeout: bool = false
+}
+
+pub fn SubtitleStyle.weight(style: SubtitleStyle) -> f32 {
+    if style.font_weight is .Some(w) && w > 0 { return std.num.clamp(w.to_f32(),100.0,900.0) }
+    if style.bold { 700.0 } else { 400.0 }
+}
+
+/// A styled ASS text run. Karaoke durations are in milliseconds.
+pub struct SubtitleRun {
+    pub style: SubtitleStyle = .{}
+    pub text: str
+    pub font_size: f32 = 0.0
+    pub color: u32 = 0xffffffff
+    pub secondary_color: u32 = 0xff0000ff
+    pub karaoke_ms: Option<u32> = .None
+}
+
 /// One caption over [start,end) seconds. Alignment uses the ASS numeric keypad.
 pub struct SubtitleCue {
     pub start: f64
     pub end: f64
     pub order: u64
     pub text: str = ""
+    pub runs: Vec<SubtitleRun> = []
     pub layer: i32 = 0
     pub alignment: u32 = 2
     pub style: str = ""
@@ -63,7 +89,14 @@ pub fn SubtitleTrack.active(t: SubtitleTrack, seconds: f64) -> Vec<SubtitleCue> 
     let (first,last) = cue_window(t,now)
     let out: Vec<SubtitleCue> = []
     for i in first..last {
-        if t.cues[i].end > now { out.push(t.cues[i].clone()) }
+        if t.cues[i].end <= now { continue }
+        let cue = t.cues[i].clone()
+        // Rune SubtitleCue::plain wraps WebVTT only when requesting styled
+        // cues. Keep inactive plain captions stored once in the track.
+        if cue.runs.is_empty() && !cue.text.is_empty() {
+            cue.runs.push(SubtitleRun { text:cue.text.clone() })
+        }
+        out.push(move cue)
     }
     // Stable sorting preserves the chronological order within each layer.
     out.sort_by_key { cue => cue.layer }
@@ -247,9 +280,11 @@ priv fn read_vtt(mut t: SubtitleTrack, src: str) -> bool {
 
 @derive(Copy)
 priv struct CueStyle {
+    priv flags: SubtitleStyle = .{}
     priv alignment: u32 = 2
     priv size: f32 = 20.0
     priv color: u32 = 0xffffffff
+    priv secondary: u32 = 0xff0000ff
     priv left: f32 = 0.0
     priv right: f32 = 0.0
     priv vertical: f32 = 0.0
@@ -308,7 +343,19 @@ priv fn ass_style(raw: str, columns: Vec<str>, ssa: bool) -> (str,CueStyle) {
                 let size: Option<f32> = try std.num.parse_f32(value)
                 if size is .Some(v) && v.is_finite() && v > 0.0 { style.size = v }
             }
+            "bold" | "italic" | "underline" | "strikeout" => {
+                let parsed: Option<i32> = try std.num.parse_i32(value)
+                if parsed is .Some(v) {
+                    match columns[i] {
+                        "bold" => { style.flags.bold = v != 0 }
+                        "italic" => { style.flags.italic = v != 0 }
+                        "underline" => { style.flags.underline = v != 0 }
+                        _ => { style.flags.strikeout = v != 0 }
+                    }
+                }
+            }
             "primarycolour" | "primarycolor" => { style.color = ass_color(value) ?? style.color }
+            "secondarycolour" | "secondarycolor" => { style.secondary = ass_color(value) ?? style.secondary }
             "marginl" => { style.left = ass_margin(value) }
             "marginr" => { style.right = ass_margin(value) }
             "marginv" => { style.vertical = ass_margin(value) }
@@ -324,12 +371,90 @@ priv struct CueTags {
     priv wrap: u32
     priv aligned: bool = false
     priv faded: bool = false
+    priv base: CueStyle
+    priv current: CueStyle
+    priv karaoke_ms: Option<u32> = .None
 }
 
-priv fn ass_tag(mut cue: SubtitleCue, mut state: CueTags, tag: str) {
+// ASS override channels are independent. RGB preserves alpha and vice versa.
+priv fn ass_override_color(current: u32, base: u32, arg: str, alpha: bool) -> u32 {
+    let value = arg.trim()
+    let end = value.len()
+    while end > 0 && value.byte(end-1) == 38 { end -= 1 }
+    let channel = base
+    if !value.is_empty() {
+        let offset = if value.starts_with("&H") || value.starts_with("&h") { 2u64 }
+            else if value.starts_with("H") || value.starts_with("h") { 1u64 } else { 0 }
+        if end <= offset || (offset > 0 && end-offset > 8) { return current }
+        let digits = value[offset..end]
+        let bits: Option<u64> = try std.num.parse_u64_radix(digits,if offset == 0 { 10u8 } else { 16u8 })
+        let .Some(raw) = bits else { return current }
+        if raw > 4294967295 { return current }
+        channel = if alpha { 255-(raw.to_u32() & 255) } else { raw.to_u32().swap_bytes() }
+    }
+    if alpha { (current & 0xffffff00) | (channel & 255) }
+    else { (channel & 0xffffff00) | (current & 255) }
+}
+
+priv fn ass_tag(mut cue: SubtitleCue, mut state: CueTags, tag: str, styles: Map<str,CueStyle>) {
     let n = tag.len()
     if n == 0 { return }
-    if tag.starts_with("an") || tag.starts_with("a") {
+    let code = tag.byte(0)
+    if (code == 98 || code == 105 || code == 117 || code == 115) &&
+        (n == 1 || (tag.byte(1) >= 48 && tag.byte(1) <= 57)) {
+        let base = state.base.flags
+        let arg = tag[1..n]
+        if code == 98 {
+            if arg.is_empty() {
+                state.current.flags.bold = base.bold
+                state.current.flags.font_weight = base.font_weight
+            } else {
+                let parsed: Option<u32> = try std.num.parse_u32(arg)
+                if parsed is .Some(w) && w <= 65535 {
+                    state.current.flags.bold = w == 1 || w >= 600
+                    state.current.flags.font_weight = if w <= 1 { .None } else { .Some(w.to_u16()) }
+                }
+            }
+        } else {
+            let parsed: Option<i32> = try std.num.parse_i32(arg)
+            if code == 105 { state.current.flags.italic = if parsed is .Some(v) { v != 0 } else { base.italic } }
+            else if code == 117 { state.current.flags.underline = if parsed is .Some(v) { v != 0 } else { base.underline } }
+            else { state.current.flags.strikeout = if parsed is .Some(v) { v != 0 } else { base.strikeout } }
+        }
+    } else if tag.starts_with("alpha") || tag.starts_with("1a") || tag.starts_with("2a") {
+        let all = tag.starts_with("alpha")
+        let offset = if all { 5u64 } else { 2 }
+        let arg = tag[offset..n]
+        if all || tag.starts_with("1a") {
+            state.current.color = ass_override_color(state.current.color,state.base.color,arg,true)
+        }
+        if all || tag.starts_with("2a") {
+            state.current.secondary = ass_override_color(state.current.secondary,state.base.secondary,arg,true)
+        }
+    } else if tag.starts_with("1c") || tag.starts_with("c") {
+        let offset = if tag.starts_with("1c") { 2u64 } else { 1 }
+        if offset == 1 && n > 1 {
+            let ch = tag.byte(1)
+            if (ch < 48 || ch > 57) && ch != 38 && ch != 72 && ch != 104 { return }
+        }
+        state.current.color = ass_override_color(state.current.color,state.base.color,tag[offset..n],false)
+    } else if tag.starts_with("2c") {
+        state.current.secondary = ass_override_color(state.current.secondary,state.base.secondary,tag[2..n],false)
+    } else if tag.starts_with("k") || tag.starts_with("K") {
+        let offset = if tag.starts_with("kf") || tag.starts_with("ko") { 2u64 } else { 1 }
+        let cs: Option<u32> = try std.num.parse_u32(tag[offset..n].trim())
+        if cs is .Some(value) { state.karaoke_ms = .Some(value.saturating_mul(10)) }
+    } else if tag.starts_with("fs") {
+        let arg = tag[2..n].trim()
+        if arg.is_empty() { state.current.size = state.base.size }
+        else {
+            let size: Option<f32> = try std.num.parse_f32(arg)
+            if size is .Some(v) && v.is_finite() && v > 0.0 { state.current.size = v }
+        }
+    } else if tag.starts_with("r") {
+        let name = ass_name(tag[1..n])
+        state.current = if name.is_empty() { state.base } else { styles.lookup(std.text.lower(name)) ?? state.base }
+    } else if tag.starts_with("an") || tag.starts_with("a") {
         let ssa = !tag.starts_with("an")
         let offset = if ssa { 1u64 } else { 2 }
         let a = ass_alignment(tag[offset..n],ssa)
@@ -371,8 +496,8 @@ priv fn ass_tag(mut cue: SubtitleCue, mut state: CueTags, tag: str) {
     }
 }
 
-priv fn ass_payload(mut cue: SubtitleCue, raw: str, wrap: u32) {
-    let state = CueTags { wrap }
+priv fn ass_payload(mut cue: SubtitleCue, raw: str, script: AssScript, base: CueStyle) {
+    let state = CueTags { wrap:script.wrap,base,current:base }
     let pos = 0u64
     while pos < raw.len() {
         let open = std.text.find_byte_in(raw,pos,raw.len(),123)
@@ -380,7 +505,20 @@ priv fn ass_payload(mut cue: SubtitleCue, raw: str, wrap: u32) {
         let stop = if close == raw.len() { close } else { open }
         if !state.drawing && pos < stop {
             let soft = if state.wrap == 2 { "\n" } else { " " }
-            cue.text.push(raw[pos..stop].clone().replace("\\N","\n").replace("\\n",soft).replace("\\h","\u{a0}"))
+            let decoded = raw[pos..stop].clone().replace("\\N","\n").replace("\\n",soft).replace("\\h","\u{a0}")
+            cue.text.push(decoded)
+            let count = cue.runs.len()
+            let style = state.current
+            let merge = count > 0 && state.karaoke_ms.is_none() &&
+                cue.runs[count-1].font_size == style.size && cue.runs[count-1].color == style.color &&
+                cue.runs[count-1].secondary_color == style.secondary && cue.runs[count-1].style == style.flags
+            if merge || count >= 1024 {
+                cue.runs[count-1].text.push(decoded)
+            } else {
+                cue.runs.push(SubtitleRun { text:move decoded,style:style.flags,font_size:style.size,color:style.color,
+                    secondary_color:style.secondary,karaoke_ms:state.karaoke_ms })
+            }
+            state.karaoke_ms = .None
         }
         if close == raw.len() { break }
         let depth = 0u64
@@ -388,7 +526,7 @@ priv fn ass_payload(mut cue: SubtitleCue, raw: str, wrap: u32) {
         for i in open+1..close+1 {
             let ch = raw.byte(i)
             if i == close || (ch == 92 && depth == 0) {
-                if first > 0 { ass_tag(mut cue,mut state,raw[first..i].clone().trim()) }
+                if first > 0 { ass_tag(mut cue,mut state,raw[first..i].clone().trim(),script.styles) }
                 first = i+1
             } else if ch == 40 { depth += 1 }
             else if ch == 41 && depth > 0 { depth -= 1 }
@@ -441,7 +579,7 @@ priv fn ass_dialogue(s: AssScript, raw: str, order: u64) -> Option<SubtitleCue> 
     } else if s.y == 0 {
         cue.play_height = if s.x == 1280 { 1024 } else { std.num.max(1u64,std.num.min(s.x.to_u64()*3,4294967295)/4).to_u32() }
     }
-    ass_payload(mut cue,text,s.wrap)
+    ass_payload(mut cue,text,s,style)
     if cue.text.is_empty() { .None } else { .Some(move cue) }
 }
 
@@ -538,21 +676,46 @@ pub struct SubtitleLayout {
     pub positioned: bool
 }
 
+/// Geometry and opacity controls shared by cues in a subtitle overlay.
+@derive(Copy)
+pub struct SubtitleOverlayStyle {
+    pub font_scale: f32 = 1.0
+    pub default_font_size: Option<f32> = .None
+    pub margin_scale: f32 = 1.0
+    pub opacity: f32 = 1.0
+}
+
 /// Resolve the alignment anchor, wrap width, font size, movement and fade.
 /// Pass the current absolute playback time, including after a seek.
-pub fn SubtitleCue.layout(c: SubtitleCue, seconds: f64, viewport: Rect, bottom_offset: f32 = 0.0) -> SubtitleLayout {
+pub fn SubtitleCue.layout(c: SubtitleCue, seconds: f64, viewport: Rect, bottom_offset: f32 = 0.0,
+    style: SubtitleOverlayStyle = .{}) -> SubtitleLayout {
     let w = if viewport.w.is_finite() && viewport.w > 0.0 { viewport.w } else { 0.0f32 }
     let h = if viewport.h.is_finite() && viewport.h > 0.0 { viewport.h } else { 0.0f32 }
     let offset = if bottom_offset.is_finite() && bottom_offset > 0.0 { bottom_offset } else { 0.0f32 }
     let script = c.play_width > 0 && c.play_height > 0
     let sx = if script { w/c.play_width.to_f32() } else { 1.0f32 }
     let sy = if script { h/c.play_height.to_f32() } else { 1.0f32 }
-    let size = if script { std.num.max(1.0f32,c.font_size*sy) } else { std.num.clamp(h*0.05,12.0,48.0) }
-    let duration = (c.end-c.start)*1000.0
-    let ms = (cue_time(seconds)-c.start)*1000.0
+    let raw = std.num.clamp(h*0.05,12.0,48.0)
+    let font = c.font_size
+    for run in c.runs {
+        if !run.text.is_empty() { font = run.font_size; break }
+    }
+    if font.is_finite() && font > 0.0 { raw = font*sy }
+    else if script { raw = 20.0*sy }
+    else if style.default_font_size is .Some(size) {
+        if size.is_finite() && size > 0.0 { raw = size }
+    }
+    let scale = if style.font_scale.is_finite() { std.num.max(0.0f32,style.font_scale) } else { 1.0f32 }
+    let size = std.num.max(1.0f32,raw*scale)
+    let duration = if c.start.is_finite() && c.end.is_finite() && c.end > c.start { (c.end-c.start)*1000.0 } else { 0.0f64 }
+    let ms = subtitle_elapsed_ms(c,seconds)
     let opacity = 1.0f64
-    if c.fade_in_ms > 0 { opacity = std.num.min(opacity,ms/c.fade_in_ms.to_f64()) }
-    if c.fade_out_ms > 0 { opacity = std.num.min(opacity,(duration-ms)/c.fade_out_ms.to_f64()) }
+    if duration > 0.0 {
+        let now = std.num.clamp(ms,0.0,duration)
+        if c.fade_in_ms > 0 { opacity = std.num.min(opacity,now/c.fade_in_ms.to_f64()) }
+        if c.fade_out_ms > 0 { opacity = std.num.min(opacity,(duration-now)/c.fade_out_ms.to_f64()) }
+    }
+    if style.opacity.is_finite() { opacity *= std.num.clamp(style.opacity,0.0,1.0).to_f64() }
     let point = Point { x:0.0,y:0.0 }
     let max_width = w
     if c.motion is .Some(m) {
@@ -562,9 +725,11 @@ pub fn SubtitleCue.layout(c: SubtitleCue, seconds: f64, viewport: Rect, bottom_o
         point.x = (m.a.x+(m.b.x-m.a.x)*u)*sx
         point.y = (m.a.y+(m.b.y-m.a.y)*u)*sy
     } else {
-        let l = if script { c.left*sx } else { std.num.max(8.0f32,w*0.05) }
-        let r = if script { c.right*sx } else { l }
-        let v = if script { c.vertical*sy } else { std.num.max(12.0f32,h*0.06) }
+        let plain = !script && c.left == 0.0 && c.right == 0.0 && c.vertical == 0.0
+        let margin = if style.margin_scale.is_finite() { std.num.max(0.0f32,style.margin_scale) } else { 1.0f32 }
+        let l = if plain { std.num.max(8.0f32,w*0.05)*margin } else { std.num.max(0.0f32,c.left)*sx*margin }
+        let r = if plain { l } else { std.num.max(0.0f32,c.right)*sx*margin }
+        let v = if plain { std.num.max(12.0f32,h*0.06)*margin } else { std.num.max(0.0f32,c.vertical)*sy*margin }
         v = std.num.min(v,std.num.max(0.0f32,h-1.0))
         if l+r > w-1.0 && l+r > 0.0 {
             let k = std.num.max(0.0f32,w-1.0)/(l+r)
@@ -579,4 +744,25 @@ pub fn SubtitleCue.layout(c: SubtitleCue, seconds: f64, viewport: Rect, bottom_o
     point.x += viewport.x
     point.y += viewport.y
     SubtitleLayout { anchor:point,max_width,size,opacity:std.num.clamp(opacity,0.0,1.0).to_f32(),positioned:c.motion.is_some() }
+}
+
+priv fn subtitle_elapsed_ms(c: SubtitleCue, seconds: f64) -> f64 {
+    if seconds.is_finite() && c.start.is_finite() { (seconds-c.start)*1000.0 } else { 0.0 }
+}
+
+/// Resolve each run's fill at absolute playback time. Empty timed runs advance
+/// the karaoke clock, and untimed runs always use their primary fill.
+pub fn SubtitleCue.run_colors(c: SubtitleCue, seconds: f64) -> Vec<u32> {
+    let elapsed = subtitle_elapsed_ms(c,seconds)
+    let cursor = 0.0f64
+    let colors: Vec<u32> = []
+    for run in c.runs {
+        let color = run.color
+        if run.karaoke_ms is .Some(duration) {
+            if elapsed < cursor { color = run.secondary_color }
+            cursor += duration.to_f64()
+        }
+        colors.push(color)
+    }
+    move colors
 }

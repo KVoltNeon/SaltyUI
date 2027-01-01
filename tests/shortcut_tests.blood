@@ -68,6 +68,21 @@ test "a recorder starts on Space, records modified Return, and leaves button def
     assert a.other && !a.recorder.recording()
 }
 
+test "an unnamed recorder uses its visible prompt or keycaps as the accessible name" {
+    let recorder = ShortcutRecorder.new()
+    let idle = shortcut_recorder("copy",recorder,"",1u64)
+    assert idle.children[0].name == "Record shortcut" && idle.children[0].value.is_empty()
+    recorder.begin(42)
+    let active = shortcut_recorder("copy",recorder,"",1u64,WidgetTheme.light(),188.0)
+    assert active.width == 188.0 && active.children[0].name == "Press shortcut"
+    assert shortcut_recorder("copy",recorder,"",1u64,WidgetTheme.light(),-1.0).width == 240.0
+    let bound = ShortcutRecorder.new(.Some(Keystroke.new(116,0)))
+    let key = shortcut_recorder("copy",bound,"",1u64)
+    assert key.children[0].name == "F5" && key.children[0].value.is_empty()
+    let named = shortcut_recorder("copy",bound,"Copy",1u64)
+    assert named.children[0].name == "Copy" && named.children[0].value == "F5"
+}
+
 test "a recorder validates candidates before replacing the accepted shortcut" {
     let a = BindKeys { recorder:ShortcutRecorder.new(.Some(Keystroke.new(67,2))) }
     let f = bind_frame(a)
@@ -94,6 +109,77 @@ test "a recorder validates candidates before replacing the accepted shortcut" {
     assert a.changes == 1 && !a.other && f.focus == owner
 }
 
+test "shortcut preview follows modifiers, refusal and cancellation through key release" {
+    let old = Keystroke.new(67,2)
+    let a = BindKeys { recorder:ShortcutRecorder.new(.Some(old)) }
+    let f = bind_frame(a)
+    assert a.recorder.keycaps() == old.keycaps()
+    a.recorder.begin(f.focus)
+    assert a.recorder.keycaps().is_empty()
+    bind_key(mut a,mut f,17,2)
+    assert a.recorder.held_modifiers() == 2 && a.recorder.keycaps() == Keystroke.new(0,2).keycaps()
+    bind_key(mut a,mut f,75,2)
+    bind_key(mut a,mut f,75,2,.KeyUp)
+    bind_key(mut a,mut f,17,0,.KeyUp)
+    assert a.recorder.held_modifiers() == 0 && a.recorder.refused() == .Some(Keystroke.new(75,2))
+    assert a.recorder.keycaps() == Keystroke.new(75,2).keycaps()
+    bind_key(mut a,mut f,16,1)
+    assert a.recorder.refused().is_none() && a.recorder.keycaps() == Keystroke.new(0,1).keycaps()
+    bind_key(mut a,mut f,65,1)
+    a.recorder.cancel()
+    assert !a.recorder.recording() && a.recorder.refused().is_none() && a.recorder.keycaps() == old.keycaps()
+    assert a.recorder.handle(.{kind:.KeyUp,data:.{key:65}},f) == .Consumed
+    assert a.recorder.handle(.{kind:.KeyUp,data:.{key:65}},f) == .Ignored
+}
+
+test "a registration conflict follows the displayed physical key when the layout changes" {
+    let a = BindKeys { recorder:ShortcutRecorder.new() }
+    let f = bind_frame(a)
+    a.recorder.begin(f.focus)
+    let stroke = Keystroke.new(66,2)
+    assert a.recorder.handle(.{kind:.KeyDown,data:.{key:66,modifiers:2}},f) == .Propose(.Some(stroke))
+    assert a.recorder.finish_change(.Some(.Conflict))
+    let theme = WidgetTheme.light()
+    let changed = shortcut_recorder("copy",a.recorder,"Copy",1u64,theme,240.0,"x")
+    let expected = if std.os.target() is .MacOs { "⌘X is already in use." } else { "Ctrl+X is already in use." }
+    assert changed.children[1].widget is .Some(alert) && alert.caption == expected
+    assert a.recorder.refused() == .Some(stroke)
+    let usual = shortcut_recorder("copy",a.recorder,"Copy",1u64,theme)
+    assert usual.children[1].widget is .Some(original) && original.caption == a.recorder.error()
+}
+
+test "registration alerts name the refused chord and keep the old binding until success" {
+    let old = Keystroke.new(67,2)
+    let a = BindKeys { recorder:ShortcutRecorder.new(.Some(old)) }
+    let f = bind_frame(a)
+    let next = Keystroke.new(116,0)
+    a.recorder.begin(f.focus)
+    assert a.recorder.handle(.{kind:.KeyDown,data:.{key:116}},f) == .Propose(.Some(next))
+    assert a.recorder.finish_change(.Some(.Conflict))
+    assert a.recorder.error() == "F5 is already in use." && a.recorder.refused() == .Some(next)
+    assert !a.recorder.finish_change(.None) && a.recorder.value() == .Some(old)
+    bind_key(mut a,mut f,116,0,.KeyUp)
+    assert f.access.find(f.path(["copy-error"]),.Alert).is_some()
+    assert a.recorder.handle(.{kind:.KeyDown,data:.{key:116}},f) == .Propose(.Some(next))
+    assert a.recorder.finish_change(.None) && a.recorder.value() == .Some(next)
+    assert shortcut_error_message(.PermissionDenied,.Some(next)) == "Permission to use F5 was declined."
+    assert shortcut_error_message(.Unsupported,.Some(next)) == "This desktop doesn't support global shortcuts."
+    assert shortcut_error_message(.Conflict,.None) == "The shortcut couldn't be cleared."
+    assert shortcut_error_message(.NotRunning,.Some(next)) == "F5 couldn't be registered."
+}
+
+test "whitespace refusals keep the old binding and show a readable alert" {
+    let a = BindKeys { recorder:ShortcutRecorder.new(.Some(Keystroke.new(67,2))) }
+    let f = bind_frame(a)
+    a.recorder.begin(f.focus)
+    assert a.recorder.handle(.{kind:.KeyDown,data:.{key:116}},f) == .Propose(.Some(Keystroke.new(116,0)))
+    assert a.recorder.finish(" \t") && a.recorder.error() == "F5 couldn't be registered."
+    assert a.recorder.handle(.{kind:.KeyUp,data:.{key:116}},f) == .Consumed
+    assert a.recorder.handle(.{kind:.KeyDown,data:.{key:8}},f) == .Propose(.None)
+    assert a.recorder.finish(" ") && a.recorder.error() == "That key can't be part of a shortcut."
+    assert a.recorder.recording() && a.recorder.value() == .Some(Keystroke.new(67,2))
+}
+
 test "a recorder distinguishes plain cancel and clear from modified keys" {
     let a = BindKeys { recorder:ShortcutRecorder.new() }
     let f = bind_frame(a)
@@ -104,6 +190,8 @@ test "a recorder distinguishes plain cancel and clear from modified keys" {
     bind_key(mut a,mut f,32)
     bind_key(mut a,mut f,27)
     assert !a.recorder.recording() && a.changes == 1
+    assert a.recorder.handle(.{kind:.KeyDown,data:.{key:27}},f) == .Consumed
+    assert a.recorder.handle(.{kind:.KeyDown,data:.{key:65}},f) == .Ignored
     assert a.recorder.handle(.{kind:.KeyDown,data:.{key:27,delta:1.0}},f) == .Consumed
     assert a.recorder.handle(.{kind:.KeyUp,data:.{key:27}},f) == .Consumed
     assert a.recorder.handle(.{kind:.KeyUp,data:.{key:27}},f) == .Ignored
@@ -223,5 +311,108 @@ test "binding retry, held modifiers and paired text stay with the recorder that 
     assert f.request_focus(f.path(["next"]))
     assert r.handle(text,f) == .Ignored
     assert r.handle(.{ kind:.KeyUp,data:j.data },f) == .Ignored
-    assert Keystroke.new(74,16).keycaps() == ["Super","J"]
+    if std.os.target() is .MacOs { assert Keystroke.new(74,16).keycaps() == ["⌘","J"] }
+    else { assert Keystroke.new(74,16).keycaps() == ["Super","J"] }
+}
+
+test "keycap display uppercases only reversible single scalars and preserves chord metadata" {
+    assert keycap_text("é") == "É"
+    for key in ["ß","ı","ς","e\u{301}","Ctrl",""] { assert keycap_text(key) == key }
+    assert keycap_shortcuts(["Ctrl","Shift","+"]) == "Ctrl+Shift+Plus"
+    assert keycap_shortcuts(["g"]) == "g"
+    assert keycap_shortcuts([]) == ""
+    for width in [96.0f32,640.0] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,100.0))
+        let t = WidgetTheme.light()
+        f.set_label_width(".",11.0,500,3.0)
+        f.set_label_width("i",11.0,500,3.0)
+        assert f.show(col().child(keycaps("hint",[".","i"],t,false,true)),t)
+        f.commit()
+        assert f.access.len() == 1
+        assert f.scene.commands.any({ cmd => cmd is .Box { rect,color,.. } &&
+            color == t.track && rect.w == 14.0 && rect.h == 14.0 })
+        assert f.scene.commands.any({ cmd => cmd is .Text { first,last,.. } &&
+            std.text.from_utf8_lossy(f.scene.bytes[first..last]) == "i" })
+    }
+}
+
+test "key sequences group strokes while shortcut keys retain their platform names" {
+    let first = Keystroke.new(75,3)
+    let second = Keystroke.new(13,2)
+    assert sequence_keycaps([]).is_empty()
+    if std.os.target() is .MacOs {
+        assert sequence_keycaps([first]) == ["⇧","⌘","K"]
+        assert sequence_keycaps([first,second]) == ["⇧⌘K","⌘↩"]
+    } else {
+        assert sequence_keycaps([first]) == ["Ctrl","Shift","K"]
+        assert sequence_keycaps([first,second]) == ["Ctrl+Shift+K","Ctrl+Enter"]
+        assert second.keycaps() == ["Ctrl","Return"]
+    }
+    for (key,mac,pc) in [(8u64,"⌫","Backspace"),(9,"⇥","Tab"),(27,"⎋","Esc"),
+        (33,"⇞","Page Up"),(34,"⇟","Page Down"),(35,"↘","End"),(36,"↖","Home"),(46,"⌦","Delete")] {
+        assert cap_label(key,true,false) == mac && cap_label(key,false,false) == pc
+    }
+    assert stroke_caps(Keystroke.new(191,16),false,true,true) == ["Win","/"]
+}
+
+test "pre-layout keycap sizing uses display text, padding, square minima and two-point gaps" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,100.0))
+    f.set_label_width("G",11.0,500,8.5)
+    f.set_label_width("g",11.0,500,5.0)
+    let (empty_w,empty_h) = f.keycap_size([])
+    assert empty_w == 0.0 && empty_h == 0.0
+    let (width,height) = f.keycap_size(["","g"])
+    assert width == 32.5 && height == 14.0
+    let (kept,_) = f.keycap_size(["","g"],true)
+    assert kept == 30.0
+    assert keycap_label(["","g"]) == " g"
+    assert keycap_label(["Ctrl","+"]) == "Ctrl +"
+}
+
+test "custom keycap metrics stay the same when ghost suppresses fill and rim" {
+    let m = KeycapMetrics { height:20.0,padding_x:7.0,radius:4.0,border_width:1.5,
+        border_color:.Some(0xcc3344ff),fill:.Some(0x334455ff),text_color:.Some(0xeeeeffff),size:13.0 }
+    let t = WidgetTheme.light()
+    for ghost in [true,false] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,100.0))
+        f.set_label_width("Alt",13.0,500,16.0)
+        f.set_label_width("F12",13.0,500,21.0)
+        let (w,h) = f.keycap_size(["Alt","F12"],false,m)
+        assert w == 67.0 && h == 20.0
+        assert f.show(row().child(keycaps("hint",["Alt","F12"],t,ghost,false,m)),t)
+        f.commit()
+        let .Some(node) = f.access.find(f.path(["hint"]),.Group) else { assert false; return }
+        assert node.width == w
+        assert f.scene.commands.any({ c => c is .Box { color,stroke,.. } && color == 0xcc3344ff && stroke == 1.5 }) == !ghost
+        assert f.scene.commands.any({ c => c is .Box { color,.. } && color == 0x334455ff }) == !ghost
+        let expected = if ghost { scaled_ink_alpha(t.muted,0.8) } else { 0xeeeeffffu32 }
+        assert f.scene.commands.any({ c => c is .Text { color,.. } && color == expected })
+    }
+}
+
+test "physical key labels follow host layout while menu accelerators and named keys stay stable" {
+    let stroke = Keystroke.new(66,2)
+    let r = ShortcutRecorder.new(.Some(stroke))
+    if std.os.target() is .MacOs {
+        assert stroke.keycaps("x") == ["⌘","X"] && stroke.menu_display() == "⌘B"
+    } else {
+        assert stroke.keycaps("x") == ["Ctrl","X"] && stroke.menu_display() == "Ctrl+B"
+    }
+    assert r.keycaps("x") == stroke.keycaps("x") && r.value() == .Some(stroke)
+    assert Keystroke.new(191,0).keycaps("é") == ["É"]
+    assert Keystroke.new(191,0).keycaps("ß") == ["ß"]
+    assert Keystroke.new(191,0).keycaps("") == ["/"]
+    assert Keystroke.new(112,0).keycaps("x") == ["F1"]
+    assert Keystroke.new(37,0).keycaps("x") == ["←"]
+}
+
+test "keymap-only names stay outside the global shortcut recorder" {
+    for (key,word) in [(19u64,"Pause"),(20,"Caps Lock"),(31,"Mode Change"),(93,"Menu"),
+        (144,"Num Lock"),(145,"Scroll Lock"),(166,"Back"),(167,"Forward"),(176,"Next Track"),
+        (177,"Previous Track"),(178,"Stop"),(179,"Play/Pause")] {
+        assert cap_label(key,false,true) == word
+        assert cap_label(key,false,false).is_empty()
+    }
+    assert sequence_keycaps([Keystroke.new(93,0)]) == ["Menu"]
+    assert cap_label(179,true,true) == "⏯"
 }

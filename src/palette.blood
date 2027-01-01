@@ -1,0 +1,151 @@
+namespace salty
+
+// Rune 4db55851 rune-kit-core/tokens/palette.rs (MIT, Anomaly, see NOTICE.md).
+@derive(Copy)
+pub struct PaletteSeed {
+    pub bg: u32
+    pub fg: u32
+    pub accent: u32
+}
+
+@derive(Copy)
+pub enum PaletteFocus { Blue, Accent, Ink, Custom(u32) }
+
+@derive(Copy)
+pub struct StateColors {
+    pub bg: u32
+    pub fg: u32
+    pub border: u32
+    pub icon: u32
+}
+
+priv fn seed_state(surface: u32, dark: bool, hue: f32) -> StateColors {
+    let fg = neutral_ink(if dark { 0.75 } else { 0.50 },0.15,hue,1.0).0
+    StateColors { fg,icon:fg,bg:control_color(surface,fg,0.12),border:control_color(surface,fg,0.35) }
+}
+
+/// The widget projection plus the individual surface and ink tokens for El.
+/// Translucent inks use sRGB alpha unless linear blending was requested.
+@derive(Copy)
+pub struct SeededPalette {
+    pub theme: WidgetTheme
+    pub dark: bool
+    priv high_contrast: bool = false
+    priv neutral_elevation: bool = false
+    priv linear_blend: bool = false
+    pub roles: TextRoles = .{}
+    pub text_weak: u32
+    pub text_strong: u32
+    pub text_accent: u32
+    pub layer_01: u32
+    pub layer_02: u32
+    pub layer_03: u32
+    pub layer_04: u32
+    pub text_faint: u32
+    pub border_muted: u32
+    pub border_base: u32
+    pub border_strong: u32
+    pub border_weak: u32
+    pub border_hover: u32
+    pub border_active: u32
+    pub border_disabled: u32
+    pub hover: u32
+    pub pressed: u32
+    pub success: StateColors
+    pub warning: StateColors
+    pub danger: StateColors
+    pub info: StateColors
+}
+
+priv fn seed_ink(color: u32, alpha: f32) -> u32 {
+    (color & 0xffffff00) | (alpha*255.0).round().to_u32()
+}
+
+// Rune theme::srgb_equivalent. Solve one opacity for all three channels
+// using their luminance weights. Quantize only after solving.
+priv fn seed_overlay(fg: u32, bg: u32, alpha: f32, linear: bool) -> u32 {
+    if !linear || alpha <= 0.0 || alpha >= 0.999 { return seed_ink(fg,alpha) }
+    let num = 0.0f32
+    let den = 0.0f32
+    for channel in [0u32,1u32,2u32] {
+        let f = if channel == 0 { fg >> 24 } else if channel == 1 { (fg >> 16) & 255 } else { (fg >> 8) & 255 }
+        let b = if channel == 0 { bg >> 24 } else if channel == 1 { (bg >> 16) & 255 } else { (bg >> 8) & 255 }
+        let source = decode_srgb(f)
+        let base = decode_srgb(b)
+        let c = (alpha*f.to_f32()+(1.0-alpha)*b.to_f32())/255.0
+        let target = if c <= 0.04045 { c/12.92 } else { ((c+0.055)/1.055).pow(2.4) }
+        let weight = if channel == 0 { 0.2126f32 } else if channel == 1 { 0.7152 } else { 0.0722 }
+        let d = source-base
+        num += weight*d*(target-base)
+        den += weight*d*d
+    }
+    seed_ink(fg,if den > 0.000000001 { std.num.clamp(num/den,0.0,1.0) } else { alpha })
+}
+
+/// Compensate an authored sRGB overlay for linear blending over a known
+/// opaque backdrop. Recompute with the authored color on each fade step.
+pub fn srgb_equivalent(color: u32, bg: u32) -> u32 {
+    seed_overlay(color,bg,(color & 255).to_f32()/255.0,true)
+}
+
+/// Use the more chromatic neutral for the entire ramp. Only the layers
+/// have a dark floor. Text contrast still uses the original background.
+pub fn PaletteSeed.palette(seed: PaletteSeed, focus: PaletteFocus = .Blue, linear_blend: bool = false) -> SeededPalette {
+    let dark = luminance(seed.fg) > luminance(seed.bg)
+    let (lb,ab,bb) = to_oklab(seed.bg)
+    let (lf,af,bf) = to_oklab(seed.fg)
+    let background = ab*ab+bb*bb >= af*af+bf*bf
+    let a = if background { ab } else { af }
+    let b = if background { bb } else { bf }
+    let base = if dark { std.num.max(lb,0.145) } else { lb }
+    let step = if dark { 1.0f32 } else { -1.0 }
+    let l1 = from_oklab(std.num.clamp(base+step*(if dark { 0.04 } else { 0.02 }),0.0,1.0),a,b)
+    let l2 = from_oklab(std.num.clamp(base+step*(if dark { 0.07 } else { 0.045 }),0.0,1.0),a,b)
+    let l3 = from_oklab(std.num.clamp(base+step*(if dark { 0.10 } else { 0.065 }),0.0,1.0),a,b)
+    let l4 = from_oklab(std.num.clamp(base+step*(if dark { 0.13 } else { 0.10 }),0.0,1.0),a,b)
+    let muted = from_oklab(lb+(lf-lb)*(if dark { 0.72 } else { 0.57 }),a,b)
+    let faint = from_oklab(lb+(lf-lb)*(if dark { 0.54 } else { 0.36 }),a,b)
+    let border = seed_overlay(seed.fg,seed.bg,if dark { 0.11 } else { 0.10 },linear_blend)
+    let soft = legible_on_all(faint,[seed.bg,l1],3.0)
+    let surface = from_oklab(base,a,b)
+    let success = seed_state(surface,dark,150.0)
+    let warning = seed_state(surface,dark,80.0)
+    let danger = seed_state(surface,dark,25.0)
+    let t = if dark { WidgetTheme.dark() } else { WidgetTheme.light() }
+    t.success = success.fg
+    t.warning = warning.fg
+    t.danger = danger.fg
+    t.canvas = seed.bg
+    t.surface = seed.bg
+    t.subtle = l1
+    t.selection = l2
+    t.divider = border
+    t.border = from_oklab(std.num.clamp(base+step*(if dark { 0.20 } else { 0.18 }),0.0,1.0),a,b)
+    t.text = seed.fg
+    t.muted = legible_on_all(muted,[seed.bg,l1],4.5)
+    t.disabled = soft
+    t.accent = seed.accent
+    t.on_accent = seed.bg
+    t.hovered = control_color(seed.accent,seed.bg,0.10)
+    t.pressed = control_color(seed.accent,seed.bg,0.20)
+    t.knob = seed.fg
+    t.shadow = seed_ink(0,if dark { 0.30 } else { 0.12 })
+    t.focus = match focus {
+        .Blue => neutral_ink(if dark { 0.70 } else { 0.58 },0.15,264.0,1.0).0,
+        .Accent => seed.accent,
+        .Ink => seed.fg,
+        .Custom(color) => color
+    }
+    SeededPalette {
+        linear_blend,text_weak:t.muted,text_strong:seed.fg,text_accent:seed.accent,
+        success,warning,danger,info:seed_state(surface,dark,256.0),
+        theme:t,dark,layer_01:l1,layer_02:l2,layer_03:l3,layer_04:l4,text_faint:soft,
+        border_muted:seed_overlay(seed.fg,seed.bg,0.08,linear_blend),border_base:border,border_strong:seed_overlay(seed.fg,seed.bg,0.20,linear_blend),
+        border_weak:from_oklab(std.num.clamp(base+step*0.12,0.0,1.0),a,b),
+        border_hover:from_oklab(std.num.clamp(base+step*0.26,0.0,1.0),a,b),
+        border_active:from_oklab(std.num.clamp(base+step*0.28,0.0,1.0),a,b),
+        border_disabled:from_oklab(std.num.clamp(base+step*0.10,0.0,1.0),a,b),
+        hover:seed_overlay(seed.fg,seed.bg,if dark { 0.06 } else { 0.05 },linear_blend),
+        pressed:seed_overlay(seed.fg,seed.bg,if dark { 0.10 } else { 0.08 },linear_blend)
+    }
+}

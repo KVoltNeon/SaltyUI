@@ -24,8 +24,21 @@ public final class Lights extends Activity {
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         surface = new Surface(this);
-        if (saved != null) surface.state = saved.getInt("lights");
+        if (saved != null) {
+            surface.state = saved.getInt("lights");
+            surface.restoring = true;
+        }
         setContentView(surface);
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        surface.setHostActive(true);
+    }
+
+    @Override protected void onPause() {
+        surface.setHostActive(false);
+        super.onPause();
     }
 
     @Override protected void onSaveInstanceState(Bundle out) {
@@ -34,9 +47,12 @@ public final class Lights extends Activity {
     }
 
     private static final class Surface extends View {
+        private static final int TOUCH_UP = 0x10004;
         private final ByteBuffer data = ByteBuffer.allocateDirect(2856).order(ByteOrder.LITTLE_ENDIAN);
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private int state;
+        private boolean restoring, resumed, reportedActive;
+        private int pointer = MotionEvent.INVALID_POINTER_ID;
         private final float density;
 
         Surface(Context context) {
@@ -69,19 +85,101 @@ public final class Lights extends Activity {
 
         @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
             super.onSizeChanged(w, h, oldW, oldH);
+            pointer = MotionEvent.INVALID_POINTER_ID;
+            if (w <= 0 || h <= 0) return;
+            if (restoring) {
+                send(0x10001, 0, 0, 0);
+                restoring = false;
+            } else {
+                send(16, 0, 0, 0);
+            }
+            reportActive(resumed && isAttachedToWindow());
+        }
+
+        private void setHostActive(boolean active) {
+            resumed = active;
+            if (!active) pointer = MotionEvent.INVALID_POINTER_ID;
+            reportActive(active && isAttachedToWindow());
+        }
+
+        private void reportActive(boolean active) {
+            if (restoring || reportedActive == active || getWidth() <= 0 || getHeight() <= 0) return;
+            send(active ? 10 : 11, 0, 0, 0);
+            reportedActive = active;
+        }
+
+        private void cancelPointer() {
+            pointer = MotionEvent.INVALID_POINTER_ID;
             send(16, 0, 0, 0);
+        }
+
+        @Override protected void onDetachedFromWindow() {
+            pointer = MotionEvent.INVALID_POINTER_ID;
+            reportActive(false);
+            super.onDetachedFromWindow();
+        }
+
+        @Override protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            reportActive(resumed);
         }
 
         @Override public boolean onTouchEvent(MotionEvent event) {
             switch (event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN: send(3, 1, event.getX(), event.getY()); break;
-                case MotionEvent.ACTION_MOVE: send(5, 1, event.getX(), event.getY()); break;
-                case MotionEvent.ACTION_UP: send(4, 1, event.getX(), event.getY()); break;
+                case MotionEvent.ACTION_DOWN:
+                    if (pointer != MotionEvent.INVALID_POINTER_ID) cancelPointer();
+                    pointer = event.getPointerId(0);
+                    send(3, 1, event.getX(), event.getY());
+                    break;
+                case MotionEvent.ACTION_MOVE:
+                    if (pointer == MotionEvent.INVALID_POINTER_ID) break;
+                    if (event.findPointerIndex(pointer) < 0) break;
+                    if (event.getPointerCount() != 1) {
+                        cancelPointer();
+                        break;
+                    }
+                    for (int i = 0; i < event.getHistorySize(); i++) {
+                        send(5, 1, event.getHistoricalX(i), event.getHistoricalY(i));
+                    }
+                    send(5, 1, event.getX(), event.getY());
+                    break;
+                case MotionEvent.ACTION_UP:
+                    if (event.getPointerId(0) != pointer) break;
+                    // A rejected palm can end with a flagged UP instead of ACTION_CANCEL.
+                    if ((event.getFlags() & MotionEvent.FLAG_CANCELED) != 0) {
+                        cancelPointer();
+                    } else {
+                        pointer = MotionEvent.INVALID_POINTER_ID;
+                        int kind = event.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE ? 4 : TOUCH_UP;
+                        send(kind, 1, event.getX(), event.getY());
+                    }
+                    break;
                 case MotionEvent.ACTION_CANCEL:
-                case MotionEvent.ACTION_POINTER_DOWN: send(16, 0, 0, 0); break;
+                    cancelPointer();
+                    break;
+                case MotionEvent.ACTION_POINTER_DOWN:
+                case MotionEvent.ACTION_POINTER_UP:
+                    if (pointer != MotionEvent.INVALID_POINTER_ID && event.findPointerIndex(pointer) >= 0) {
+                        cancelPointer();
+                    }
+                    break;
                 default: break;
             }
             return true;
+        }
+
+        @Override public boolean onHoverEvent(MotionEvent event) {
+            int tool = event.getToolType(0);
+            if (tool == MotionEvent.TOOL_TYPE_MOUSE || tool == MotionEvent.TOOL_TYPE_STYLUS ||
+                tool == MotionEvent.TOOL_TYPE_ERASER) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_HOVER_ENTER:
+                    case MotionEvent.ACTION_HOVER_MOVE: send(5, 0, event.getX(), event.getY()); break;
+                    case MotionEvent.ACTION_HOVER_EXIT: send(17, 0, 0, 0); break;
+                    default: break;
+                }
+            }
+            return super.onHoverEvent(event);
         }
 
         @Override public void onInitializeAccessibilityNodeInfo(AccessibilityNodeInfo info) {
@@ -92,6 +190,8 @@ public final class Lights extends Activity {
         }
 
         @Override public boolean performClick() {
+            if (restoring || !isAttachedToWindow() || getWidth() <= 0 || getHeight() <= 0 ||
+                data.getLong(8) == 0) return false;
             send(14, (int)data.getLong(8), 0, 0);
             super.performClick();
             return true;

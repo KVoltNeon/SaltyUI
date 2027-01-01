@@ -1,0 +1,162 @@
+namespace salty
+
+// Rune Kit Core 4db55851 chart/line.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+priv struct LineSeries {
+    priv name: str
+    priv values: Vec<f32>
+    priv color: Option<u32>
+}
+
+/// Lines share equal-width x bands. Non-finite samples break the line.
+pub struct LineChart {
+    priv key: str
+    priv tracking: bool = false
+    priv formatter: fn(f32) -> str
+    priv title: str = ""
+    priv names: Vec<str> = []
+    priv lines: Vec<LineSeries> = []
+    priv domain: Option<(f32,f32)> = .None
+    priv plot_height: f32 = 160.0
+    priv width: f32 = 2.0
+    priv index: Option<u64> = .None
+    priv cap: Option<u64> = .None
+}
+
+pub fn LineChart.new(key: str) -> LineChart { LineChart { key:key.clone(),formatter:chart_plain } }
+
+pub fn LineChart.label(move chart: LineChart, label: str) -> LineChart {
+    chart.title = label.clone()
+    move chart
+}
+
+pub fn LineChart.labels(move chart: LineChart, labels: [str]) -> LineChart {
+    chart.names.clear()
+    for label in labels { chart.names.push(label.clone()) }
+    move chart
+}
+
+/// Zero hides the axis strip. Band names and the readout keep all labels.
+pub fn LineChart.max_x_labels(move chart: LineChart, max: u64) -> LineChart {
+    chart.cap = .Some(max)
+    move chart
+}
+
+priv fn line_series(name: str, values: [f32], color: Option<u32>) -> LineSeries {
+    let samples: Vec<f32> = []
+    for v in values { samples.push(v) }
+    LineSeries { name:name.clone(),values:move samples,color }
+}
+
+pub fn LineChart.series(move chart: LineChart, name: str, values: [f32]) -> LineChart {
+    chart.lines.push(line_series(name,values,.None))
+    move chart
+}
+
+pub fn LineChart.series_colored(move chart: LineChart, name: str, values: [f32], color: u32) -> LineChart {
+    chart.lines.push(line_series(name,values,.Some(color)))
+    move chart
+}
+
+pub fn LineChart.range(move chart: LineChart, lo: f32, hi: f32) -> LineChart {
+    chart.domain = .Some((lo,hi))
+    move chart
+}
+
+pub fn LineChart.height(move chart: LineChart, h: f32) -> LineChart {
+    if h.is_finite() { chart.plot_height = std.num.max(1.0,h) }
+    move chart
+}
+
+pub fn LineChart.line_width(move chart: LineChart, w: f32) -> LineChart {
+    if w.is_finite() && w > 0.0 { chart.width = w }
+    move chart
+}
+
+pub fn LineChart.format(move chart: LineChart, formatter: fn(f32) -> str) -> LineChart {
+    chart.formatter = formatter
+    move chart
+}
+
+pub fn LineChart.hovered(move chart: LineChart, i: Option<u64>, tracking: bool = false) -> LineChart {
+    chart.tracking = tracking
+    chart.index = i
+    move chart
+}
+
+priv fn line_value(s: LineSeries, i: u64, format: fn(f32) -> str) -> str {
+    chart_show(format,if i < s.values.len() { s.values[i] } else { std.f32.NAN })
+}
+
+priv fn line_item(chart: LineChart, i: u64, format: fn(f32) -> str) -> str {
+    let words = if i < chart.names.len() { chart.names[i].clone() } else { "${i+1}" }
+    words.push(": ")
+    for j in 0..chart.lines.len() {
+        if j > 0 { words.push(", ") }
+        words.push(chart.lines[j].name)
+        words.push(" ")
+        words.push(line_value(chart.lines[j],i,format))
+    }
+    move words
+}
+
+priv fn line_ink(chart: LineChart, j: u64, t: WidgetTheme) -> u32 {
+    if chart.lines[j].color is .Some(ink) { return ink }
+    chart_color(t,j)
+}
+
+priv fn line_point(scale: ChartScale, i: u64, n: u64, v: f32) -> Point {
+    .{ x:chart_x(i,n),y:(1.0-chart_frac(scale,v))*100.0 }
+}
+
+priv fn line_marks(chart: LineChart, scale: ChartScale, n: u64, hovered: Option<u64>, t: WidgetTheme) -> Vec<ChartMark> {
+    let marks: Vec<ChartMark> = []
+    if hovered is .Some(i) { marks.push(.Guide(chart_x(i,n),t.border)) }
+    for j in 0..chart.lines.len() {
+        let ink = line_ink(chart,j,t)
+        for run in chart_runs(chart.lines[j].values) {
+            let points: Vec<Point> = []
+            for i in run.0..run.1 { points.push(line_point(scale,i,n,chart.lines[j].values[i])) }
+            if points.len() == 1 { marks.push(.Dot(points[0],chart.width*2.0,ink)) }
+            else { marks.push(.Line(move points,chart.width,ink)) }
+        }
+        if hovered is .Some(i) && i < chart.lines[j].values.len() && chart.lines[j].values[i].is_finite() {
+            marks.push(.Dot(line_point(scale,i,n,chart.lines[j].values[i]),chart.width*3.5,ink))
+        }
+    }
+    move marks
+}
+
+pub fn LineChart.build(move chart: LineChart, theme: WidgetTheme = .{}) -> El {
+    let format = chart.formatter
+    let n = chart.names.len()
+    let bounds = ChartBounds {}
+    for s in chart.lines {
+        n = std.num.max(n,s.values.len())
+        for v in s.values { chart_extend(mut bounds,v) }
+    }
+    let scale = chart_scale([bounds.lo,bounds.hi],chart.domain)
+    let hovered: Option<u64> = .None
+    if chart.index is .Some(i) && i < n { hovered = .Some(i) }
+    let marks = line_marks(chart,scale,n,hovered,theme)
+    let root = chart_root(chart.key,chart.title)
+    if chart.lines.len() > 1 || hovered.is_some() || chart.tracking {
+        let head = row().named("readout").h(16.0).gap(12.0).align(.Start,.Center)
+        if hovered is .Some(i) && i < chart.names.len() {
+            head.push(chart_text(chart.names[i],theme.muted,theme))
+        }
+        for j in 0..chart.lines.len() {
+            if hovered.is_none() && chart.lines.len() == 1 { continue }
+            let words = chart.lines[j].name.clone()
+            if hovered is .Some(i) {
+                words.push(" ")
+                words.push(line_value(chart.lines[j],i,format))
+            }
+            head.push(chart_key_item(words,line_ink(chart,j,theme),theme))
+        }
+        root.push(move head)
+    }
+    let items: Vec<str> = []
+    for i in 0..n { items.push(line_item(chart,i,format)) }
+    root.child(chart_frame(chart.key,scale,chart.names,move items,chart.plot_height,move marks,true,chart.cap,theme,format))
+}

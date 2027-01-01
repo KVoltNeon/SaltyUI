@@ -1,0 +1,150 @@
+namespace salty
+
+// Rune 4db55851 rune-edit/src/rich_tests.rs and rune/src/el/pills/{tests,inline_image_tests}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+test "Rich spans merge in author order and retain already-flat boundaries" {
+    let runs = flatten_spans([.{start:2,end:5,color:.Some(2)},.{start:0,end:10,color:.Some(1)}])
+    assert runs.len() == 1 && runs[0].start == 0 && runs[0].end == 10 && runs[0].color == .Some(1)
+    let bold = flatten_spans([.{start:0,end:10,color:.Some(1)},.{start:2,end:5,color:.Some(2),weight:.Some(600.0)}])
+    assert bold.len() == 3 && bold[0].end == 2 && bold[2].start == 5
+    assert bold[1].color == .Some(2) && bold[1].weight == .Some(600.0) && bold[2].weight.is_none()
+    let flat = flatten_spans([.{start:0,end:1},.{start:1,end:2},.{start:2,end:2}])
+    assert flat.len() == 2
+}
+
+test "Overlapping spans preserve independent properties across a line break" {
+    let runs = rich_text_runs("a\nbc",[
+        .{start:0,end:4,mono:true,bg:.Some(4),bg_pad:2.0,size:.Some(12.0)},
+        .{start:1,end:3,italic:true,underline:.Some(8),bg:.Some(6)},
+        .{start:2,end:4,size:.Some(14.0)},
+        .{start:2,end:1,color:.Some(9)}],[])
+    assert runs.spans.len() == 4
+    let s = runs.spans[2]
+    assert s.start == 2 && s.end == 3 && s.mono && s.italic && s.size == .Some(14.0)
+    assert s.underline == .Some(8) && s.bg == .Some(6) && s.bg_pad == 0.0 && s.color.is_none()
+    assert runs.spans[3].bg_pad == 2.0 && !runs.spans[3].italic
+}
+
+test "Static pills sort and skip overlaps empty invalid UTF-8 boundaries and overflow" {
+    let body = "ask @code-reviewer about @src/main.rs \u{2014} é"
+    let runs = rich_text_runs(body,[],[
+        .{start:25,end:37,style:.{bg:.Some(2)}},.{start:4,end:18,style:.{fg:.Some(1)}},
+        .{start:5,end:20},.{start:5,end:5},.{start:43,end:44},.{start:0,end:45}])
+    assert runs.pills.len() == 2 && runs.pills[0].start == 4 && runs.pills[1].start == 25
+    assert runs.pills[0].style.fg == .Some(1) && runs.pills[1].style.bg == .Some(2)
+    assert runs.accessible_text == body
+}
+
+test "Replacing spans reapplies pill foreground and preserves independent decorations" {
+    let body = "ask @reviewer to look"
+    let before = rich_text_runs(body,[.{start:0,end:3,weight:.Some(600.0)}],[.{start:4,end:13,style:.{fg:.Some(1)}}])
+    let after = rich_text_runs(body,[.{start:14,end:16,italic:true}],before.pills)
+    assert after.spans.len() == 2 && after.spans[0].color == .Some(1)
+    assert after.spans[0].start == 4 && after.spans[0].end == 13 && after.spans[1].italic
+    let metrics = PillStyle { margin_x:.Some(-1.0),pad_x:.Some(4.0) }
+    let advance = metrics.advances(20.0,true)
+    assert advance.0 > 27.39 && advance.0 < 27.41 && advance.1 == 4.0
+}
+
+test "Inline image substitutes spoken text only and cannot replace a newline" {
+    let body = "solve \u{fffc} now"
+    let runs = rich_text_runs(body,[],[.{start:6,end:9,image_label:.Some("α² + β²")}])
+    assert runs.accessible_text == "solve α² + β² now"
+    assert body[runs.pills[0].start..runs.pills[0].end] == "\u{fffc}"
+    let lines = rich_text_runs("a\nb",[],[.{start:0,end:3,image_label:.Some("x")},
+        .{start:0,end:1,image_label:.Some("")},.{start:2,end:3,image_label:.Some("c")}])
+    assert lines.pills.len() == 2 && lines.accessible_text == "a\nc"
+}
+
+test "Pill foreground affects ink while decorations and fonts retain layout ordinals" {
+    let runs = rich_text_runs("abc",[],[.{start:0,end:3,style:.{fg:.Some(1)}}])
+    assert !runs.spans[0].affects_layout() && layout_spans(runs.spans).is_empty()
+    let layout = layout_spans([.{start:4,end:6,underline:.Some(0)},.{start:2,end:2,italic:true},
+        .{start:1,end:3,bg_pad:2.0},.{start:0,end:2,bg:.Some(1)},.{start:2,end:4,mono:true}])
+    assert layout.len() == 3 && layout[0].start == 4 && layout[1].start == 0
+    assert !layout[0].affects_shaping() && !layout[1].affects_shaping() && layout[2].affects_shaping()
+}
+
+test "Reverse and touching pills retain the first writer across both neighbours" {
+    let runs = rich_text_runs("abcdefgh",[],[.{start:6,end:8},.{start:2,end:4},
+        .{start:3,end:7},.{start:4,end:6,style:.{fg:.Some(7)}},.{start:0,end:2},
+        .{start:4,end:6,style:.{fg:.Some(8)}}])
+    assert runs.pills.len() == 4 && runs.spans.len() == 1
+    for i in 0..4 { assert runs.pills[i].start == i*2 && runs.pills[i].end == i*2+2 }
+    assert runs.spans[0].color == .Some(7)
+}
+
+priv fn word_icon(at: u64) -> InlinePill {
+    InlinePill.inline_icon(at,.{glyph:Icon.new("M0 0 L8 8"),size:8.0,label:"link"})
+}
+
+// rune/src/el/pills/tests.rs: touching_inline_icons_stay_on_their_own_words_line.
+test "Touching inline icons split the word at the next icon in either order" {
+    let body = "see Alpha/Beta here"
+    for (a,b) in [(4u64,10u64),(10u64,4u64)] {
+        let runs = rich_text_runs(body,[],[word_icon(a),word_icon(b),word_icon(4)])
+        assert runs.pills.len() == 2 && runs.spans.is_empty() && runs.accessible_text == body
+        assert runs.pills[0].start == 4 && runs.pills[0].end == 10
+        assert runs.pills[1].start == 10 && runs.pills[1].end == 14
+        assert runs.pills[1].icon is .Some(icon) && icon.extra_width() == 12.0 && icon.label == "link"
+    }
+}
+
+test "Bare icons respect Unicode spaces, scalar boundaries, existing chips and replaced bytes" {
+    let body = "éabxy\u{2003}z"
+    let runs = rich_text_runs(body,[],[InlinePill {start:4,end:6,image_label:.Some("X")},
+        .{start:2,end:4},word_icon(1),word_icon(3),word_icon(4),word_icon(5),word_icon(6),
+        word_icon(0),word_icon(9),word_icon(10)])
+    assert runs.pills.len() == 4 && runs.accessible_text == "éabX\u{2003}z"
+    assert runs.pills[0].end == 2 && runs.pills[3].start == 9 && runs.pills[3].end == 10
+    let icon = InlineIcon {glyph:Icon.new("M0 0 L8 8"),size:-1.0,gap:-3.0}
+    assert icon.extra_width() == 0.0
+}
+
+test "Inline box preparation keeps touching glyph and chip edges in authored order" {
+    let body = "a\nb cd/ef"
+    let runs = rich_text_runs(body,[],[InlinePill {start:0,end:3},
+        InlinePill {start:7,end:9,style:.{margin_x:.Some(0.5),pad_x:.Some(3.25)}},word_icon(4)])
+    let boxes = runs.inline_boxes(body,14.0,1.5)
+    assert boxes.len() == 4 && boxes[0].pill_index() == 1 && boxes[2].pill_index() == 2
+    assert boxes[0].id == 0x4800000000000002 && boxes[1].id == 0x4800000000000003
+    assert boxes[0].width == 18.0 && !boxes[0].keep_with_next && boxes[1].width == 0.0
+    assert boxes[1].index == 7 && boxes[2].index == 7
+    assert boxes[2].keep_with_next && boxes[3].keep_with_prev
+    assert boxes[2].width == 6.0 && boxes[3].width == 6.0
+}
+
+test "Inline replacement reserves scaled height and raised baseline only on the leading box" {
+    let runs = rich_text_runs("x",[],[.{start:0,end:1,image_label:.Some("math"),
+        image_metrics:.{width:9.25,ascent:5.0,descent:2.0,rise:1.5}}])
+    let boxes = runs.inline_boxes("x",12.0,2.0)
+    assert boxes.len() == 2 && boxes[0].width == 18.5 && boxes[0].height == 14.0
+    assert boxes[0].baseline == .Some(13.0) && !boxes[0].keep_with_next
+    assert boxes[1].baseline.is_none() && boxes[1].width == 0.0 && !boxes[1].keep_with_prev
+}
+
+test "a leading chip glyph changes only its opening advance and retains pill ink" {
+    let body = "ask @review"
+    let runs = rich_text_runs(body,[.{start:0,end:11,color:.Some(1),italic:true}],
+        [.{start:4,end:11,leading:.Some(Icon.new("M0 0 L8 8")),
+            style:.{fg:.Some(2),margin_x:.Some(0.0),pad_x:.Some(4.0)}}])
+    let boxes = runs.inline_boxes(body,20.0,2.0)
+    assert boxes.len() == 2 && boxes[0].width == 55.0 && boxes[1].width == 8.0
+    assert boxes[0].keep_with_next && boxes[1].keep_with_prev
+    assert runs.spans.len() == 2 && runs.spans[1].color == .Some(2) && runs.spans[1].italic
+    assert runs.accessible_text == body
+}
+
+test "chip bounds cap radius per line and only positive finite rings survive" {
+    let wide = Rect.new(0.0,0.0,80.0,30.0)
+    let narrow = Rect.new(0.0,0.0,8.0,30.0)
+    let style = PillStyle { bg:.Some(9),radius:.Some(999.0),ring:.Some((7,1.25)) }
+    let chip = style.decoration(wide,2.0,3)
+    assert chip.color == 9 && chip.radius == 15.0
+    assert chip.ring is .Some(edge) && edge.0 == 7 && edge.1 == 2.5
+    assert style.decoration(narrow,2.0,3).radius == 4.0
+    let fallback = PillStyle {}
+    assert fallback.decoration(wide,2.0,3).radius == 10.0 && fallback.decoration(wide,2.0,3).color == 3
+    let invalid = PillStyle { radius:.Some(-1.0),ring:.Some((1,0.0)) }
+    assert invalid.decoration(wide,1.0,3).ring.is_none() && invalid.decoration(wide,1.0,3).radius == 0.0
+}

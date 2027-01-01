@@ -1,0 +1,432 @@
+namespace salty
+
+// Rune Kit Core 4db55851, rune-shell/src/native_view/linux/{plan,wayland_plan}.rs
+// and system_material/mod.rs. MIT copyright 2026 Anomaly, see NOTICE.md.
+
+@derive(Copy, Eq)
+pub enum LinuxBackendKind { X11, Wayland }
+
+@derive(Copy, Eq)
+pub enum LinuxAttachAction {
+    Created,
+    ReusedSameHost,
+    Reparented(u64),
+    Recreated(LinuxBackendKind,u64)
+}
+
+/// Backing lifetime is independent of mapping. Only explicit app occupancy
+/// survives destruction of the host and its platform children.
+pub struct LinuxSlotMachine {
+    priv backend: Option<LinuxBackendKind> = .None
+    priv host: u64 = 0
+    priv mapped: bool = false
+    priv synced: bool = false
+    priv last_pos: Option<(i32,i32)> = .None
+    priv last_input: WaylandInputRegion = .Empty
+    priv occupied: bool = false
+    priv children: u64 = 0
+}
+
+pub fn LinuxSlotMachine.new() -> LinuxSlotMachine { LinuxSlotMachine {} }
+pub fn LinuxSlotMachine.is_backed(s: LinuxSlotMachine) -> bool { s.backend.is_some() }
+pub fn LinuxSlotMachine.in_window(s: LinuxSlotMachine) -> bool { s.is_backed() }
+pub fn LinuxSlotMachine.is_mapped(s: LinuxSlotMachine) -> bool { s.mapped }
+pub fn LinuxSlotMachine.backend_kind(s: LinuxSlotMachine) -> Option<LinuxBackendKind> { s.backend }
+pub fn LinuxSlotMachine.host_id(s: LinuxSlotMachine) -> Option<u64> {
+    if s.is_backed() { .Some(s.host) } else { .None }
+}
+
+pub fn LinuxSlotMachine.attach(mut s: LinuxSlotMachine, kind: LinuxBackendKind, host: u64) -> LinuxAttachAction {
+    let action: LinuxAttachAction = .Created
+    if s.backend is .Some(old) {
+        if old == kind && s.host == host { return .ReusedSameHost }
+        if old == .X11 && kind == .X11 {
+            action = .Reparented(s.host)
+        } else {
+            action = .Recreated(old,s.host)
+            s.children = 0
+        }
+    }
+    s.backend = .Some(kind)
+    s.host = host
+    s.clear_mapping()
+    action
+}
+
+pub fn LinuxSlotMachine.set_mapped(mut s: LinuxSlotMachine, visible: bool) -> bool {
+    if !s.is_backed() || s.mapped == visible { return false }
+    if visible { s.mapped = true } else { s.clear_mapping() }
+    true
+}
+
+pub fn LinuxSlotMachine.detach_any(mut s: LinuxSlotMachine) -> bool {
+    if !s.is_backed() { return false }
+    s.backend = .None
+    s.clear_mapping()
+    s.children = 0
+    true
+}
+
+pub fn LinuxSlotMachine.detach_from(mut s: LinuxSlotMachine, host: u64) -> bool {
+    if host != s.host { return false }
+    s.detach_any()
+}
+
+pub fn LinuxSlotMachine.set_platform_children(mut s: LinuxSlotMachine, count: u64) {
+    if s.is_backed() { s.children = count }
+}
+pub fn LinuxSlotMachine.set_occupied(mut s: LinuxSlotMachine, value: bool) { s.occupied = value }
+pub fn LinuxSlotMachine.is_occupied(s: LinuxSlotMachine) -> bool { s.occupied }
+pub fn LinuxSlotMachine.has_subviews(s: LinuxSlotMachine) -> bool { s.occupied || s.children > 0 }
+pub fn LinuxSlotMachine.supports_tab_focus(s: LinuxSlotMachine) -> bool { s.backend != .Some(.Wayland) }
+pub fn LinuxSlotMachine.takes_tab_focus(s: LinuxSlotMachine) -> bool { s.supports_tab_focus() && s.has_subviews() }
+
+@derive(Copy, Eq)
+pub enum NativeViewPlacement { Above, Under }
+
+/// All incoming bounds and occluders are in physical pixels.
+@derive(Copy)
+pub struct WaylandSlotDraw {
+    pub view_id: u64
+    pub rect: Rect
+    pub clip: Option<Rect> = .None
+    pub self_clipped: bool = false
+    pub inert: bool = false
+    pub placement: NativeViewPlacement = .Above
+}
+
+@derive(Copy, Eq)
+pub enum WaylandHideReason { EmptyRect, PartiallyClipped, Occluded }
+
+@derive(Copy, Eq)
+pub struct WaylandAppliedState {
+    pub view_id: u64
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    pub hit_enabled: bool
+    pub input_clip: Option<(i32,i32)>
+    pub under: bool
+}
+
+@derive(Copy, Eq)
+pub enum WaylandSlotPlan { Visible(WaylandAppliedState), Hidden(WaylandHideReason) }
+
+priv fn finite_slot_rect(r: Rect) -> bool {
+    r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()
+}
+
+priv fn wayland_logical_px(value: f32, scale: f64) -> i32 {
+    let px = (value.to_f64()/scale).to_f32()
+    if !px.is_finite() { return 0 }
+    std.num.clamp(px,-1000000.0,1000000.0).round().to_i32()
+}
+
+/// Self-clipping is an embedder promise to crop the child buffer. Without it
+/// a subsurface that would bleed beyond its parent clip must be hidden.
+pub fn plan_wayland_slot(draw: WaylandSlotDraw, scale: f32, occluders: [Rect] = [],
+                         allow_under: bool = true) -> WaylandSlotPlan {
+    let r = draw.rect
+    if !finite_slot_rect(r) || r.is_empty() { return .Hidden(.EmptyRect) }
+    let visible = r
+    let partial = false
+    if draw.clip is .Some(c) {
+        partial = !finite_slot_rect(c) || c.x > r.x+0.5 || c.y > r.y+0.5 ||
+            c.right() < r.right()-0.5 || c.bottom() < r.bottom()-0.5
+        if partial {
+            if !draw.self_clipped { return .Hidden(.PartiallyClipped) }
+            if !finite_slot_rect(c) || c.is_empty() { return .Hidden(.EmptyRect) }
+            visible = r.intersect(c)
+            if visible.is_empty() { return .Hidden(.EmptyRect) }
+        }
+    }
+    let under = allow_under && draw.placement == .Under
+    if !under && finite_slot_rect(visible) {
+        for occ in occluders {
+            if finite_slot_rect(occ) && !occ.is_empty() && visible.intersects(occ) { return .Hidden(.Occluded) }
+        }
+    }
+    let s = if scale >= 0.001 { scale.to_f64() } else { 0.001f32.to_f64() }
+    let x = wayland_logical_px(visible.x,s)
+    let y = wayland_logical_px(visible.y,s)
+    // Cropped input must end on the rounded far edge, even at fractional scale.
+    // Edges clamp to +/-1,000,000, so i32 subtraction cannot saturate.
+    let w = if partial { wayland_logical_px(visible.right(),s)-x } else { wayland_logical_px(visible.w,s) }
+    let h = if partial { wayland_logical_px(visible.bottom(),s)-y } else { wayland_logical_px(visible.h,s) }
+    if w <= 0 || h <= 0 { return .Hidden(.EmptyRect) }
+    let input_clip: Option<(i32,i32)> = if !under && partial { .Some((w,h)) } else { .None }
+    return .Visible(WaylandAppliedState { view_id:draw.view_id,x,y,w,h,hit_enabled:!under && !draw.inert,input_clip,under })
+}
+
+@derive(Copy, Eq)
+pub enum SystemMaterial { Glass, Popover, Sidebar, Backdrop }
+
+/// Reserve all exact owner matches before recycling same-material views.
+/// Each output indexes the old views, or is None when a new view is needed.
+pub fn assign_material_views(views: [(SystemMaterial,Option<u64>)],
+                             draws: [(SystemMaterial,u64)]) -> Vec<Option<u64>> {
+    let taken = Vec.filled<bool>(views.len(),false)
+    let out = Vec.filled<Option<u64>>(draws.len(),.None)
+    for pass in 0..2 {
+        for i in 0..draws.len() {
+            if out[i].is_some() { continue }
+            for v in 0..views.len() {
+                if taken[v] || views[v].0 != draws[i].0 { continue }
+                if pass == 0 && views[v].1 != .Some(draws[i].1) { continue }
+                taken[v] = true
+                out[i] = .Some(v)
+                break
+            }
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum MaterialMode { Synced, Legacy, Unsynced, Off }
+
+@derive(Copy, Eq)
+pub struct CpuMaterialUpdate {
+    pub active: bool
+    pub rebuild: bool
+}
+
+/// Removing the final element already restores normal painting. Rebuild
+/// fallback fills only when elements remain mounted after deactivation.
+pub fn cpu_material_update(was_active: bool, transparent: bool, found: bool, mode: MaterialMode) -> CpuMaterialUpdate {
+    let active = transparent && found && mode != .Off
+    CpuMaterialUpdate { active,rebuild:if active { !was_active } else { was_active && found } }
+}
+
+pub fn material_sync_flag(changed: bool, mut static_frames: u8) -> Option<bool> {
+    if changed {
+        static_frames = 0
+        return .Some(true)
+    }
+    if static_frames < 255 { static_frames += 1 }
+    if static_frames >= 4 { .Some(false) } else { .None }
+}
+
+@derive(Copy, Eq)
+pub enum WaylandStackAnchor { Parent, Slot(u64) }
+
+@derive(Copy, Eq)
+pub enum WaylandStackOp { PlaceBelow(WaylandStackAnchor), PlaceAbove(WaylandStackAnchor) }
+
+@derive(Copy, Eq)
+pub struct WaylandStackStep {
+    pub index: u64
+    pub op: WaylandStackOp
+}
+
+/// Input is back-to-front paint order. Build both chains outward from
+/// the parent, preserving paint order within each layer.
+pub fn wayland_stack_steps(states: [WaylandAppliedState]) -> Vec<WaylandStackStep> {
+    let steps: Vec<WaylandStackStep> = []
+    let below = WaylandStackAnchor.Parent
+    let i = states.len()
+    while i > 0 {
+        i -= 1
+        if states[i].under {
+            steps.push(WaylandStackStep { index:i, op:.PlaceBelow(below) })
+            below = .Slot(i)
+        }
+    }
+    let above = WaylandStackAnchor.Parent
+    for index in 0..states.len() {
+        if !states[index].under {
+            steps.push(WaylandStackStep { index, op:.PlaceAbove(above) })
+            above = .Slot(index)
+        }
+    }
+    steps
+}
+
+/// Compare mapped subsurfaces in paint order. Only the final draw of each
+/// view counts, even if it is hidden. Occluder lists, when supplied, follow
+/// the original draw indices so earlier duplicates cannot transfer masks.
+/// Rune 4db55851 native_view/{draw,linux/wayland_plan}.rs.
+pub fn shown_matches_wayland_draws(shown: [WaylandAppliedState], draws: [WaylandSlotDraw],
+        scale: f32, allow_under: bool = true, occluders: [Vec<Rect>] = []) -> bool {
+    if occluders.len() != 0 && occluders.len() != draws.len() { return false }
+    let count = 0u64
+    for i in 0..draws.len() {
+        let superseded = false
+        for j in i+1..draws.len() {
+            if draws[j].view_id == draws[i].view_id { superseded = true; break }
+        }
+        if superseded { continue }
+        let plan = if occluders.len() == 0 { plan_wayland_slot(draws[i],scale,[],allow_under) }
+                   else { plan_wayland_slot(draws[i],scale,occluders[i],allow_under) }
+        if plan is .Visible(state) {
+            if count >= shown.len() || shown[count] != state { return false }
+            count += 1
+        }
+    }
+    count == shown.len()
+}
+
+// Rune 4db55851 rune-shell/src/native_view/linux/wayland.rs.
+@derive(Copy, Eq)
+pub enum WaylandInputRegion { Empty, Full, Clip(i32,i32) }
+
+@derive(Copy, Eq)
+pub enum WaylandSlotRequest {
+    Attach
+    DestroySubsurface
+    SetSync
+    SetPosition(i32,i32)
+    SetInput(WaylandInputRegion)
+}
+
+priv fn LinuxSlotMachine.clear_mapping(mut s: LinuxSlotMachine) {
+    s.mapped = false
+    s.synced = false
+    s.last_pos = .None
+    s.last_input = .Empty
+}
+
+/// Plan requests for a live host. Attachment starts synchronized and
+/// stacking must be synchronized even if position and input are unchanged.
+pub fn LinuxSlotMachine.stage_wayland(mut s: LinuxSlotMachine, plan: WaylandSlotPlan,
+                                      restack: bool = false) -> Vec<WaylandSlotRequest> {
+    let requests: Vec<WaylandSlotRequest> = []
+    if s.backend != .Some(.Wayland) { return requests }
+    if plan is .Visible(next) {
+        let input = WaylandInputRegion.Empty
+        if next.hit_enabled {
+            input = .Full
+            if next.input_clip is .Some(size) { input = .Clip(size.0,size.1) }
+        }
+        let newly_attached = !s.mapped
+        let moved = newly_attached || s.last_pos != .Some((next.x,next.y))
+        let changed = newly_attached || s.last_input != input
+        if newly_attached {
+            requests.push(.Attach)
+            s.mapped = true
+            s.synced = true
+        } else if !s.synced && (moved || changed || restack) {
+            requests.push(.SetSync)
+            s.synced = true
+        }
+        if moved {
+            requests.push(.SetPosition(next.x,next.y))
+            s.last_pos = .Some((next.x,next.y))
+        }
+        if changed {
+            requests.push(.SetInput(input))
+            s.last_input = input
+        }
+    } else {
+        if s.mapped { requests.push(.DestroySubsurface) }
+        if s.last_input != .Empty { requests.push(.SetInput(.Empty)) }
+        s.clear_mapping()
+    }
+    requests
+}
+
+/// A true result requests set_desync once after the parent's commit.
+pub fn LinuxSlotMachine.set_desync_if_synced(mut s: LinuxSlotMachine) -> bool {
+    if !s.synced { return false }
+    s.synced = false
+    true
+}
+
+// Rune 4db55851 rune-host/src/window/host/shell_hooks.rs. A single
+// presentsWithTransaction property is shared by every active owner.
+@derive(Copy)
+pub struct PresentFlag {
+    priv moving_on: bool = false
+    priv materials_on: bool = false
+    priv views_on: bool = false
+    priv dots_on: bool = false
+    priv carets_on: bool = false
+    priv live_on: bool = false
+    priv launch_on: bool = false
+    priv resize_on: bool = false
+    priv applied: bool = false
+}
+
+pub fn PresentFlag.new() -> PresentFlag { PresentFlag {} }
+pub fn PresentFlag.written(f: PresentFlag) -> bool { f.applied }
+pub fn PresentFlag.has_non_live_window_transaction(f: PresentFlag) -> bool {
+    f.moving_on || f.launch_on || f.resize_on
+}
+
+priv fn PresentFlag.write(mut f: PresentFlag) -> Option<bool> {
+    let on = f.has_non_live_window_transaction() || f.materials_on || f.views_on ||
+        f.dots_on || f.carets_on || f.live_on
+    if on == f.applied { return .None }
+    f.applied = on
+    .Some(on)
+}
+
+pub fn PresentFlag.moving(mut f: PresentFlag, on: bool) -> Option<bool> { f.moving_on = on; f.write() }
+pub fn PresentFlag.materials(mut f: PresentFlag, on: bool) -> Option<bool> { f.materials_on = on; f.write() }
+pub fn PresentFlag.native_views(mut f: PresentFlag, on: bool) -> Option<bool> { f.views_on = on; f.write() }
+pub fn PresentFlag.dot_cycles(mut f: PresentFlag, on: bool) -> Option<bool> { f.dots_on = on; f.write() }
+pub fn PresentFlag.carets(mut f: PresentFlag, on: bool) -> Option<bool> { f.carets_on = on; f.write() }
+pub fn PresentFlag.live(mut f: PresentFlag, on: bool) -> Option<bool> { f.live_on = on; f.write() }
+pub fn PresentFlag.launch(mut f: PresentFlag, on: bool) -> Option<bool> { f.launch_on = on; f.write() }
+pub fn PresentFlag.sync_resize(mut f: PresentFlag, on: bool) -> Option<bool> { f.resize_on = on; f.write() }
+pub fn PresentFlag.apply_sync_resize(mut f: PresentFlag, has_surface: bool, on: bool) -> Option<bool> {
+    if on && !has_surface { return .None }
+    f.sync_resize(on)
+}
+
+pub fn materials_require_sync(mode: MaterialMode, active: bool, has_host: bool, has_shown: bool,
+                              static_frames: u8, flag: PresentFlag) -> bool {
+    if flag.written() { return true }
+    if !active { return has_shown }
+    mode == .Unsynced || !has_host || static_frames < 4
+}
+
+pub fn materials_require_quiet_sync(mode: MaterialMode, active: bool, has_host: bool, has_shown: bool,
+        static_frames: u8, flag: PresentFlag, draws_match: bool, ignore_live_resize: bool) -> bool {
+    if !ignore_live_resize {
+        return materials_require_sync(mode,active,has_host,has_shown,static_frames,flag)
+    }
+    if flag.has_non_live_window_transaction() { return true }
+    if !active { return has_shown }
+    mode == .Unsynced || !has_host || !draws_match
+}
+
+pub fn MaterialMode.resolve_with(mode: MaterialMode, material: SystemMaterial,
+                                 has_glass: bool, has_backdrop: bool) -> SystemMaterial {
+    if material == .Glass && (mode == .Legacy || !has_glass) { return .Popover }
+    if material == .Backdrop && (mode == .Legacy || !has_backdrop) { return .Popover }
+    material
+}
+
+/// A transactional present arms one end-of-turn CATransaction flush.
+/// Resize and launch own their own flush and cancel any deferred one.
+@derive(Copy, Eq)
+pub enum DeferredTxFlush { Idle, Armed }
+
+@derive(Copy, Eq)
+pub enum DeferredTxFlushEvent {
+    Presented { transactional: bool, resizing: bool, launch_waiting: bool }
+    TurnEnding
+    Reset
+}
+
+@derive(Copy, Eq)
+pub enum DeferredTxFlushEffect { Flush }
+
+pub fn DeferredTxFlush.step(mut state: DeferredTxFlush, event: DeferredTxFlushEvent) -> Option<DeferredTxFlushEffect> {
+    match event {
+        .Presented { transactional, resizing, launch_waiting } => {
+            if resizing || launch_waiting { state = .Idle }
+            else if transactional { state = .Armed }
+        }
+        .Reset => { state = .Idle }
+        .TurnEnding => {
+            if state == .Armed {
+                state = .Idle
+                return .Some(.Flush)
+            }
+        }
+    }
+    .None
+}

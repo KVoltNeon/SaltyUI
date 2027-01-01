@@ -1,0 +1,248 @@
+namespace salty
+
+// Ported cases from Rune 4db55851 rune-media-av/video/{tests,clock_tests}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+test "virtual time loops rates and seeks" {
+    let v = VideoPlayback.new(1.0,0.25)
+    v.play()
+    v.set_looping(true)
+    v.set_rate(2.0)
+    v.advance_virtual(0.0)
+    v.advance_virtual(0.6)
+    assert (v.time()-0.2).abs() < 0.000000001 && v.state() == .Playing
+    v.seek(0.75)
+    v.advance_virtual(5.0)
+    assert v.time() == 0.75
+    v.advance_virtual(5.1)
+    assert (v.time()-0.95).abs() < 0.000000001
+    v.pause()
+    v.advance_virtual(9.0)
+    assert (v.time()-0.95).abs() < 0.000000001
+}
+
+test "video reaches end once and replay resets the clock" {
+    let v = VideoPlayback.new(1.0)
+    assert v.state() == .Ready && v.rate() == 1.0
+    v.play()
+    v.advance_virtual(10.0)
+    v.advance_virtual(10.5)
+    assert v.time() == 0.5
+    v.advance_virtual(11.25)
+    assert v.time() == 1.0 && v.state() == .Ended
+    v.pause()
+    assert v.state() == .Ended
+    v.play()
+    assert v.is_seeking() && v.time() == 0.0
+    v.advance_virtual(20.0)
+    assert !v.is_seeking() && v.time() == 0.0
+    v.advance_virtual(19.0)
+    v.advance_virtual(19.5)
+    assert v.time() == 0.5
+}
+
+test "video clamps valid rates and ignores nonfinite ticks" {
+    let v = VideoPlayback.new(std.f64.NAN,-1.0)
+    assert v.frame_time() == 0.5f64/30.0
+    v.set_rate(0.0000000000000000000001)
+    assert v.rate() == 0.01
+    v.set_rate(1000.0)
+    v.play()
+    v.advance_virtual(2.0)
+    for invalid in [0.0f32,-2.0,std.f32.NAN,std.f32.INFINITY] { v.set_rate(invalid) }
+    v.advance_virtual(std.f64.INFINITY)
+    v.advance_virtual(3.0)
+    assert v.rate() == 64.0 && v.time() == 64.0
+    v.set_rate(2.0)
+    v.advance_virtual(5.0)
+    v.advance_virtual(5.5)
+    assert v.time() == 65.0
+    v.seek(std.f64.NAN)
+    v.advance_virtual(std.f64.NAN)
+    assert v.time() == 0.0 && v.is_seeking()
+}
+
+// Supply the rgbw.mp4 timestamps manually. Only the clock and decode targets
+// are under test, independent of the decoder and the presentation surface.
+test "video step walks four frame timestamps and clamps both ends" {
+    let v = VideoPlayback.new(1.0,0.25)
+    assert v.presented_time().is_none()
+    v.present(0.0)
+    v.step(-1)
+    assert !v.is_seeking()
+    for pts in [0.25f64,0.5,0.75] {
+        v.step(1)
+        assert v.is_seeking()
+        v.advance_virtual(0.0)
+        assert v.time() == pts+0.125 && v.frame_time() == v.time()
+        assert v.presented_time() == .Some(pts-0.25)
+        v.present(pts)
+    }
+    v.step(10)
+    assert !v.is_seeking()
+    v.step(-2)
+    v.advance_virtual(0.0)
+    assert v.time() == 0.375
+    v.seek(0.6)
+    v.advance_virtual(0.0)
+    v.present(0.5)
+    assert v.time() == 0.6 && v.presented_time() == .Some(0.5)
+    v.play()
+    v.step(1)
+    v.advance_virtual(0.5)
+    assert v.time() == 0.875 && v.state() == .Ready
+}
+
+test "video coalesces and cancels steps and prioritizes pending seeks" {
+    let v = VideoPlayback.new(1.0,0.25)
+    v.present(0.0)
+    v.step(2)
+    v.step(-2)
+    assert !v.is_seeking()
+    v.step(2)
+    v.play()
+    assert !v.is_seeking()
+    v.step(0)
+    assert v.state() == .Ready
+    v.seek(0.49)
+    v.step(1)
+    assert v.time() == 0.625 && v.is_seeking()
+    v.step(-1)
+    v.advance_virtual(1.0)
+    assert v.time() == 0.375 && !v.is_seeking()
+    v.step(1)
+    v.step(2)
+    v.advance_virtual(1.0)
+    assert v.time() == 0.875
+}
+
+test "video mute preserves gain and never enables video-only sound" {
+    let v = VideoPlayback.new(1.0)
+    assert v.muted() && v.volume() == 1.0
+    v.set_volume(0.25)
+    v.set_muted(false)
+    v.set_volume(std.f32.NAN)
+    v.set_volume(std.f32.INFINITY)
+    assert !v.muted() && v.volume() == 0.25
+    v.play()
+    v.advance_virtual(0.0)
+    v.set_muted(true)
+    v.advance_virtual(1.0)
+    v.play()
+    assert v.muted() && v.volume() == 0.25
+    v.set_volume(-0.5)
+    assert v.volume() == 0.0
+    let silent = VideoPlayback.new(1.0,0.25,true)
+    silent.set_muted(false)
+    silent.set_volume(2.0)
+    assert silent.muted() && silent.volume() == 1.0
+}
+
+test "live video ignores finite metadata, seeking, stepping, looping and replay" {
+    let v = VideoPlayback.new(42.0,0.25,false,true)
+    assert v.duration().is_none()
+    v.set_looping(true)
+    v.play()
+    v.advance_virtual(0.0)
+    v.seek(10.0)
+    v.seek_fast(10.0)
+    v.step(1)
+    assert !v.is_seeking() && v.state() == .Playing
+    v.advance_virtual(45.0)
+    assert v.time() == 45.0
+    v.pause()
+    assert !v.observe(46.0,true)
+    v.play()
+    assert v.state() == .Ended && v.time() == 46.0 && !v.is_seeking()
+}
+
+test "finite source observation restarts only playing loops" {
+    let v = VideoPlayback.new(4.0)
+    assert v.duration() == .Some(4.0)
+    v.seek_fast(1.25)
+    assert v.is_seeking() && v.time() == 1.25
+    v.advance_virtual(0.0)
+    v.set_looping(true)
+    assert !v.observe(5.0,true) && v.time() == 4.0 && v.state() == .Ready
+    v.play()
+    assert v.observe(4.0,true) && v.time() == 0.0 && v.state() == .Playing
+    v.set_looping(false)
+    assert !v.observe(4.0,true) && v.state() == .Ended
+}
+
+// Rune 4db55851 rune-media-surface/src/frame/display_tests.rs.
+test "video surface applies coded crop and sample aspect before rotation" {
+    let .Ok(base) = DisplayGeometry.from_coded(1440,1088) else { assert false; return }
+    let .Ok(cropped) = base.with_crop_insets(0,0,0,8) else { assert false; return }
+    let .Ok(sar) = SampleAspect.new(8,6) else { assert false; return }
+    assert sar.num() == 4 && sar.den() == 3
+    let portrait = cropped.with_sar(sar).with_rotation(.Deg90)
+    assert portrait.coded_size() == (1440,1088)
+    assert portrait.unrotated_display_size() == (1920,1080)
+    assert portrait.display_size() == (1080,1920)
+    assert portrait.display_aspect() == 9.0f64/16.0
+    assert portrait.with_rotation(.Deg180).display_size() == (1920,1080)
+    let (x,y,w,h) = portrait.crop_uv_rect()
+    assert x == 0.0 && y == 0.0 && w == 1.0 && h == 1080.0f32/1088.0
+    assert base.display_size() == (1440,1088)
+}
+
+test "video surface rejects overflow and keeps precise aspect despite rounded width" {
+    assert DisplayGeometry.from_coded(16385,1) is .Err(.InvalidCodedSize(16385,1))
+    assert SampleAspect.new(0,1) is .Err(.InvalidSampleAspect(0,1))
+    let .Ok(g) = DisplayGeometry.from_coded(3,2) else { assert false; return }
+    assert g.with_crop_insets(std.u32.MAX,0,1,0) is .Err(.InvalidCrop(_,_,_))
+    assert g.with_crop_insets(1,0,2,0) is .Err(.InvalidCrop(_,_,_))
+    let .Ok(sar) = SampleAspect.new(1,2) else { assert false; return }
+    assert g.with_sar(sar).display_size() == (2,2)
+    assert g.with_sar(sar).display_aspect() == 0.75
+}
+
+test "CPU frames validate chroma dimensions and both plane lengths before borrowing rows" {
+    let odd = ByteFrame { width:15,height:8,format:.Nv12Video,plane0:[] }
+    assert VideoFrame.from_bytes(move odd,1) is .Err(.OddBiplanarDimensions(.Nv12Video,15,8))
+    let short = ByteFrame { width:8,height:8,format:.Bgra,plane0:Vec.filled<u8>(10,0) }
+    assert VideoFrame.from_bytes(move short,2) is .Err(.PlaneLengthMismatch(0,256,10))
+    let missing = ByteFrame { width:2,height:2,format:.P010Full,plane0:Vec.filled<u8>(8,0) }
+    assert VideoFrame.from_bytes(move missing,3) is .Err(.PlaneLengthMismatch(1,4,0))
+    let bytes = ByteFrame { width:2,height:2,format:.Nv12Video,plane0:[1,2,3,4],plane1:[5,6] }
+    let .Ok(f) = VideoFrame.from_bytes(move bytes,4) else { assert false; return }
+    assert f.id() == 4 && f.byte_size() == 6 && f.stride_bytes() == 2
+    assert f.plane0_row(1)[0] == 3 && f.plane0_row(2).len() == 0
+    let .Ok(other) = DisplayGeometry.from_coded(4,2) else { assert false; return }
+    assert f.display_geometry(other) is .Err(.CodedSizeMismatch(2,2,4,2))
+}
+
+test "surface borrows only active row bytes and rejects malformed replacements" {
+    let s = NativeSurface {}
+    let padded = ByteFrame { width:3,height:2,format:.Bgra,plane0:Vec.filled<u8>(28,1) }
+    padded.plane0[12] = 99
+    padded.plane0[16] = 42
+    assert s.push_strided_bytes(move padded,16,7) is .Ok(_)
+    let .Some(f) = s.latest_video_frame() else { assert false; return }
+    assert f.as_bytes().is_none() && f.stride_bytes() == 16
+    assert f.plane0_row(0).len() == 12 && f.plane0_row(1)[0] == 42
+    assert f.as_strided_bytes().plane0[12] == 99
+    let short = ByteFrame { width:3,height:2,format:.Bgra,plane0:Vec.filled<u8>(27,0) }
+    assert s.push_strided_bytes(move short,16,8) is .Err("video plane length does not match dimensions")
+    let overflow = ByteFrame { width:1,height:2,format:.Bgra,plane0:[] }
+    assert s.push_strided_bytes(move overflow,std.u64.MAX,9) is .Err("video plane byte length overflow")
+    assert s.latest_video_frame() is .Some(old) && old.id() == 7
+    let tight = ByteFrame { width:1,height:1,format:.Rgbx,plane0:[1,2,3,4] }
+    assert s.push_strided_bytes(move tight,4,10) is .Ok(_)
+    assert s.latest_video_frame() is .Some(next) && next.as_bytes() is .Some(_)
+    let extra = ByteFrame { width:1,height:1,format:.Rgbx,plane0:[1,2,3,4,5] }
+    assert s.push_strided_bytes(move extra,4,11) is .Ok(_)
+    assert s.latest_video_frame() is .Some(last) && last.as_bytes().is_none()
+    s.clear()
+    assert s.latest_video_frame().is_none()
+}
+
+test "surface accepts packed NV12 but rejects strided biplanar input" {
+    let s = NativeSurface {}
+    let packed = ByteFrame { width:2,height:2,format:.Nv12Full,plane0:[1,2,3,4],plane1:[5,6] }
+    assert s.push_bytes(move packed,5) is .Ok(_)
+    let invalid = ByteFrame { width:2,height:2,format:.Nv12Full,plane0:[] }
+    assert s.push_strided_bytes(move invalid,2,6) is .Err("strided byte frames require a single-plane packed format")
+    let .Some(f) = s.latest_video_frame() else { assert false; return }
+    assert f.id() == 5 && f.as_bytes() is .Some(data) && data.plane1[1] == 6
+}

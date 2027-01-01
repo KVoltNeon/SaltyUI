@@ -6,6 +6,8 @@ This is an engineering preview. A successful build, an executed host test, a mod
 
 Use `python -B tools/check_changed.py --plan` and `python -B tools/check_changed.py --run` while editing. Use `--base REF` to include committed changes since a revision or `--paths FILE ...` to select specific inputs. Add `--gui` for matched desktop interactions.
 
+For shorter output add `--brief` to either command. Check selection, ordering rules and exit codes stay the same. With `--run`, the runner replaces `build/checks.log` with the full plan and command output and shows a bounded failure excerpt. Read the log for warnings or skipped prerequisites before the next run. Omit `--brief` for streaming output.
+
 The optional source inventory and timing reports read their original inputs from Git history. In a shallow clone, run `git fetch origin tag v0.3.0 tag v0.4.0` before running these reports or the integration suite. Building the framework and running `blood test` need neither tag.
 
 Run integration once on the release sources with BLOOD 0.0.27. On Windows use an unobstructed 96 DPI desktop.

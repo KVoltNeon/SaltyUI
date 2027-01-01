@@ -1,0 +1,299 @@
+namespace salty
+
+// Rune Kit 4db55851 ansi_log/palette.rs and parser/sgr.rs,
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+pub enum AnsiColor { Indexed(u8), Rgb(u8,u8,u8) }
+
+@derive(Copy, Eq)
+pub enum AnsiUnderline { None, Single, Double }
+
+/// SGR attributes carried across input chunks and line breaks.
+@derive(Copy, Eq)
+pub struct AnsiStyle {
+    pub fg: Option<AnsiColor> = .None
+    pub bg: Option<AnsiColor> = .None
+    pub underline_color: Option<AnsiColor> = .None
+    pub bold: bool = false
+    pub dim: bool = false
+    pub italic: bool = false
+    pub underline: AnsiUnderline = .None
+    pub overline: bool = false
+    pub strikethrough: bool = false
+    pub inverse: bool = false
+    pub hidden: bool = false
+}
+
+pub fn AnsiStyle.is_default(style: AnsiStyle) -> bool { style == AnsiStyle {} }
+
+// Advancing past the final field distinguishes exhaustion from a trailing empty field.
+priv fn sgr_number(params: [u8], mut pos: u64, separator: u8) -> Option<u32> {
+    let value = 0u32
+    let valid = pos < params.len() && params[pos] != separator
+    while pos < params.len() && params[pos] != separator {
+        let b = params[pos]
+        if b < 48 || b > 57 { valid = false }
+        else { value = std.num.min(65535u32,value*10+b.to_u32()-48) }
+        pos += 1
+    }
+    pos += 1
+    if valid { .Some(value) } else { .None }
+}
+
+priv fn sgr_color(params: [u8], mut pos: u64, separator: u8) -> Option<AnsiColor> {
+    let mode = sgr_number(params,mut pos,separator) ?? 0
+    if mode == 5 {
+        let index = sgr_number(params,mut pos,separator) ?? 256
+        if index <= 255 { return .Some(.Indexed(index.to_u8())) }
+    }
+    if mode != 2 { return .None }
+    // Consume three fields even on failure. A bad channel must never become a style code.
+    let r = sgr_number(params,mut pos,separator) ?? 256
+    let g = sgr_number(params,mut pos,separator) ?? 256
+    let b = sgr_number(params,mut pos,separator) ?? 256
+    if separator == 58 && pos <= params.len() {
+        // With four or more fields the first is a possibly empty color space.
+        r = g
+        g = b
+        b = sgr_number(params,mut pos,separator) ?? 256
+    }
+    if r > 255 || g > 255 || b > 255 { return .None }
+    .Some(.Rgb(r.to_u8(),g.to_u8(),b.to_u8()))
+}
+
+priv fn sgr_set_color(mut style: AnsiStyle, code: u32, color: Option<AnsiColor>) {
+    if color.is_none() { return }
+    match code {
+        38 => { style.fg = color }
+        48 => { style.bg = color }
+        58 => { style.underline_color = color }
+        _ => {}
+    }
+}
+
+priv fn sgr_colon(mut style: AnsiStyle, segment: [u8]) {
+    let pos = 0u64
+    let code = sgr_number(segment,mut pos,58) ?? 0
+    if code == 4 {
+        let kind = sgr_number(segment,mut pos,58) ?? 1
+        match kind {
+            0 => { style.underline = .None }
+            2 => { style.underline = .Double }
+            1 | 3 | 4 | 5 => { style.underline = .Single }
+            _ => {}
+        }
+    } else if code == 38 || code == 48 || code == 58 {
+        sgr_set_color(mut style,code,sgr_color(segment,mut pos,58))
+    }
+}
+
+priv fn ansi_sgr(mut style: AnsiStyle, params: [u8]) {
+    let pos = 0u64
+    while pos <= params.len() {
+        let start = pos
+        let number = sgr_number(params,mut pos,59)
+        if number.is_none() {
+            let i = start
+            while i < pos-1 && params[i] != 58 { i += 1 }
+            if i < pos-1 {
+                sgr_colon(mut style,params[start..pos-1])
+                continue
+            }
+        }
+        let code = number ?? 0
+        match code {
+            0 => { style = AnsiStyle {} }
+            1 => { style.bold = true }
+            2 => { style.dim = true }
+            3 => { style.italic = true }
+            4 => { style.underline = .Single }
+            7 => { style.inverse = true }
+            8 => { style.hidden = true }
+            9 => { style.strikethrough = true }
+            21 => { style.underline = .Double }
+            22 => { style.bold = false; style.dim = false }
+            23 => { style.italic = false }
+            24 => { style.underline = .None }
+            27 => { style.inverse = false }
+            28 => { style.hidden = false }
+            29 => { style.strikethrough = false }
+            38 | 48 | 58 => { sgr_set_color(mut style,code,sgr_color(params,mut pos,59)) }
+            39 => { style.fg = .None }
+            49 => { style.bg = .None }
+            53 => { style.overline = true }
+            55 => { style.overline = false }
+            59 => { style.underline_color = .None }
+            _ => {
+                if code >= 30 && code <= 37 { style.fg = .Some(.Indexed((code-30).to_u8())) }
+                if code >= 40 && code <= 47 { style.bg = .Some(.Indexed((code-40).to_u8())) }
+                if code >= 90 && code <= 97 { style.fg = .Some(.Indexed((code-90+8).to_u8())) }
+                if code >= 100 && code <= 107 { style.bg = .Some(.Indexed((code-100+8).to_u8())) }
+            }
+        }
+    }
+}
+
+/// SaltyUI rich spans use packed sRGB RGBA ink. The first sixteen slots are
+/// supplied by the theme, while extended xterm colors are theme independent.
+pub struct AnsiPalette {
+    pub colors: [u32;16]
+    pub default_fg: u32
+    pub default_bg: u32
+    pub dim_alpha: f32 = 0.62
+}
+
+pub fn AnsiPalette.xterm_rgb(index: u8) -> Option<(u8,u8,u8)> {
+    if index < 16 { return .None }
+    if index >= 232 {
+        let v = 8u8+(index-232)*10
+        return .Some((v,v,v))
+    }
+    let cube = [0u8,95,135,175,215,255]
+    let v = index.to_u64()-16
+    .Some((cube[v/36],cube[(v/6)%6],cube[v%6]))
+}
+
+priv fn ansi_rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r.to_u32()<<24) | (g.to_u32()<<16) | (b.to_u32()<<8) | 255
+}
+
+pub fn AnsiPalette.resolve_index(p: AnsiPalette, index: u8) -> u32 {
+    if AnsiPalette.xterm_rgb(index) is .Some(rgb) {
+        let (r,g,b) = rgb
+        return ansi_rgb(r,g,b)
+    }
+    p.colors[index.to_u64()]
+}
+
+pub fn AnsiPalette.resolve(p: AnsiPalette, color: AnsiColor) -> u32 {
+    match color {
+        .Indexed(index) => p.resolve_index(index)
+        .Rgb(r,g,b) => ansi_rgb(r,g,b)
+    }
+}
+
+pub struct AnsiResolved {
+    pub spans: Vec<RichSpan> = []
+    pub strikes: Vec<(u64,u64,Option<u32>)> = []
+    pub overlines: Vec<(u64,u64,Option<u32>)> = []
+    pub double_underlines: Vec<(u64,u64,Option<u32>)> = []
+}
+
+pub fn AnsiResolved.entry_count(out: AnsiResolved) -> u64 {
+    out.spans.len()+out.strikes.len()+out.overlines.len()+out.double_underlines.len()
+}
+
+pub fn AnsiResolved.is_empty(out: AnsiResolved) -> bool { out.entry_count() == 0 }
+
+priv fn ansi_append_runs(mut out: AnsiResolved, runs: [AnsiRun], offset: u64,
+    p: AnsiPalette, bold: f32, mut remaining: u64) {
+    let weight: f32 = if bold.is_finite() { std.num.clamp(bold,100.0,900.0) } else { 600.0 }
+    let dim: f32 = if p.dim_alpha.is_finite() { std.num.clamp(p.dim_alpha,0.0,1.0) } else { 0.62 }
+    for run in runs {
+        if remaining == 0 { break }
+        let s = run.style
+        if run.start >= run.end || s.is_default() { continue }
+        let start = offset.saturating_add(run.start)
+        let end = offset.saturating_add(run.end)
+        let span = RichSpan { start,end,italic:s.italic }
+        if s.fg is .Some(c) { span.color = .Some(p.resolve(c)) }
+        if s.bg is .Some(c) { span.bg = .Some(p.resolve(c)) }
+        if s.inverse {
+            let fg = span.color ?? p.default_fg
+            span.color = .Some(span.bg ?? p.default_bg)
+            span.bg = .Some(fg)
+        }
+        if s.dim {
+            let fg = span.color ?? p.default_fg
+            span.color = .Some((fg & 0xffffff00) | ((fg & 255).to_f32()*dim).round().to_u32())
+        }
+        if s.hidden { span.color = .Some(0) }
+        if s.bold { span.weight = .Some(weight) }
+        let ul = span.color
+        if s.underline_color is .Some(c) { ul = .Some(p.resolve(c)) }
+        if s.underline == .Single { span.underline = .Some(ul ?? p.default_fg) }
+        if span.color.is_some() || span.bg.is_some() || s.bold || s.italic || span.underline.is_some() {
+            out.spans.push(span)
+            remaining -= 1
+        }
+        if s.underline == .Double && remaining > 0 {
+            out.double_underlines.push((start,end,ul))
+            remaining -= 1
+        }
+        if s.strikethrough && remaining > 0 {
+            out.strikes.push((start,end,span.color))
+            remaining -= 1
+        }
+        if s.overline && remaining > 0 {
+            out.overlines.push((start,end,span.color))
+            remaining -= 1
+        }
+    }
+}
+
+// Scale both Oklab axes together to retain hue while mapping bright slots into gamut.
+priv fn ansi_bright(color: u32, dark: bool) -> u32 {
+    let (l,a,b) = to_oklab(color)
+    let chroma = (a*a+b*b).sqrt()
+    let scale = if chroma > 0.0 { std.num.min(1.18f32,0.24/chroma) } else { 0.0 }
+    let light = if dark { std.num.clamp(l+0.08,0.68,0.92) } else { std.num.clamp(l-0.06,0.30,0.52) }
+    ink_toward(light,a*scale,b*scale,light,0.0)
+}
+
+/// Normal and bright chromatic slots share the kit's body text contrast floor.
+pub fn AnsiPalette.from_kit(k: SeededPalette) -> AnsiPalette {
+    let t = k.theme
+    let bg = ink_over(t.surface,t.canvas)
+    let floor = text_floors(k).0
+    let surfaces = ink_surfaces([t.surface,t.canvas,k.layer_01])
+    let light = to_oklab(t.text).0
+    let l = if k.dark { std.num.clamp(light-0.14,0.64,0.84) } else { std.num.clamp(light+0.28,0.40,0.54) }
+    let chroma = if k.dark { 0.13f32 } else { 0.14 }
+    let colors = [0u32;16]
+    colors[0] = ink_over(if k.dark { t.canvas } else { k.text_strong },bg)
+    colors[7] = ink_over(if k.dark { t.text } else { k.layer_03 },bg)
+    colors[8] = ink_over(t.muted,bg)
+    colors[15] = if k.dark { contrast_mix(ink_over(k.text_strong,bg),0xffffffff,0.35) } else { 0xffffffff }
+    let accents = [k.danger.fg,k.success.fg,k.warning.fg,k.info.fg,
+        neutral_ink(l,chroma,320.0,1.0).0,neutral_ink(l,chroma,195.0,1.0).0]
+    for i in 0..accents.len() {
+        let normal = hold_ink(ink_over(accents[i],bg),bg,surfaces,floor)
+        colors[i+1] = normal
+        colors[i+9] = hold_ink(ansi_bright(normal,k.dark),bg,surfaces,floor)
+    }
+    AnsiPalette { colors,default_fg:k.roles.code ?? t.text,default_bg:bg }
+}
+
+pub fn AnsiPalette.neutral(dark: bool) -> AnsiPalette {
+    AnsiPalette.from_kit(SeededPalette.neutral(dark))
+}
+
+pub fn AnsiPalette.with_color(p: AnsiPalette, index: u8, color: u32) -> AnsiPalette {
+    let next = p.clone()
+    if index < 16 { next.colors[index.to_u64()] = color }
+    move next
+}
+
+pub fn AnsiPalette.with_dim_alpha(p: AnsiPalette, alpha: f32) -> AnsiPalette {
+    let next = p.clone()
+    if alpha.is_finite() { next.dim_alpha = std.num.clamp(alpha,0.0,1.0) }
+    move next
+}
+
+pub fn AnsiPalette.with_colors(p: AnsiPalette, colors: [u32;16]) -> AnsiPalette {
+    let next = p.clone()
+    next.colors = colors.clone()
+    move next
+}
+
+pub fn AnsiPalette.with_default_fg(p: AnsiPalette, color: u32) -> AnsiPalette {
+    let next = p.clone()
+    next.default_fg = color
+    move next
+}
+
+pub fn AnsiPalette.with_default_bg(p: AnsiPalette, color: u32) -> AnsiPalette {
+    let next = p.clone()
+    next.default_bg = color
+    move next
+}

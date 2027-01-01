@@ -8,11 +8,20 @@ pub struct Work<T> {
 
 pub enum WorkState<T> { Pending, Ready { value: T }, Cancelled, Finished }
 
+/// Whether delivery is still outstanding. A queued reply remains available
+/// to poll or wait, but is no longer pending.
+pub fn Work.is_pending<T: std.Portable>(w: Work<T>) -> bool {
+    !w.stop.is_cancelled() && w.output.len() == 0 && !w.output.is_closed()
+}
+
 /// Cancellation wins over an unread result. The worker should check its
 /// CancelSource between chunks and return promptly when cancellation is set.
 pub fn Work.cancel<T: std.Portable>(w: Work<T>) {
     w.stop.cancel()
     w.output.close()
+    // Closing preserves buffered values. Discard the one possible reply now,
+    // after closing has excluded all later sends.
+    let _ = w.output.try_recv()
 }
 
 /// Wait for at most timeout_ns. Desktop event handlers should use poll instead.
@@ -43,10 +52,10 @@ pub fn with_work<T: std.Portable, R>(
     let work = Work<T> { stop: std.tasks.CancelSource.new(), output: std.sync.Channel.new<T>(1) }
     let result = scope {
         let task = fork {
-            if !work.stop.is_cancelled() {
-                let value = compute(work.stop)
-                if !work.stop.is_cancelled() { let _ = work.output.try_send(move value) }
-            }
+            // Like Rune spawn_reply, dropping the receiver suppresses delivery
+            // but does not skip a submitted job. It may start already cancelled.
+            let value = compute(work.stop)
+            if !work.stop.is_cancelled() { let _ = work.output.try_send(move value) }
             work.output.close()
         }
         let r = consume(work)

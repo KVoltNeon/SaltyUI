@@ -1,0 +1,205 @@
+namespace salty
+
+// Adapted from Rune 4db55851 rune-base64/tests/rfc4648.rs (MIT, see NOTICE.md).
+priv fn base64_vector(engine: Base64, raw: [u8], expected: str) {
+    let encoded = Vec.filled<u8>(expected.len()+2,170)
+    let decoded = Vec.filled<u8>(raw.len()+2,204)
+    assert engine.encoded_len(raw.len()) == .Some(expected.len())
+    assert engine.encode(raw) == expected
+    assert Base64.decoded_len_estimate(expected.len()) >= raw.len()
+    assert engine.encode_slice(raw,mut encoded) == .Written(expected.len())
+    for i in 0..expected.len() { assert encoded[i] == expected.byte(i) }
+    assert encoded[expected.len()] == 170 && encoded[expected.len()+1] == 170
+    assert engine.decode_slice(expected,mut decoded) == .Written(raw.len())
+    for i in 0..raw.len() { assert decoded[i] == raw[i] }
+    assert decoded[raw.len()] == 204 && decoded[raw.len()+1] == 204
+}
+
+test "Base64 section 10 vectors and binary alphabet differences in four engines" {
+    let binary = [251u8,255]
+    for url in [false,true] {
+        for pad in [false,true] {
+            let engine = Base64 {url_safe:url,pad}
+            base64_vector(engine,"","")
+            base64_vector(engine,"f",if pad { "Zg==" } else { "Zg" })
+            base64_vector(engine,"fo",if pad { "Zm8=" } else { "Zm8" })
+            base64_vector(engine,"foo","Zm9v")
+            base64_vector(engine,"foob",if pad { "Zm9vYg==" } else { "Zm9vYg" })
+            base64_vector(engine,"fooba",if pad { "Zm9vYmE=" } else { "Zm9vYmE" })
+            base64_vector(engine,"foobar","Zm9vYmFy")
+            if url { base64_vector(engine,binary,if pad { "-_8=" } else { "-_8" }) }
+            else { base64_vector(engine,binary,if pad { "+/8=" } else { "+/8" }) }
+        }
+    }
+}
+
+test "Base64 rejects noncanonical bits for every final symbol after a quad" {
+    let output = Vec.filled<u8>(5,0)
+    for url in [false,true] {
+        let alphabet = if url { "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" }
+            else { "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" }
+        for pad in [false,true] {
+            let engine = Base64 {url_safe:url,pad}
+            let two = Vec.filled<u8>(if pad { 8u64 } else { 6 },65)
+            let three = Vec.filled<u8>(if pad { 8u64 } else { 7 },65)
+            if pad { two[6] = 61; two[7] = 61; three[7] = 61 }
+            for i in 0..alphabet.len() {
+                let b = alphabet.byte(i)
+                two[5] = b
+                three[6] = b
+                let a = engine.decode_slice(two,mut output)
+                if i%16 == 0 { assert a == .Written(4) && output[3] == (i/16).to_u8() }
+                else { assert a == .InvalidLastSymbol(5,b) }
+                let c = engine.decode_slice(three,mut output)
+                if i%4 == 0 { assert c == .Written(5) && output[4] == (i/4).to_u8() }
+                else { assert c == .InvalidLastSymbol(6,b) }
+            }
+        }
+    }
+}
+
+test "Base64 layout capacity and byte failures retain Rune precedence" {
+    let engine = Base64 {}
+    let bare = Base64 {pad:false,url_safe:true}
+    let out = Vec.filled<u8>(6,0)
+    let short = Vec.filled<u8>(1,170)
+    assert engine.encoded_len(18446744073709551615u64) == .None
+    assert Base64.decoded_len_estimate(18446744073709551615u64) == 13835058055282163711u64
+    assert engine.encode_slice("f",mut short) == .OutputSliceTooSmall && short[0] == 170
+    assert engine.decode_slice("AAA!",mut short) == .OutputSliceTooSmall
+    assert engine.decode_slice("Zh==",mut short) == .InvalidLastSymbol(1,104) && short[0] == 170
+    assert engine.decode_slice("AAAAA",mut short) == .InvalidLength(5)
+    assert engine.decode_slice("Zm9v=",mut short) == .InvalidPadding
+    assert engine.decode_slice("Zg",mut out) == .InvalidPadding
+    assert bare.decode_slice("Zg==",mut out) == .InvalidPadding
+    assert bare.decode_slice("A",mut out) == .InvalidLength(1)
+    assert engine.decode_slice("A===",mut out) == .InvalidByte(1,61)
+    assert engine.decode_slice("Zg==Zg==",mut out) == .InvalidByte(2,61)
+    assert engine.decode_slice("AA A",mut out) == .InvalidByte(2,32)
+    assert engine.decode_slice("----",mut out) == .InvalidByte(0,45)
+    assert bare.decode_slice("AA+/",mut out) == .InvalidByte(2,43)
+}
+
+test "Base64 append rolls back valid quads before malformed tails" {
+    let engine = Base64 {}
+    let out: Vec<u8> = [255,0]
+    assert engine.decode_vec("Zm9v",mut out) == .Written(3)
+    assert engine.decode_vec("",mut out) == .Written(0)
+    assert engine.decode_vec("Zm9vZh==",mut out) == .InvalidLastSymbol(5,104)
+    assert engine.decode_vec("Zm9v!mFy",mut out) == .InvalidByte(4,33)
+    assert engine.decode_vec("Zm9vZg",mut out) == .InvalidPadding
+    assert out.len() == 5 && out[0] == 255 && out[1] == 0
+    assert out[2] == 102 && out[3] == 111 && out[4] == 111
+    assert engine.decode_vec("Yg==",mut out) == .Written(1)
+    assert out.len() == 6 && out[5] == 98
+}
+
+test "Base64 allocating decode preserves URL bytes and reports symbol offsets" {
+    let engine = Base64 {url_safe:true,pad:false}
+    let .Ok(bytes) = engine.decode("-_8") else { assert false; return }
+    assert bytes.len() == 2 && bytes[0] == 251 && bytes[1] == 255
+    let .Err(reason) = engine.decode("-/8") else { assert false; return }
+    assert reason == .InvalidByte(1,47)
+}
+
+test "Base64 appends after UTF-8 prefixes around Rune stack block boundaries" {
+    for url in [false,true] {
+        for pad in [false,true] {
+            let engine = Base64 {url_safe:url,pad}
+            for size in [0u64,191,192,193,194,384,385] {
+                let raw = Vec.filled<u8>(size,255)
+                let text = "é:"
+                engine.encode_string(raw,mut text)
+                assert text[..3] == "é:"
+                assert engine.encoded_len(size) == .Some(text.len()-3)
+                let .Ok(bytes) = engine.decode(text[3..]) else { assert false; return }
+                assert bytes.len() == size
+                for i in 0..size { assert bytes[i] == 255 }
+            }
+        }
+    }
+}
+
+test "Rune decode_vec preserves the original prefix across all engines" {
+    for url in [false,true] {
+        for pad in [false,true] {
+            let engine = Base64 {url_safe:url,pad}
+            let out: Vec<u8> = [1,2,3]
+            for bad in ["AAAA!!!!","A","AAAA=","AB=="] {
+                let result = engine.decode_vec(bad,mut out)
+                if result is .Written(_) { assert false }
+                assert out.len() == 3 && out[0] == 1 && out[1] == 2 && out[2] == 3
+            }
+        }
+    }
+}
+
+// Rune rune-deflate/tests/conformance.rs, known answers and worst-case input.
+test "Adler32 known answers, incremental updates, reset and resume" {
+    assert adler32("") == 1
+    assert adler32("123456789") == 0x091e01de
+    let sum = Adler32.new()
+    sum.update("Hello, ")
+    let resumed = Adler32.from_checksum(sum.checksum())
+    resumed.update("")
+    resumed.update("world!")
+    assert resumed.finalize() == 0x205e048a
+    sum.reset()
+    assert sum.checksum() == 1
+    let normalized = Adler32.from_checksum(0xffffffff)
+    assert normalized.checksum() == 0x000e000e
+}
+
+test "Adler32 worst-case bytes span multiple reduction intervals" {
+    let data = Vec.filled<u8>(5552*3+19,255)
+    let a = 1u64
+    let b = 0u64
+    for byte in data {
+        a = (a + byte.to_u64())%65521
+        b = (b + a)%65521
+    }
+    assert adler32(data) == ((b << 16) | a).to_u32()
+}
+
+test "Rune raw stored DEFLATE appends and splits at 65535 bytes" {
+    let bytes: Vec<u8> = [42]
+    compress_raw_into("",0,mut bytes)
+    assert bytes.len() == 6 && bytes[0] == 42
+    assert bytes[1] == 1 && bytes[2] == 0 && bytes[3] == 0 && bytes[4] == 255 && bytes[5] == 255
+    let data = Vec.filled<u8>(65536,77)
+    let raw = compress_raw(data,0)
+    assert raw.len() == 65546 && raw[0] == 0
+    assert raw[1] == 255 && raw[2] == 255 && raw[3] == 0 && raw[4] == 0
+    assert raw[65540] == 1 && raw[65541] == 1 && raw[65542] == 0
+    assert raw[65543] == 254 && raw[65544] == 255 && raw[65545] == 77
+}
+
+test "Rune zlib levels, empty canonical stream and bounded standard-library round trips" {
+    let empty = compress_zlib("",6)
+    let expected = [120u8,156,3,0,0,0,0,1]
+    assert empty.len() == expected.len()
+    for i in 0..expected.len() { assert empty[i] == expected[i] }
+    let flags = [1u8,1,94,94,94,94,156,156,218,218,218]
+    for i in 0..flags.len() {
+        let compressed = compress_zlib("123456789",i.to_u8())
+        assert compressed[0] == 120 && compressed[1] == flags[i]
+        let decoded: Option<Vec<u8>> = try std.compress.deflate.inflate_zlib(compressed,std.compress.deflate.Options { max_out:9 })
+        let .Some(data) = decoded else { assert false; return }
+        assert data.len() == 9
+        for j in 0..9 { assert data[j] == 49+j.to_u8() }
+    }
+}
+
+test "Rune gzip empty stream, level flags, CRC and little endian input size" {
+    let empty = compress_gzip("",9)
+    let expected = [31u8,139,8,0,0,0,0,0,2,3,3,0,0,0,0,0,0,0,0,0]
+    assert empty.len() == expected.len()
+    for i in 0..expected.len() { assert empty[i] == expected[i] }
+    let trailer = [38u8,57,244,203,9,0,0,0]
+    for level in [0u8,1,2,8,9,255] {
+        let member = compress_gzip("123456789",level)
+        assert member[8] == (if level < 2 { 4u8 } else if level < 9 { 0 } else { 2 })
+        let start = member.len()-trailer.len()
+        for j in 0..trailer.len() { assert member[start+j] == trailer[j] }
+    }
+}

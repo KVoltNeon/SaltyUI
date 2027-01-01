@@ -1,0 +1,184 @@
+namespace salty
+
+// Rune 4db55851 rune-transfer/src/drag_out/tests.rs and
+// rune-host/src/window/app_drag.rs. MIT copyright 2026 Anomaly, see NOTICE.md.
+test "outbound drag actions resolve only the shared offer" {
+    let ask = DragOperations.from_operation(.Ask)
+    let copying = DragOperations.from_operation(.Copy)
+    let moving = DragOperations.from_operation(.Move)
+    let all = DragOperations.all()
+    assert !all.contains(.Ask) && !ask.is_empty()
+    assert copying.union(ask).intersection(ask) == ask
+    assert ask.resolve(0) is .Some(.Ask)
+    assert copying.union(ask).resolve(0) is .Some(.Copy)
+    assert moving.union(ask).resolve(1) is .Some(.Move)
+    assert all.resolve(0) is .Some(.Copy)
+    assert all.resolve(1) is .Some(.Move)
+    assert all.resolve(2) is .Some(.Copy)
+    assert all.resolve(3) is .Some(.Link)
+    assert all.resolve(4) is .Some(.Link)
+    assert copying.union(moving).resolve(3) is .Some(.Copy)
+    assert copying.union(moving).resolve(5) is .Some(.Move)
+    assert copying.intersection(moving).resolve(1).is_none()
+}
+
+test "app drag hit testing honors native occlusion before focus and elevation" {
+    let windows: Vec<DragTargetCandidate> = [
+        .{ slot:0,native_id:.Some(10),visible:true,contains_point:true },
+        .{ slot:1,native_id:.Some(11),visible:true,contains_point:true,always_on_top:true },
+        .{ slot:2,native_id:.Some(12),visible:true,contains_point:false },
+        .{ slot:3,native_id:.Some(13),visible:false,contains_point:true },
+    ]
+    assert drag_target_visible(true,false,false,false)
+    assert !drag_target_visible(false,false,false,false)
+    assert !drag_target_visible(true,true,false,false)
+    assert !drag_target_visible(true,false,true,false)
+    assert !drag_target_visible(true,false,false,true)
+    assert resolve_drag_target(windows,.Window { id:10 },[1]) == .Window { slot:0 }
+    assert resolve_drag_target(windows,.Window { id:12 },[0]) == .OwnWindowChrome
+    assert resolve_drag_target(windows,.Window { id:13 },[0]) == .Outside
+    assert resolve_drag_target(windows,.Window { id:14 },[0]) == .Outside
+    assert resolve_drag_target(windows,.None,[0]) == .Outside
+    assert resolve_drag_target(windows,.Unsupported,[0]) == .Window { slot:1 }
+    windows[1].always_on_top = false
+    assert resolve_drag_target(windows,.Unsupported,[3,2,0]) == .Window { slot:0 }
+    assert resolve_drag_target(windows,.Unsupported,[3,2]) == .Window { slot:1 }
+}
+
+test "drag image placement uses unclipped bounds and explicit point sizes" {
+    let rect = Rect.new(20.0,40.0,200.0,32.0)
+    let press = Point { x:50.0,y:60.0 }
+    let natural = Point { x:64.0,y:64.0 }
+    let image: DragImagePlacement = .Pointer
+    assert image.frame(rect,press,natural) == Rect.new(18.0,28.0,64.0,64.0)
+    assert image.frame(rect,press,natural,.Some(.{ x:10.0,y:20.0 })) == Rect.new(45.0,50.0,10.0,20.0)
+    image = .Element
+    assert image.frame(rect,press,natural) == rect
+    assert image.frame(rect,press,natural,.Some(.{ x:10.0,y:12.0 })) == Rect.new(20.0,40.0,10.0,12.0)
+    assert image.frame(Rect.new(5.0,5.0,0.0,0.0),press,natural) == Rect.new(5.0,5.0,1.0,1.0)
+    image = .Hotspot { x:12.0,y:18.0 }
+    assert image.frame(rect,press,natural,.Some(.{ x:48.0,y:48.0 })) == Rect.new(38.0,42.0,48.0,48.0)
+    image = .Hotspot { x:std.f32.NAN,y:std.f32.INFINITY }
+    assert image.frame(rect,press,natural) == Rect.new(50.0,60.0,64.0,64.0)
+}
+
+test "snapshot keeps its pixel origin until handoff leaves the source" {
+    let rect = Rect.new(10.0,10.0,80.0,40.0)
+    let bounds = Rect.new(225.0,35.0,80.0,40.0)
+    let press = Point { x:240.0,y:50.0 }
+    let picture: DragImagePlacement = .At { x:10.0,y:10.0 }
+    picture.align_snapshot_to_bounds(rect,bounds,.{ x:90.0,y:50.0 })
+    assert picture is .At { .. }
+    picture.align_snapshot_to_bounds(rect,Rect.new(10.5,10.0,80.0,40.0),press)
+    assert picture is .At { .. }
+    picture.align_snapshot_to_bounds(rect,bounds,press)
+    assert picture.frame(bounds,press,.{ x:80.0,y:40.0 }) == bounds
+}
+
+priv fn drag_slot_open(slot: u64) -> bool { slot != 1 }
+
+test "drag targeting follows focus promotion and window removal" {
+    let order = FocusOrder {}
+    let windows: Vec<DragTargetCandidate> = [
+        .{ slot:0,visible:true,contains_point:true },
+        .{ slot:1,visible:true,contains_point:true },
+        .{ slot:2,visible:true,contains_point:true }
+    ]
+    for slot in [1u64,2u64,0u64,1u64,1u64] { order.promote(slot) }
+    assert order.slots().len() == 3
+    assert resolve_drag_target(windows,.Unsupported,order.slots()) == .Window { slot:1 }
+    order.retain(drag_slot_open)
+    assert order.slots().len() == 2 && order.slots()[1] == 2
+    assert resolve_drag_target(windows,.Unsupported,order.slots()) == .Window { slot:0 }
+}
+
+test "outbound custom offers replace in place even at the entry limit" {
+    let item = DragItem.new().data("text/plain","first").data("x-private","second")
+    assert item.offers(.Copy) && !item.offers(.Move) && !item.drops_within_app()
+    assert item.try_insert_data(" bad","").is_err()
+    assert item.try_insert_data("bad ","") is .Err(.InvalidMime)
+    assert item.try_insert_data("bad\u{0}mime","") is .Err(.InvalidMime)
+    assert item.try_insert_data("é","") is .Err(.InvalidMime)
+    for i in 2..64 { assert item.try_insert_data("x-$i","").is_ok() }
+    assert item.try_insert_data("new","") is .Err(.TooManyEntries { .. })
+    assert item.try_insert_data("text/plain","new").is_ok()
+    assert item.custom_data().len() == 64 && item.custom_data()[1].mime == "x-private"
+    assert item.data_for("text/plain") is .Some(bytes) && bytes.len() == 3 && bytes[0] == 110
+    assert item.data_for("TEXT/PLAIN") is .None
+    let changed = item.operation(.Link).allow(.Move).within_app()
+    assert changed.drops_within_app() && !changed.offers(.Copy)
+    assert changed.operations().resolve(1) is .Some(.Move)
+}
+
+// Rune 4db55851 rune-transfer/src/drag_out/tests.rs,
+// custom_data_validates_mime_strings and custom_data_enforces_entry_and_byte_bounds.
+test "outbound MIME names permit interior spaces and 255 printable bytes" {
+    let item = DragItem.new().data("","x").data("text/plain\u{7f}","x")
+        .data(std.text.repeat("a",256),"x")
+    assert item.custom_data().is_empty()
+    assert item.try_insert_data(std.text.repeat("a",255),"ok").is_ok()
+    assert item.try_insert_data("text/plain; charset=utf-8","hello").is_ok()
+    assert item.custom_data().len() == 2
+}
+
+test "outbound byte budget counts other entries during replacement" {
+    let item = DragItem.new()
+    let block = std.text.repeat("a",524288)
+    for i in 0..64 { assert item.try_insert_data("type-$i",block).is_ok() }
+    assert item.try_insert_data("type-0",std.text.repeat("b",524289)) is .Err(.TooLarge { .. })
+    assert item.custom_data()[0].bytes[0] == 97
+    assert item.try_insert_data("type-0",std.text.repeat("c",524288)).is_ok()
+    assert item.custom_data()[0].bytes[0] == 99
+}
+
+test "promised files strip traversal controls and reserved device names" {
+    assert sanitize_promise_name("../..") == "file"
+    assert sanitize_promise_name("foo\\..\\a:b?*.txt... /") == "a_b__.txt"
+    assert sanitize_promise_name("a/\u{202e}co\u{0}N .txt") == "_coN .txt"
+    assert sanitize_promise_name("LPT².dat") == "_LPT².dat"
+    assert sanitize_promise_name("conout\u{24}") == "_conout\u{24}"
+    assert sanitize_promise_name(".hidden") == ".hidden"
+}
+
+test "promised files retain short extensions across truncation and duplicate suffixes" {
+    let stem = std.text.repeat("界",100)
+    let name = sanitize_promise_name("$stem.txt")
+    assert name.len() == 253 && name.ends_with(".txt")
+    let names = unique_sanitized_names(["A.txt","a (2).txt","a.txt",".env",".ENV"])
+    assert names[2] == "a (3).txt" && names[4] == ".ENV (2)"
+    let duplicates = unique_sanitized_names([name.clone(),name.clone()])
+    assert duplicates[1].len() <= 255 && duplicates[1].ends_with(" (2).txt")
+}
+
+test "outbound URLs reject local and active schemes while keeping previous metadata" {
+    for bad in ["file:///tmp/test","JaVaScRiPt:x","VBSCRIPT:x","a:b","https:///host",
+        "https://","mailto:","https://host\t","\u{a0}https://host","http://a b"] {
+        assert sanitize_url(bad) is .None
+    }
+    let item = DragItem.new().url_with_title("  https://abc/界  ","  A\n\tB\u{0}  ").url("file:///a")
+    assert item.url_str() is .Some(link) && link == "https://abc/界"
+    assert item.url_title() is .Some(title) && title == "A B"
+    let next = item.url("mailto:test@example.org")
+    assert next.url_title() is .None
+    assert sanitize_url_title(std.text.repeat("界",400)) is .Some(long_title) && long_title.len() == 1023
+}
+
+test "Linux drag offers honor custom MIME priority and URL and file precedence" {
+    let item = DragItem.new().data("text/plain","custom").url("https://host")
+        .file("/a b").file("/c").png([1,2]).data("application/vnd.portal.filetransfer","token")
+    let offers = offers_from_item_without_portal(item)
+    assert offers.len() == 4 && offers[0].mime == "text/plain"
+    assert std.text.from_utf8_lossy(offers[0].bytes) == "custom"
+    assert offers[1].mime == "text/uri-list"
+    assert std.text.from_utf8_lossy(offers[1].bytes) == "file:///a%20b\r\nfile:///c\r\n"
+    assert offers[2].mime == "image/png" && offers[3].mime == "text/plain;charset=utf-8"
+    assert std.text.from_utf8_lossy(offers[3].bytes) == "/a b\n/c"
+    let files = DragItem.new().file("/a").files_only()
+    assert offers_from_item_without_portal(files).len() == 1
+    let url = DragItem.new().url("https://host").text("label")
+    let links = offers_from_item_without_portal(url)
+    assert links.len() == 3 && std.text.from_utf8_lossy(links[0].bytes) == "https://host\r\n"
+    assert std.text.from_utf8_lossy(links[2].bytes) == "label"
+    assert dnd_action_mask(DragOperations.all()) == 3
+    assert dnd_action_mask(DragOperations.from_operation(.Ask)) == 4
+}

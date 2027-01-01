@@ -1,0 +1,156 @@
+namespace salty
+
+test "SGR attributes reset selectively and empty fields restore default style" {
+    let s = AnsiStyle {}
+    assert s.is_default()
+    ansi_sgr(mut s,"1;2;3;4;7;8;9;53")
+    assert s.bold && s.dim && s.italic && s.underline == .Single
+    assert s.inverse && s.hidden && s.strikethrough && s.overline
+    ansi_sgr(mut s,"21;22;23;27;28;29;55")
+    assert s == AnsiStyle {underline:.Double}
+    ansi_sgr(mut s,"24")
+    assert s.is_default()
+    ansi_sgr(mut s,"1;;3")
+    assert s == AnsiStyle {italic:true}
+    ansi_sgr(mut s,"")
+    assert s.is_default()
+    ansi_sgr(mut s,"31;")
+    assert s.is_default()
+}
+
+test "SGR normal bright and extended palette indices are independent" {
+    let s = AnsiStyle {}
+    ansi_sgr(mut s,"30;47;58;5;255")
+    assert s.fg == .Some(.Indexed(0)) && s.bg == .Some(.Indexed(7))
+    ansi_sgr(mut s,"97;100")
+    assert s.fg == .Some(.Indexed(15)) && s.bg == .Some(.Indexed(8))
+    assert s.underline_color == .Some(.Indexed(255))
+    ansi_sgr(mut s,"38;5;123;48:5:199;59")
+    assert s.fg == .Some(.Indexed(123)) && s.bg == .Some(.Indexed(199))
+    assert s.underline_color.is_none()
+    ansi_sgr(mut s,"39;49")
+    assert s.is_default()
+}
+
+test "SGR colon colors accept shorthand, empty color space and trailing tolerance" {
+    let s = AnsiStyle {}
+    ansi_sgr(mut s,"38:2:0:127:255;48:2::1:2:3;58:2:9:4:5:6:7:8;4:2")
+    assert s.fg == .Some(.Rgb(0,127,255))
+    assert s.bg == .Some(.Rgb(1,2,3))
+    assert s.underline_color == .Some(.Rgb(4,5,6)) && s.underline == .Double
+    ansi_sgr(mut s,"4:6")
+    assert s.underline == .Double
+    ansi_sgr(mut s,"4:3")
+    assert s.underline == .Single
+    ansi_sgr(mut s,"4:0;58;2;255;0;128")
+    assert s.underline == .None && s.underline_color == .Some(.Rgb(255,0,128))
+}
+
+test "SGR malformed channels cannot leak attributes or replace colors" {
+    let s = AnsiStyle {fg:.Some(.Indexed(5))}
+    let before = s
+    ansi_sgr(mut s,"38;2;256;1;3;48;5;999999999999;58;2;;4;7")
+    assert s == before
+    ansi_sgr(mut s,"38:2::1:2;48:5:256;58:2:1:2:300;38;2;1;3")
+    assert s == before
+    ansi_sgr(mut s,"99999999999999;38;2;0;1;999;53")
+    assert s.overline && s.fg == before.fg && !s.bold
+    ansi_sgr(mut s,"?")
+    assert s.is_default()
+}
+
+test "ANSI xterm slots, cube and greyscale use packed sRGB ink" {
+    let p = AnsiPalette { colors:[0x123456ffu32;16],default_fg:0,default_bg:0 }
+    assert AnsiPalette.xterm_rgb(15).is_none() && p.resolve_index(15) == 0x123456ff
+    assert p.resolve_index(16) == 0x000000ff && p.resolve_index(231) == 0xffffffff
+    assert p.resolve_index(67) == p.resolve(.Rgb(95,135,175))
+    assert p.resolve_index(232) == 0x080808ff && p.resolve_index(255) == 0xeeeeeeff
+}
+
+test "ANSI log budgets share decoration slots across retained UTF-8 rows without truncating text" {
+    let p = AnsiPalette { colors:[0x123456ffu32;16],default_fg:0xffffffff,default_bg:0x010203ff,dim_alpha:0.5 }
+    let log = AnsiLog.parse("é\n\u{1b}[1;2;7;21;9;53;58;5;196mx\ny\n")
+    let (text,r) = log.resolve(p,980.0,.Some(3))
+    assert text == "é\nx\ny\n" && r.entry_count() == 3
+    assert r.spans[0].start == 3 && r.spans[0].end == 4 && r.spans[0].weight == .Some(900.0)
+    assert r.spans[0].color == .Some(0x01020380) && r.spans[0].bg == .Some(0xffffffff)
+    let (start,end,ink) = r.double_underlines[0]
+    assert start == 3 && end == 4 && ink == .Some(0xff0000ff)
+    assert r.strikes.len() == 1 && r.overlines.is_empty()
+    let (full,all) = log.resolve(p)
+    assert full == text && all.entry_count() == 8 && all.spans[1].start == 5
+}
+
+// Rune ansi_log/tests.rs resolve_with_options_enforces_span_budget_and_bold_weight.
+test "ANSI line and log entry budgets preserve all decoded text at every cut" {
+    let p = AnsiPalette { colors:[0x123456ffu32;16],default_fg:0xffffffff,default_bg:0x000000ff }
+    let log = AnsiLog.parse("\u{1b}[1;31;9;53;21mone\u{1b}[0m \u{1b}[32mtwo\u{1b}[0m\n\u{1b}[33mthree\u{1b}[0m \u{1b}[34mfour\u{1b}[0m\n")
+    let .Some(line) = log.line(0) else { assert false; return }
+    assert line.resolve(p,std.f32.NAN).spans[0].weight == .Some(600.0)
+    assert line.resolve(p,40.0).spans[0].weight == .Some(100.0)
+    assert line.resolve(p,999.0).spans[0].weight == .Some(900.0)
+    for cap in [0u64,1,2,3,4,5,6,7,20] {
+        let (text,r) = log.resolve(p,500.0,.Some(cap))
+        assert text == "one two\nthree four\n" && text == log.plain_text()
+        assert r.entry_count() == std.num.min(cap,7)
+        if cap > 0 { assert r.spans[0].weight == .Some(500.0) }
+        assert line.resolve(p,500.0,.Some(cap)).entry_count() == std.num.min(cap,5)
+    }
+}
+
+test "ANSI hidden ink stays copyable and decoration only runs inherit ink" {
+    let p = AnsiPalette { colors:[0u32;16],default_fg:0xffffffff,default_bg:0x000000ff,dim_alpha:0.5 }
+    let log = AnsiLog.parse("\u{1b}[7minv\u{1b}[0m\u{1b}[2mdim\u{1b}[0m\u{1b}[8mhid\u{1b}[0m\u{1b}[9;53;21mdec\u{1b}[0m")
+    let (text,r) = log.resolve(p)
+    assert text == "invdimhiddec" && r.spans.len() == 3
+    assert r.spans[0].color == .Some(0x000000ff) && r.spans[0].bg == .Some(0xffffffff)
+    assert r.spans[1].color == .Some(0xffffff80) && r.spans[2].color == .Some(0)
+    let (start,end,ink) = r.double_underlines[0]
+    assert start == 9 && end == 12 && ink.is_none()
+    assert r.strikes[0] == r.double_underlines[0] && r.overlines[0] == r.double_underlines[0]
+}
+
+test "ANSI decoration budget carries across scrollback eviction and skips inert color attributes" {
+    let p = AnsiPalette { colors:[0u32;16],default_fg:0xffffffff,default_bg:0x000000ff }
+    let log = AnsiLog.new(.Some(2))
+    log.push("\u{1b}[1mevicted\u{1b}[0m\n\u{1b}[58;5;196mé\u{1b}[21;9;53mx\n\u{1b}[0;4my")
+    let (text,r) = log.resolve(p,600.0,.Some(3))
+    assert text == "éx\ny" && r.entry_count() == 3 && r.spans.is_empty()
+    let (start,end,ink) = r.double_underlines[0]
+    assert start == 2 && end == 3 && ink == .Some(0xff0000ff)
+    assert r.strikes.len() == 1 && r.overlines.len() == 1
+    let (full,all) = log.resolve(p,600.0,.Some(4))
+    assert full == text && all.spans.len() == 1 && all.spans[0].start == 4
+    assert all.spans[0].underline == .Some(p.default_fg)
+}
+
+test "ANSI neutral palettes adapt to surfaces, code roles and bounded overrides" {
+    let dark = AnsiPalette.neutral(true)
+    let light = AnsiPalette.neutral(false)
+    assert dark.default_fg != light.default_fg && dark.default_bg != light.default_bg
+    assert dark.colors[0] != light.colors[0] && light.colors[15] == 0xffffffff
+    let custom = dark.with_color(1,0xffffffff).with_color(16,0xffffffff).with_dim_alpha(0.4)
+    assert custom.colors[1] == 0xffffffff && custom.resolve_index(16) == 0x000000ff
+    assert custom.with_dim_alpha(std.f32.NAN).dim_alpha == 0.4
+    assert custom.with_dim_alpha(-1.0).dim_alpha == 0.0 && custom.with_dim_alpha(2.0).dim_alpha == 1.0
+    let k = SeededPalette.neutral(true).increased_contrast()
+    k.roles.code = .Some(0xabcdef80)
+    let p = AnsiPalette.from_kit(k)
+    assert p.default_fg == 0xabcdef80
+    let surfaces = ink_surfaces([k.theme.surface,k.theme.canvas,k.layer_01])
+    for i in 1..7 {
+        assert ink_ratio(p.colors[i],surfaces) >= 7.0
+        assert ink_ratio(p.colors[i+8],surfaces) >= 7.0
+    }
+}
+
+test "ANSI palette overrides preserve the source and resolve inverse and underline defaults" {
+    let base = AnsiPalette { colors:[0u32;16],default_fg:0,default_bg:0 }
+    let p = base.with_colors([0xabcdef80u32;16]).with_default_fg(0x010203ff).with_default_bg(0x040506ff)
+    assert base.default_fg == 0 && base.default_bg == 0 && base.colors[1] == 0
+    let log = AnsiLog.parse("\u{1b}[7mx\u{1b}[0;4my\u{1b}[31mz")
+    let (text,r) = log.resolve(p)
+    assert text == "xyz" && r.spans.len() == 3
+    assert r.spans[0].color == .Some(0x040506ff) && r.spans[0].bg == .Some(0x010203ff)
+    assert r.spans[1].underline == .Some(0x010203ff) && r.spans[2].underline == .Some(0xabcdef80)
+}

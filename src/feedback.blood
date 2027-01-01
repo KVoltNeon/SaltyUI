@@ -26,6 +26,7 @@ priv struct HintRequest {
     priv shadow: u32
     priv radius: f32
     priv delay_ms: u32
+    priv held: bool
 }
 
 /// Show a noninteractive hint on a button, slider or pressable layer. The
@@ -37,6 +38,15 @@ pub fn El.tooltip(move e: El, label: str) -> El {
         e.widget = .Some(move v)
     } else { e.hint = label.clone() }
     move e
+}
+
+// Rune runtime-a11y/node/relations.rs. Reuse the mirror's name and shortcut
+// rules even when the pointer has never hovered the control.
+priv fn describe_hint(mut tree: AccessibilityTree, key: u64, name: str, hint: str) {
+    if hint.is_empty() || hint == name || !tree.contains(key) { return }
+    let text = MirrorText { label:name.clone(),help:hint.clone() }
+    let (_,detail) = text.resolve()
+    if !detail.is_empty() { tree.descriptions.push((key,move detail)) }
 }
 
 // Measure drift from the initial resting point, including several small moves.
@@ -58,9 +68,13 @@ priv fn track_pointer(mut f: Frame, e: Event) -> bool {
         if e.kind != .Wheel { f.pointer = .Some(Point { x:e.data.x,y:e.data.y }) }
         f.keyboard = false
         if e.kind == .Down {
+            f.hint.warm_until = 0
             f.hint.blocked = f.hit(e.data.x,e.data.y)
-        } else if e.kind == .Wheel && f.hint.key != 0 {
-            f.hint.blocked = f.hint.key
+        } else if e.kind == .Wheel {
+            // A moving row must not carry an old tooltip or its exit fade.
+            let redraw = f.hint.key != 0 || f.hint.leaving != 0
+            f.hint = HintState { blocked:if f.hint.key != 0 { f.hint.key } else { old } }
+            return redraw
         } else if e.kind == .Move && old != 0 && f.hit(e.data.x,e.data.y) != old {
             f.hint.blocked = 0
         }
@@ -70,6 +84,7 @@ priv fn track_pointer(mut f: Frame, e: Event) -> bool {
         if e.kind != .Leave { f.keyboard = false }
     } else if e.kind == .KeyDown {
         let key = e.data.key
+        if popup_key(f,e,27) { f.hint.warm_until = 0 }
         if key == 9 || (key >= 35 && key <= 40) { f.keyboard = true }
         if f.hint.key != 0 { f.hint.blocked = f.hint.key }
     }
@@ -78,14 +93,16 @@ priv fn track_pointer(mut f: Frame, e: Event) -> bool {
 
 /// A noninteractive hint. An explicit declaration after an icon overrides its
 /// accessible name for display. The overlay paints above siblings at commit.
+/// Hold open for immediate feedback such as "Copied", even without hover.
+/// Releasing it preserves any dismissal on another control under the pointer.
 pub fn Frame.tooltip(mut f: Frame, target: u64, anchor: Rect, label: str, theme: WidgetTheme = .{},
-    delay_ms: u32 = 500) {
-    if target == 0 || (f.hover != target && !(f.keyboard && f.has_focus(target)) &&
+    delay_ms: u32 = 500, held: bool = false) {
+    if target == 0 || (!held && f.hover != target && !(f.keyboard && f.has_focus(target)) &&
         !(target == f.hint.key && f.hint.visible) && target != f.hint.leaving) { return }
     if !f.order.contains(target) || label.is_empty() || anchor.is_empty() { return }
     let font = TextStyle { size: theme.caption,color: theme.text,weight: 500,overflow: .Wrap }
     let i = request_label(mut f,label,font.size,font.weight)
-    let hint = HintRequest { key: target, anchor, label: i, delay_ms, font,
+    let hint = HintRequest { key: target, anchor, label: i, delay_ms, held, font,
         edge: control_color(0,theme.text,if luminance(theme.subtle) < 0.18 { 0.055 } else { 0.11 }),
         background: if theme.surface == theme.canvas { theme.subtle } else { theme.surface },
         shadow: theme.shadow, radius: std.num.min(4.0,theme.radius) }
@@ -124,21 +141,30 @@ priv fn commit_hint(mut f: Frame) {
     prepare_hint(mut f)
     // A stationary pointer over another hint takes priority over keyboard focus.
     let hover = f.hover
-    let target = if f.hints.any({ h => h.key == hover }) { hover } else if f.keyboard { f.focus } else { 0 }
-    if target == old.blocked || f.pressed != 0 || !f.order.contains(target) { target = 0 }
+    let target = if f.keyboard { f.focus } else { 0u64 }
+    let held = 0u64
+    for hint in f.hints {
+        if hint.key == hover { target = hover }
+        if hint.held { held = hint.key }
+    }
+    if held != 0 { target = held }
+    else if target == old.blocked || f.pressed != 0 { target = 0 }
+    if !f.order.contains(target) { target = 0 }
     let leaving = if old.visible && old.key != target { old.key } else { old.leaving }
     if leaving != 0 && leaving != target && f.hints.find_index({ h => h.key == leaving }) is .Some(i) &&
         f.hints.try_remove(i) is .Some(req) && paint_hint(mut f,req,false) { next.leaving = leaving }
     if target != 0 && f.hints.find_index({ h => h.key == target }) is .Some(i) && f.hints.try_remove(i) is .Some(req) {
         next.key = target
         let due = now
-        if target == hover && !old.visible && (warm == 0 || now > warm) {
+        if req.held && target == old.blocked { next.blocked = 0 }
+        if !req.held && target == hover && !old.visible && (warm == 0 || now > warm) {
             let fresh = old.key != target || hint_moved(f)
             next.since = if fresh { now } else { old.since }
             next.rest = if fresh { f.pointer } else { old.rest }
             due = next.since.saturating_add(req.delay_ms.to_u64()*1000000)
         }
-        if now < due {
+        // Rune runtime/input/help/machine.rs compares frame times with 1e-6 seconds of slack.
+        if now.saturating_add(1000) < due {
             f.animation.waiting = .Some(std.num.min(f.animation.waiting ?? due,due))
         } else {
             next.visible = true

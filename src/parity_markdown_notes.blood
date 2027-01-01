@@ -1,0 +1,445 @@
+namespace salty
+
+// Rune Kit 4db55851 notes.rs, MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Eq)
+pub struct NotePair { pub key: str, pub value: str }
+
+@derive(Eq)
+pub struct NoteStep { pub status: str, pub title: str, pub note: Option<str> }
+
+@derive(Eq)
+pub struct NoteSizePart { pub name: str, pub adds: i64 = 0, pub dels: i64 = 0 }
+
+@derive(Eq)
+pub enum NotePiece {
+    Markdown(str)
+    Facts(Vec<NotePair>)
+    Compare(Vec<NotePair>)
+    Steps(Vec<NoteStep>)
+    Size { parts: Vec<NoteSizePart>, files: Option<str> }
+    CodeFence { title: Option<str>, marks: Vec<(u64,u64)>, lines: Vec<str> }
+    Callout { label: Option<str>, body: str }
+}
+
+priv fn note_indent(s: str) -> u64 {
+    let chars = std.text.chars(s)
+    let start = 0u64
+    while chars.next() is .Some(c) && std.text.is_whitespace(c) { start = chars.at }
+    start
+}
+
+priv fn note_join(lines: [str], start: u64, end: u64, separator: str) -> str {
+    let result = ""
+    for i in start..end {
+        if i > start { result.push(separator) }
+        result.push(lines[i])
+    }
+    move result
+}
+
+priv fn note_markdown(mut pieces: Vec<NotePiece>, lines: Vec<str>, start: u64, end: u64) {
+    let a = start
+    let b = end
+    while a < b && lines[a].is_empty() { a += 1 }
+    while b > a && lines[b-1].is_empty() { b -= 1 }
+    let text = note_join(lines,a,b,"\n")
+    if !text.trim().is_empty() { pieces.push(.Markdown(move text)) }
+}
+
+priv fn note_row(raw: str) -> str {
+    let line = raw.trim()
+    let i = 0u64
+    while i+2 <= line.len() && line.byte(i) == 45 && line.byte(i+1) == 32 { i += 2 }
+    line[i..line.len()].trim().clone()
+}
+
+priv fn note_pairs(lines: [str]) -> Vec<NotePair> {
+    let rows: Vec<NotePair> = []
+    for raw in lines {
+        let line = note_row(raw)
+        if line.is_empty() { continue }
+        let pos = std.text.find_byte_in(line,0,line.len(),58)
+        if pos < line.len() {
+            rows.push(.{key:line[0..pos].trim().clone(),value:line[pos+1..line.len()].trim().clone()})
+        } else if !rows.is_empty() {
+            let last = rows.len()-1
+            rows[last].value.push(" ")
+            rows[last].value.push(line)
+        }
+    }
+    move rows
+}
+
+priv fn note_steps(lines: [str]) -> Vec<NoteStep> {
+    let rows: Vec<NoteStep> = []
+    for raw in lines {
+        let line = note_row(raw)
+        if line.is_empty() { continue }
+        let status = "proposed"
+        if line.starts_with("{") {
+            let end = std.text.find_byte_in(line,1,line.len(),125)
+            if end < line.len() {
+                status = line[1..end].trim().clone()
+                line = line[end+1..line.len()].trim().clone()
+            }
+        }
+        let note: Option<str> = .None
+        if std.text.find_sub_in(line,0,line.len()," · ") is .Some(at) {
+            note = .Some(line[at+4..line.len()].trim().clone())
+            line = line[0..at].trim().clone()
+        }
+        rows.push(.{status:move status,title:move line,note:move note})
+    }
+    move rows
+}
+
+priv fn note_grouped(s: str) -> i64 {
+    let n = 0i64
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 44 { continue }
+        if c < 48 || c > 57 { return 0 }
+        n = n.saturating_mul(10).saturating_add(c.to_i64()-48)
+    }
+    n
+}
+
+priv fn note_size(lines: [str]) -> NotePiece {
+    let joined = note_join(lines,0,lines.len()," ")
+    let parts: Vec<NoteSizePart> = []
+    let files: Option<str> = .None
+    for chunk in joined.split(" · ") {
+        let s = chunk.trim()
+        if s.is_empty() { continue }
+        if s.ends_with("file") || s.ends_with("files") {
+            files = .Some(s.clone())
+            continue
+        }
+        let part = NoteSizePart { name:"" }
+        for tok in std.text.split_whitespace(s) {
+            if part.name.is_empty() { part.name = tok.clone() }
+            else if tok.starts_with("+") { part.adds = note_grouped(tok[1..tok.len()]) }
+            else if tok.starts_with("-") { part.dels = note_grouped(tok[1..tok.len()]) }
+            else if tok.starts_with("−") { part.dels = note_grouped(tok[3..tok.len()]) }
+        }
+        parts.push(move part)
+    }
+    .Size { parts:move parts,files:move files }
+}
+
+// Rune parses unsigned decimal usize values, including an optional single plus.
+priv fn note_line_number(raw: str) -> Option<u64> {
+    let value = raw.trim()
+    let first = if value.starts_with("+") { 1u64 } else { 0u64 }
+    if first == value.len() { return .None }
+    for i in first..value.len() {
+        if value.byte(i) < 48 || value.byte(i) > 57 { return .None }
+    }
+    try std.num.parse_u64(value[first..value.len()])
+}
+
+// Like Rune, preserve inclusive endpoints even if the range is reversed.
+priv fn note_code(info: str, lines: [str]) -> NotePiece {
+    let title: Option<str> = .None
+    if std.text.find_sub_in(info,0,info.len(),"title=\"") is .Some(pos) {
+        let end = std.text.find_byte_in(info,pos+7,info.len(),34)
+        if end < info.len() { title = .Some(info[pos+7..end].clone()) }
+    }
+    let marks: Vec<(u64,u64)> = []
+    let start = info.len()
+    while start > 0 && info.byte(start-1) != 123 { start -= 1 }
+    let close = std.text.find_byte_in(info,start,info.len(),125)
+    if start > 0 && close < info.len() {
+        let specs = info[start..close].clone()
+        for spec in specs.split(",") {
+            let mid = std.text.find_byte_in(spec,0,spec.len(),45)
+            let lo = note_line_number(spec[0..mid])
+            let hi = lo
+            if mid < spec.len() { hi = note_line_number(spec[mid+1..spec.len()]) }
+            if lo is .Some(a) && hi is .Some(b) { marks.push((a,b)) }
+        }
+    }
+    let owned: Vec<str> = []
+    for line in lines { owned.push(line.clone()) }
+    .CodeFence { title:move title,marks:move marks,lines:move owned }
+}
+
+priv fn note_fence(lines: Vec<str>, start: u64, trimmed: str) -> Option<(u64,NotePiece)> {
+    let ch = trimmed.byte(0)
+    let ticks = 3u64
+    while ticks < trimmed.len() && trimmed.byte(ticks) == ch { ticks += 1 }
+    let info = trimmed[ticks..trimmed.len()].trim()
+    let tag = ""
+    for token in std.text.split_whitespace(info) { tag = std.text.ascii_lower_str(token); break }
+    let facts = tag == "facts" || tag == "kv" || tag == "stats" || tag == "stat"
+    let compare = tag == "compare" || tag == "before-after"
+    let steps = tag == "steps" || tag == "status"
+    if !facts && !compare && !steps && tag != "size" && !info.contains("title=") && !info.contains("{") {
+        return .None
+    }
+    for i in start+1..lines.len() {
+        let s = lines[i].trim()
+        let n = 0u64
+        while n < s.len() && s.byte(n) == ch { n += 1 }
+        if n < ticks || n != s.len() { continue }
+        let body = lines.view_of()[start+1..i]
+        let piece: NotePiece = if facts { .Facts(note_pairs(body)) }
+            else if compare { .Compare(note_pairs(body)) }
+            else if steps { .Steps(note_steps(body)) }
+            else if tag == "size" { note_size(body) }
+            else { note_code(info,body) }
+        return .Some((i+1,move piece))
+    }
+    .None
+}
+
+/// Split structured Note blocks, leaving ordinary Markdown for the Markdown renderer.
+pub fn cut_note(src: str) -> Vec<NotePiece> {
+    let lines: Vec<str> = []
+    let pos = 0u64
+    while pos < src.len() {
+        let end = std.text.find_byte_in(src,pos,src.len(),10)
+        let crlf = end < src.len() && end > pos && src.byte(end-1) == 13
+        let stop = if crlf { end-1 } else { end }
+        lines.push(src[pos..stop].clone())
+        pos = end+1
+    }
+    let pieces: Vec<NotePiece> = []
+    let i = 0u64
+    let plain = 0u64
+    while i < lines.len() {
+        let indent = note_indent(lines[i])
+        let trimmed = lines[i][indent..lines[i].len()]
+        if indent < 4 && trimmed.starts_with(">") {
+            let rest = trimmed[1..trimmed.len()].trim()
+            let end = std.text.find_byte_in(rest,0,rest.len(),93)
+            if rest.starts_with("[!") && end < rest.len() {
+                note_markdown(mut pieces,lines,plain,i)
+                let raw = rest[2..end].trim()
+                let label: Option<str> = .None
+                if !raw.is_empty() && std.text.ascii_lower_str(raw) != "note" { label = .Some(raw.clone()) }
+                let body = rest[end+1..rest.len()].trim().clone()
+                let has_line = !body.is_empty()
+                i += 1
+                while i < lines.len() {
+                    let line = lines[i]
+                    let at = note_indent(line)
+                    if at == line.len() || line.byte(at) != 62 { break }
+                    at += 1
+                    if at < line.len() && line.byte(at) == 32 { at += 1 }
+                    if has_line { body.push("\n") }
+                    body.push(line[at..line.len()])
+                    has_line = true
+                    i += 1
+                }
+                pieces.push(.Callout { label:move label,body:move body })
+                plain = i
+                continue
+            }
+        }
+        if indent < 4 && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
+            if note_fence(lines,i,trimmed) is .Some(block) {
+                note_markdown(mut pieces,lines,plain,i)
+                let (next,piece) = move block
+                pieces.push(move piece)
+                i = next
+                plain = i
+                continue
+            }
+        }
+        i += 1
+    }
+    note_markdown(mut pieces,lines,plain,i)
+    move pieces
+}
+
+// Rune Headless 4db55851 markdown/mod.rs, MIT copyright 2026 Anomaly.
+@derive(Copy, Eq)
+pub enum MarkdownTaskState { Open, Active, Done }
+
+pub fn MarkdownTaskState.from_checked(checked: bool) -> MarkdownTaskState {
+    if checked { .Done } else { .Open }
+}
+
+pub fn MarkdownTaskState.is_done(state: MarkdownTaskState) -> bool { state == .Done }
+
+pub fn MarkdownTaskState.marker(state: MarkdownTaskState) -> str {
+    match state {
+        .Open => "[ ]"
+        .Active => "[~]"
+        .Done => "[x]"
+    }
+}
+
+pub fn MarkdownTaskState.parse_marker(s: str) -> Option<MarkdownTaskState> {
+    if s == "[ ]" { return .Some(.Open) }
+    if s == "[~]" { return .Some(.Active) }
+    if s == "[x]" || s == "[X]" { return .Some(.Done) }
+    .None
+}
+
+pub fn MarkdownTaskState.toggle(state: MarkdownTaskState) -> MarkdownTaskState {
+    MarkdownTaskState.from_checked(!state.is_done())
+}
+
+pub fn MarkdownTaskState.cycle(state: MarkdownTaskState) -> MarkdownTaskState {
+    if state == .Open { .Active } else { state.toggle() }
+}
+
+/// Replace exactly one valid task marker at its original UTF-8 byte offset.
+pub fn apply_task_toggle(source: str, byte_offset: u64, next: MarkdownTaskState) -> Option<str> {
+    if byte_offset > source.len() || source.len()-byte_offset < 3 { return .None }
+    let end = byte_offset+3
+    if !source.is_char_boundary(byte_offset) || !source.is_char_boundary(end) { return .None }
+    if MarkdownTaskState.parse_marker(source[byte_offset..end]).is_none() { return .None }
+    let result = source[0..byte_offset].clone()
+    result.push(next.marker())
+    result.push(source[end..source.len()])
+    .Some(move result)
+}
+
+// Rune Headless markdown/mod.rs uses per-scalar lowercase for source matches.
+// Kit search also folds accents and ligatures, which would change these results.
+// Only scalars whose UTF-8 byte length changed need an offset record.
+@derive(Copy)
+priv struct MarkdownFoldChange {
+    priv source_start: u64
+    priv source_end: u64
+    priv folded_start: u64
+    priv folded_end: u64
+}
+
+priv fn markdown_lower(s: str, mut offsets: Vec<MarkdownFoldChange>, map_source: bool) -> str {
+    let out = ""
+    let chars = std.text.chars(s)
+    let start = 0u64
+    while chars.next() is .Some(c) {
+        let before = out.len()
+        if c == 0x130 { out.push("i\u{307}") }
+        else { std.text.push_char(mut out,std.text.lower_char(c)) }
+        if map_source && out.len()-before != chars.at-start {
+            offsets.push(.{source_start:start,source_end:chars.at,folded_start:before,folded_end:out.len()})
+        }
+        start = chars.at
+    }
+    move out
+}
+
+// Search visits boundaries in order. A boundary inside a lowercase expansion
+// includes its entire source scalar, even for a partial match.
+priv fn markdown_source_edge(offsets: [MarkdownFoldChange], mut cursor: u64, at: u64, end: bool) -> u64 {
+    while cursor < offsets.len() && offsets[cursor].folded_end <= at { cursor += 1 }
+    if cursor < offsets.len() && offsets[cursor].folded_start < at {
+        return if end { offsets[cursor].source_end } else { offsets[cursor].source_start }
+    }
+    if cursor == 0 { return at }
+    let previous = offsets[cursor-1]
+    previous.source_end+(at-previous.folded_end)
+}
+
+priv fn markdown_match_ranges(haystack: str, query: str, offsets: [MarkdownFoldChange]) -> Vec<(u64,u64)> {
+    let found: Vec<(u64,u64)> = []
+    let pos = 0u64
+    let cursor = 0u64
+    while pos < haystack.len() {
+        let .Some(start) = std.text.find_sub_in(haystack,pos,haystack.len(),query) else { break }
+        pos = start+query.len()
+        if offsets.is_empty() { found.push((start,pos)) }
+        else {
+            let first = markdown_source_edge(offsets,mut cursor,start,false)
+            let last = markdown_source_edge(offsets,mut cursor,pos,true)
+            found.push((first,last))
+        }
+    }
+    move found
+}
+
+/// Non-overlapping source matches as half-open UTF-8 byte ranges.
+pub fn find_source_ranges(haystack: str, query: str, case_sensitive: bool) -> Vec<(u64,u64)> {
+    if haystack.is_empty() || query.is_empty() { return [] }
+    if case_sensitive { return markdown_match_ranges(haystack,query,[]) }
+    if std.text.is_ascii(haystack) && std.text.is_ascii(query) {
+        return markdown_match_ranges(std.text.ascii_lower_str(haystack),std.text.ascii_lower_str(query),[])
+    }
+    let offsets: Vec<MarkdownFoldChange> = []
+    let needle = markdown_lower(query,mut offsets,false)
+    let folded = markdown_lower(haystack,mut offsets,true)
+    markdown_match_ranges(folded,needle,offsets)
+}
+
+@derive(Eq)
+pub struct MarkdownHighlight {
+    pub key: str
+    pub match_index: u64
+    pub ranges: Vec<(u64,u64)>
+    pub active: bool
+}
+
+pub fn markdown_highlight_key(prefix: str, match_index: u64) -> str { "$prefix-match-$match_index" }
+
+@derive(Eq)
+pub struct MarkdownHighlightState {
+    priv groups: Vec<Vec<(u64,u64)>> = []
+    priv active: Option<u64> = .None
+}
+
+pub fn MarkdownHighlightState.new() -> MarkdownHighlightState { MarkdownHighlightState {} }
+
+pub fn MarkdownHighlightState.set_matches(mut state: MarkdownHighlightState, move matches: Vec<Vec<(u64,u64)>>) {
+    state.active = if matches.is_empty() { .None } else { .Some(0) }
+    state.groups = move matches
+}
+
+pub fn MarkdownHighlightState.clear(mut state: MarkdownHighlightState) {
+    state.groups.clear()
+    state.active = .None
+}
+
+pub fn MarkdownHighlightState.len(state: MarkdownHighlightState) -> u64 { state.groups.len() }
+pub fn MarkdownHighlightState.is_empty(state: MarkdownHighlightState) -> bool { state.groups.is_empty() }
+pub fn MarkdownHighlightState.matches(state: MarkdownHighlightState) -> [Vec<(u64,u64)>] { state.groups.view_of() }
+pub fn MarkdownHighlightState.active_index(state: MarkdownHighlightState) -> Option<u64> { state.active }
+
+pub fn MarkdownHighlightState.set_active(mut state: MarkdownHighlightState, index: Option<u64>) {
+    state.active = .None
+    if index is .Some(i) && i < state.len() { state.active = index }
+}
+
+pub fn MarkdownHighlightState.next_match(mut state: MarkdownHighlightState) -> Option<u64> {
+    if state.is_empty() { return .None }
+    let next = 0u64
+    if state.active is .Some(i) { next = (i+1)%state.len() }
+    state.active = .Some(next)
+    state.active
+}
+
+pub fn MarkdownHighlightState.prev_match(mut state: MarkdownHighlightState) -> Option<u64> {
+    if state.is_empty() { return .None }
+    let prev = state.len()-1
+    if state.active is .Some(i) && i > 0 { prev = i-1 }
+    state.active = .Some(prev)
+    state.active
+}
+
+pub fn MarkdownHighlightState.active_key(state: MarkdownHighlightState, prefix: str) -> Option<str> {
+    if state.active is .Some(i) { return .Some(markdown_highlight_key(prefix,i)) }
+    .None
+}
+
+pub fn MarkdownHighlightState.block_highlights(state: MarkdownHighlightState, prefix: str,
+    block_source: (u64,u64)) -> Vec<MarkdownHighlight> {
+    let out: Vec<MarkdownHighlight> = []
+    if block_source.0 >= block_source.1 { return [] }
+    for i in 0..state.groups.len() {
+        let ranges: Vec<(u64,u64)> = []
+        for span in state.groups[i] {
+            let start = std.num.max(span.0,block_source.0)
+            let end = std.num.min(span.1,block_source.1)
+            if start < end { ranges.push((start,end)) }
+        }
+        if !ranges.is_empty() {
+            out.push(.{key:markdown_highlight_key(prefix,i),match_index:i,ranges:move ranges,active:state.active == .Some(i)})
+        }
+    }
+    move out
+}

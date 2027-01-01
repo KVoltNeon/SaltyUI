@@ -1,5 +1,12 @@
 namespace salty
 
+/// Retained-tree requests scoped to a live window. Focus(0) clears focus.
+@derive(Copy)
+pub enum WindowCommand {
+    Focus { key: u64 }
+    RevealRow { key: u64 }
+}
+
 /// Requests are data. Headless callers inspect them and inject recorded replies.
 pub enum Command {
     Minimize
@@ -15,6 +22,9 @@ pub enum Command {
     Hit { value: str, x: f32, size: f32, weight: u32, start: u64 }
     Ime { x: f32, y: f32 }
     Focus { key: u64 }
+    /// Resolve a stable Frame.index after same-turn opens. Local actions run
+    /// in queue order. Neither action activates the native window.
+    InWindow { index: u64, action: WindowCommand }
     ReduceMotion { reduced: bool }
     After { token: u64, ms: u32 }
     /// Bring a mounted, keyed row into view without taking focus.
@@ -24,12 +34,39 @@ pub enum Command {
 
 pub struct Commands {
     pub items: Vec<Command>
+    // Queue position and field key for the one positioned text drop in this turn.
+    priv drop_hit: Option<(u64,u64)> = .None
+    priv pending_window_focus: Option<u64> = .None
+    /// Latest visibility request, drained once per turn on desktop.
+    pub app_hide: Option<AppHideRequest> = .None
+    /// Coalesced consent for a host to drain. Desktop run does not yet apply it.
+    pub quit_consent: Option<QuitConsentTx> = .None
 }
 
 pub fn Commands.new() -> Commands { Commands { items: [] } }
 
 pub fn Commands.send(mut out: Commands, move command: Command) {
     out.items.push(move command)
+}
+
+/// Request native activation by stable Frame.index. The last request wins,
+/// even when its target has closed. Control focus remains independent.
+pub fn Commands.focus_window(mut out: Commands, index: u64) {
+    out.pending_window_focus = .Some(index)
+}
+
+/// Headless hosts drain the request after applying sibling commands.
+pub fn Commands.take_focus_window(mut out: Commands) -> Option<u64> {
+    out.pending_window_focus.take()
+}
+
+priv fn activation_target(windows: WindowSet, source: u64, update: Update, mut out: Commands) -> Option<u64> {
+    let .Some(index) = out.take_focus_window() else { return .None }
+    if update == .Close && source == index { return .None }
+    for f in windows.frames {
+        if f.index == index && f.handle != 0 { return .Some(f.handle) }
+    }
+    .None
 }
 
 @derive(Copy)
@@ -58,18 +95,34 @@ priv fn clipboard_reply_kind(command: Command) -> Option<Kind> {
     }
 }
 
+// Only a local pointer gesture transfers pointer modality to a roving key.
+priv fn command_focus(mut f: Frame, key: u64, cause: Kind) -> bool {
+    let pointer = (cause is .Down | .Up) && f.focus != 0 && f.pointer_focus == f.focus
+    let moved = focus_input(mut f,key)
+    if moved { f.pointer_focus = if pointer { key } else { 0 } }
+    moved
+}
+
+priv fn window_command(mut f: Frame, action: WindowCommand, cause: Kind) -> bool {
+    match action {
+        .Focus(key) => command_focus(mut f,key,cause)
+        .RevealRow(key) => request_row(mut f,key)
+    }
+}
+
 // Native and headless dispatch use the same frame effects. In the host
 // these run at their queue position, including between clipboard replies.
 priv fn frame_command(mut f: Frame, command: Command, update: Update, cause: Kind) -> Update {
     let changed = match command {
-        .Focus(key) => {
-            // A composite can transfer a click to its roving key. Keep the
-            // modality only for this gesture, never for a later request.
-            let pointer = (cause is .Down | .Up) && f.focus != 0 && f.pointer_focus == f.focus
-            let moved = focus_input(mut f,key)
-            if moved { f.pointer_focus = if pointer { key } else { 0 } }
-            moved
+        .Minimize => {
+            // Drop reconstructible CPU caches. The committed scene remains live
+            // for exposes, and an active layout still owns its rollback buffer.
+            f.backdrop = Backdrop {}
+            if !f.staging { f.saved.clear() }
+            false
         }
+        .InWindow { index, action } => index == f.index && window_command(mut f,action,cause)
+        .Focus(key) => command_focus(mut f,key,cause)
         .RevealRow(key) => request_row(mut f,key)
         .ReduceMotion(reduced) => {
             if f.force_reduced == reduced { return update }
@@ -86,6 +139,7 @@ priv struct Timer {
     priv window: u64
     priv token: u64
     priv due: u64
+    priv captured: bool = false
 }
 
 /// At most one deadline per (window, token). Rescheduling supersedes old work.
@@ -99,6 +153,7 @@ pub fn Timers.new() -> Timers { Timers { scheduled: [] } }
 pub fn Timers.set(mut t: Timers, window: u64, token: u64, due: u64) {
     for timer in mut t.scheduled {
         if timer.window == window && timer.token == token {
+            if timer.due != due { timer.captured = false }
             timer.due = due
             return
         }
@@ -107,15 +162,14 @@ pub fn Timers.set(mut t: Timers, window: u64, token: u64, due: u64) {
 }
 
 pub fn Timers.cancel(mut t: Timers, window: u64) {
-    let i = t.scheduled.len()
-    while i > 0 {
-        i -= 1
-        if t.scheduled[i].window == window {
-            let last = t.scheduled.len() - 1
-            t.scheduled[i] = t.scheduled[last]
-            let _ = t.scheduled.try_pop()
-        }
+    // Preserve the other windows' turns when one window closes.
+    let kept = 0u64
+    for i in 0..t.scheduled.len() {
+        if t.scheduled[i].window == window { continue }
+        if kept != i { t.scheduled[kept] = t.scheduled[i] }
+        kept += 1
     }
+    t.scheduled.truncate(kept)
 }
 
 pub fn Timers.delay(t: Timers, now: u64) -> u32 {
@@ -128,17 +182,31 @@ pub fn Timers.delay(t: Timers, now: u64) -> u32 {
 }
 
 pub fn Timers.poll(mut t: Timers, now: u64) -> Option<Event> {
+    // Freeze the due set before returning its first callback. A rearmed key
+    // waits for the next batch even when the clock has not advanced.
+    let draining = t.scheduled.any({ timer => timer.captured && timer.due <= now })
     let found = t.scheduled.len()
+    let turn = found
     let earliest = now
     for i in 0..t.scheduled.len() {
-        if t.scheduled[i].due <= now && (found == t.scheduled.len() || t.scheduled[i].due < earliest) {
+        let candidate = t.scheduled[i]
+        if candidate.due > now || (draining && !candidate.captured) { continue }
+        if !draining { t.scheduled[i].captured = true }
+        if candidate.due > earliest { continue }
+        if found == t.scheduled.len() || candidate.due < earliest {
+            turn = i
             found = i
-            earliest = t.scheduled[i].due
+            earliest = candidate.due
+        } else if candidate.window == t.scheduled[turn].window && candidate.token < t.scheduled[found].token {
+            found = i
         }
     }
     if found == t.scheduled.len() { return .None }
+    // Rune orders equal deadlines by wake key within one runtime. Consume
+    // this window's first queue slot so other windows keep their turns.
     let timer = t.scheduled[found]
-    let _ = t.scheduled.try_remove(found)
+    if found != turn { t.scheduled[found] = t.scheduled[turn] }
+    let _ = t.scheduled.try_remove(turn)
     .Some(Event { kind: .Timeout, time_ns: now, data: Packet { window: timer.window, key: timer.token } })
 }
 
@@ -156,7 +224,7 @@ priv fn perform(mut timers: Timers, mut windows: WindowSet, data: Packet, comman
     match command {
         .Minimize => Desktop.window_action(h, 1)
         .ToggleMaximize => Desktop.window_action(h, 2)
-        .Focus(_) | .ReduceMotion(_) | .RevealRow(_) => {}
+        .Focus(_) | .InWindow { .. } | .ReduceMotion(_) | .RevealRow(_) => {}
         .After { token, ms } => timers.set(h, token, std.perf.now_ns() + ms.to_u64() * 1000000)
         .Ime { x, y } => Desktop.ime(h, x, y)
         .Copy(value) => {
@@ -211,6 +279,18 @@ priv fn perform(mut timers: Timers, mut windows: WindowSet, data: Packet, comman
     .None
 }
 
+// Resolve stable ids after opens, never vector positions or recycled handles.
+priv fn sibling_command(mut windows: WindowSet, source: u64, index: u64, action: WindowCommand) -> Option<u64> {
+    if source == index { return .None }
+    for f in mut windows.frames {
+        if f.index == index {
+            if window_command(mut f,action,.Focus) { return .Some(f.handle) }
+            break
+        }
+    }
+    .None
+}
+
 priv fn handle<A: Application>(mut app: A, mut windows: WindowSet, i: u64, e: Event, mut timers: Timers) -> Update
     needs { Graphics, Desktop, Services, std.sys.Fs } {
     if pending_repost(windows.frames[i],e) {
@@ -239,9 +319,33 @@ priv fn handle<A: Application>(mut app: A, mut windows: WindowSet, i: u64, e: Ev
         let reply = perform(mut timers, mut windows, data, out.items[cursor])
         cursor += 1
         if move reply is .Some(result) {
+            if result.kind == .Hit && e.kind == .DropText && out.drop_hit is .Some(owner) && owner.0 == cursor-1 {
+                let destination = owner.1
+                out.drop_hit = .None
+                if !editor_focus(windows.frames[i],destination) || windows.frames[i].drop_target(e) != destination { continue }
+                result.text = e.text.clone()
+            }
             let next = route_input(mut app, mut windows.frames[i], result, mut out)
             if next != .Quiet && (update != .All || next == .Close) { update = next }
         }
+    }
+    let source = windows.frames[i].index
+    // Rune dispatch_window_txs_hosts drains even a finishing source. Close
+    // stops local effects, but a live sibling can still receive the handoff.
+    for item in out.items {
+        if item is .InWindow { index, action } {
+            if sibling_command(mut windows,source,index,action) is .Some(target) && target != 0 {
+                Desktop.redraw(target)
+            }
+        }
+    }
+    // Visibility is app-wide. Drain once after all immediate command replies.
+    if (update != .Close || windows.frames.len() > 1) && out.take_app_hide_request() is .Some(request) {
+        let action: u32 = if request == .Hide { 3 } else { 4 }
+        Desktop.window_action(0,action)
+    }
+    if activation_target(windows,source,update,mut out) is .Some(target) {
+        Desktop.window_action(target,5)
     }
     update
 }
@@ -254,11 +358,18 @@ priv fn upcoming(mut timers: Timers, mut windows: WindowSet) -> Option<Event> ne
         let delay = timers.delay(now)
         let animation_ns: Option<u32> = .None
         for f in mut windows.frames {
+            if take_ready(mut f,now,false) {
+                return .Some(Event { kind:.Ready, time_ns:now, data:Packet {
+                    window:f.handle, key:f.index, width:f.bounds.w, height:f.bounds.h, scale:f.scale } })
+            }
             if f.hold.key != 0 && poll_hold(mut f,now) is .Some(event) {
                 return .Some(move event)
             }
             if f.take_animation_wake(now) { Desktop.redraw(f.handle) }
             let deadline = f.animation_deadline()
+            if f.ready_deadline is .Some(ready) {
+                deadline = .Some(std.num.min(ready,deadline ?? ready))
+            }
             if f.hold.key != 0 && f.hold.due > now {
                 deadline = .Some(std.num.min(f.hold.due,deadline ?? f.hold.due))
             }

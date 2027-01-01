@@ -1,0 +1,152 @@
+namespace salty
+
+// Rune Kit chart/tests.rs at 4db55851, MIT copyright 2026 Anomaly, see NOTICE.md.
+priv fn chart_trial(hover: Option<u64>, bars: Option<u64>, t: WidgetTheme) -> El {
+    let line = LineChart.new("line").labels(["a","b","c","d"])
+        .series("one",[1.0,4.0,2.0,3.0]).series("two",[2.0,std.f32.NAN,1.0,5.0])
+        .hovered(hover,true).build(t)
+    let side = BarChart.new("bars").bars([("x",3.0),("y",7.0)]).horizontal().hovered(bars,true).build(t)
+    let up = BarChart.new("up").bar("p",-2.0).bar("q",5.0).build(t)
+    col().pad(20.0).gap(20.0).child(move line).child(move side).child(move up)
+}
+
+test "chart bands share the plot and passive hover tracks the painted list" {
+    let t = WidgetTheme.dark()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,420.0,600.0))
+    let line: Option<u64> = .None
+    let bars: Option<u64> = .None
+    for w in [420.0f32,260.0,760.0] {
+        f.begin(.{ width:w,height:600.0 })
+        assert f.show(chart_trial(line,bars,t),t)
+        f.commit()
+        assert f.issue().is_none() && f.scene.is_balanced()
+        assert f.access.find(f.path(["line"]),.Group).is_some()
+        let .Some(plot) = f.access.find(f.path(["line","line-plot","bands"]),.List) else { assert false; return }
+        assert plot.width > w-110.0 && plot.height == 160.0
+        let ticks = 0u64
+        for cmd in f.scene.commands {
+            if cmd is .Text { rect,.. } && rect.x < plot.x && rect.y >= plot.y-12.0 && rect.y < plot.y+plot.height {
+                let y = plot.y+ticks.to_f32()*plot.height/3.0
+                assert (rect.center().y-y).abs() < 1.0
+                ticks += 1
+            }
+        }
+        assert ticks == 4
+        for i in [3u64,0] {
+            let id = f.path(["line","line-plot","bands","line-band-$i"])
+            let .Some(band) = f.access.find(id,.ListItem,.{read_only:true}) else { assert false; return }
+            assert !f.access.actionable(id)
+            assert (band.width-plot.width/4.0).abs() < 0.5
+            assert (band.x-plot.x-i.to_f32()*band.width).abs() < 0.5
+            let e = Event { kind:.Move,data:.{ x:band.x+band.width/2.0,y:band.y+80.0 } }
+            assert f.chart_hover(["line"],e,mut line) && line == .Some(i)
+            assert !f.chart_hover(["line"],e,mut line)
+        }
+        assert f.chart_hover(["line"],.{ kind:.Move,data:.{x:100.0,y:590.0} },mut line) && line.is_none()
+        let .Some(last) = f.access.find(f.path(["bars","bars-plot","bands","bars-band-1"]),.ListItem,.{read_only:true}) else { assert false; return }
+        assert f.chart_hover(["bars"],.{kind:.Move,data:.{x:last.x+1.0,y:last.y+5.0}},mut bars) && bars == .Some(1)
+        assert f.chart_hover(["bars"],.{kind:.Leave,data:.{}},mut bars) && bars.is_none()
+    }
+}
+
+test "chart hover reserves a stable header and respects current named ancestors" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,260.0))
+    let hover: Option<u64> = .None
+    let top = 0.0f32
+    for i in 0..2 {
+        let chart = LineChart.new("cpu").label("  ").labels(["Mon","Tue"]).max_x_labels(0)
+            .series("CPU",[12.0,std.f32.NAN]).hovered(hover,true).build()
+        assert chart.name.is_empty() && chart.children[0].height == 16.0
+        if i == 0 { assert chart.children[0].children.is_empty() }
+        else { assert chart.children[0].children[1].children[1].caption == "CPU –" }
+        f.begin(.{width:320.0,height:260.0})
+        assert f.show(col().named("pane").child(move chart))
+        f.commit()
+        let .Some(plot) = f.access.find(f.path(["pane","cpu","cpu-plot","bands"]),.List) else { assert false; return }
+        if i == 0 {
+            top = plot.y
+            let e = Event { kind:.Move,data:.{x:plot.x+plot.width*0.75,y:top+10.0} }
+            assert !f.chart_hover(["cpu"],e,mut hover)
+            assert f.chart_hover(["pane","cpu"],e,mut hover) && hover == .Some(1)
+        } else { assert plot.y == top }
+    }
+    f.begin(.{width:320.0,height:260.0})
+    assert f.show(el())
+    f.commit()
+    assert f.chart_hover(["pane","cpu"],.{kind:.Move,data:.{x:210.0,y:top+10.0}},mut hover)
+    assert hover.is_none()
+}
+
+test "line chart keeps grid order separate from label order and collapses an empty strip" {
+    let chart = LineChart.new("cpu").series("CPU",[-1.0,1.0]).labels(["",""]).build()
+    let body = chart.children[0].children[1].clone()
+    assert body.children[1].height == 4.0
+    assert body.children[2].local_name == "x-axis" && body.children[2].height == 0.0
+    let plot = body.children[0].clone()
+    assert plot.children[0].local_name == "grid" && plot.children[1].local_name == "marks"
+    let .Chart(grid) = plot.children[0].drawing else { assert false; return }
+    assert grid.len() == 5
+    assert grid[0] is .Grid(y0,_) && y0 == 100.0
+    assert grid[4] is .Grid(y4,_) && y4 == 0.0
+}
+
+test "horizontal bar hover leaves on plot exit and enters only on live bands" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,420.0,600.0))
+    let hover: Option<u64> = .None
+    for width in [254.0f32,640.0] {
+        f.begin(.{width,height:600.0})
+        assert f.show(chart_trial(.None,hover,.{}))
+        f.commit()
+        let .Some(box) = f.access.find(f.path(["bars"]),.Group) else { assert false; return }
+        let .Some(rows) = f.access.find(f.path(["bars","bars-plot","bands"]),.List) else { assert false; return }
+        let name = Event { kind:.Move,data:.{x:box.x+1.0,y:rows.y+8.0} }
+        assert !f.chart_hover(["bars"],name,mut hover) && hover.is_none()
+        let x = rows.x+5.0
+        assert f.chart_hover(["bars"],.{kind:.Move,data:.{x,y:rows.y+8.0}},mut hover) && hover == .Some(0)
+        assert !f.chart_hover(["bars"],.{kind:.Move,data:.{x,y:rows.y+18.0}},mut hover)
+        assert !f.chart_hover(["bars"],name,mut hover) && hover == .Some(0)
+        assert f.chart_hover(["bars"],.{kind:.Move,data:.{x,y:rows.y+28.0}},mut hover) && hover == .Some(1)
+        assert f.chart_hover(["bars"],.{kind:.Move,data:.{x,y:rows.y+rows.height}},mut hover) && hover.is_none()
+    }
+}
+
+test "chart hover respects raw overlay ownership without an interactive target" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,240.0))
+    let hover: Option<u64> = .None
+    let e = Event { kind:.Move,data:.{x:150.0,y:80.0} }
+    for covered in [false,true,false] {
+        f.begin(.{width:320.0,height:240.0})
+        assert f.show(BarChart.new("sales").bar("Mon",4.0).hovered(hover,true).build())
+        if covered { block_pointer(mut f,Rect.new(100.0,60.0,100.0,50.0),.None,[],false,7) }
+        f.commit()
+        assert f.hit(150.0,80.0) == 0
+        assert f.chart_hover(["sales"],e,mut hover)
+        if covered { assert hover.is_none() }
+        else { assert hover == .Some(0) }
+        assert !f.chart_hover(["sales"],e,mut hover)
+    }
+    assert f.chart_hover(["sales"],.{kind:.Cancel,data:.{}},mut hover) && hover.is_none()
+}
+
+test "chart round caps retain DIP diameter and scale the short view-box segment" {
+    for width in [254.0f32,640.0] {
+        let area = Rect.new(24.0,12.0,width,160.0)
+        let f = Frame.new(0,0,area)
+        let marks: Vec<ChartMark> = [.Dot(.{x:50.0,y:0.0},7.0,0x112233ff)]
+        paint_chart(mut f,area,marks)
+        assert f.scene.commands.len() == 1
+        let .Box { rect,radius,.. } = f.scene.commands[0] else { assert false; return }
+        assert radius == 3.5 && rect.h == 7.0 && rect.y == 8.5
+        assert (rect.x-(24.0+width*0.5-3.5)).abs() < 0.0001
+        assert (rect.w-(7.0+width*0.00001)).abs() < 0.0001
+    }
+}
+
+test "empty upright charts keep only x-axis padding and use Rune nonblank labels" {
+    let chart = BarChart.new("empty").label("\u{200b}").build()
+    assert chart.name == "\u{200b}"
+    let body = chart.children[0].children[1].clone()
+    assert body.children[1].height == 4.0 && body.children[2].height == 0.0
+    assert BarChart.new("spaces").label("\t\u{2003}").build().name.is_empty()
+    assert LineChart.new("usage").label("  Usage  ").build().name == "  Usage  "
+}

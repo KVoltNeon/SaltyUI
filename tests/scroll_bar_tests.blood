@@ -1,0 +1,102 @@
+namespace salty
+
+// Rune 4db55851 rune-headless/src/scroll_bar.rs (MIT, 2026 Anomaly).
+test "thumb geometry clamps minimum length and round trips scroll offsets" {
+    let g = thumb_geometry(200.0,600.0,300.0,200.0,24.0)
+    assert g.length == 50.0 && g.offset == 75.0 && g.travel(200.0) == 150.0
+    assert g.contains(75.0) && g.contains(125.0) && !g.contains(125.5)
+    assert offset_from_thumb(200.0,600.0,0.0,200.0,g.offset,24.0) == 300.0
+    let tiny = thumb_geometry(100.0,10000.0,10000.0,200.0,30.0)
+    assert tiny.length == 30.0 && tiny.offset == 170.0
+    assert offset_from_thumb(200.0,0.0,42.0,200.0,10.0,24.0) == 42.0
+}
+
+test "thumb snapping nudges first pixel and tolerates invalid scale and huge extents" {
+    let g = thumb_geometry(200.0,1000.0,1.0,200.0,20.0,2.0)
+    assert g.offset == 0.5 && g.length == 33.5
+    let bad = thumb_geometry(200.0,600.0,300.0,200.0,24.0,std.f32.INFINITY)
+    assert bad.length == 50.0 && bad.offset == 75.0
+    let huge = thumb_geometry(std.f32.MAX,std.f32.MAX,std.f32.MAX,200.0,20.0,1.0)
+    assert huge.length == 100.0 && huge.offset == 100.0
+    let invalid = thumb_geometry(std.f32.NAN,std.f32.INFINITY,0.0,std.f32.NAN,-1.0)
+    assert invalid.length == 0.0 && invalid.offset == 0.0
+    assert offset_from_thumb(200.0,600.0,800.0,200.0,std.f32.NAN,24.0) == 600.0
+}
+
+test "quarter row paging and drag steering preserve small nudges after rest" {
+    assert page_step(20.0,25.0).is_none()
+    assert page_step(100.0,20.0) == .Some(85.0)
+    assert page_offset(40.0,200.0,100.0,20.0,1) == 125.0
+    assert page_offset(40.0,200.0,100.0,20.0,-1) == 0.0
+    assert page_offset(0.0,9400.0,600.0,276.0,1) == 621.0
+    assert page_offset(621.0,9400.0,600.0,276.0,1) == 1242.0
+    assert page_offset(0.0,9400.0,200.0,276.0,1) == 180.0
+    assert steer_drag(13.0,50.0,48.0,0.1,500.0,20.0) == 15.0
+    assert steer_drag(10.0,15.0,10.0,0.016,500.0,20.0) == 15.0
+    assert steer_drag(0.0,22.0,0.0,0.016,500.0,20.0) == 25.0
+    assert steer_drag(10.0,500.0,490.0,0.016,500.0,20.0) == 500.0
+}
+
+test "a stationary pointer on a snapped thumb preserves the exact scroll offset" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,200.0))
+    for i in 0..2 {
+        f.begin(.{ width:240.0,height:200.0 })
+        assert f.show(col().named("Feed").scroll(.{ device_pixels:2.0 }).child(el().h(1200.0)))
+        f.commit()
+        if i == 0 {
+            assert scroll_event(mut f,.{ kind:.Wheel,data:.{ key:1,x:10.0,y:10.0,delta:-0.0125 } })
+        }
+    }
+    let .Some(info) = f.scroll_info(f.path(["Feed"])) else { assert false; return }
+    assert info.offset == 1.0 && info.thumb.y == 0.5
+    let point = info.thumb.center()
+    assert scroll_thumb(mut f,.{ kind:.Down,data:.{ key:1,x:point.x,y:point.y } })
+    assert scroll_thumb(mut f,.{ kind:.Move,data:.{ x:point.x,y:point.y } })
+    assert (f.scrolls[0].input.goal-1.0).abs() < 0.0001
+    f.begin(.{ width:240.0,height:16.0 })
+    assert f.show(col().named("Feed").scroll(.{ device_pixels:2.0 }).child(el().h(1200.0)))
+    f.commit()
+    assert f.scrolls[0].input.grip.is_none() && f.scrolls[0].info.thumb.is_empty()
+}
+
+test "a held track schedules one wake per step under reduced motion and stops on release" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,600.0))
+    f.set_reduced_motion(true)
+    let point = Packet { x:194.0,y:594.0,key:1 }
+    for i in 0..4 {
+        let now = if i < 2 { 0u64 } else { 350000000u64 }
+        f.begin_at(.{ width:200.0,height:600.0 },now)
+        assert f.show(col().named("Feed").scroll().child(el().h(10000.0)))
+        f.commit()
+        if i == 0 {
+            assert scroll_thumb(mut f,.{ kind:.Down,data:point })
+        } else if i == 1 {
+            assert f.scrolls[0].info.offset == 540.0
+            assert f.animation_deadline() == .Some(300000000)
+            assert !f.take_animation_wake(299999999) && f.take_animation_wake(350000000)
+        } else if i == 2 {
+            assert f.scrolls[0].info.offset == 1080.0
+            assert f.animation_deadline() == .Some(410000000)
+            assert scroll_thumb(mut f,.{ kind:.Up,data:point })
+        } else {
+            assert f.animation_deadline().is_none() && f.scrolls[0].info.offset == 1080.0
+        }
+    }
+}
+
+test "committed thumb resizes from minimum to snapped length and disappears when content fits" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    for h in [100.0f32,29.0,30.0,200.0,1199.5,1200.0] {
+        f.begin(.{ width:240.0,height:h })
+        assert f.show(col().named("Feed").scroll(.{ min_thumb:30.0,device_pixels:2.0 })
+            .child(el().h(1200.0)))
+        f.commit()
+        let .Some(info) = f.scroll_info(f.path(["Feed"])) else { assert false; return }
+        assert info.limit() == 1200.0-h
+        if h < 30.0 || h >= 1199.5 { assert info.thumb.is_empty() }
+        else {
+            assert info.thumb.x == 228.0 && info.thumb.w == 12.0
+            assert info.thumb.h == (if h <= 100.0 { 30.0 } else { 33.5 })
+        }
+    }
+}

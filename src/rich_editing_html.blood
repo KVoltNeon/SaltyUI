@@ -1,0 +1,259 @@
+namespace salty
+
+// Rune Edit 4db55851 marks.rs, format.rs and html/serialize.rs,
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+pub enum RichMark { Bold, Italic, Underline, Strike, Code }
+
+priv fn rich_bit(mark: RichMark) -> u32 {
+    match mark {
+        .Bold => 1
+        .Italic => 2
+        .Underline => 4
+        .Strike => 8
+        .Code => 16
+    }
+}
+
+// Runs partition the text, including unmarked bytes. Adjacent runs differ.
+@derive(Copy)
+priv struct RichRun {
+    priv end: u64
+    priv bits: u32
+}
+
+/// Inline formatting on an immutable snapshot of LF-delimited plain paragraphs.
+/// Nonempty UTF-8 ranges format text. An empty range arms typing style at
+/// that caret without changing existing runs or their HTML representation.
+pub struct RichFragment {
+    priv text: str
+    priv runs: Vec<RichRun> = []
+    priv soft: Vec<u8> = []
+    priv allowed: u32 = 31
+    priv typing_at: Option<u64> = .None
+    priv typing_bits: u32 = 0
+}
+
+pub fn RichFragment.new(text: str) -> RichFragment {
+    let frag = RichFragment { text: text.clone() }
+    if !text.is_empty() { frag.runs.push(RichRun { end: text.len(), bits: 0 }) }
+    move frag
+}
+
+/// Mark continuations by line index, dropping duplicates, line zero and missing lines.
+pub fn RichFragment.set_soft_breaks(mut frag: RichFragment, lines: [u64]) {
+    frag.soft.clear()
+    if lines.is_empty() { return }
+    frag.soft.push(0)
+    for i in 0..frag.text.len() {
+        if frag.text.byte(i) == 10 { frag.soft.push(0) }
+    }
+    for line in lines {
+        if line > 0 && line < frag.soft.len() { frag.soft[line] = 1 }
+    }
+}
+
+pub fn RichFragment.soft_breaks(frag: RichFragment) -> Vec<u64> {
+    let lines: Vec<u64> = []
+    for i in 0..frag.soft.len() {
+        if frag.soft[i] != 0 { lines.push(i) }
+    }
+    move lines
+}
+
+priv fn rich_append(mut runs: Vec<RichRun>, end: u64, bits: u32) {
+    let n = runs.len()
+    if n > 0 && runs[n-1].bits == bits { runs[n-1].end = end }
+    else { runs.push(RichRun { end, bits }) }
+}
+
+/// Restrict future formatting and strip previously applied disallowed marks.
+pub fn RichFragment.allow_marks(mut frag: RichFragment, marks: [RichMark]) {
+    let mask = 0u32
+    for mark in marks { mask = mask | rich_bit(mark) }
+    let runs: Vec<RichRun> = []
+    for run in frag.runs { rich_append(mut runs,run.end,run.bits & mask) }
+    frag.runs = move runs
+    frag.allowed = mask
+    frag.typing_bits = frag.typing_bits & mask
+}
+
+pub fn RichFragment.allows_mark(frag: RichFragment, mark: RichMark) -> bool {
+    (frag.allowed & rich_bit(mark)) != 0
+}
+
+/// Soft breaks alone do not make a paragraph styled.
+pub fn RichFragment.is_plain(frag: RichFragment) -> bool {
+    frag.typing_at.is_none() && (frag.runs.is_empty() || frag.runs.len() == 1 && frag.runs[0].bits == 0)
+}
+
+/// Return only permitted primary-key formatting commands. Packet modifiers
+/// already map the platform's primary command modifier to bit 2.
+pub fn RichFragment.format_chord(frag: RichFragment, e: Event) -> Option<RichMark> {
+    if e.kind != .KeyDown || e.data.modifiers != 2 { return .None }
+    let mark: RichMark = match e.data.key {
+        66 => .Bold
+        73 => .Italic
+        85 => .Underline
+        _ => return .None
+    }
+    if frag.allows_mark(mark) { .Some(mark) } else { .None }
+}
+
+priv fn rich_range(text: str, start: u64, end: u64) -> bool {
+    start < end && end <= text.len() && text.is_char_boundary(start) && text.is_char_boundary(end)
+}
+
+// Rune marks.rs inherits from the preceding scalar, except at a logical
+// line start. A pending empty style also overrides inherited marks.
+priv fn rich_caret_bits(frag: RichFragment, at: u64) -> u32 {
+    if at > frag.text.len() || !frag.text.is_char_boundary(at) { return 0 }
+    if frag.typing_at == .Some(at) { return frag.typing_bits }
+    if at == 0 || frag.text.byte(at-1) == 10 { return 0 }
+    for run in frag.runs {
+        if run.end >= at { return run.bits }
+    }
+    0
+}
+
+pub fn RichFragment.clear_typing_style(mut frag: RichFragment) {
+    frag.typing_at = .None
+    frag.typing_bits = 0
+}
+
+/// Check the entire selection, or the inherited or pending marks at a caret.
+pub fn RichFragment.has_mark(frag: RichFragment, start: u64, end: u64, mark: RichMark) -> bool {
+    if start == end { return (rich_caret_bits(frag,start) & rich_bit(mark)) != 0 }
+    if !rich_range(frag.text,start,end) { return false }
+    let bit = rich_bit(mark)
+    for run in frag.runs {
+        if run.end <= start { continue }
+        if (run.bits & bit) == 0 { return false }
+        if run.end >= end { return true }
+    }
+    false
+}
+
+pub fn RichFragment.set_mark(mut frag: RichFragment, start: u64, end: u64, mark: RichMark) {
+    frag.change_mark(start,end,mark,false)
+}
+
+pub fn RichFragment.remove_mark(mut frag: RichFragment, start: u64, end: u64, mark: RichMark) {
+    frag.change_mark(start,end,mark,true)
+}
+
+/// Toggle off only if the entire range already carries this mark.
+pub fn RichFragment.toggle_mark(mut frag: RichFragment, start: u64, end: u64, mark: RichMark) {
+    let remove = frag.has_mark(start,end,mark)
+    frag.change_mark(start,end,mark,remove)
+}
+
+priv fn RichFragment.change_mark(mut frag: RichFragment, start: u64, end: u64, mark: RichMark, remove: bool) {
+    if !frag.allows_mark(mark) { return }
+    let bit = rich_bit(mark)
+    if start == end && start <= frag.text.len() && frag.text.is_char_boundary(start) {
+        let bits = rich_caret_bits(frag,start)
+        frag.typing_bits = if remove { bits & (31 ^ bit) } else { bits | bit }
+        frag.typing_at = .Some(start)
+        return
+    }
+    if !rich_range(frag.text,start,end) { return }
+    frag.clear_typing_style()
+    let runs: Vec<RichRun> = []
+    let pos = 0u64
+    for run in frag.runs {
+        if run.end <= start || pos >= end {
+            rich_append(mut runs,run.end,run.bits)
+        } else {
+            if pos < start { rich_append(mut runs,start,run.bits) }
+            let bits = if remove { run.bits & (31 ^ bit) } else { run.bits | bit }
+            rich_append(mut runs,std.num.min(end,run.end),bits)
+            if run.end > end { rich_append(mut runs,run.end,run.bits) }
+        }
+        pos = run.end
+    }
+    frag.runs = move runs
+}
+
+priv fn rich_inline(mut out: str, text: str, bits: u32) {
+    if (bits & 1) != 0 { out.push("<strong>") }
+    if (bits & 2) != 0 { out.push("<em>") }
+    if (bits & 4) != 0 { out.push("<u>") }
+    if (bits & 8) != 0 { out.push("<s>") }
+    if (bits & 16) != 0 { out.push("<code>") }
+    let start = 0u64
+    for i in 0..text.len() {
+        let escape = match text.byte(i) {
+            38 => "&amp;"
+            60 => "&lt;"
+            62 => "&gt;"
+            34 => "&quot;"
+            _ => ""
+        }
+        if escape.is_empty() { continue }
+        out.push(text[start..i])
+        out.push(escape)
+        start = i+1
+    }
+    out.push(text[start..])
+    if (bits & 16) != 0 { out.push("</code>") }
+    if (bits & 8) != 0 { out.push("</s>") }
+    if (bits & 4) != 0 { out.push("</u>") }
+    if (bits & 2) != 0 { out.push("</em>") }
+    if (bits & 1) != 0 { out.push("</strong>") }
+}
+
+/// Export ordinary LTR paragraphs. Rune clamps both endpoints downward to
+/// scalar boundaries before clipping marks, soft breaks and whitespace.
+pub fn RichFragment.selected_html_range(frag: RichFragment, start: u64, end: u64) -> str {
+    let first = std.text.floor_char_boundary(frag.text,std.num.min(start,frag.text.len()))
+    let stop = std.text.floor_char_boundary(frag.text,std.num.min(end,frag.text.len()))
+    if first >= stop { return "" }
+    let out = ""
+    let line = 0u64
+    let index = 0u64
+    let row = 0u64
+    let body = ""
+    let open = false
+    let wrap = false
+    while line <= stop {
+        let last = line
+        while last < frag.text.len() && frag.text.byte(last) != 10 { last += 1 }
+        let a = std.num.max(first,line)
+        let b = std.num.min(stop,last)
+        if a < b || (line >= first && last <= stop) {
+            if open && line > first && row < frag.soft.len() && frag.soft[row] != 0 {
+                body.push("<br>")
+            } else {
+                if open { rich_paragraph(mut out,body,wrap) }
+                body.clear()
+                wrap = false
+                open = true
+            }
+            let part = frag.text[a..b]
+            wrap = wrap || part.starts_with(" ") || part.ends_with(" ") || part.contains("  ") || part.contains("\t")
+            while a < b {
+                while frag.runs[index].end <= a { index += 1 }
+                let run = frag.runs[index]
+                let next = std.num.min(run.end,b)
+                rich_inline(mut body,frag.text[a..next],run.bits)
+                a = next
+            }
+        }
+        line = last+1
+        row += 1
+    }
+    if open { rich_paragraph(mut out,body,wrap) }
+    move out
+}
+
+priv fn rich_paragraph(mut out: str, body: str, wrap: bool) {
+    if wrap { out.push("<p style=\"white-space:pre-wrap\">") }
+    else { out.push("<p>") }
+    out.push(body)
+    out.push("</p>")
+}
+
+pub fn RichFragment.to_html(frag: RichFragment) -> str {
+    frag.selected_html_range(0,frag.text.len())
+}

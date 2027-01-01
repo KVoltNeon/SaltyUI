@@ -1,0 +1,229 @@
+namespace salty
+
+// Rune 4db55851 rune-headless/controls and rune-kit-core/tokens/palette_tests.
+test "custom switch shares checked changes and disabled routing with the kit switch" {
+    for width in [240.0f32,720.0f32] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,180.0))
+        for off in [false,true,false] {
+            f.begin(.{ width,height:180.0 })
+            assert f.show_actions<u64>(col()
+                .child(toggle("stock","Audio",true,1u64).disabled(off))
+                .child(text("Audio").h(40.0).named("custom").press("Audio",2u64).as_switch(true).disabled(off)))
+            f.commit()
+            for name in ["stock","custom"] {
+                let key = f.path([name])
+                assert key != 0
+                assert f.access.find(key,.Switch,.{ checked:true,disabled:off }).is_some()
+                assert f.tab_order().contains(key) == !off
+                let event = Event { kind:.Activate,data:.{ key } }
+                if off {
+                    assert f.action<u64>(event).is_none() && f.change<u64>(event).is_none()
+                } else {
+                    let id = if name == "stock" { 1u64 } else { 2u64 }
+                    assert f.action<u64>(event) == .Some(id)
+                    assert f.change<u64>(event) is .Some(next) && next.action == id && next.change is .Checked(false)
+                    assert f.change_from(event,id,.Checked(false)) is .Some(back) && back.change is .Checked(true)
+                }
+            }
+        }
+    }
+}
+
+test "palette steps from a dark floor and keeps focus separate from accent" {
+    for dark in [true,false] {
+        let bg = if dark { 0x000000ffu32 } else { 0xffffffffu32 }
+        let fg = if dark { 0xffffffffu32 } else { 0x000000ffu32 }
+        let seed = PaletteSeed { bg,fg,accent:0xe5484dff }
+        let p = seed.palette()
+        assert p.dark == dark && p.theme.canvas == bg && p.theme.text == fg
+        assert p.theme.focus != seed.accent && p.theme.accent == seed.accent
+        assert seed.palette(.Accent).theme.focus == seed.accent
+        assert seed.palette(.Ink).theme.focus == fg
+        assert seed.palette(.Custom(0x102030ff)).theme.focus == 0x102030ff
+        assert p.danger.fg == p.theme.danger && p.danger.icon == p.danger.fg
+        assert p.danger.bg != p.danger.border && p.danger.border != p.danger.fg
+        assert p.border_muted < p.border_base && p.border_base < p.border_strong
+        assert (p.border_base | 255) == fg
+        if dark {
+            assert p.layer_01 >> 24 >= 0x12 && p.layer_04 >> 24 <= 0x2a
+            assert p.layer_01 < p.layer_02 && p.layer_02 < p.layer_03 && p.layer_03 < p.layer_04
+        } else {
+            assert p.layer_04 >> 24 >= 0xd8 && p.layer_01 < bg
+            assert p.layer_01 > p.layer_02 && p.layer_02 > p.layer_03 && p.layer_03 > p.layer_04
+        }
+        for fill in [bg,p.layer_01] {
+            let base = luminance(fill)+0.05
+            let muted = luminance(p.theme.muted)+0.05
+            let faint = luminance(p.text_faint)+0.05
+            assert std.num.max(base,muted)/std.num.min(base,muted) >= 4.5
+            assert std.num.max(base,faint)/std.num.min(base,faint) >= 3.0
+        }
+    }
+}
+
+test "the more colorful seed tints secondary text and layers on both appearances" {
+    let paper = PaletteSeed { bg:0xe8e4dcff,fg:0x000000ff,accent:0xd81414ff }
+    let ink = PaletteSeed { bg:0x000000ff,fg:0xf3e7cfff,accent:0xffffffff }
+    for p in [paper.palette(),ink.palette()] {
+        for token in [p.theme.muted,p.text_faint,p.layer_03] {
+            let (_,a,b) = to_oklab(token)
+            assert b > 0.0 && a*a+b*b > 0.009*0.009
+            assert (token >> 24) > ((token >> 8) & 255)
+        }
+    }
+}
+
+test "custom toggle keeps the button role while a checkbox can be mixed" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,140.0))
+    for pressed in [false,true] {
+        f.begin(.{ width:320.0,height:140.0 })
+        assert f.show_actions<u64>(col()
+            .child(text("Pin").h(40.0).named("pin").press("Pin",1u64).as_toggle(pressed))
+            .child(text("All").h(40.0).named("all").press("All",2u64).checked(pressed,true)))
+        f.commit()
+        let pin = f.path(["pin"])
+        let all = f.path(["all"])
+        assert f.access.find(pin,.Button,.{ checked:pressed }).is_some()
+        assert f.access.find(all,.CheckBox,.{ mixed:true }).is_some()
+        let click = Event { kind:.Activate,data:.{ key:pin } }
+        assert f.change<u64>(click) is .Some(next) && next.action == 1 &&
+            next.change is .Checked(value) && value != pressed
+        assert f.action<u64>(.{ kind:.Down,data:.{ key:pin } }).is_none()
+    }
+}
+
+test "seed overlay compensation matches browser gray within one alpha step" {
+    let bg = 0x161616ffu32
+    let overlay = srgb_equivalent(0xffffff0f,bg)
+    let a = (overlay & 255).to_f32()/255.0
+    let browser = (15.0f32+240.0*22.0/255.0)/255.0
+    let target = ((browser+0.055)/1.055).pow(2.4)
+    assert (a+(1.0-a)*decode_srgb(22)-target).abs() <= 0.5/255.0
+    assert (overlay | 255) == 0xffffffff
+    assert srgb_equivalent(0x123456ff,bg) == 0x123456ff
+    assert srgb_equivalent(0x12345600,bg) == 0x12345600
+    assert srgb_equivalent(0x16161640,bg) == 0x16161640
+    let seed = PaletteSeed { bg,fg:0xffffffff,accent:0xff2a2aff }
+    let linear = seed.palette(.Blue,true)
+    let authored = seed.palette()
+    assert linear.hover < authored.hover && linear.border_base < authored.border_base
+    assert linear.theme.divider == linear.border_base && linear.layer_01 == authored.layer_01
+}
+
+priv struct KitPressProbe {
+    priv path: u64
+    priv disabled: bool
+    priv delivered: u64 = 0
+}
+
+impl Application for KitPressProbe {
+    fn view(app: KitPressProbe, mut f: Frame) {
+        if app.path == 0 {
+            assert f.show_actions<u64>(button("save","Save",9u64).disabled(app.disabled))
+        } else if app.path == 1 {
+            assert f.show_actions<u64>(text("Save").named("save").press("Save",9u64).disabled(app.disabled))
+        } else {
+            assert f.button(9,Rect.new(0.0,0.0,120.0,32.0),"Save",.{ disabled:app.disabled })
+        }
+    }
+    fn event(mut app: KitPressProbe, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if e.kind == .Activate {
+            if app.path == 2 { assert e.data.key == 9 }
+            else { assert f.action<u64>(e) == .Some(9) }
+            app.delivered += 1
+        }
+        .Quiet
+    }
+}
+
+test "stock composed and direct buttons route each activation once and reject disabled input" {
+    for width in [240.0f32,720.0f32] {
+        for path in 0..3u64 {
+            for disabled in [false,true] {
+                let app = KitPressProbe { path,disabled }
+                let f = Frame.new(0,0,Rect.new(0.0,0.0,width,48.0))
+                let out = Commands.new()
+                draw_at(app,mut f,.{ width,height:48.0 },0)
+                let key = if path == 2 { 9u64 } else { f.path(["save"]) }
+                assert key != 0 && f.access.find(key,.Button,.{ disabled }).is_some()
+                assert f.tab_order().contains(key) == !disabled
+                let data = Packet { key:1,x:8.0,y:10.0 }
+                let _ = dispatch(mut app,mut f,.{ kind:.Down,data },mut out)
+                let _ = dispatch(mut app,mut f,.{ kind:.Up,data },mut out)
+                assert app.delivered == (if disabled { 0u64 } else { 1u64 })
+                for code in [13u64,32u64] {
+                    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:code } },mut out)
+                    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:code,delta:1.0 } },mut out)
+                    let _ = dispatch(mut app,mut f,.{ kind:.KeyUp,data:.{ key:code } },mut out)
+                }
+                let _ = dispatch(mut app,mut f,.{ kind:.Activate,data:.{ key } },mut out)
+                assert app.delivered == (if disabled { 0u64 } else { 4u64 })
+            }
+        }
+    }
+}
+
+test "custom groups move the tab stop without disabling other switches" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,100.0))
+    for first in [true,false] {
+        f.begin(.{ width:240.0,height:100.0 })
+        assert f.show_actions<u64>(col()
+            .child(text("Music").h(40.0).named("music").press("Music",1u64).as_switch(false).tab_stop(first))
+            .child(text("Video").h(40.0).named("video").press("Video",2u64).as_switch(true).tab_stop(!first)))
+        f.commit()
+        let music = f.path(["music"])
+        let video = f.path(["video"])
+        let order = f.tab_order()
+        assert order.len() == 1 && order[0] == (if first { music } else { video })
+        let other = if first { video } else { music }
+        assert f.access.actionable(other) && f.request_focus(other)
+        assert f.change<u64>(.{ kind:.Activate,data:.{ key:other } }) is .Some(edit) &&
+            edit.change is .Checked(on) && on != first
+    }
+}
+
+test "neutral tokens preserve page card separation and translucent surfaces" {
+    for dark in [false,true] {
+        let p = SeededPalette.neutral(dark)
+        assert p.layer_01 == p.theme.canvas && p.theme.canvas != p.theme.surface
+        assert (luminance(p.theme.canvas) < 0.5) == dark
+        assert (p.layer_02 & 255) == (if dark { 13u32 } else { 33u32 })
+        assert (p.layer_03 & 255) == (if dark { 22u32 } else { 61u32 })
+        assert (p.layer_04 & 255) == 255 && (p.text_faint & 255) == 204
+        assert p.border_base == (if dark { 0xffffff0du32 } else { 0x0000001au32 })
+        assert p.border_muted == p.border_strong && p.border_active == p.theme.focus
+        assert p.theme.focus == neutral_accent(0,dark) && p.text_accent == p.theme.focus
+        assert (p.hover & 255) < (p.pressed & 255)
+        for index in 0..6u64 {
+            assert neutral_accent(index,dark) == neutral_accent(index+6,dark)
+            assert neutral_accent(index,dark) != neutral_accent(index+1,dark)
+        }
+    }
+}
+
+@derive(Copy,Eq,std.Json,ThemeToken)
+priv struct KitScopeInk { priv color: u32 }
+
+test "neutral scopes follow the window while fixed child themes keep explicit choices" {
+    let env = KitEnv { dark:true,increased_contrast:true,hour_cycle:.H12,touch_controls:true }
+    let parent = KitTheme.neutral()
+    assert parent.palette(env).dark && parent.palette(env).is_increased_contrast()
+    assert parent.hour_cycle(env) == .H12 && parent.kit(env).touch_controls()
+    let light = KitEnv { dark:false }
+    assert !parent.palette(light).dark && !parent.palette(light).is_increased_contrast()
+    let source = SeededPalette.neutral(false)
+    source.theme.text = 0x118844ff
+    let fixed = KitTheme.fixed(source)
+    let ink = KitScopeInk { color:0x112233ff }
+    let .Some(child) = fixed.with_ext(ink) else { assert false; return }
+    let .Some(sibling) = fixed.with_text_scale(1.5).with_ext(ink) else { assert false; return }
+    let first = child.with_text_scale(1.5).kit(env)
+    let second = sibling.kit(env)
+    assert fixed.hour_cycle(env) == .H24 && !first.touch_controls()
+    assert fixed.with_touch_controls(true).kit(light).touch_controls()
+    assert first.get<KitScopeInk>() == .Some(ink) && second.get<KitScopeInk>() == .Some(ink)
+    assert first.theme.text == source.theme.text && second.theme.text == source.theme.text
+    assert first.theme.size == 19.5 && second.theme.size == 19.5
+    assert fixed.kit(env).is_empty() && fixed.kit(env).text_scale() == 1.0
+    assert parent.kit(env).theme.text != source.theme.text
+}

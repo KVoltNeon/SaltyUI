@@ -8,6 +8,118 @@ priv struct BadgeInk { priv ink:u32, priv focus:u32 }
 
 priv fn card_ink(t: WidgetTheme) -> CardInk { CardInk { ink:t.text,focus:t.focus } }
 
+test "theme tokens scale the button height and preserve icon button spare space" {
+    let base = ThemeTokens.new(WidgetTheme.light())
+    let sizes = [ControlSize.Mini,.Small,.Regular,.Large,.ExtraLarge]
+    let heights = [16.0f32,20.0,24.0,28.0,36.0]
+    let padding = [8.0f32,10.0,12.0,14.0,18.0]
+    let radii = [4.0f32,4.0,6.0,8.0,10.0]
+    let glyphs = [12.0f32,14.0,16.0,16.0,16.0]
+    let square_glyphs = [12.0f32,16.0,16.0,16.0,18.0]
+    let square_radii = [4.0f32,4.0,6.0,6.0,8.0]
+    for scale in [0.5f32,1.0,1.5,2.0,3.0] {
+        let scope = base.with_text_scale(scale)
+        let touch = scope.with_touch_controls(true)
+        assert touch.touch_controls() && !scope.touch_controls()
+        for i in 0..sizes.len() {
+            let b = scope.button_metrics(sizes[i])
+            assert b.height == heights[i]*scale && b.icon == glyphs[i]*scale
+            assert b.padding_x == padding[i] && b.radius == radii[i]
+            let square = scope.icon_button_metrics(sizes[i])
+            assert square.icon == square_glyphs[i]*scale && square.radius == square_radii[i]
+            assert square.size-square.icon == heights[i]-square_glyphs[i]
+            let target = touch.icon_button_metrics(sizes[i])
+            assert target.size == std.num.max(44.0,square.size) && target.icon == square.icon
+            assert touch.button_metrics(sizes[i]).height == std.num.max(44.0,b.height)
+        }
+    }
+}
+
+test "theme tokens sanitize authored button tables before applying the touch floor" {
+    let base = ThemeTokens.new(WidgetTheme.dark())
+    base.button.small = .{ height:std.f32.NAN,padding_x:-1.0,radius:std.f32.INFINITY,icon:14.0 }
+    base.icon_button.small = .{ size:28.0,radius:4.0,icon:16.0 }
+    let scope = base.with_touch_controls(true).with_text_scale(1.5)
+    assert scope.button_metrics(.Small) == ButtonMetrics { height:44.0,padding_x:0.0,radius:0.0,icon:21.0 }
+    let desktop = scope.with_touch_controls(false)
+    assert desktop.icon_button_metrics(.Small) == IconButtonMetrics { size:36.0,radius:4.0,icon:24.0 }
+    assert desktop.button_metrics(.Small).height == 0.0
+    assert desktop.with_text_scale(1.0).icon_button_metrics(.Small).size == 28.0
+}
+
+test "kit themes preserve authored dimensions and scope overrides independently of scale order" {
+    let env = KitEnv { dark:true,touch_controls:true,increased_contrast:true }
+    let palette = SeededPalette.neutral(false)
+    palette.theme.height = 34.0
+    palette.theme.size = 15.0
+    let root = KitTheme.fixed(palette)
+    let metrics = ThemeTokens.new(WidgetTheme.dark()).with_text_scale(2.0).with_touch_controls(true)
+    metrics.button.regular = .{ height:26.0,padding_x:11.0,radius:5.0,icon:14.0 }
+    metrics.icon_button.regular = .{ size:30.0,radius:7.0,icon:12.0 }
+    assert metrics.set(BadgeInk { ink:1,focus:2 })
+    let ink = CardInk { ink:3,focus:4 }
+    let .Some(local) = root.with_ext(ink) else { assert false; return }
+    let first = local.with_metrics(metrics).with_text_scale(1.5)
+    let second = local.with_text_scale(1.5).with_metrics(metrics)
+    metrics.button.regular.height = 100.0
+    let a = first.kit(env)
+    let b = second.kit(env)
+    assert a.theme.height == 51.0 && a.theme.size == 22.5 && a.theme.text == palette.theme.text
+    assert a.button_metrics(.Regular) == ButtonMetrics { height:39.0,padding_x:11.0,radius:5.0,icon:21.0 }
+    assert a.icon_button_metrics(.Regular) == IconButtonMetrics { size:36.0,radius:7.0,icon:18.0 }
+    assert a.button_metrics(.Regular) == b.button_metrics(.Regular)
+    assert a.icon_button_metrics(.Regular) == b.icon_button_metrics(.Regular)
+    assert a.get<CardInk>() == .Some(ink) && !a.contains<BadgeInk>()
+    assert b.get<CardInk>() == .Some(ink) && !b.contains<BadgeInk>()
+    assert !a.touch_controls() && !b.touch_controls()
+    assert first.with_touch_controls(true).kit(env).button_metrics(.Regular).height == 44.0
+    assert first.with_text_scale(1.0).kit(env).button_metrics(.Regular).height == 26.0
+    assert root.kit(env).button_metrics(.Regular).height == 24.0
+}
+
+test "theme tokens keep child overrides local across absolute scale changes" {
+    let base = ThemeTokens.new(WidgetTheme.light())
+    assert base.is_empty() && !base.contains<CardInk>()
+    let ink = CardInk { ink:1,focus:2 }
+    let .Some(child) = base.with_ext(ink) else { assert false; return }
+    assert child.contains<CardInk>() && !child.contains<BadgeInk>()
+    let scaled = child.with_text_scale(1.5)
+    assert scaled.text_scale() == 1.5 && scaled.theme.size == 19.5
+    assert scaled.text_size(28.0) == 42.0 && scaled.theme.height == 42.0
+    assert scaled.resolve(card_ink) == ink
+    assert base.is_empty() && child.text_scale() == 1.0
+    let style = scaled.text(TextStyle { size:13.0,line_height:19.5,tracking:-0.25,weight:500 })
+    assert style.size == 19.5 && style.line_height == 29.25
+    assert style.tracking == -0.375 && style.weight == 500
+    assert scaled.text(TextStyle {}).size == 0.0
+    assert scaled.with_text_scale(1.0).theme.size == 13.0
+    assert scaled.with_text_scale(2.0).theme.size == 26.0
+    assert scaled.with_text_scale(0.1).text_scale() == 0.5
+    assert scaled.with_text_scale(4.0).text_scale() == 3.0
+    for invalid in [0.0f32,-1.0,std.f32.NAN,std.f32.INFINITY,-std.f32.INFINITY] {
+        assert scaled.with_text_scale(invalid).text_scale() == 1.0
+    }
+}
+
+test "theme tokens scale line dimensions independently of density and spacing" {
+    let dark = WidgetTheme.dark()
+    for theme in [dark.compact(),dark,dark.comfortable()] {
+        let base = ThemeTokens.new(theme)
+        for scale in [0.5f32,0.85,1.0,1.5,2.0,3.0] {
+            let scaled = base.with_text_scale(scale)
+            let t = scaled.theme
+            let caption = scaled.caption()
+            assert caption.size == t.caption && caption.line_height == 16.0*scale
+            assert caption.weight == 400 && caption.role is .Caption
+            assert t.height == theme.height*scale && t.size == theme.size*scale
+            assert t.title == theme.title*scale && t.heading == theme.heading*scale
+            assert t.caption == theme.caption*scale
+            assert t.padding == theme.padding && t.gap == theme.gap
+            assert t.radius == theme.radius && t.card_radius == theme.card_radius
+        }
+    }
+}
+
 test "theme tokens derive live defaults and isolate identical component layouts" {
     let parent = ThemeTokens.new(WidgetTheme.light())
     assert parent.len() == 0 && parent.get<CardInk>().is_none()
@@ -55,6 +167,11 @@ test "theme tokens merge OpenCode colors and field shadows without changing neut
         }
         let shadows = box_shadows(source) { c => c }
         assert shadows.len() == 2
+        let elevation = Elevation.neutral(dark).with_input(shadows)
+        assert local.set(elevation)
+        let .Some(saved) = local.get<Elevation>() else { assert false; return }
+        let painted = shadow_layers(saved.input())
+        assert painted.len() == 2 && painted[0] == shadows[1] && painted[1] == shadows[0]
         if dark {
             assert shadows[0] == BoxShadow { color:0xffffff0f,y:-0.5 }
             assert shadows[1] == BoxShadow { color:0xffffff29,spread:0.5 }
@@ -65,7 +182,87 @@ test "theme tokens merge OpenCode colors and field shadows without changing neut
     }
 }
 
+// Rune tokens/kit.rs elevation_input_distinguishes_unset_from_empty.
+test "theme tokens field shadows inherit only when unset" {
+    let ring = BoxShadow { color:0xffffff33,spread:0.5 }
+    let drop = BoxShadow { color:0x0000004d,y:1.0,blur:2.0 }
+    let base = Elevation { button_neutral:[ring] }
+    let inherited = base.input()
+    assert inherited.len() == 1 && inherited[0] == ring
+    let cleared = base.with_input([])
+    assert cleared.input().is_empty() && cleared.button_neutral.len() == 1
+    let custom = base.with_input([ring,drop]).input()
+    assert custom.len() == 2 && custom[0] == ring && custom[1] == drop
+    let page = ThemeTokens.new(WidgetTheme.light())
+    assert page.set(cleared)
+    let .Some(saved) = page.get<Elevation>() else { assert false; return }
+    assert saved.input().is_empty() && saved.button_neutral[0] == ring
+    assert base.input().len() == 1 && !cleared.button_neutral.is_empty()
+}
+
+test "theme tokens reverse CSS paint order and recolor only zero blur rings" {
+    let layers = box_shadows("#0000001a 0px 1px 1.5px 0px, #ffffff29 0px 0px 0px 0.5px inset, #00000000 0px 0px 0px 0px") { c => c }
+    let painted = shadow_layers(layers,.Some(0x12345678))
+    assert painted.len() == 2
+    assert painted[0] == BoxShadow { color:0x12345678,spread:0.5,inset:true }
+    assert painted[1] == BoxShadow { color:0x0000001a,y:1.0,blur:1.5 }
+    assert layers[1].color == 0xffffff29
+    assert shadow_layers([]).is_empty()
+}
+
+test "theme tokens neutral elevation uses the same geometry across light and dark" {
+    for dark in [false,true] {
+        let e = Elevation.neutral(dark)
+        let ring = BoxShadow { color:if dark { 0xffffff0d } else { 0x0000001a },spread:0.5 }
+        let p = SeededPalette.neutral(dark)
+        let stored = p.elevation()
+        p.border_base = 0x336699ff
+        let painted = p.shadow_layers(stored.floating)
+        assert stored.floating[1] == ring && painted[0] == ring
+        let shadow = if dark { 0x0000006bu32 } else { 0x10141c29 }
+        assert e.raised[0] == BoxShadow { color:shadow,y:1.0,blur:2.0 }
+        assert e.floating[0] == BoxShadow { color:shadow,y:4.0,blur:8.0 }
+        assert e.overlay[0] == BoxShadow { color:shadow,y:8.0,blur:16.0 }
+        assert e.raised[1] == ring && e.floating[1] == ring && e.overlay[1] == ring
+        assert e.button_neutral[1] == ring && e.button_contrast.len() == 1
+        assert e.button_neutral[0] == e.button_contrast[0]
+        assert e.switch_off.is_empty() && e.switch_on.is_empty()
+        assert e.elements[0].blur == 0.5 && e.knob[0].blur == 3.0 && e.md[0].blur == 8.0
+    }
+}
+
+test "theme tokens seeded elevation rings follow border overrides while drops retain their ink" {
+    for dark in [false,true] {
+        let bg = if dark { 0x000000ffu32 } else { 0xffffffffu32 }
+        let fg = if dark { 0xffffffffu32 } else { 0x000000ffu32 }
+        let seed = PaletteSeed { bg,fg,accent:0xe5484dff }
+        let p = seed.palette()
+        let e = p.elevation()
+        let drop = if dark { 0x0000004du32 } else { 0x0000001f }
+        assert e.raised[1].color == p.border_base && e.floating[1].color == p.border_base
+        assert e.overlay[1].color == p.border_base && e.button_neutral[1].color == p.border_base
+        assert e.switch_off.is_empty() && e.switch_on.is_empty()
+        assert e.elements[0].color == drop && e.md[0].color == drop && e.knob[0].color == drop
+        assert e.button_contrast[0].color == drop && e.button_neutral[0].color == drop
+        p.border_base = 0x336699ff
+        let painted = p.shadow_layers(e.floating)
+        assert painted[0] == BoxShadow { color:0x336699ff,spread:0.5 }
+        assert painted[1] == BoxShadow { color:drop,y:4.0,blur:8.0 }
+    }
+}
+
+test "theme tokens retain numeric slots for special CSS float values" {
+    let layers = box_shadows("#fff NaNpx +INF -Infinitypx 3px, #333 invalid 2px 4px") { c => c }
+    assert layers.len() == 2
+    assert layers[0].x.is_nan() && layers[0].y == std.f32.INFINITY
+    assert layers[0].blur == -std.f32.INFINITY && layers[0].spread == 3.0
+    assert layers[1] == BoxShadow { color:0x333333ff,x:2.0,y:4.0 }
+}
+
 test "theme tokens parse ordered computed shadows with optional lengths and inset" {
+    let nested = box_shadows("#000 var(--x,calc(2px,3px)) 1px 2px 3px 4px 5px #ABC inset, #123 #abcd") { c => c }
+    assert nested.len() == 1
+    assert nested[0] == BoxShadow { color:0xaabbccff,x:1.0,y:2.0,blur:3.0,spread:4.0,inset:true }
     let layers = box_shadows("#AbC -2px 3px .5px -1.25px 19px, inset #012345, #abcd 2px 5px") { c => c }
     assert layers.len() == 2
     assert layers[0] == BoxShadow { color:0xaabbccff,x:-2.0,y:3.0,blur:0.5,spread:-1.25 }

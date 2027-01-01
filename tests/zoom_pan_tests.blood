@@ -1,0 +1,297 @@
+namespace salty
+
+// Adapted from pinned Rune 4db55851, rune-headless/src/zoom_pan_tests.rs
+// and rune-kit-core/src/zoom_pan/tests.rs. MIT, 2026 Anomaly, see NOTICE.md.
+priv fn canvas_near(a: Point, b: Point) -> bool {
+    (a.x-b.x).abs() < 0.001 && (a.y-b.y).abs() < 0.001
+}
+
+test "canvas follows resize until touched and zoom anchors in an offset pane" {
+    let z = ZoomPan.new(Rect.new(30.0,70.0,392.0,480.0),784.0,600.0)
+    assert z.fitted() && z.resolved().0 == 0.5
+    assert !z.pan_by(.{ x:20.0,y:20.0 }) && z.fitted()
+    z.viewport.w = 784.0
+    z.viewport.h = 900.0
+    assert z.resolved().0 == 1.0
+    z.viewport = Rect.new(30.0,70.0,392.0,480.0)
+    let at = Point { x:130.0,y:270.0 }
+    let world = z.screen_to_world(at)
+    assert canvas_near(world,.{ x:200.0,y:220.0 })
+    assert z.zoom_at(1.5,at)
+    assert canvas_near(z.screen_to_world(at),world)
+    assert canvas_near(z.world_to_screen(world),at)
+    z.viewport.w = 500.0
+    assert !z.fitted() && z.resolved().0 == 1.5
+    z.fit()
+    assert z.fitted() && (z.resolved().0-500.0/784.0).abs() < 0.001
+}
+
+test "canvas fits padded room and pans to the selected edges on all four turns" {
+    let z = ZoomPan.new(Rect.new(0.0,0.0,400.0,300.0),800.0,600.0,.Viewport)
+    z.padding = 24.0
+    z.min_scale = 0.1
+    assert (z.resolved().0-0.42).abs() < 0.001
+    z.fill = true
+    assert (z.resolved().0-0.44).abs() < 0.001
+    z.view = .Held { scale:0.475,pan:.{ x:200.0,y:-200.0 } }
+    assert !z.overflows() && canvas_near(z.resolved().1,.{ x:0.0,y:0.0 })
+    z.bounds = .Bounded
+    assert z.overflows() && canvas_near(z.resolved().1,.{ x:14.0,y:-16.5 })
+    z.bounds = .Viewport
+    for turn in 0..4 {
+        z.view = .Held { scale:1.0,pan:.{ x:0.0,y:0.0 } }
+        assert z.pan_by(.{ x:10000.0,y:-10000.0 })
+        let r = z.content_rect()
+        assert r.x == 0.0 && r.bottom() == 300.0
+        assert r.w == (if turn%2 == 0 { 800.0 } else { 600.0 })
+        let probe = Point { x:23.5,y:31.25 }
+        assert canvas_near(z.screen_to_world(z.world_to_screen(probe)),probe)
+        z.rotate(1)
+    }
+    z.viewport = Rect.new(0.0,0.0,0.0,0.0)
+    assert !z.overflows()
+}
+
+test "canvas retains the requested pan and rotates the visible center after resize" {
+    let z = ZoomPan.new(Rect.new(0.0,0.0,100.0,100.0),400.0,500.0)
+    z.view = .Held { scale:1.0,pan:.{ x:140.0,y:20.0 } }
+    z.viewport.w = 300.0
+    assert canvas_near(z.resolved().1,.{ x:50.0,y:20.0 })
+    z.viewport.w = 100.0
+    assert canvas_near(z.resolved().1,.{ x:140.0,y:20.0 })
+    z.viewport.w = 300.0
+    let saved = z.view
+    let center = z.viewport.center()
+    let world = z.screen_to_world(center)
+    z.rotate(1)
+    assert canvas_near(z.resolved().1,.{ x:-20.0,y:50.0 })
+    assert canvas_near(z.screen_to_world(center),world)
+    z.rotate(-1)
+    z.viewport.w = 100.0
+    z.view = saved
+    assert canvas_near(z.resolved().1,.{ x:140.0,y:20.0 })
+}
+
+test "canvas maps both left corners through a clockwise quarter turn" {
+    let z = ZoomPan.new(Rect.new(0.0,0.0,200.0,200.0),100.0,40.0)
+    z.rotate(1)
+    let r = z.content_rect()
+    assert r.x == 80.0 && r.y == 50.0 && r.w == 40.0 && r.h == 100.0
+    assert canvas_near(z.world_to_screen(.{ x:0.0,y:0.0 }),.{ x:120.0,y:50.0 })
+    assert canvas_near(z.world_to_screen(.{ x:0.0,y:40.0 }),.{ x:80.0,y:50.0 })
+}
+
+test "unbounded canvas pans freely and frames an arbitrary world rectangle" {
+    let z = ZoomPan.new(Rect.new(0.0,0.0,800.0,600.0),1.0,1.0,.Unbounded)
+    assert z.overflows() && z.pan_by(.{ x:5000.0,y:-3200.0 })
+    let at = Point { x:240.0,y:180.0 }
+    let world = z.screen_to_world(at)
+    assert z.zoom_at(2.5,at) && canvas_near(z.world_to_screen(world),at)
+    z.fit(.Some(Rect.new(100.0,200.0,1600.0,600.0)))
+    assert !z.fitted() && z.resolved().0 == 0.5
+    assert canvas_near(z.world_to_screen(.{ x:900.0,y:500.0 }),z.viewport.center())
+}
+
+test "canvas yields clamped mouse pans and claims touch even at rest" {
+    let z = ZoomPan.new(Rect.new(0.0,0.0,320.0,480.0),784.0,600.0)
+    z.min_scale = 0.5
+    let at = z.viewport.center()
+    let zero = Point { x:0.0,y:0.0 }
+    assert !z.wheel(at,zero) && z.wheel(at,zero,0,true) && z.fitted()
+    assert z.wheel(at,.{ x:1000.0,y:10.0 },2,true)
+    assert canvas_near(z.resolved().1,.{ x:36.0,y:0.0 })
+    let edge = Point { x:10.0,y:0.0 }
+    assert !z.wheel(at,edge) && z.wheel(at,edge,0,true)
+}
+
+test "canvas switches wheel modes without disturbing the zoom anchor" {
+    let z = ZoomPan.new(Rect.new(0.0,0.0,400.0,400.0),1.0,1.0,.Unbounded)
+    let at = Point { x:120.0,y:260.0 }
+    let delta = Point { x:10.0,y:-5.0 }
+    assert z.wheel(at,delta) && z.wheel(at,delta,6)
+    assert canvas_near(z.resolved().1,.{ x:20.0,y:-10.0 })
+    let world = z.screen_to_world(at)
+    assert z.wheel(at,.{ x:0.0,y:80.0 },2)
+    assert (z.resolved().0-1.3498588).abs() < 0.001 && canvas_near(z.screen_to_world(at),world)
+    z.wheel_mode = .Zoom
+    assert z.wheel(at,.{ x:0.0,y:-30.0 })
+    assert (z.resolved().0-1.0).abs() < 0.001 && canvas_near(z.screen_to_world(at),world)
+    for mods in [1u32,2,4,6] { assert z.wheel(at,delta,mods) }
+    assert z.wheel(at,delta,0,true)
+    assert canvas_near(z.resolved().1,.{ x:70.0,y:-35.0 })
+    assert z.magnify(at,0.2,1.0,true)
+    assert canvas_near(z.resolved().1,.{ x:70.0,y:5.0 })
+    assert z.magnify(at,0.2) && (z.resolved().0-1.2).abs() < 0.001
+}
+
+test "canvas reciprocal notches survive deep zoom and invalid steps fall back" {
+    let z = ZoomPan.new(Rect.new(0.0,0.0,400.0,400.0),1.0,1.0,.Unbounded)
+    let at = z.viewport.center()
+    z.max_scale = 150.0
+    z.notch_step = 2.0
+    assert z.magnify(at,0.2,7.0,true) && z.resolved().0 == 128.0
+    assert z.magnify(at,-0.2,-7.0,true) && z.resolved().0 == 1.0
+    z.notch_step = std.f32.NAN
+    assert z.magnify(at,0.35,1.0) && (z.resolved().0-1.2).abs() < 0.001
+    assert z.magnify(at,0.35,std.f32.NAN) && (z.resolved().0-1.62).abs() < 0.001
+}
+
+priv fn canvas_pointer(kind: Kind, x: f32, y: f32) -> Event {
+    .{ kind,data:.{ key:1,x,y } }
+}
+
+test "canvas drag uses cumulative travel and interruption restores the press view" {
+    let z = ZoomPan.new(Rect.new(0.0,0.0,200.0,200.0),400.0,200.0)
+    z.view = .Held { scale:2.0,pan:.{ x:10.0,y:0.0 } }
+    // Rune sends Cancel. Also check both local routes that lose capture.
+    for stop in [Kind.Cancel,Kind.Blur,Kind.Close] {
+        assert z.handle(canvas_pointer(.Down,100.0,100.0))
+        assert !z.handle(canvas_pointer(.Move,101.0,101.0))
+        assert !z.handle(canvas_pointer(.Move,std.f32.NAN,110.0)) && !z.panning()
+        assert z.handle(canvas_pointer(.Move,103.0,100.0)) && z.panning()
+        assert !z.handle(canvas_pointer(.Move,103.0,100.0))
+        assert z.handle(canvas_pointer(.Move,106.0,101.0))
+        assert canvas_near(z.resolved().1,.{ x:16.0,y:1.0 })
+        assert z.handle(canvas_pointer(.Move,250.0,100.0))
+        if stop != .Cancel { assert z.zoom_at(3.0,z.viewport.center()) }
+        assert z.handle(canvas_pointer(stop,0.0,0.0)) && !z.panning()
+        assert !z.fitted() && z.resolved().0 == 2.0
+        assert canvas_near(z.resolved().1,.{ x:10.0,y:0.0 })
+        assert !z.handle(canvas_pointer(.Up,100.0,100.0),2) && !z.fitted()
+    }
+}
+
+test "canvas drag policies distinguish a double click from a completed pan" {
+    let z = ZoomPan.new(Rect.new(0.0,0.0,200.0,200.0),400.0,200.0)
+    let down = canvas_pointer(.Down,100.0,100.0)
+    let slide = canvas_pointer(.Move,125.0,100.0)
+    let up = canvas_pointer(.Up,125.0,100.0)
+    z.set_drag(.WhenOverflowing)
+    z.view = .Held { scale:0.5,pan:.{ x:0.0,y:0.0 } }
+    assert z.handle(down) && !z.handle(slide) && z.handle(up,2) && z.fitted()
+    assert z.zoom_at(2.0,z.viewport.center())
+    assert z.handle(down) && z.handle(slide) && z.handle(up,2) && !z.fitted()
+    assert z.handle(down) && z.handle(slide)
+    z.set_drag(.Never)
+    assert !z.panning() && !z.handle(up,2) && !z.handle(down)
+    assert canvas_near(z.resolved().1,.{ x:50.0,y:0.0 })
+}
+
+test "canvas resolves invalid views and distinguishes overflow from a finite pan limit" {
+    let z = ZoomPan.new(Rect.new(0.0,0.0,400.0,300.0),std.f32.INFINITY,100.0)
+    assert z.resolved().0 == 0.25 && z.overflows()
+    assert !z.pan_by(.{ x:50.0,y:0.0 })
+    z.content = .{ x:800.0,y:600.0 }
+    z.view = .Held { scale:std.f32.NAN,pan:.{ x:std.f32.NAN,y:std.f32.INFINITY } }
+    assert z.resolved().0 == 1.0 && canvas_near(z.resolved().1,.{ x:0.0,y:0.0 })
+    // In f32, room plus half a point rounds up to the content width.
+    z.content = .{ x:8388610.0,y:100.0 }
+    z.viewport.w = 8388609.0
+    assert !z.overflows()
+}
+
+test "canvas ignores invalid zoom anchors and clamps inverted scales" {
+    let z = ZoomPan.new(Rect.new(0.0,0.0,400.0,300.0),800.0,600.0)
+    let center = z.viewport.center()
+    assert !z.zoom_at(std.f32.NAN,center) && !z.zoom_at(2.0,.{ x:std.f32.INFINITY,y:150.0 })
+    assert !z.pan_by(.{ x:0.0,y:std.f32.NAN }) && z.fitted()
+    assert z.zoom_at(std.f32.INFINITY,center) && z.resolved().0 == 8.0
+    z.min_scale = 4.0
+    z.max_scale = 2.0
+    assert z.resolved().0 == 4.0
+    z.fit(.Some(Rect.new(std.f32.NAN,0.0,100.0,100.0)))
+    assert z.resolved().0 == 4.0 && canvas_near(z.resolved().1,.{ x:0.0,y:0.0 })
+}
+
+test "canvas shortcuts step about the center and reset to automatic fit" {
+    let z = ZoomPan.new(Rect.new(0.0,0.0,200.0,200.0),400.0,200.0)
+    assert z.handle(.{ kind:.KeyDown,data:.{ key:187,modifiers:2 } })
+    assert !z.handle(.{ kind:.KeyDown,data:.{ key:189,modifiers:4 } })
+    assert (z.resolved().0-0.70710677).abs() < 0.001
+    assert z.handle(.{ kind:.KeyDown,data:.{ key:189 } })
+    assert (z.resolved().0-0.5).abs() < 0.001 && !z.fitted()
+    assert z.handle(.{ kind:.KeyDown,data:.{ key:48,modifiers:2 } }) && z.fitted()
+}
+
+test "canvas local child coordinates survive rotation and large window offsets" {
+    let z = ZoomPan.new(Rect.new(16777216.0,16777216.0,322.0,202.0),640.0,400.0,.Unbounded)
+    let p = Point { x:321.0,y:198.0 }
+    assert canvas_near(z.to_viewport(p),.{ x:162.0,y:99.0 })
+    z.rotate(1)
+    assert z.pan_by(.{ x:10.0,y:-5.0 })
+    assert canvas_near(z.to_viewport(p),.{ x:173.0,y:97.0 })
+    assert canvas_near(z.to_content(.{ x:173.0,y:97.0 }),p)
+    let center = Point { x:161.0,y:101.0 }
+    let world = z.to_content(center)
+    assert z.zoom_by(2.0)
+    assert canvas_near(z.to_content(center),world)
+    assert !z.handle_key(.{ kind:.KeyDown,data:.{ key:48,modifiers:1 } })
+    assert !z.fitted()
+    assert z.handle_key(.{ kind:.KeyDown,data:.{ key:48 } }) && z.fitted()
+}
+
+test "canvas measurement keeps local placement separate from held pan on resize" {
+    let compact = Rect.new(40.0,60.0,320.0,240.0)
+    let content = Point { x:640.0,y:480.0 }
+    let z = ZoomPan.new(compact,content.x,content.y)
+    let (fit,origin) = z.measure(compact,content)
+    assert z.scale() == fit && fit == 0.5 && canvas_near(origin,.{ x:0.0,y:0.0 })
+    assert z.zoom_by(2.0)
+    assert z.pan_by(.{ x:100.0,y:20.0 })
+    let (scale,base) = z.measure(compact,content)
+    assert z.scale() == scale && scale == 1.0 && canvas_near(base,.{ x:-160.0,y:-120.0 })
+    assert z.content_rect() == Rect.new(-20.0,-40.0,640.0,480.0)
+    let (_,wide) = z.measure(Rect.new(40.0,60.0,960.0,600.0),content)
+    assert canvas_near(wide,.{ x:160.0,y:60.0 })
+    assert canvas_near(z.resolved().1,.{ x:0.0,y:0.0 }) && !z.fitted()
+    let _ = z.measure(compact,content)
+    assert canvas_near(z.resolved().1,.{ x:100.0,y:20.0 })
+    z.rotate(1)
+    let (_,turned) = z.measure(compact,content)
+    assert canvas_near(turned,.{ x:-80.0,y:-200.0 })
+    assert z.content_rect() == Rect.new(-60.0,-40.0,480.0,640.0)
+}
+
+test "Kit canvas measures invalid and fractional content extents as one point" {
+    let pane = Rect.new(0.0,0.0,400.0,300.0)
+    let z = ZoomPan.new(pane,800.0,600.0)
+    for bad in [std.f32.NAN,std.f32.INFINITY,-std.f32.INFINITY] {
+        let (scale,origin) = z.measure(pane,.{ x:bad,y:0.25 })
+        assert scale == 1.0 && canvas_near(origin,.{ x:199.5,y:149.5 })
+        assert z.content_rect() == Rect.new(199.5,149.5,1.0,1.0)
+        assert !z.overflows()
+    }
+}
+
+test "canvas bindings override wheel and simulated magnification routing independently" {
+    let z = ZoomPan.new(Rect.new(40.0,60.0,320.0,240.0),640.0,480.0,.Unbounded)
+    let at = z.viewport.center()
+    let delta = Point { x:0.0,y:20.0 }
+    assert z.wheel(at,delta,0,false,.Some(.Zoom))
+    let scale = z.resolved().0
+    assert scale > 1.0 && z.wheel_mode == .Pan
+    assert z.wheel(at,delta,0,true,.Some(.Zoom))
+    assert z.magnify(at,0.1,1.0,true,.Some(.Zoom))
+    assert z.resolved().0 == scale && z.resolved().1.y == 40.0
+    assert !z.magnify(at,0.0,1.0,true,.Some(.Zoom))
+    assert !z.magnify(at,std.f32.INFINITY,1.0,true,.Some(.Zoom))
+    assert z.magnify(at,0.1,1.0,false,.Some(.Zoom))
+    assert (z.resolved().0-scale*1.2).abs() < 0.001
+    assert z.wheel(at,delta) && z.wheel_mode == .Pan
+}
+
+test "canvas drag threshold gates cumulative travel only until panning starts" {
+    let z = ZoomPan.new(Rect.new(0.0,0.0,200.0,200.0),400.0,200.0,.Unbounded)
+    let down = canvas_pointer(.Down,100.0,100.0)
+    assert z.handle(down)
+    assert !z.handle(canvas_pointer(.Move,103.0,103.0),1,5.0)
+    assert z.handle(canvas_pointer(.Move,103.0,104.0),1,5.0)
+    assert canvas_near(z.resolved().1,.{ x:3.0,y:4.0 })
+    assert z.handle(canvas_pointer(.Move,101.0,100.0),1,5.0)
+    assert canvas_near(z.resolved().1,.{ x:1.0,y:0.0 })
+    assert z.handle(canvas_pointer(.Cancel,0.0,0.0))
+    assert z.handle(down)
+    assert !z.handle(canvas_pointer(.Move,101.0,100.0),1,std.f32.NAN)
+    assert z.handle(canvas_pointer(.Move,101.0,100.0),1,-1.0)
+    assert canvas_near(z.resolved().1,.{ x:1.0,y:0.0 })
+}

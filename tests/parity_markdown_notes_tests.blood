@@ -1,0 +1,160 @@
+namespace salty
+
+// Rune Kit 4db55851 notes_tests.rs, MIT copyright 2026 Anomaly, see NOTICE.md.
+test "structured note splits the seven pieces of Rune SAMPLE_NOTE" {
+    let src = "Lead summary line.\n\n> [!note]\n> Attention callout paragraph.\n\n"
+    src.push("```facts\nLatency: {verified} 11.9 ms\nMode: `Rgba16Float`\n```\n\n")
+    src.push("```compare\nBefore: Software rasterized overlay loop.\nAfter: Single-pass GPU uber-quad exposure.\n```\n\n")
+    src.push("```steps\n{built} Shared shutter pass · verified\n{proposed} Live preview window\n```\n\n")
+    src.push("```size\napp +120 −30 · tests +45 −0 · 4 files\n```\n\n")
+    src.push("```rust title=\"shutter.rs\" {2-3}\nfn add_sample(c: Vec4, w: f32) -> Vec4 {\n+   c * w\n}\n```")
+    let pieces = cut_note(src)
+    assert pieces.len() == 7
+    assert pieces[0] == .Markdown("Lead summary line.")
+    assert pieces[1] == .Callout { label:.None,body:"Attention callout paragraph." }
+    assert pieces[2] is .Facts(rows) && rows.len() == 2 && rows[1].value == "`Rgba16Float`"
+    assert pieces[3] is .Compare(sides) && sides.len() == 2 && sides[1].key == "After"
+    assert pieces[4] is .Steps(steps) && steps.len() == 2 && steps[0].status == "built" && steps[0].note == .Some("verified")
+    assert pieces[5] is .Size { parts,files } && parts.len() == 2 && parts[0].dels == 30 && files == .Some("4 files")
+    assert pieces[6] is .CodeFence { title,marks,lines } && title == .Some("shutter.rs") && marks.len() == 1 && marks[0] == (2u64,3u64) && lines[1] == "+   c * w"
+    assert cut_note(src.replace("\n","\r\n")) == pieces
+}
+
+test "note size handles invalid signed fields and saturates grouped numbers" {
+    let pieces = cut_note("```size\napp +-5 −-3 · tests ++9 −+2 · 1 file\n```")
+    assert pieces[0] is .Size { parts,files } && parts[0].adds == 0 && parts[0].dels == 0 && parts[1].adds == 0 && parts[1].dels == 0 && files == .Some("1 file")
+    let size = cut_note("~~~size\napp +1,234,567 -9,223,372,036,854,775,808 · docs +99,999,999,999,999,999,999 −2\n~~~")
+    assert size[0] is .Size { parts:p,.. } && p[0].adds == 1234567 && p[0].dels == 9223372036854775807i64 && p[1].adds == p[0].dels
+}
+
+test "note aliases handle continuation lines, empty quotes and long fences" {
+    let pieces = cut_note("  > [! Tip ] now \n>\n   >  keep \n~~~~KV\nignored\n- 空: a:b\ncont\n~~~\n~~~~~\n~~~STATUS\n- Next\n~~~")
+    assert pieces.len() == 3
+    assert pieces[0] == .Callout { label:.Some("Tip"),body:"now\n\n keep " }
+    assert pieces[1] is .Facts(rows) && rows.len() == 1 && rows[0].key == "空" && rows[0].value == "a:b cont ~~~"
+    assert pieces[2] is .Steps(steps) && steps[0].status == "proposed" && steps[0].note.is_none()
+}
+
+test "note preserves Markdown and unfinished or indented fences" {
+    let src = "    > [!note]\n\n```mermaid\nflowchart LR\n```\n~~~facts\nUnit: ms\n~~~ trailing"
+    assert cut_note(src)[0] == .Markdown(src)
+    assert cut_note("\n \t\n").is_empty()
+    let marks = cut_note("~~~rs {7} {1, 5-3, bad}\n~~~")
+    assert marks[0] is .CodeFence { marks:r,.. } && r.len() == 2 && r[0] == (1u64,1u64) && r[1] == (5u64,3u64)
+}
+
+// Rune Headless markdown/tests.rs, task_state_toggle_cycle_and_source_rewrite.
+test "Markdown tasks toggle, cycle and rewrite canonical markers" {
+    let open = MarkdownTaskState.from_checked(false)
+    let active = open.cycle()
+    let done = MarkdownTaskState.from_checked(true)
+    assert active == .Active && active.cycle() == done && done.cycle() == open
+    assert open.toggle() == done && active.toggle() == done && done.toggle() == open
+    assert done.is_done() && !open.is_done() && !active.is_done()
+    let src = "- [ ] ship primitives\n- [X] done\n"
+    assert apply_task_toggle(src,2,.Done) == .Some("- [x] ship primitives\n- [X] done\n")
+    assert apply_task_toggle(src,2,.Active) == .Some("- [~] ship primitives\n- [X] done\n")
+    assert apply_task_toggle(src,24,.Open) == .Some("- [ ] ship primitives\n- [ ] done\n")
+    assert apply_task_toggle(src,0,.Done).is_none()
+    assert apply_task_toggle(src,999,.Done).is_none()
+}
+
+test "Markdown task replacement checks both UTF-8 boundaries and offset overflow" {
+    let src = "空[~]é"
+    assert apply_task_toggle(src,3,.Done) == .Some("空[x]é")
+    assert apply_task_toggle(src,1,.Done).is_none()
+    assert apply_task_toggle(src,4,.Done).is_none()
+    assert apply_task_toggle(src,std.u64.MAX,.Done).is_none()
+    assert apply_task_toggle("[x]",0,.Open) == .Some("[ ]")
+    assert apply_task_toggle("[?]",0,.Open).is_none()
+}
+
+test "Markdown source search and active highlights follow Rune document order" {
+    let ranges = find_source_ranges("Hello **World** and world!","world",false)
+    assert ranges.len() == 2 && ranges[0] == (8u64,13u64) && ranges[1] == (20u64,25u64)
+    assert find_source_ranges("Hello World","world",true).is_empty()
+    assert find_source_ranges("abc","",false).is_empty()
+    let state = MarkdownHighlightState.new()
+    state.set_matches([[ranges[0]],[ranges[1]]])
+    assert state.len() == 2 && state.active_index() == .Some(0) && state.active_key("md") == .Some("md-match-0")
+    let first = state.block_highlights("md",(0,16))
+    assert first.len() == 1 && first[0].active && first[0].key == "md-match-0" && first[0].ranges[0] == ranges[0]
+    assert state.next_match() == .Some(1)
+    assert state.next_match() == .Some(0)
+    assert state.prev_match() == .Some(1)
+    state.set_active(.Some(2))
+    assert state.active_key("md").is_none() && state.prev_match() == .Some(1)
+    state.clear()
+    assert state.is_empty() && state.next_match().is_none() && state.prev_match().is_none()
+}
+
+test "Markdown source search maps expansions to complete source scalars" {
+    let found = find_source_ranges("空İiİ","i",false)
+    assert found.len() == 3 && found[0] == (3u64,5u64) && found[1] == (5u64,6u64) && found[2] == (6u64,8u64)
+    assert find_source_ranges("İ","\u{307}",false)[0] == (0u64,2u64)
+    assert find_source_ranges("Σ","ς",false).is_empty()
+    assert find_source_ranges("ß","ss",false).is_empty()
+    assert find_source_ranges("aaaaa","aa",true).len() == 2
+}
+
+test "Markdown clips disjoint source spans without renumbering groups" {
+    let state = MarkdownHighlightState.new()
+    state.set_matches([[],[(1,4),(6,9),(10,10)],[(8,20)]])
+    state.set_active(.Some(1))
+    let clipped = state.block_highlights("doc",(2,8))
+    assert clipped.len() == 1 && clipped[0].match_index == 1 && clipped[0].active
+    assert clipped[0].ranges.len() == 2 && clipped[0].ranges[0] == (2u64,4u64) && clipped[0].ranges[1] == (6u64,8u64)
+    assert state.matches()[1][0] == (1u64,4u64)
+    assert state.block_highlights("doc",(8,2)).is_empty()
+    state.set_matches([])
+    assert state.active_index().is_none()
+}
+
+test "Markdown navigation after replacing matches restarts from the new document" {
+    let state = MarkdownHighlightState.new()
+    state.set_matches([[(2,6)],[(8,10)]])
+    assert state.next_match() == .Some(1)
+    state.set_matches([[(1,3)]])
+    assert state.active_key("a/b") == .Some("a/b-match-0")
+    state.set_active(.None)
+    assert !state.block_highlights("a/b",(0,4))[0].active
+    assert state.next_match() == .Some(0)
+    assert state.prev_match() == .Some(0)
+    state.set_active(.Some(std.u64.MAX))
+    assert state.active_index().is_none()
+    assert state.prev_match() == .Some(0)
+    state.clear()
+    assert state == MarkdownHighlightState.new()
+}
+
+test "Markdown byte ranges survive shortening and expanding lowercase mappings" {
+    let found = find_source_ranges("KaİaKa","a",false)
+    assert found.len() == 3
+    assert found[0] == (3u64,4u64) && found[1] == (6u64,7u64) && found[2] == (10u64,11u64)
+    let whole = find_source_ranges("KaİaKa","kai",false)
+    assert whole.len() == 1 && whole[0] == (0u64,6u64)
+}
+
+test "note aliases fold ASCII only, independently of Unicode source search" {
+    let source = "~~~Kv\nKey: value\n~~~"
+    assert cut_note(source)[0] == .Markdown(source.clone())
+    assert cut_note("~~~Kv\nKey: value\n~~~")[0] is .Facts(rows) && rows.len() == 1
+    assert find_source_ranges(source,"kv",false)[0] == (3u64,7u64)
+    assert find_source_ranges(source,"kv",true).is_empty()
+}
+
+test "note line marks accept a single plus and reject malformed or overflowing endpoints" {
+    let pieces = cut_note("~~~rs {+2, +4 - +3, ++5, 7-, 1_0, 18446744073709551616, 0}\n~~~")
+    let .CodeFence { marks,.. } = pieces[0] else { assert false; return }
+    assert marks.len() == 3
+    assert marks[0] == (2u64,2u64) && marks[1] == (4u64,3u64) && marks[2] == (0u64,0u64)
+}
+
+test "adjacent fenced bodies preserve empty lines and keep their own metadata" {
+    let pieces = cut_note("~~~facts\n~~~\n~~~rs {2}\n\n空\n\n~~~\n~~~steps\n{done} Ship\n~~~")
+    assert pieces.len() == 3 && pieces[0] is .Facts(rows) && rows.is_empty()
+    let .CodeFence { marks,lines,.. } = pieces[1] else { assert false; return }
+    assert marks.len() == 1 && marks[0] == (2u64,2u64)
+    assert lines.len() == 3 && lines[0].is_empty() && lines[1] == "空" && lines[2].is_empty()
+    assert pieces[2] is .Steps(steps) && steps.len() == 1 && steps[0].title == "Ship"
+}

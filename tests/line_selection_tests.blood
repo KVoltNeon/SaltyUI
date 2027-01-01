@@ -1,0 +1,194 @@
+namespace salty
+
+// Rune Kit 4db55851 code_editor/gutter_press_tests.rs (gesture and selection
+// assertions only), plus line_selection.rs state transitions.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+priv fn code_row(p: LinePoint) -> Option<u32> {
+    let .Code(n) = p else { return .None }
+    if n == 99 { .None } else { .Some(n) }
+}
+
+priv fn code_lines(a: u32, b: u32) -> Option<Lines> {
+    .Some(Lines { start:.Code(a),end:.Code(b) })
+}
+
+priv fn gutter_press(first: u64, line: u64, mods: u64 = 0) -> GutterEvent {
+    GutterEvent { phase:.Down,anchor_line:line,line,first_line:first,mods }
+}
+
+priv fn gutter_click(mut s: LineSelection, e: GutterEvent, expected: Option<Lines>) {
+    assert s.step(e.to_line_event(),code_row) == .None
+    assert s.tracking()
+    assert s.step(.Release,code_row) == .Some(.Ended(expected))
+    assert !s.tracking() && s.selected() == expected
+}
+
+test "code editor and code view gutter clicks drags and cancellation" {
+    let s = LineSelection.new()
+    let e = gutter_press(10,1)
+    gutter_click(mut s,e,code_lines(11,11))
+    assert s.step(e.to_line_event(),code_row) == .None
+    assert s.selected() == code_lines(11,11)
+    e.phase = .Move
+    e.line = 3
+    assert s.step(e.to_line_event(),code_row) == .None
+    assert s.selected() == code_lines(11,13)
+    e.phase = .Up
+    assert s.step(e.to_line_event(),code_row) == .Some(.Ended(code_lines(11,13)))
+
+    gutter_click(mut s,gutter_press(50,1),code_lines(51,51))
+    gutter_click(mut s,gutter_press(50,1),.None)
+    assert s.step(gutter_press(50,0).to_line_event(),code_row) == .None
+    assert s.step(.Move(.Code(52)),code_row) == .None
+    assert s.step(.Release,code_row) == .Some(.Ended(code_lines(50,52)))
+    assert s.step(gutter_press(50,1).to_line_event(),code_row) == .None
+    assert s.step(.Move(.Code(53)),code_row) == .None
+    assert s.selected() == code_lines(51,53)
+    e.phase = .Cancel
+    assert s.step(e.to_line_event(),code_row) == .None
+    assert !s.tracking() && s.selected() == code_lines(50,52)
+}
+
+test "standalone gutter offset shift anchors hidden rows and saturation" {
+    let s = LineSelection.new()
+    let e = gutter_press(200,2)
+    assert e.line_number() == 202 && e.anchor_line_number() == 202 && e.mods == 0
+    assert e.to_line_event() == .Press { at:.Code(202),column:.Numbers,shift:false }
+    gutter_click(mut s,e,code_lines(202,202))
+    gutter_click(mut s,gutter_press(200,0,1),code_lines(202,200))
+    gutter_click(mut s,gutter_press(200,1,1),code_lines(200,201))
+    gutter_click(mut s,gutter_press(190,0,1),code_lines(201,190))
+    assert s.step(gutter_press(99,0,1).to_line_event(),code_row) == .None
+    assert !s.tracking() && s.selected() == code_lines(201,190)
+    assert s.step(.Release,code_row) == .None
+    let huge = gutter_press(1,std.u64.MAX,1)
+    assert huge.line_number() == std.u64.MAX
+    assert huge.to_line_event() == .Press { at:.Code(4294967295),column:.Numbers,shift:true }
+}
+
+test "line selection text clicks toggle only on release and controlled set interrupts a drag" {
+    let s = LineSelection.new()
+    let press = LineEvent.Press { at:.Code(4),column:.Text,shift:true }
+    assert s.step(press,code_row) == .None
+    assert s.tracking() && s.selected() == .None
+    assert s.step(.Release,code_row) == .Some(.Ended(code_lines(4,4)))
+    assert s.step(press,code_row) == .None
+    assert s.step(.Move(.Code(4)),code_row) == .None
+    assert s.selected() == code_lines(4,4)
+    assert s.step(.Release,code_row) == .Some(.Ended(.None))
+    assert s.step(press,code_row) == .None
+    assert s.step(.Move(.Code(2)),code_row) == .None
+    assert s.selected() == code_lines(4,2)
+    assert s.step(.Cancel,code_row) == .None
+    assert s.selected() == .None
+    assert s.step(press,code_row) == .None
+    assert s.step(.Move(.Code(3)),code_row) == .None
+    assert s.step(.Move(.Code(1)),code_row) == .None
+    assert s.step(.Release,code_row) == .Some(.Ended(code_lines(4,1)))
+    assert s.step(press,code_row) == .None
+    assert s.step(.Move(.Code(6)),code_row) == .None
+    assert s.step(.Set(code_lines(8,9)),code_row) == .None
+    assert s.step(.Release,code_row) == .None
+    assert s.selected() == code_lines(8,9) && !s.tracking()
+}
+
+test "diff lines join across sides within one file" {
+    let s = LineSelection.new()
+    let old = LinePoint.Diff { file:0,at:.{ side:.Old,line:1 } }
+    let added = LinePoint.Diff { file:0,at:.{ side:.New,line:3 } }
+    let other = LinePoint.Diff { file:1,at:.{ side:.New,line:4 } }
+    assert s.step(.Press { at:old,column:.Text,shift:false },code_row) == .None
+    assert s.step(.Move(other),code_row) == .None
+    assert s.selected() == .None
+    assert s.step(.Move(added),code_row) == .None
+    assert s.step(.Move(other),code_row) == .None
+    assert s.selected() == .Some(Lines { start:old,end:added })
+    assert s.step(.Press { at:other,column:.Numbers,shift:true },code_row) == .None
+    assert s.selected() == .Some(Lines.line(other))
+}
+
+test "gutter selects collapsed body and normalizes a backward shift anchor" {
+    let d = Document.new("λ\nfn folded() {\n    step_one();\n}\nafter();\ntail()")
+    let g = GutterSelection {}
+    let folds: Vec<(u64,u64)> = [(1,3)]
+    let e = gutter_press(100,1)
+    g.step(mut d,e,folds)
+    assert d.selected() == "fn folded() {\n    step_one();\n}\n"
+    e.phase = .Move
+    e.line = 0
+    g.step(mut d,e,folds)
+    e.phase = .Up
+    g.step(mut d,e,folds)
+    assert d.caret() == 0 && d.selected() == "λ\nfn folded() {\n    step_one();\n}\n"
+    g.step(mut d,gutter_press(100,4,1),folds)
+    assert d.selected() == "fn folded() {\n    step_one();\n}\nafter();\n"
+    e.phase = .Cancel
+    g.step(mut d,e,folds)
+    assert d.caret() == 0 && d.last() == d.start(4)
+    g.step(mut d,gutter_press(100,4),folds)
+    assert d.selected() == "after();\n"
+    e.phase = .Up
+    e.line = 5
+    g.step(mut d,e,folds)
+    assert d.selected() == "after();\ntail()"
+}
+
+test "gutter source hits choose the last painted top across wraps, folds and padding" {
+    let p = GutterPlan { line_px:12.0,row_to_source_line:[0,1,1,3,7],row_ys:[0.0,12.0,24.0,40.0,48.0] }
+    assert p.hit_source_line(-2.0,8.0) == .Some(0)
+    assert p.hit_source_line(47.5,8.0) == .Some(1)
+    assert p.hit_source_line(48.0,8.0) == .Some(3)
+    assert p.hit_source_line(8.0+4.5*12.0,8.0) == .Some(7)
+    p.row_ys.clear()
+    assert p.hit_source_line(47.5,8.0) == .Some(3)
+    assert p.hit_source_line(400.0,8.0) == .Some(7)
+    p.row_to_source_line.clear()
+    assert p.hit_source_line(0.0,0.0) == .None
+}
+
+test "gutter uniform hits match rounded visual boundaries and reject invalid heights" {
+    let height = 17.3f32
+    let p = GutterPlan { line_px:12.0,uniform_rows:.Some((1000001,height)) }
+    for i in [0u64,1,3,73,1024,999999,1000000] {
+        let top = (i.to_f64()*height.to_f64()).to_f32()
+        assert p.hit_source_line(top,0.0) == .Some(i)
+    }
+    p.uniform_rows = .Some((2,0.0))
+    assert p.hit_source_line(2.0,0.0) == .None
+    p.uniform_rows = .Some((0,12.0))
+    assert p.hit_source_line(2.0,0.0) == .None
+}
+
+test "gutter measured rows align first subrows and suppress hidden source ranges" {
+    let lines: Vec<GutterLine> = [
+        .{source:0,rows:3,height:44.0,first_height:20.0},
+        .{source:4,rows:0,height:std.f32.NAN,first_height:90.0},
+        .{source:5,rows:2}
+    ]
+    let p = GutterPlan.build(12.0,lines)
+    assert p.visible_line_count() == 3
+    assert p.visible_line_bounds(0) == .Some((0.0,44.0,20.0))
+    assert p.visible_line_bounds(1) == .Some((44.0,12.0,12.0))
+    assert p.visible_line_bounds(2) == .Some((56.0,24.0,12.0))
+    assert p.visible_line_bounds(3).is_none()
+    assert p.row_ys[1] == 20.0 && p.row_ys[2] == 32.0
+    assert p.hit_source_line(43.5,0.0) == .Some(0)
+    assert p.hit_source_line(44.0,0.0) == .Some(4)
+    assert p.visible_range_for_source_lines(1,3).is_none()
+    assert p.visible_range_for_source_lines(1,99) == .Some((1,2))
+    assert p.visible_range_for_source_lines(0,2) == .Some((0,0))
+    assert p.visible_range_for_source_lines(5,4).is_none()
+}
+
+test "gutter decimal ranges account for powers of ten, soft wraps and hidden bodies" {
+    let uniform = GutterPlan.uniform(100,14.0,9)
+    assert uniform.visible_num_range(0) == .Some((0,1))
+    assert uniform.visible_num_range(1) == .Some((2,4))
+    assert uniform.visible_num_range(91) == .Some((272,275))
+    assert uniform.visible_num_range(100).is_none()
+    let lines: Vec<GutterLine> = [.{source:0,rows:3},.{source:3},.{source:91}]
+    let measured = GutterPlan.build(14.0,lines,9)
+    assert measured.visible_num_range(1) == .Some((4,6))
+    assert measured.visible_num_range(2) == .Some((7,10))
+}

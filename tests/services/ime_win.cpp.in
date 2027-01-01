@@ -65,6 +65,7 @@ extern "C" uint32_t sui_probe_passive_roles(uint64_t id, uint32_t phase) {
              client->get_accState(child, &state) == S_OK && state.vt == VT_I4 &&
              !(state.lVal & (STATE_SYSTEM_FOCUSABLE | STATE_SYSTEM_MIXED)) &&
              !!(state.lVal & STATE_SYSTEM_UNAVAILABLE) == (i == 0 || (phase == 2 && i == 1)) &&
+             !!(state.lVal & STATE_SYSTEM_BUSY) == (i == 1 && phase == 1) &&
              client->accLocation(&x, &y, &width, &height, child) == S_OK && width > 0 && height > 0 &&
              client->accHitTest(x + width / 2, y + height / 2, &hit) == S_OK &&
              hit.vt == VT_I4 && hit.lVal == child.lVal &&
@@ -86,12 +87,42 @@ extern "C" uint32_t sui_probe_passive_roles(uint64_t id, uint32_t phase) {
     return ok;
 }
 
+extern "C" void sui_window_action(uint64_t hwnd, uint32_t action);
+extern "C" uint64_t sui_open(const char *title, size_t len, int32_t width, int32_t height);
+extern "C" void sui_close(uint64_t hwnd);
+
+extern "C" uint32_t sui_probe_focus(uint64_t id) {
+    HWND h = probe_window(id);
+    if (!h) return 0;
+    uint64_t peer = sui_open("Focus peer", 10, 240, 140);
+    if (!peer) return 0;
+    // An OS foreground restriction must not be bypassed by the probe.
+    bool active = GetForegroundWindow() == probe_window(peer);
+    sui_window_action(id, 5);
+    bool transferred = GetForegroundWindow() == h && GetFocus() == h;
+    sui_close(peer);
+    sui_window_action(peer, 5);
+    if (active && !transferred) return 0;
+    if (!active) printf("SKIP foreground transfer while another process is active\n");
+    sui_window_action(id, 1);
+    if (!IsIconic(h)) return 0;
+    sui_window_action(id, 5);
+    if (IsIconic(h) || !IsWindowVisible(h)) return 0;
+    ShowWindow(h, SW_HIDE);
+    sui_window_action(id, 5);
+    return !IsWindowVisible(h);
+}
+
 extern "C" uint32_t sui_probe_send(uint64_t id, uint32_t message, uint32_t word, uint32_t param) {
     HWND h = probe_window(id);
     if (!h) return 0;
     switch (message) {
         case WM_CHAR: case WM_IME_CHAR: case WM_SETFOCUS: case WM_KILLFOCUS:
         case WM_IME_STARTCOMPOSITION: case WM_IME_COMPOSITION: case WM_IME_ENDCOMPOSITION:
+        case WM_XBUTTONDOWN: case WM_XBUTTONUP:
+            return SendMessageW(h, message, word, param) == TRUE;
+        case WM_MOUSEMOVE: case WM_CAPTURECHANGED:
+        case WM_MBUTTONDOWN: case WM_MBUTTONUP:
         case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_RBUTTONDOWN: case WM_RBUTTONUP:
         case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP: case WM_SYSCHAR:
             SendMessageW(h, message, word, param);
@@ -162,14 +193,18 @@ extern "C" uint32_t sui_probe_preedit(uint64_t id) {
     BOOL set = ImmSetCompositionStringW(ic, SCS_SETSTR, text, 2, nullptr, 0);
     LONG got = ImmGetCompositionStringW(ic, GCS_COMPSTR, actual, sizeof(actual));
     bool ready = set && got == 2 && actual[0] == text[0];
-    if (ready || got == 0) SendMessageW(h, WM_IME_COMPOSITION, 0, GCS_COMPSTR);
+    if (ready || got == 0) {
+        SendMessageW(h, WM_IME_COMPOSITION, 0, GCS_COMPSTR);
+        SendMessageW(h, WM_IME_COMPOSITION, 0, GCS_COMPATTR);
+        SendMessageW(h, WM_IME_COMPOSITION, 0, GCS_COMPCLAUSE);
+    }
     ImmAssociateContext(h, original);
     ImmDestroyContext(ic);
     printf("Probe-local ImmSetCompositionStringW=%d composition bytes=%ld\n", set, got);
     return ready ? 1 : (got == 0 ? 2 : 0);
 }
 
-extern "C" uint32_t sui_probe_result_commit(uint64_t id) {
+extern "C" uint32_t sui_probe_result_commit(uint64_t id, uint32_t combined) {
     HWND h = probe_window(id);
     if (!h) return 0;
     HIMC ic = ImmCreateContext();
@@ -184,7 +219,7 @@ extern "C" uint32_t sui_probe_result_commit(uint64_t id) {
     bool hasContext = attached != nullptr;
     if (attached) ImmReleaseContext(h, attached);
     SendMessageW(h, WM_IME_STARTCOMPOSITION, 0, 0);
-    SendMessageW(h, WM_IME_COMPOSITION, 0, GCS_RESULTSTR);
+    SendMessageW(h, WM_IME_COMPOSITION, 0, ready && combined ? GCS_RESULTSTR | GCS_COMPSTR : GCS_RESULTSTR);
     ImmAssociateContext(h, original);
     ImmDestroyContext(ic);
     printf("Probe-local GCS_RESULTSTR set=%d bytes=%ld ctx=%d\n", set, got, hasContext ? 1 : 0);

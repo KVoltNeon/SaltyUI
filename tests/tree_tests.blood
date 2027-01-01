@@ -829,3 +829,158 @@ test "tree disclosure filters the hairline mask around its center at 96 DPI" {
         assert found
     }
 }
+
+test "RTL tree opens an empty folder then navigates newly loaded children" {
+    for width in [264.0f32,720.0] {
+        let a = outline(false)
+        a.tree.set_right_to_left(true)
+        a.tree.set_branch(1,false)
+        assert a.tree.is_branch(1) && !a.tree.is_branch(10)
+        a.tree.set_branch(10,true)
+        assert a.tree.is_branch(10)
+        let f = outline_frame()
+        draw_at(a,mut f,.{width,height:436.0},1)
+        let owner = f.identified("Outline")
+        let folder = f.find_key(owner,"10") ?? 0
+        assert f.access.find(folder,.TreeItem,.{collapsed:true}).is_some()
+        outline_event(mut a,mut f,.Activate,folder)
+        assert a.tree.expanded(10) && a.opened == 0
+        draw_at(a,mut f,.{width,height:436.0},16666667)
+        assert f.access.find(folder,.TreeItem,.{expanded:true,selected:true}).is_some()
+        outline_event(mut a,mut f,.KeyDown,37)
+        assert a.tree.selection.cursor == 10
+        assert a.tree.add(30,"file.txt",10)
+        a.tree.set_branch(10,false)
+        assert a.tree.is_branch(10)
+        draw_at(a,mut f,.{width,height:436.0},33333334)
+        outline_event(mut a,mut f,.KeyDown,37)
+        assert a.tree.selection.cursor == 30
+        outline_event(mut a,mut f,.KeyDown,39)
+        assert a.tree.selection.cursor == 10
+        outline_event(mut a,mut f,.KeyDown,39)
+        assert !a.tree.expanded(10) && f.issue().is_none()
+    }
+}
+
+test "bulk tree changes rebuild visible indexes and preserve hidden multi-selection" {
+    for multiple in [false,true] {
+        let a = outline(multiple)
+        let count = a.tree.visible_len()
+        assert a.tree.visible_row(4).is_none() && a.tree.visible_id(count).is_none()
+        a.tree.expand_to(4)
+        assert a.tree.visible_row(4) == .Some(3) && a.tree.visible_id(3) == .Some(4)
+        assert !a.tree.expanded(7) && a.tree.selection.cursor == 0
+        a.tree.set_branch(10,true)
+        a.tree.expand_all()
+        assert a.tree.visible_len() == 29 && a.tree.expanded(7) && a.tree.expanded(10)
+        assert a.tree.reveal(4)
+        a.tree.collapse_all()
+        assert a.tree.visible_len() == count && a.tree.visible_row(4).is_none()
+        assert !a.tree.expanded(2) && !a.tree.expanded(10)
+        assert a.tree.selection.cursor == 1 && a.tree.selection.anchor == 1
+        assert a.tree.selection.selected.contains(4) == multiple
+        assert a.tree.selection.selected.contains(1) != multiple
+        a.tree.expand_all()
+        for row in 0..a.tree.visible_len() {
+            let .Some(id) = a.tree.visible_id(row) else { assert false; return }
+            assert a.tree.visible_row(id) == .Some(row)
+        }
+    }
+}
+
+test "tree opens and collapses a deep path without recursive traversal" {
+    let t = Tree.new("Deep")
+    for id in 1..2049u64 { assert t.add(id,"node",id-1) }
+    assert t.reveal(2048)
+    assert t.visible_len() == 2048 && t.visible_row(2048) == .Some(2047)
+    t.collapse_all()
+    assert t.visible_len() == 1 && t.selection.cursor == 1 && t.selection.selected.contains(1)
+}
+
+test "tree rename selects a Unicode file stem and consumes focus only once" {
+    let a = outline()
+    assert a.tree.begin_edit_stem(3,"résumé.part.txt")
+    assert a.tree.visible_row(3).is_some() && a.tree.selection.cursor == 0
+    assert a.tree.editor.document.selected() == "résumé.part"
+    assert !a.tree.begin_edit(900,"unknown")
+    assert a.tree.editing() == .Some(3)
+    assert a.tree.take_edit_focus_request() && !a.tree.take_edit_focus_request()
+    a.tree.editor.document.replace("報告")
+    let .Some((id,name)) = a.tree.take_edit() else { assert false; return }
+    assert id == 3 && name == "報告.txt" && a.tree.take_edit().is_none()
+    assert a.tree.begin_edit_stem(3,".gitignore")
+    assert a.tree.editor.document.selected() == ".gitignore"
+    assert a.tree.cancel_edit() == .Some(3) && !a.tree.take_edit_focus_request()
+    assert a.tree.begin_edit(3,"index.html")
+    assert a.tree.editor.document.selected() == "index.html"
+    assert a.tree.set_expanded(2,false)
+    assert a.tree.editing().is_none() && !a.tree.take_edit_focus_request()
+}
+
+test "tree rename survives closing its own folder but not a hidden ancestor" {
+    let a = outline()
+    a.tree.expand_all()
+    assert a.tree.begin_edit_stem(2,"folder.name")
+    assert a.tree.editor.document.selected() == "folder.name"
+    assert a.tree.set_expanded(2,false) && a.tree.editing() == .Some(2)
+    a.tree.collapse_all()
+    assert a.tree.editing().is_none()
+    assert a.tree.begin_edit(1,"Projects")
+    a.tree.expand_all()
+    a.tree.collapse_all()
+    assert a.tree.editing() == .Some(1)
+}
+
+test "file order handles numeric runs, case ties and closed sibling groups" {
+    let t = Tree.new("Files")
+    assert t.add(1,"file10")
+    assert t.add(2,"file2")
+    assert t.add(3,"file002")
+    assert t.add(4,"file1")
+    assert t.add(5,"file01")
+    assert t.add(6,"File1")
+    assert t.add(7,"src")
+    assert t.add(8,"file100000000000000000000",7)
+    assert t.add(9,"file99999999999999999999",7)
+    assert t.reveal(2)
+    t.sort_files()
+    let expected: Vec<u64> = [7,6,5,4,3,2,1]
+    for i in 0..expected.len() { assert t.visible_id(i) == .Some(expected[i]) }
+    assert t.selection.cursor == 2 && t.visible_row(2) == .Some(5)
+    assert t.set_expanded(7,true)
+    assert t.visible_id(1) == .Some(9) && t.visible_id(2) == .Some(8)
+    t.sort_files(false)
+    assert t.visible_id(0) == .Some(6) && t.visible_id(6) == .Some(7)
+    assert t.visible_id(7) == .Some(9) && t.expanded(7)
+}
+
+test "mounted tree rename replaces the row press and restores focus on completion" {
+    for width in [264.0f32,720.0] {
+        let a = outline(false)
+        let f = outline_frame()
+        assert a.tree.begin_edit_stem(3,"alpha.txt")
+        assert a.tree.take_edit_focus_request()
+        let key = a.tree.editor.key
+        let _ = f.request_focus(key)
+        draw_at(a,mut f,.{width,height:436.0},1)
+        let owner = f.identified("Outline")
+        assert f.issue().is_none() && owner != 0 && f.has_focus(key)
+        assert f.access.find(key,.Editor,.{focused:true}).is_some()
+        let .Some(box) = f.target_bounds(key) else { assert false; return }
+        assert f.hit(box.center().x,box.center().y) == key
+        let out = Commands.new()
+        let typed = Event { kind:.Text,data:.{},text:"beta" }
+        assert a.tree.handle_editor(typed,f,mut out) is .Changed
+        assert a.tree.editor.document.text() == "beta.txt"
+        let enter = Event { kind:.KeyDown,data:.{key:13} }
+        let .Renamed(id,name) = a.tree.handle_editor(enter,f,mut out) else { assert false; return }
+        assert id == 3 && name == "beta.txt"
+        assert a.tree.handle_editor(enter,f,mut out) is .Ignored
+        assert out.items.any({ command => command is .Focus(target) && target == owner })
+        assert a.tree.begin_edit(3,"pending")
+        draw_at(a,mut f,.{width,height:436.0},16666667)
+        let escape = Event { kind:.KeyDown,data:.{key:27} }
+        assert a.tree.handle_editor(escape,f,mut out) is .Cancelled(3)
+        assert a.tree.editing().is_none()
+    }
+}

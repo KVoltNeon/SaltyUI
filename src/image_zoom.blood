@@ -1,0 +1,518 @@
+namespace salty
+
+// Rune Kit 4db55851, rune-kit-core/src/image_zoom/{mod,math,gesture,pane,glide,stage}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+@derive(Copy)
+priv struct PreviewGlide {
+    priv last: f64
+    priv scale: MotionSample
+    priv x: MotionSample
+    priv y: MotionSample
+    priv goal: f32
+    priv pan: Point
+}
+
+/// Image camera. Scale is relative to fit. Poll eased actions in seconds.
+/// Pointer coordinates are local to the body returned by measurement.
+pub struct ImageZoom {
+    priv glide: Option<PreviewGlide> = .None
+    priv reduced: bool = false
+    priv auto_size: Option<Point> = .None
+    priv viewport: Point = .{ x:0.0,y:0.0 }
+    priv fitted: Point = .{ x:0.0,y:0.0 }
+    priv bias: Point = .{ x:0.0,y:0.0 }
+    priv fit_ratio: f32 = 0.0
+    priv limit: f32 = 1.0
+    priv factor: f32 = 1.0
+    priv pan: Point = .{ x:0.0,y:0.0 }
+    priv cursor: Option<Point> = .None
+    priv backdrop: bool = false
+}
+
+pub fn ImageZoom.new() -> ImageZoom { ImageZoom {} }
+/// Replacing the image keeps the last valid layout of the preview host.
+pub fn ImageZoom.reset(mut z: ImageZoom) {
+    let size = z.auto_size
+    z = ImageZoom.new()
+    z.auto_size = size
+}
+
+pub fn ImageZoom.measured_size(z: ImageZoom) -> Option<Point> { z.auto_size }
+
+/// Report whether a layout observation requires rebuilding the preview.
+/// Compare with the last accepted size so subpixel changes can accumulate.
+pub fn ImageZoom.observe_layout(mut z: ImageZoom, box: Rect) -> bool {
+    preview_observe(mut z.auto_size,box)
+}
+
+priv fn preview_observe(mut size: Option<Point>, box: Rect) -> bool {
+    if !box.w.is_finite() || !box.h.is_finite() || box.w <= 0.0 || box.h <= 0.0 { return false }
+    if size is .Some(prev) && (prev.x-box.w).abs() <= 0.5 && (prev.y-box.h).abs() <= 0.5 {
+        return false
+    }
+    size = .Some(Point { x:box.w,y:box.h })
+    true
+}
+
+pub fn ImageZoom.scale(z: ImageZoom) -> f32 { z.factor }
+pub fn ImageZoom.offset(z: ImageZoom) -> Point { z.pan }
+pub fn ImageZoom.min_scale(_z: ImageZoom) -> f32 { 1.0 }
+pub fn ImageZoom.max_scale(z: ImageZoom) -> f32 { z.limit }
+priv fn preview_goal(z: ImageZoom) -> f32 {
+    if z.glide is .Some(g) { g.goal } else { z.factor }
+}
+pub fn ImageZoom.can_zoom_in(z: ImageZoom) -> bool { preview_goal(z) < z.limit }
+pub fn ImageZoom.can_zoom_out(z: ImageZoom) -> bool { preview_goal(z) > 1.0 }
+pub fn ImageZoom.zoomed(z: ImageZoom) -> bool { z.factor > 1.0 }
+pub fn ImageZoom.level(z: ImageZoom) -> u32 {
+    preview_level(z.factor,z.fit_ratio)
+}
+
+priv fn preview_level(scale: f32, fit: f32) -> u32 {
+    std.num.min(std.u32.MAX.to_f64(),(scale.to_f64()*fit.to_f64()*100.0).round()).to_u32()
+}
+
+priv fn preview_size(v: f32) -> f32 { std.num.max(1.0,canvas_finite(v)) }
+priv fn preview_gap(v: f32) -> f32 { std.num.max(0.0,canvas_finite(v)) }
+priv fn preview_extent(v: f64) -> f32 { std.num.min(v,std.f32.MAX.to_f64()).to_f32() }
+
+// While the image fits, only the inset can displace it. Reduce that
+// displacement to zero as the image approaches the viewport edges.
+priv fn preview_axis(size: f32, scale: f32, room: f32, bias: f32, pan: f64) -> f32 {
+    let overflow = (size.to_f64()*scale.to_f64()-room.to_f64())*0.5
+    let limit = std.num.min(overflow.abs(),std.f32.MAX.to_f64())
+    let value = if overflow > 0.0 { pan } else { bias.to_f64() }
+    (std.num.clamp(value,-limit,limit)+0.0).to_f32()
+}
+
+priv fn preview_apply(mut z: ImageZoom, scale: f32, x: f64, y: f64) {
+    z.glide = .None
+    z.factor = scale
+    if scale <= 1.0 && z.cursor.is_some() {
+        z.cursor = .None
+        z.backdrop = false
+    }
+    z.pan = preview_position(z,scale,x,y)
+}
+
+priv fn preview_position(z: ImageZoom, scale: f32, x: f64, y: f64) -> Point {
+    Point { x:preview_axis(z.fitted.x,scale,z.viewport.x,z.bias.x,x),
+        y:preview_axis(z.fitted.y,scale,z.viewport.y,z.bias.y,y) }
+}
+
+priv fn preview_measure(mut z: ImageZoom, body: Rect, room: Point, natural: Point, bias: Point) -> (Rect,Point) {
+    let w = preview_size(natural.x)
+    let h = preview_size(natural.y)
+    let k = std.num.min(1.0,std.num.min(std.num.max(room.x,1.0)/w,std.num.max(room.y,1.0)/h))
+    z.fit_ratio = k
+    z.limit = preview_extent(8.0/k.to_f64())
+    z.viewport = .{ x:body.w,y:body.h }
+    z.bias = bias
+    z.fitted = .{ x:w*k,y:h*k }
+    let scale = std.num.min(z.limit,z.factor)
+    let pan = z.pan
+    let pending = z.glide
+    preview_apply(mut z,scale,pan.x.to_f64(),pan.y.to_f64())
+    if pending is .Some(g) {
+        let next = g
+        next.goal = std.num.min(z.limit,g.goal)
+        next.pan = preview_position(z,next.goal,g.pan.x.to_f64(),g.pan.y.to_f64())
+        if g.scale.x > z.limit.to_f64() || g.scale.x < 1.0 { next.scale = .{ x:scale.to_f64(),v:0.0 } }
+        if z.pan.x != pan.x { next.x = .{ x:z.pan.x.to_f64(),v:0.0 } }
+        if z.pan.y != pan.y { next.y = .{ x:z.pan.y.to_f64(),v:0.0 } }
+        z.glide = .Some(next)
+    }
+    (body,z.fitted)
+}
+
+/// Overlay with top and bottom bands and 12 points of fit padding.
+pub fn ImageZoom.measure(mut z: ImageZoom, window: Point, natural: Point, band: f32) -> (Rect,Point) {
+    let w = preview_gap(window.x)
+    let side = std.num.clamp(w*0.03,8.0,36.0)
+    let top = preview_gap(band)
+    let body = Rect.new(side,top,std.num.max(1.0,w-2.0*side),std.num.max(1.0,preview_gap(window.y)-2.0*top))
+    preview_measure(mut z,body,.{ x:body.w-24.0,y:body.h-24.0 },natural,.{ x:0.0,y:0.0 })
+}
+
+/// Pane insets in top, right, bottom, left order affect fit only.
+pub fn ImageZoom.measure_in(mut z: ImageZoom, pane: Point, inset: (f32,f32,f32,f32), natural: Point) -> (Rect,Point) {
+    let body = Rect.new(0.0,0.0,preview_size(pane.x),preview_size(pane.y))
+    let top = preview_gap(inset.0)
+    let right = preview_gap(inset.1)
+    let bottom = preview_gap(inset.2)
+    let left = preview_gap(inset.3)
+    let room = Point { x:body.w-left-right,y:body.h-top-bottom }
+    preview_measure(mut z,body,room,natural,.{ x:(left-right)*0.5,y:(top-bottom)*0.5 })
+}
+
+/// Body-local rectangle before applying offset().
+pub fn ImageZoom.image_base_rect(z: ImageZoom, body: Rect, fitted: Point) -> Rect {
+    let w = preview_extent(preview_gap(fitted.x).to_f64()*z.factor.to_f64())
+    let h = preview_extent(preview_gap(fitted.y).to_f64()*z.factor.to_f64())
+    Rect.new((preview_gap(body.w)-w)*0.5,(preview_gap(body.h)-h)*0.5,w,h)
+}
+
+pub fn ImageZoom.hits_image(z: ImageZoom, at: Point) -> bool {
+    let x = at.x.to_f64()-z.viewport.x.to_f64()*0.5-z.pan.x.to_f64()
+    let y = at.y.to_f64()-z.viewport.y.to_f64()*0.5-z.pan.y.to_f64()
+    let w = preview_extent(z.fitted.x.to_f64()*z.factor.to_f64())
+    let h = preview_extent(z.fitted.y.to_f64()*z.factor.to_f64())
+    x.abs() <= w.to_f64()*0.5 && y.abs() <= h.to_f64()*0.5
+}
+
+pub fn ImageZoom.pan_by(mut z: ImageZoom, delta: Point) {
+    if !delta.x.is_finite() || !delta.y.is_finite() { return }
+    let scale = z.factor
+    let pan = z.pan
+    preview_apply(mut z,scale,pan.x.to_f64()+delta.x.to_f64(),pan.y.to_f64()+delta.y.to_f64())
+}
+
+pub fn ImageZoom.zoom_at(mut z: ImageZoom, scale: f32, at: Point) {
+    if scale.is_nan() || !at.x.is_finite() || !at.y.is_finite() { return }
+    let target = std.num.clamp(scale,1.0,z.limit)
+    let ratio = target.to_f64()/z.factor.to_f64()
+    let x = canvas_finite(at.x-z.viewport.x*0.5).to_f64()
+    let y = canvas_finite(at.y-z.viewport.y*0.5).to_f64()
+    let pan = z.pan
+    preview_apply(mut z,target,x-(x-pan.x.to_f64())*ratio,y-(y-pan.y.to_f64())*ratio)
+}
+
+pub fn ImageZoom.set_reduced_motion(mut z: ImageZoom, reduced: bool) { z.reduced = reduced }
+pub fn ImageZoom.gliding(z: ImageZoom) -> bool { z.glide.is_some() }
+
+priv fn preview_rest(value: f64, target: f64, velocity: f64) -> bool {
+    let magnitude = std.num.max(1.0,std.num.max(value.abs(),target.abs()))
+    (value-target).abs() < std.num.max(0.005,magnitude*0.0001) &&
+        velocity.abs() < std.num.max(0.02,magnitude*0.0004)
+}
+
+priv fn preview_step(sample: MotionSample, goal: f32, dt: f64) -> MotionSample {
+    let target = goal.to_f64()
+    let end = MotionSample { x:target,v:0.0 }
+    if preview_rest(sample.x,target,sample.v) { return end }
+    if !dt.is_finite() || dt <= 0.0 { return sample }
+    let result = spring_sample(sample.x-target,sample.v,6.283185307179586/0.3,1.0,dt)
+    let x = target+result.x
+    let magnitude = std.num.max(1.0,std.num.max(sample.x.abs(),target.abs()))
+    let stalled = x == sample.x && (x-target).abs() <= std.num.max(0.005,magnitude*0.001) &&
+        result.v.abs() <= std.num.max(0.02,magnitude*0.0004)
+    if !x.is_finite() || !result.v.is_finite() || preview_rest(x,target,result.v) || stalled { return end }
+    MotionSample { x,v:result.v }
+}
+
+/// Advance a running glide. The landing frame returns true, the next poll false.
+pub fn ImageZoom.poll(mut z: ImageZoom, now: f64) -> bool {
+    let .Some(g) = z.glide else { return false }
+    if !now.is_finite() { return false }
+    let dt = std.num.min(0.1,now-g.last)
+    let next = g
+    next.last = now
+    next.scale = preview_step(g.scale,g.goal,dt)
+    next.x = preview_step(g.x,g.pan.x,dt)
+    next.y = preview_step(g.y,g.pan.y,dt)
+    preview_apply(mut z,next.scale.x.to_f32(),next.x.x,next.y.x)
+    if next.scale.x != g.goal.to_f64() || next.x.x != g.pan.x.to_f64() || next.y.x != g.pan.y.to_f64() ||
+        next.scale.v != 0.0 || next.x.v != 0.0 || next.y.v != 0.0 {
+        z.glide = .Some(next)
+    }
+    true
+}
+
+priv fn preview_ease(mut z: ImageZoom, target: f32, x: f64, y: f64, now: f64) {
+    if z.reduced { preview_apply(mut z,target,x,y); return }
+    let pan = preview_position(z,target,x,y)
+    if z.cursor.is_some() { z.cursor = .None; z.backdrop = false }
+    if z.glide is .Some(g) {
+        let next = g
+        next.goal = target
+        next.pan = pan
+        z.glide = .Some(next)
+    } else {
+        z.glide = .Some(PreviewGlide {
+            last:if now.is_finite() { now } else { 0.0 },goal:target,pan,
+            scale:.{ x:z.factor.to_f64(),v:0.0 },
+            x:.{ x:z.pan.x.to_f64(),v:0.0 },y:.{ x:z.pan.y.to_f64(),v:0.0 }
+        })
+    }
+}
+
+pub fn ImageZoom.fit(mut z: ImageZoom, now: f64 = 0.0) { preview_ease(mut z,1.0,0.0,0.0,now) }
+priv fn preview_center(mut z: ImageZoom, scale: f32, now: f64) {
+    let target = std.num.clamp(scale,1.0,z.limit)
+    let ratio = target.to_f64()/preview_goal(z).to_f64()
+    let pan = if z.glide is .Some(g) { g.pan } else { z.pan }
+    preview_ease(mut z,target,pan.x.to_f64()*ratio,pan.y.to_f64()*ratio,now)
+}
+pub fn ImageZoom.actual_size(mut z: ImageZoom, now: f64 = 0.0) {
+    let target = if z.fit_ratio > 0.0 { 1.0/z.fit_ratio } else { 1.0 }
+    preview_center(mut z,target,now)
+}
+pub fn ImageZoom.zoom_in(mut z: ImageZoom, now: f64 = 0.0) {
+    let target = preview_goal(z)*1.4142135623730951
+    preview_center(mut z,target,now)
+}
+pub fn ImageZoom.zoom_out(mut z: ImageZoom, now: f64 = 0.0) {
+    let target = preview_goal(z)*(1.0/1.4142135623730951)
+    preview_center(mut z,target,now)
+}
+
+priv fn preview_wheel_zoom(mut z: ImageZoom, at: Point, dy: f32) {
+    let scale = z.factor*(std.num.clamp(dy,-30.0,30.0)/100.0).exp()
+    z.zoom_at(scale,at)
+}
+
+pub fn ImageZoom.wheel(mut z: ImageZoom, at: Point, delta: Point, modifiers: u32 = 0) -> bool {
+    if modifiers & 6 == 2 {
+        if delta.y.is_finite() { preview_wheel_zoom(mut z,at,delta.y) }
+    } else { z.pan_by(delta) }
+    true
+}
+
+/// Embedded panes yield ordinary mouse scrolling at fit. Keep touch
+/// sequences claimed even when no movement is possible.
+pub fn ImageZoom.pane_wheel(mut z: ImageZoom, at: Point, delta: Point, modifiers: u32 = 0, touch: bool = false) -> bool {
+    if modifiers & 6 != 2 && !z.zoomed() { return touch }
+    z.wheel(at,delta,modifiers)
+}
+
+pub fn ImageZoom.magnify(mut z: ImageZoom, at: Point, delta: f32, wheel: bool = false) -> bool {
+    if delta.is_finite() {
+        let dy = if wheel { delta*200.0 } else { 100.0*std.num.max(0.01,1.0+delta).ln() }
+        preview_wheel_zoom(mut z,at,dy)
+    }
+    true
+}
+
+/// Escape belongs to the destination even before the first animation frame.
+pub fn ImageZoom.owns_escape(z: ImageZoom) -> bool { preview_goal(z) > 1.0 }
+
+/// Some(true) requests overlay dismissal. Some(false) consumes the key.
+pub fn ImageZoom.key(mut z: ImageZoom, e: Event) -> Option<bool> {
+    if e.kind != .KeyDown { return .None }
+    let now = e.time_ns.to_f64()/1000000000.0
+    if e.data.key == 27 {
+        if !z.owns_escape() { return .Some(true) }
+        z.fit(now)
+        return .Some(false)
+    }
+    if e.alt() || reserved_chord(e) { return .None }
+    match e.data.key {
+        48 | 96 => {
+            if e.data.key == 48 && e.shift() && !e.control() { return .None }
+            z.fit(now)
+        }
+        187 | 107 => {
+            if !e.control() { return .None }
+            z.zoom_in(now)
+        }
+        189 | 109 => {
+            if !e.control() { return .None }
+            z.zoom_out(now)
+        }
+        _ => return .None
+    }
+    .Some(false)
+}
+
+/// Let the enclosing dialog receive Escape at fit.
+pub fn ImageZoom.pane_key(mut z: ImageZoom, e: Event) -> bool {
+    let .Some(close) = z.key(e) else { return false }
+    !close
+}
+
+pub fn ImageZoom.dragging(z: ImageZoom) -> bool { z.cursor.is_some() }
+
+priv fn preview_coord(value: f64) -> f32 {
+    let limit = std.f32.MAX.to_f64()
+    std.num.clamp(value,-limit,limit).to_f32()
+}
+
+priv fn preview_delta(to: f32, start: f32) -> f32 {
+    preview_coord(to.to_f64()-start.to_f64())
+}
+
+priv fn preview_press(mut z: ImageZoom, e: Event, body: bool, overlay: bool, clicks: u32) -> bool {
+    let at = Point { x:e.data.x,y:e.data.y }
+    let finite = at.x.is_finite() && at.y.is_finite()
+    if e.kind is .Cancel | .Blur | .Close {
+        z.cursor = .None
+        z.backdrop = false
+    } else if e.kind == .Down && e.data.key == 1 && finite {
+        z.backdrop = overlay && (!body || !z.hits_image(at))
+        z.cursor = if body && z.zoomed() { .Some(at) } else { .None }
+    } else if e.kind == .Move && finite {
+        let .Some(last) = z.cursor else { return false }
+        if at.x != last.x || at.y != last.y {
+            z.backdrop = false
+            z.cursor = .Some(at)
+            z.pan_by(.{ x:preview_delta(at.x,last.x),y:preview_delta(at.y,last.y) })
+        }
+    } else if e.kind == .Up && e.data.key == 1 {
+        z.cursor = .None
+        let close = z.backdrop && overlay && finite && (!body || !z.hits_image(at))
+        z.backdrop = false
+        if close { return true }
+        if finite && body && clicks == 2 {
+            if z.owns_escape() { z.fit(e.time_ns.to_f64()/1000000000.0) }
+            else {
+                let actual = if z.fit_ratio > 0.0 { 1.0/z.fit_ratio } else { 2.0 }
+                let target = std.num.min(z.limit,if actual >= 1.5 { actual } else { 2.0 })
+                let pan = if z.glide is .Some(g) { g.pan } else { z.pan }
+                let x = (at.x-z.viewport.x*0.5).to_f64()
+                let y = (at.y-z.viewport.y*0.5).to_f64()
+                preview_ease(mut z,target,x-(x-pan.x.to_f64())*target.to_f64(),
+                    y-(y-pan.y.to_f64())*target.to_f64(),e.time_ns.to_f64()/1000000000.0)
+            }
+        }
+    }
+    false
+}
+
+/// Forward body-local pointer events, including captured motion and cancellation.
+/// Returns true only for a backdrop click that requests dismissal.
+pub fn ImageZoom.press(mut z: ImageZoom, e: Event, on_body: bool, clicks: u32 = 1) -> bool {
+    preview_press(mut z,e,on_body,true,clicks)
+}
+
+pub fn ImageZoom.press_pane(mut z: ImageZoom, e: Event, clicks: u32 = 1) {
+    let _ = preview_press(mut z,e,true,false,clicks)
+}
+
+/// Embedded stage. Zoom may shrink below fit and the pan bounds preserve
+/// the fitted footprint, including letterboxing. Coordinates are stage-local.
+pub struct StageZoom {
+    priv size: Point = .{ x:0.0,y:0.0 }
+    priv natural: Point = .{ x:1.0,y:1.0 }
+    priv ratio: f32 = 1.0
+    priv factor: f32 = 1.0
+    priv pan: Point = .{ x:0.0,y:0.0 }
+    priv auto_size: Option<Point> = .None
+    // Capture 1 is a click only. Capture 2 can pan from the press point.
+    priv pointer: PointerState
+    priv cursor: Point = .{ x:0.0,y:0.0 }
+}
+
+pub fn StageZoom.new() -> StageZoom { StageZoom { pointer:PointerState.new() } }
+pub fn StageZoom.observe_layout(mut z: StageZoom, box: Rect) -> bool { preview_observe(mut z.auto_size,box) }
+pub fn StageZoom.measured_size(z: StageZoom) -> Option<Point> { z.auto_size }
+pub fn StageZoom.scale(z: StageZoom) -> f32 { z.factor }
+pub fn StageZoom.level(z: StageZoom) -> u32 { preview_level(z.factor,z.ratio) }
+pub fn StageZoom.offset(z: StageZoom) -> Point { z.pan }
+pub fn StageZoom.zoomed(z: StageZoom) -> bool { z.factor > 1.0 }
+pub fn StageZoom.panning(z: StageZoom) -> bool { z.pointer.captured == 2 }
+priv fn stage_actual(z: StageZoom) -> f32 {
+    if z.ratio > 0.0 { preview_extent(1.0/z.ratio.to_f64()) } else { 1.0 }
+}
+pub fn StageZoom.min_zoom(z: StageZoom) -> f32 { std.num.min(0.25,stage_actual(z)) }
+pub fn StageZoom.max_zoom(z: StageZoom) -> f32 { std.num.max(8.0,stage_actual(z)) }
+pub fn StageZoom.can_zoom_in(z: StageZoom) -> bool { z.factor < z.max_zoom() }
+pub fn StageZoom.can_zoom_out(z: StageZoom) -> bool { z.factor > z.min_zoom() }
+
+priv fn stage_bound(offset: f64, natural: f32, excess: f64) -> f32 {
+    let limit = std.num.min(std.f32.MAX.to_f64(),natural.to_f64()*excess)
+    (std.num.clamp(offset,-limit,limit)+0.0).to_f32()
+}
+priv fn stage_pan(mut z: StageZoom, x: f64, y: f64) {
+    let excess = z.ratio.to_f64()*std.num.max(0.0,z.factor.to_f64()-1.0)*0.5
+    z.pan = .{ x:stage_bound(x,z.natural.x,excess),y:stage_bound(y,z.natural.y,excess) }
+}
+
+pub fn StageZoom.base_rect(z: StageZoom) -> Rect {
+    let scale = z.ratio.to_f64()*z.factor.to_f64()
+    let w = preview_extent(z.natural.x.to_f64()*scale)
+    let h = preview_extent(z.natural.y.to_f64()*scale)
+    Rect.new((z.size.x-w)*0.5,(z.size.y-h)*0.5,w,h)
+}
+pub fn StageZoom.rect(z: StageZoom) -> Rect {
+    let box = z.base_rect()
+    Rect.new(preview_coord(box.x.to_f64()+z.pan.x.to_f64()),
+        preview_coord(box.y.to_f64()+z.pan.y.to_f64()),box.w,box.h)
+}
+pub fn StageZoom.measure(mut z: StageZoom, size: Point, natural: Point, grows: bool = false) -> Rect {
+    z.size = .{ x:preview_gap(size.x),y:preview_gap(size.y) }
+    z.natural = .{ x:preview_size(natural.x),y:preview_size(natural.y) }
+    let fit = std.num.min(preview_size(z.size.x-48.0)/z.natural.x,preview_size(z.size.y-48.0)/z.natural.y)
+    z.ratio = if grows { fit } else { std.num.min(1.0,fit) }
+    z.factor = std.num.clamp(z.factor,z.min_zoom(),z.max_zoom())
+    let pan = z.pan
+    stage_pan(mut z,pan.x.to_f64(),pan.y.to_f64())
+    z.base_rect()
+}
+
+pub fn StageZoom.pan_by(mut z: StageZoom, delta: Point) {
+    if !delta.x.is_finite() || !delta.y.is_finite() { return }
+    let pan = z.pan
+    stage_pan(mut z,pan.x.to_f64()+delta.x.to_f64(),pan.y.to_f64()+delta.y.to_f64())
+}
+pub fn StageZoom.zoom_at(mut z: StageZoom, scale: f32, at: Point) {
+    if scale.is_nan() || !at.x.is_finite() || !at.y.is_finite() { return }
+    let next = std.num.clamp(scale,z.min_zoom(),z.max_zoom())
+    let ratio = next.to_f64()/z.factor.to_f64()
+    let x = at.x.to_f64()-z.size.x.to_f64()*0.5
+    let y = at.y.to_f64()-z.size.y.to_f64()*0.5
+    let pan = z.pan
+    z.factor = next
+    stage_pan(mut z,x-(x-pan.x.to_f64())*ratio,y-(y-pan.y.to_f64())*ratio)
+    if !z.zoomed() && z.panning() { z.pointer.captured = 1; z.pointer.dragging = false }
+}
+priv fn stage_center(mut z: StageZoom, target: f32) {
+    let at = Point { x:z.size.x*0.5,y:z.size.y*0.5 }
+    z.zoom_at(target,at)
+}
+pub fn StageZoom.zoom_by(mut z: StageZoom, factor: f32) {
+    if !factor.is_finite() { return }
+    let target = z.factor*factor
+    stage_center(mut z,target)
+}
+pub fn StageZoom.actual_size(mut z: StageZoom) {
+    let target = stage_actual(z)
+    stage_center(mut z,target)
+}
+pub fn StageZoom.zoom_in(mut z: StageZoom) { z.zoom_by(1.25) }
+pub fn StageZoom.zoom_out(mut z: StageZoom) { z.zoom_by(0.8) }
+pub fn StageZoom.reset(mut z: StageZoom) { stage_center(mut z,1.0) }
+pub fn StageZoom.fit(mut z: StageZoom) { z.reset() }
+
+pub fn StageZoom.wheel(mut z: StageZoom, at: Point, delta: Point, modifiers: u32 = 0, touch: bool = false) -> bool {
+    if modifiers & 6 == 2 {
+        if delta.y.is_finite() {
+            let target = z.factor*(std.num.clamp(delta.y,-30.0,30.0)/100.0).exp()
+            z.zoom_at(target,at)
+        }
+    } else if !z.zoomed() { return touch }
+    else { z.pan_by(delta) }
+    true
+}
+pub fn StageZoom.magnify(mut z: StageZoom, at: Point, delta: f32) -> bool {
+    if delta.is_finite() {
+        let target = z.factor*std.num.max(0.01,1.0+delta)
+        z.zoom_at(target,at)
+    }
+    true
+}
+
+/// Forward the captured image press in stage coordinates so moving the image
+/// cannot move the drag origin. A completed pan suppresses the click toggle.
+pub fn StageZoom.drag(mut z: StageZoom, e: Event) {
+    let at = Point { x:e.data.x,y:e.data.y }
+    let finite = at.x.is_finite() && at.y.is_finite()
+    if e.kind is .Cancel | .Blur | .Close { z.pointer.cancel(); return }
+    if e.kind == .Down && e.data.key == 1 && finite {
+        let id: u64 = if z.zoomed() { 2 } else { 1 }
+        z.pointer.press(id,at.x,at.y)
+        z.cursor = at
+    } else if e.kind == .Move && finite && z.panning() && z.pointer.motion(at.x,at.y,3.0) {
+        let last = z.cursor
+        z.cursor = at
+        z.pan_by(.{ x:preview_delta(at.x,last.x),y:preview_delta(at.y,last.y) })
+    } else if e.kind == .Up && e.data.key == 1 && z.pointer.captured != 0 {
+        let id = z.pointer.captured
+        if z.pointer.release(id) == 0 { return }
+        if z.factor != 1.0 { z.reset() }
+        else if finite {
+            let target = stage_actual(z)
+            z.zoom_at(target,at)
+        }
+    }
+}

@@ -1,0 +1,418 @@
+namespace salty
+
+// Rune 4db55851 rune-el/src/shortcuts/{hold,double_tap}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+pub enum ShortcutPhase {
+    Pressed
+    Released
+}
+
+@derive(Copy, Eq)
+pub struct GlobalShortcutEvent {
+    pub id: u32
+    pub phase: ShortcutPhase
+}
+
+/// One tracker per host, keyed by opaque registration ID.
+pub struct HoldTracker {
+    priv held: Set<u32>
+}
+
+pub fn HoldTracker.new() -> HoldTracker { HoldTracker { held:Set.new() } }
+
+pub fn HoldTracker.transition(mut t: HoldTracker, id: u32, phase: ShortcutPhase) -> Option<ShortcutPhase> {
+    if phase is .Released { return t.cancel(id) }
+    if t.held.insert(id) { return .Some(ShortcutPhase.Pressed) }
+    .None
+}
+
+/// Call on unregister or session loss. Deliver the returned phase once.
+pub fn HoldTracker.cancel(mut t: HoldTracker, id: u32) -> Option<ShortcutPhase> {
+    if t.held.remove(id) { return .Some(ShortcutPhase.Released) }
+    .None
+}
+
+@derive(Copy, Eq)
+pub enum ShortcutModifier {
+    LeftCtrl
+    RightCtrl
+    Ctrl
+    LeftAlt
+    RightAlt
+    Alt
+    LeftShift
+    RightShift
+    Shift
+    LeftSuper
+    RightSuper
+    Super
+}
+
+priv fn shortcut_mask(key: ShortcutModifier) -> u32 {
+    match key {
+        .LeftCtrl => 1
+        .RightCtrl => 2
+        .Ctrl => 3
+        .LeftAlt => 4
+        .RightAlt => 8
+        .Alt => 12
+        .LeftShift => 16
+        .RightShift => 32
+        .Shift => 48
+        .LeftSuper => 64
+        .RightSuper => 128
+        .Super => 192
+    }
+}
+
+pub fn ShortcutModifier.matches_key(target: ShortcutModifier, key: ShortcutModifier) -> bool {
+    (shortcut_mask(target) & shortcut_mask(key)) != 0
+}
+
+@derive(Copy, Eq)
+pub struct DoublePress {
+    pub modifier: ShortcutModifier
+    pub max_interval_ms: u64 = 350
+}
+
+@derive(Copy, Eq)
+pub enum ShortcutError {
+    InvalidAccelerator
+    Conflict
+    Unsupported
+    NotRunning
+    UnknownId
+    PermissionDenied
+    Backend
+}
+
+/// Parse a double-press modifier, preserving the physical side when specified.
+pub fn ShortcutModifier.parse(input: str) -> Result<ShortcutModifier,ShortcutError> {
+    let name = std.text.ascii_lower_str(input.trim()).replace("_","").replace("-","").replace(" ","")
+    match name {
+        "ctrl" | "control" => .Ok(.Ctrl)
+        "leftctrl" | "lctrl" | "leftcontrol" | "controlleft" => .Ok(.LeftCtrl)
+        "rightctrl" | "rctrl" | "rightcontrol" | "controlright" => .Ok(.RightCtrl)
+        "alt" | "option" | "opt" => .Ok(.Alt)
+        "leftalt" | "lalt" | "leftoption" | "loption" | "altleft" => .Ok(.LeftAlt)
+        "rightalt" | "ralt" | "rightoption" | "roption" | "altright" => .Ok(.RightAlt)
+        "shift" => .Ok(.Shift)
+        "leftshift" | "lshift" | "shiftleft" => .Ok(.LeftShift)
+        "rightshift" | "rshift" | "shiftright" => .Ok(.RightShift)
+        "super" | "cmd" | "command" | "meta" | "win" | "logo" => .Ok(.Super)
+        "leftsuper" | "lsuper" | "leftcmd" | "lcmd" | "leftcommand" | "leftwin" | "superleft" => .Ok(.LeftSuper)
+        "rightsuper" | "rsuper" | "rightcmd" | "rcmd" | "rightcommand" | "rightwin" | "superright" => .Ok(.RightSuper)
+        _ => .Err(.InvalidAccelerator)
+    }
+}
+
+/// Stable spelling for a saved double-press target.
+pub fn ShortcutModifier.canonical_name(key: ShortcutModifier) -> str {
+    match key {
+        .Ctrl => "ctrl"
+        .LeftCtrl => "left_ctrl"
+        .RightCtrl => "right_ctrl"
+        .Alt => "alt"
+        .LeftAlt => "left_alt"
+        .RightAlt => "right_alt"
+        .Shift => "shift"
+        .LeftShift => "left_shift"
+        .RightShift => "right_shift"
+        .Super => "super"
+        .LeftSuper => "left_super"
+        .RightSuper => "right_super"
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DoubleTapState {
+    Idle
+    FirstDown
+    CancelledDown
+    FirstUp
+    SecondDown
+}
+
+@derive(Copy)
+priv struct DoubleTapEntry {
+    priv id: u32
+    priv trigger: DoublePress
+    priv state: DoubleTapState = .Idle
+    priv held: ShortcutModifier = .Ctrl
+    priv released_ms: u64 = 0
+}
+
+/// Feed all modifier transitions, including keys with no registration.
+pub struct DoubleTapBank {
+    priv entries: Vec<DoubleTapEntry> = []
+    priv held_mods: u32 = 0
+    priv last_raw: Option<u32> = .None
+    priv elapsed: u64 = 0
+}
+
+pub fn DoubleTapBank.new() -> DoubleTapBank { DoubleTapBank {} }
+
+pub fn DoubleTapBank.is_empty(bank: DoubleTapBank) -> bool { bank.entries.is_empty() }
+
+/// Check whether teardown belongs to this bank before unbinding a native chord.
+pub fn DoubleTapBank.contains(bank: DoubleTapBank, id: u32) -> bool {
+    for entry in bank.entries {
+        if entry.id == id { return true }
+    }
+    false
+}
+
+/// Supply a fresh process-wide ID. None indicates successful registration.
+pub fn DoubleTapBank.register(mut bank: DoubleTapBank, id: u32, trigger: DoublePress) -> Option<ShortcutError> {
+    if trigger.max_interval_ms == 0 { return .Some(ShortcutError.InvalidAccelerator) }
+    for entry in bank.entries {
+        if entry.trigger.modifier.matches_key(trigger.modifier) { return .Some(ShortcutError.Conflict) }
+    }
+    bank.entries.push(DoubleTapEntry { id,trigger })
+    .None
+}
+
+/// None means unknown ID. True requests a synthetic Released for this ID.
+pub fn DoubleTapBank.unregister(mut bank: DoubleTapBank, id: u32) -> Option<bool> {
+    let n = bank.entries.len()
+    for i in 0..n {
+        if bank.entries[i].id == id {
+            let release = bank.entries[i].state is .SecondDown
+            for j in i+1..n { bank.entries[j-1] = bank.entries[j] }
+            bank.entries.truncate(n-1)
+            if n == 1 { bank.held_mods = 0 }
+            return .Some(release)
+        }
+    }
+    .None
+}
+
+/// Widen wrapping host timestamps. Skip stale samples without moving the baseline.
+pub fn DoubleTapBank.widen_ms(mut bank: DoubleTapBank, raw: u32) -> u64 {
+    if bank.last_raw is .Some(last) {
+        let delta = (raw.to_u64()+4294967296-last.to_u64()) & 4294967295
+        if delta >= 2147483648 { return bank.elapsed }
+        bank.elapsed = bank.elapsed.saturating_add(delta)
+    }
+    bank.last_raw = .Some(raw)
+    bank.elapsed
+}
+
+priv fn interrupt_double_tap(mut entry: DoubleTapEntry) {
+    if entry.state is .FirstDown { entry.state = .CancelledDown }
+    else if entry.state is .FirstUp { entry.state = .Idle }
+}
+
+pub fn DoubleTapBank.on_other_key_down(mut bank: DoubleTapBank) {
+    for i in 0..bank.entries.len() { interrupt_double_tap(mut bank.entries[i]) }
+}
+
+priv fn step_double_tap(mut entry: DoubleTapEntry, key: ShortcutModifier, down: bool,
+                        others: bool, at_ms: u64) -> Option<ShortcutPhase> {
+    if !down {
+        if entry.held != key { return .None }
+        if entry.state is .SecondDown {
+            entry.state = .Idle
+            return .Some(ShortcutPhase.Released)
+        }
+        if entry.state is .FirstDown {
+            entry.state = .FirstUp
+            entry.released_ms = at_ms
+        } else if entry.state is .CancelledDown { entry.state = .Idle }
+        return .None
+    }
+    if entry.state is .FirstDown {
+        if entry.held != key { interrupt_double_tap(mut entry) }
+    } else if entry.state is .Idle | .FirstUp {
+        if others || !entry.trigger.modifier.matches_key(key) {
+            entry.state = .Idle
+            return .None
+        }
+        entry.held = key
+        if entry.state is .FirstUp && at_ms.saturating_sub(entry.released_ms) <= entry.trigger.max_interval_ms {
+            entry.state = .SecondDown
+            return .Some(ShortcutPhase.Pressed)
+        }
+        // An expired second press starts a fresh first tap.
+        entry.state = .FirstDown
+    }
+    .None
+}
+
+/// For hosts reporting authoritative modifier flags. Use physical (sided) keys.
+pub fn DoubleTapBank.on_modifier_flags(mut bank: DoubleTapBank, key: ShortcutModifier, down: bool,
+                                       others: bool, at_ms: u64) -> Option<GlobalShortcutEvent> {
+    // Overlapping targets cannot register, so only one entry can emit per physical key.
+    let event: Option<GlobalShortcutEvent> = .None
+    for i in 0..bank.entries.len() {
+        if step_double_tap(mut bank.entries[i],key,down,others,at_ms) is .Some(phase) {
+            event = .Some(GlobalShortcutEvent { id:bank.entries[i].id,phase })
+        }
+    }
+    event
+}
+
+pub fn DoubleTapBank.on_modifier_key(mut bank: DoubleTapBank, key: ShortcutModifier, down: bool,
+                                     at_ms: u64) -> Option<GlobalShortcutEvent> {
+    let bit = shortcut_mask(key)
+    let others = bank.held_mods & (255-bit)
+    bank.held_mods = if down { others | bit } else { others }
+    bank.on_modifier_flags(key,down,others != 0,at_ms)
+}
+
+/// Map the physical key in a Win32 low-level keyboard event.
+pub fn win32_vk_to_modifier(vk: u32) -> Option<ShortcutModifier> {
+    match vk {
+        0xa0 => .Some(.LeftShift)
+        0xa1 => .Some(.RightShift)
+        0xa2 => .Some(.LeftCtrl)
+        0xa3 => .Some(.RightCtrl)
+        0xa4 => .Some(.LeftAlt)
+        0xa5 => .Some(.RightAlt)
+        0x5b => .Some(.LeftSuper)
+        0x5c => .Some(.RightSuper)
+        _ => .None
+    }
+}
+
+priv fn x11_shortcut_modifier(sym: u32) -> Option<ShortcutModifier> {
+    match sym {
+        0xffe1 => .Some(.LeftShift)
+        0xffe2 => .Some(.RightShift)
+        0xffe3 => .Some(.LeftCtrl)
+        0xffe4 => .Some(.RightCtrl)
+        0xffe9 => .Some(.LeftAlt)
+        0xffea => .Some(.RightAlt)
+        0xffeb => .Some(.LeftSuper)
+        0xffec => .Some(.RightSuper)
+        _ => .None
+    }
+}
+
+/// Select the first recognized modifier in each X11 GetKeyboardMapping row.
+pub fn x11_modifier_keycodes(min_keycode: u8, keysyms_per_keycode: u8,
+                             keysyms: Vec<u32>) -> Vec<(u8,ShortcutModifier)> {
+    let out: Vec<(u8,ShortcutModifier)> = []
+    let width = keysyms_per_keycode.to_u64()
+    if width == 0 { return out }
+    let code = min_keycode.to_u64()
+    let start: u64 = 0
+    while code <= 255 && start < keysyms.len() {
+        let end = std.num.min(start+width,keysyms.len())
+        for i in start..end {
+            if x11_shortcut_modifier(keysyms[i]) is .Some(key) {
+                out.push((code.to_u8(),key))
+                break
+            }
+        }
+        start = end
+        code += 1
+    }
+    out
+}
+
+/// Decode Carbon hot-key event kinds for HoldTracker.
+pub fn carbon_event_phase(kind: u32) -> Option<ShortcutPhase> {
+    match kind {
+        5 => .Some(.Pressed)
+        6 => .Some(.Released)
+        _ => .None
+    }
+}
+
+/// Return the physical modifier, down state and other-held flag for
+/// DoubleTapBank.on_modifier_flags. Synthetic events can omit device bits.
+pub fn macos_flags_changed(key_code: u16, flags: u64) -> Option<(ShortcutModifier,bool,bool)> {
+    let (key,group_mask,side,opposite) = match key_code {
+        56 => (ShortcutModifier.LeftShift,0x20000u64,0x02u64,0x04u64)
+        60 => (ShortcutModifier.RightShift,0x20000u64,0x04u64,0x02u64)
+        59 => (ShortcutModifier.LeftCtrl,0x40000u64,0x01u64,0x2000u64)
+        62 => (ShortcutModifier.RightCtrl,0x40000u64,0x2000u64,0x01u64)
+        58 => (ShortcutModifier.LeftAlt,0x80000u64,0x20u64,0x40u64)
+        61 => (ShortcutModifier.RightAlt,0x80000u64,0x40u64,0x20u64)
+        55 => (ShortcutModifier.LeftSuper,0x100000u64,0x08u64,0x10u64)
+        54 => (ShortcutModifier.RightSuper,0x100000u64,0x10u64,0x08u64)
+        _ => return .None
+    }
+    let down = if (flags & (side | opposite)) != 0 { (flags & side) != 0 } else { (flags & group_mask) != 0 }
+    let others = (flags & (0x1e0000u64 - group_mask)) != 0 || (flags & opposite) != 0
+    .Some((key,down,others))
+}
+
+// Rune 4db55851 rune-shell/src/shortcuts/service/{machine,hub,delivery}.rs (MIT).
+@derive(Copy)
+priv struct RegisteredChord {
+    priv id: u32
+    priv stroke: Keystroke
+    priv hold: bool
+}
+
+@derive(Copy)
+priv struct QueuedShortcut {
+    priv event: GlobalShortcutEvent
+    priv hold: bool
+}
+
+/// Per-application virtual chord registrations. No OS hook is installed.
+pub struct ShortcutBindings {
+    priv entries: Vec<RegisteredChord> = []
+    priv queued: Vec<QueuedShortcut> = []
+    priv held: HoldTracker
+    pub allow_unmodified: bool = false
+}
+
+pub fn ShortcutBindings.new() -> ShortcutBindings {
+    ShortcutBindings { held:HoldTracker.new() }
+}
+
+/// Supply a fresh ID. The recorder and registration use the same desktop keys.
+pub fn ShortcutBindings.register(mut b: ShortcutBindings, id: u32, stroke: Keystroke, hold: bool = false) -> Option<ShortcutError> {
+    if (stroke.modifiers & 23) != stroke.modifiers || cap_label(stroke.key,false,false).is_empty() ||
+        !b.allow_unmodified && shortcut_needs_modifier(stroke.key,stroke.modifiers) {
+        return .Some(.InvalidAccelerator)
+    }
+    for entry in b.entries {
+        if entry.stroke == stroke || entry.id == id { return .Some(.Conflict) }
+    }
+    b.entries.push(RegisteredChord { id,stroke,hold })
+    .None
+}
+
+/// Queue a backend phase. Hold deduplication occurs when the app receives it.
+pub fn ShortcutBindings.fire_phase(mut b: ShortcutBindings, stroke: Keystroke, phase: ShortcutPhase) -> Option<ShortcutError> {
+    for entry in b.entries {
+        if entry.stroke == stroke {
+            if entry.hold || phase == .Pressed {
+                b.queued.push(QueuedShortcut { event:.{ id:entry.id,phase },hold:entry.hold })
+            }
+            return .None
+        }
+    }
+    .Some(.UnknownId)
+}
+
+/// Retire queued activations. Only a delivered hold needs a synthetic release.
+pub fn ShortcutBindings.unregister(mut b: ShortcutBindings, id: u32) -> Option<ShortcutError> {
+    let n = b.entries.len()
+    b.entries.retain({ entry => entry.id != id })
+    if n == b.entries.len() { return .Some(.UnknownId) }
+    b.queued.retain({ item => item.event.id != id })
+    if b.held.cancel(id) is .Some(phase) {
+        b.queued.push(QueuedShortcut { event:.{ id,phase },hold:false })
+    }
+    .None
+}
+
+/// Deliver queued events in order, including releases for retired registrations.
+pub fn ShortcutBindings.drain(mut b: ShortcutBindings) -> Vec<GlobalShortcutEvent> {
+    let events: Vec<GlobalShortcutEvent> = []
+    for item in b.queued {
+        let event = item.event
+        if !item.hold || b.held.transition(event.id,event.phase) is .Some(_) {
+            events.push(event)
+        }
+    }
+    b.queued.clear()
+    events
+}

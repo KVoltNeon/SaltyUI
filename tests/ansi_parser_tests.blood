@@ -1,0 +1,101 @@
+namespace salty
+
+// Rune Kit 4db55851 ansi_log/tests.rs, MIT copyright 2026 Anomaly, see NOTICE.md.
+priv fn ansi_check_splits(raw: [u8], expected: str) {
+    for i in 0..(raw.len()+1) {
+        let log = AnsiLog.new()
+        log.push_bytes(raw[..i])
+        log.push_bytes(raw[i..])
+        log.finish()
+        assert log.plain_text() == expected
+        assert !log.has_pending_escape() && log.pending_escape_bytes() == 0
+    }
+    let stream = AnsiLog.new()
+    for i in 0..raw.len() { stream.push_bytes(raw[i..i+1]) }
+    stream.finish()
+    assert stream.plain_text() == expected
+}
+
+test "ANSI raw bytes replace maximal invalid prefixes across all splits" {
+    ansi_check_splits([111,107,32,226,130,97,32,255,32,240,159,152,128,32,101,110,100,32,226,130],
+        "ok �a � 😀 end �")
+    ansi_check_splits([224,159,237,160,128,240,143,244,144,245,192,175],"������������")
+    ansi_check_splits([27,91,49,109,195,169,27,93,48,59,230,157,177,27,92,97,27,91,51],"éa[3")
+}
+
+test "ANSI nonempty text interrupts a pending raw scalar in order" {
+    let log = AnsiLog.new()
+    log.push_bytes([226,130])
+    log.push("")
+    assert log.has_pending_escape() && log.pending_escape_bytes() == 2
+    log.push("ok")
+    assert !log.has_pending_escape() && log.plain_text() == "�ok"
+    log.push_bytes([172])
+    log.finish()
+    assert log.plain_text() == "�ok�"
+    log.push_bytes([226,130])
+    log.push("")
+    log.push_bytes([172])
+    assert log.plain_text() == "�ok�€"
+}
+
+test "ANSI strips strings, controls, private CSI and intermediates across text boundaries" {
+    let input = "\u{1b}]0;Title\u{7}é\t\u{1b}[?25l\u{1b}(B\u{1b}Pfoo\u{1b}\\\u{1b}_a\u{1b}\\\u{1b}Xb\u{1b}\\\u{1b}^c\u{1b}\\\u{1b}7saved\u{1b}8\u{1b}[?4m\u{7f}clean"
+    for i in 0..(input.len()+1) {
+        if !input.is_char_boundary(i) { continue }
+        let log = AnsiLog.new()
+        log.push(input[..i])
+        log.push(input[i..])
+        assert !log.has_pending_escape() && log.plain_text() == "é\tsavedclean"
+    }
+}
+
+test "ANSI malformed sequences recover at cancellation, restart, line break and finish" {
+    let log = AnsiLog.new()
+    log.push("\u{1b}[1\u{18}a\u{1b}]bad\u{1a}b\u{1b}Pbad\u{1b}[0mc\u{1b}]bad\u{1b}\u{1b}[0md")
+    log.push("\u{1b}é\u{1b}(東\u{1b}[2\n\u{1b}]bad\n\u{1b}P\u{7}ok\t\u{7f}\u{1b}")
+    assert log.pending_escape_bytes() == 7
+    log.finish()
+    assert log.plain_text() == "abcdé(東[2\n]bad\nPok\t"
+    assert !log.has_pending_escape()
+}
+
+test "ANSI caps count encoded bytes and never split a literal scalar" {
+    let log = AnsiLog.new()
+    log.set_max_escape_bytes(16)
+    log.push("\u{1b}[")
+    for i in 0..500 {
+        log.push("1;")
+        assert log.pending_escape_bytes() <= 16
+    }
+    log.finish()
+    assert !log.has_pending_escape() && log.plain_text().len() == 1001
+    let osc = AnsiLog.new()
+    osc.set_max_escape_bytes(4)
+    osc.push("\u{1b}]é")
+    assert osc.pending_escape_bytes() == 4
+    osc.push("東\u{7}")
+    assert !osc.has_pending_escape() && osc.plain_text() == "]é東"
+    osc.set_max_escape_bytes(0)
+    osc.push("\u{1b}[")
+    assert osc.pending_escape_bytes() == 2
+    osc.push("2J")
+    assert osc.plain_text() == "]é東[2J"
+}
+
+test "ANSI CR defers overwrite through styling, CRLF, erase and finish" {
+    let log = AnsiLog.new()
+    log.push("one\r")
+    assert !log.has_pending_escape() && log.plain_text() == "one"
+    log.push("\n10%\r\u{1b}[36m50%\r\u{1b}[K")
+    assert log.plain_text() == "one\n"
+    log.push("two\u{1b}[0K\r")
+    log.finish()
+    log.push(" more")
+    assert log.plain_text() == "one\ntwo more"
+    log.push("\u{1b}[2Kthree\r\u{1b}[0Kfour")
+    assert log.plain_text() == "one\nfour"
+    log.set_overwrite_cr(false)
+    log.push("\r\u{1b}[K+\u{1b}[2Kfive")
+    assert log.plain_text() == "one\nfour+five"
+}

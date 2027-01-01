@@ -8,6 +8,70 @@ priv struct FindText {
     priv accented: bool = false
 }
 
+/// Language-specific folding for raw UTF-8 strings, without document normalization.
+@derive(Copy, Eq)
+pub struct Fold {
+    priv turkic: bool = false
+}
+
+/// Caller-owned buffers for repeated searches across different text blocks.
+pub struct FoldScratch {
+    priv hay: FindText = .{}
+    priv parts: Vec<std.text.Char> = []
+}
+
+/// A query compiled once, preserving whitespace.
+pub struct FoldSearcher {
+    priv mode: Fold
+    priv needle: FindText
+}
+
+@derive(Copy, Eq)
+priv enum FindMode { All, First, Contains }
+
+pub fn Fold.for_language(tag: str) -> Fold {
+    Fold { turkic:tag.starts_with("tr") || tag.starts_with("az") }
+}
+
+pub fn FoldScratch.new() -> FoldScratch { FoldScratch {} }
+
+pub fn FoldSearcher.new(mode: Fold, query: str) -> FoldSearcher {
+    FoldSearcher { mode,needle:find_fold(query,false,false,false,mode.turkic) }
+}
+
+pub fn FoldSearcher.fold(search: FoldSearcher) -> Fold { search.mode }
+pub fn FoldSearcher.is_empty(search: FoldSearcher) -> bool { search.needle.text.is_empty() }
+
+/// Append non-overlapping source byte ranges, leaving any earlier results in place.
+pub fn FoldSearcher.find_into(search: FoldSearcher, source: str, mut scratch: FoldScratch, mut out: Vec<(u64,u64)>) {
+    let _ = find_scan(source,search.needle,false,false,search.mode.turkic,.All,mut scratch,mut out)
+}
+
+pub fn FoldSearcher.find(search: FoldSearcher, source: str, mut scratch: FoldScratch) -> Vec<(u64,u64)> {
+    let out: Vec<(u64,u64)> = []
+    search.find_into(source,mut scratch,mut out)
+    move out
+}
+
+/// Stop at the first valid match. An empty compiled query never matches.
+pub fn FoldSearcher.contains(search: FoldSearcher, source: str, mut scratch: FoldScratch) -> bool {
+    let unused: Vec<(u64,u64)> = []
+    find_scan(source,search.needle,false,false,search.mode.turkic,.Contains,mut scratch,mut unused)
+}
+
+pub fn Fold.find(mode: Fold, source: str, query: str) -> Vec<(u64,u64)> {
+    let scratch = FoldScratch.new()
+    FoldSearcher.new(mode,query).find(source,mut scratch)
+}
+
+/// Filters trim surrounding whitespace and accept every string for an empty query.
+pub fn Fold.contains(mode: Fold, source: str, query: str) -> bool {
+    let trimmed = query.trim()
+    if trimmed.is_empty() { return true }
+    let scratch = FoldScratch.new()
+    FoldSearcher.new(mode,trimmed).contains(source,mut scratch)
+}
+
 // Decompose within a grapheme and put marks in canonical order.
 priv fn find_decompose(mut parts: Vec<std.text.Char>, c: std.text.Char) {
     match std.text.decompose(c) {
@@ -84,11 +148,21 @@ priv fn find_width(c: std.text.Char, initial: bool) -> std.text.Char {
 // An empty edge table is the identity map. Never split a source grapheme,
 // except to widen a match inside an expanded letter to the complete letter.
 priv fn find_fold(source: str, exact: bool, strip: bool, mapping: bool, turkic: bool) -> FindText {
-    if !turkic && std.text.is_ascii(source) {
-        return FindText { text:if exact { source.clone() } else { std.text.ascii_lower_str(source) } }
-    }
     let result = FindText {}
     let parts: Vec<std.text.Char> = []
+    find_fold_into(source,exact,strip,mapping,turkic,mut result,mut parts)
+    move result
+}
+
+priv fn find_fold_into(source: str, exact: bool, strip: bool, mapping: bool, turkic: bool,
+    mut result: FindText, mut parts: Vec<std.text.Char>) {
+    result.edges.clear()
+    result.accented = false
+    if !turkic && std.text.is_ascii(source) {
+        result.text = if exact { source.clone() } else { std.text.ascii_lower_str(source) }
+        return
+    }
+    result.text.clear()
     let start = 0u64
     while start < source.len() {
         let end = next_edge(source,start)
@@ -127,7 +201,6 @@ priv fn find_fold(source: str, exact: bool, strip: bool, mapping: bool, turkic: 
         start = end
     }
     if mapping { result.edges.push(source.len()) }
-    move result
 }
 
 priv fn find_word(text: str, at: u64) -> bool {
@@ -143,11 +216,33 @@ pub fn Document.find(d: Document, query: str, case_sensitive: bool = false, whol
     language: str = "") -> Vec<(u64,u64)> {
     let matches: Vec<(u64,u64)> = []
     if query.is_empty() || d.text().is_empty() { return move matches }
-    let turkic = !case_sensitive && (language == "tr" || language == "az" || language.starts_with("tr-") || language.starts_with("az-"))
+    let turkic = !case_sensitive && Fold.for_language(language).turkic
     let needle = find_fold(normalize_text(query),case_sensitive,false,false,turkic)
-    let hay = find_fold(d.value.text,case_sensitive,!case_sensitive && !needle.accented,true,turkic)
+    find_ranges(d.value.text,needle,case_sensitive,whole_word,turkic,false)
+}
+
+// Reuse a prepared query across decoded log lines without rebuilding a document.
+priv fn find_ranges(source: str, needle: FindText, case_sensitive: bool, whole_word: bool,
+    turkic: bool, first_only: bool) -> Vec<(u64,u64)> {
+    let matches: Vec<(u64,u64)> = []
+    let scratch = FoldScratch.new()
+    let mode: FindMode = if first_only { .First } else { .All }
+    let _ = find_scan(source,needle,case_sensitive,whole_word,turkic,mode,mut scratch,mut matches)
+    move matches
+}
+
+priv fn find_scan(source: str, needle: FindText, case_sensitive: bool, whole_word: bool,
+    turkic: bool, mode: FindMode, mut scratch: FoldScratch, mut matches: Vec<(u64,u64)>) -> bool {
+    if source.is_empty() || needle.text.is_empty() { return false }
+    find_fold_into(source,case_sensitive,!case_sensitive && !needle.accented,true,turkic,mut scratch.hay,mut scratch.parts)
+    find_mapped(source,needle,scratch.hay,whole_word,mode,mut matches)
+}
+
+priv fn find_mapped(source: str, needle: FindText, hay: FindText, whole_word: bool,
+    mode: FindMode, mut matches: Vec<(u64,u64)>) -> bool {
+    let initial = matches.len()
     let pos = 0u64
-    while pos < hay.text.len() && !needle.text.is_empty() {
+    while pos < hay.text.len() {
         let .Some(at) = std.text.find_sub_in(hay.text,pos,hay.text.len(),needle.text) else { break }
         let first = at
         let last = at+needle.text.len()
@@ -155,14 +250,16 @@ pub fn Document.find(d: Document, query: str, case_sensitive: bool = false, whol
         if !hay.edges.is_empty() {
             if hay.edges[first] == std.u64.MAX || hay.edges[last] == std.u64.MAX { continue }
             while first > 0 && hay.edges[first] >= std.u64.MAX-1 { first -= 1 }
-            while last < hay.text.len() && hay.edges[last] == std.u64.MAX-1 { last += 1 }
-            if hay.edges[last] == std.u64.MAX { continue }
+            // A ligature may itself be followed by marks in the same grapheme.
+            while last < hay.text.len() && hay.edges[last] >= std.u64.MAX-1 { last += 1 }
         }
         let a = if hay.edges.is_empty() { first } else { hay.edges[first] }
         let b = if hay.edges.is_empty() { last } else { hay.edges[last] }
-        if whole_word && (a > 0 && find_word(d.value.text,a-1) || find_word(d.value.text,b)) { continue }
+        if whole_word && (a > 0 && find_word(source,a-1) || find_word(source,b)) { continue }
+        if mode == .Contains { return true }
         matches.push((a,b))
+        if mode == .First { return true }
         pos = last
     }
-    move matches
+    matches.len() != initial
 }

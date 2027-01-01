@@ -19,7 +19,7 @@ priv fn ordered_range(values: SliderRange) -> SliderRange {
         r.gap = std.num.clamp(r.gap,0.0,span)
         r.low = std.num.clamp(r.low,r.min,r.max)
         r.high = std.num.clamp(r.high,r.min,r.max)
-        if r.high-r.low < r.gap {
+        if r.high.to_f64()-r.low.to_f64() < r.gap.to_f64() {
             r.high = std.num.min(r.max,r.low+r.gap)
             r.low = std.num.max(r.min,r.high-r.gap)
         }
@@ -28,7 +28,7 @@ priv fn ordered_range(values: SliderRange) -> SliderRange {
 }
 
 priv fn range_step(r: SliderRange) -> f32 {
-    if r.step == 0.0 { (r.max-r.min)/20.0 } else { r.step }
+    if r.step == 0.0 { ((r.max.to_f64()-r.min.to_f64())/20.0).to_f32() } else { r.step }
 }
 
 priv fn handle_limit(r: SliderRange, high: bool, peer: u64) -> SliderLimit {
@@ -38,15 +38,23 @@ priv fn handle_limit(r: SliderRange, high: bool, peer: u64) -> SliderLimit {
 
 /// Two independent slider actions named low and high. The gap is in value
 /// units. Each handle owns the rail up to the midpoint between the thumbs.
+/// Supply each formatted value on every paint. Empty text uses the numeric value.
+/// The size selects both knobs, the track thickness and the default hit height.
 pub fn range_slider<T: std.Json>(name: str, label: str, values: SliderRange, low: T, high: T,
-    style: Style = .{}, low_label: str = "Minimum", high_label: str = "Maximum") -> El {
+    style: Style = .{}, low_label: str = "Minimum", high_label: str = "Maximum",
+    low_value_text: str = "", high_value_text: str = "", size: SliderSize = .Regular, rtl: bool = false) -> El {
     let r = ordered_range(values)
     let step = range_step(r)
     let children: Vec<View> = [
-        slider_view("low",low_label,r.low,.{},r.min,r.max,step,false).on(low),
-        slider_view("high",high_label,r.high,.{},r.min,r.max,step,false).on(high)
+        slider_view("low",low_label,r.low,.{},r.min,r.max,step,false,false,.{ size,rtl },low_value_text).on(low),
+        slider_view("high",high_label,r.high,.{},r.min,r.max,step,false,false,.{ size,rtl },high_value_text).on(high)
     ]
     measured(View { name:name.clone(),caption:label.clone(),kind:.RangeSlider(r),style,children:move children })
+}
+
+priv fn range_options(v: View) -> SliderOptions {
+    if !v.children.is_empty() && v.children[0].kind is .Slider { options, .. } { return options }
+    .{}
 }
 
 /// Apply an edit against both latest accepted endpoints. Each range needs
@@ -73,25 +81,31 @@ pub fn SliderRange.handle<T: std.Json>(mut values: SliderRange, e: Event, f: Fra
 }
 
 priv fn edit_slider(f: Frame, t: SliderTarget, e: Event, value: f32, limit: Option<SliderLimit>) -> Option<f32> {
+    let .Some(side) = limit else { return live_slider(t).change(f,e,value) }
     let .Some(proposed) = live_slider(t).change(f,e,value) else { return .None }
-    let next = if limit is .Some(side) { range_bound(t,side,e,proposed) } else { proposed }
-    // A partial last grid step must never reverse keyboard direction.
-    if limit.is_some() && e.kind == .KeyDown && ((e.data.key == 33 || e.data.key == 38 || e.data.key == 39) && next < value ||
-        (e.data.key == 34 || e.data.key == 37 || e.data.key == 40) && next > value) { return .None }
+    // Rune snaps the keyboard target before narrowing it to f32. Rounding
+    // a halfway sum first can select the previous grid mark.
+    let delta = (slider_delta(e,t.options.rtl) ?? 0).to_f64()
+    let target = if delta == 0.0 { proposed.to_f64() } else {
+        let step = if side.grid == 0.0 { (t.max.to_f64()-t.min.to_f64())/20.0 } else { side.grid.to_f64() }
+        value.to_f64()+delta*step
+    }
+    let next = range_bound(t,side,e,target)
+    if delta > 0.0 && next < value || delta < 0.0 && next > value { return .None }
     if next == value { .None } else { .Some(next) }
 }
 
 // Grid coordinates always start at the rail minimum. If the nearest mark
 // crosses the other handle, use the next mark inside the allowed interval.
-priv fn range_bound(t: SliderTarget, side: SliderLimit, e: Event, value: f32) -> f32 {
+priv fn range_bound(t: SliderTarget, side: SliderLimit, e: Event, value: f64) -> f32 {
     let lo = if side.high { side.bound } else { t.min }
     let hi = if side.high { t.max } else { side.bound }
-    let clipped = std.num.clamp(value,lo,hi)
+    let clipped = std.num.clamp(value,lo.to_f64(),hi.to_f64())
     if side.grid == 0.0 || (e.kind is .Cancel | .Blur) || e.kind == .KeyDown &&
-        (e.data.key == 27 || e.data.key == 35 && side.high || e.data.key == 36 && !side.high) { return clipped }
+        (e.data.key == 27 || e.data.key == 35 && side.high || e.data.key == 36 && !side.high) { return clipped.to_f32() }
     let step = side.grid.to_f64()
     let origin = t.min.to_f64()
-    let mark = ((clipped.to_f64()-origin)/step).round()
+    let mark = ((clipped-origin)/step).round()
     let snapped = std.num.clamp((origin+mark*step).to_f32(),t.min,t.max)
     if snapped > hi {
         let lower = std.num.max(t.min,(origin+(mark-1.0)*step).to_f32())
@@ -107,7 +121,14 @@ priv fn range_bound(t: SliderTarget, side: SliderLimit, e: Event, value: f32) ->
 priv fn range_handle(mut f: Frame, child: View, parent: u64, s: Slider, hit: Rect, value: f32, side: SliderLimit) -> bool {
     if !s.style.disabled { let _ = scroll_stop(mut f,s.key,hit) }
     if !f.bounds.intersect(hit).is_empty() {
-        if !slider_target(mut f,s,hit,child.caption,value,"",false,.Some(side)) { return false }
+        if !slider_target(mut f,s,hit,child.caption,value,child.placeholder,false,.Some(side)) { return false }
+        // The native publisher rejects a zero-width interval for the entire tree.
+        // Keep a locked handle readable, without offering an adjustment.
+        let lo = if side.high { side.bound } else { s.min }
+        let hi = if side.high { s.max } else { side.bound }
+        if !f.paint_only && lo < hi && value >= lo && value <= hi {
+            f.access.ranges.push(.{ key:s.key,current:value,min:lo,max:hi,step:s.step })
+        }
     }
     if f.recording { record_view(mut f,child,s.key,parent,hit,hit,f.bounds,.None,f.paint_only) }
     true
@@ -131,23 +152,27 @@ priv fn draw_range(mut f: Frame, v: View, key: u64, area: Rect, style: WidgetSty
         }
     }
     let step = range_step(r)
-    let low = Slider { key:a, rect:area, min:r.min, max:r.max, step, style }
-    let high = Slider { key:b, rect:area, min:r.min, max:r.max, step, style }
-    let left = slider_position(mut f,low,r.low)
-    let right = slider_position(mut f,high,r.high)
+    let options = range_options(v)
+    let low = Slider { key:a, rect:area, min:r.min, max:r.max, step, style, options }
+    let high = Slider { key:b, rect:area, min:r.min, max:r.max, step, style, options }
+    let low_x = interval_position(mut f,low,r.low)
+    let high_x = interval_position(mut f,high,r.high)
     // The hit split follows the unrounded midpoint, independent of the
     // per-knob pixel corrections and either handle's outstanding spring.
-    let fraction = ((r.low-r.min)*0.5+(r.high-r.min)*0.5)/(r.max-r.min)
+    let spec = slider_spec(low,r.low)
+    let fraction = 0.5*(spec.frac(r.low.to_f64()).to_f32()+spec.frac(r.high.to_f64()).to_f32())
     let mid = slider_span(mut f,low,key,fraction,f.slider_direct == a || f.slider_direct == b)
-    if !range_handle(mut f,v.children[0],key,low,Rect.new(area.x,area.y,mid-area.x,area.h),r.low,handle_limit(r,false,b)) ||
-       !range_handle(mut f,v.children[1],key,high,Rect.new(mid,area.y,area.right()-mid,area.h),r.high,handle_limit(r,true,a)) {
+    let left = Rect.new(area.x,area.y,mid-area.x,area.h)
+    let right = Rect.new(mid,area.y,area.right()-mid,area.h)
+    if !range_handle(mut f,v.children[0],key,low,if options.rtl { right } else { left },r.low,handle_limit(r,false,b)) ||
+       !range_handle(mut f,v.children[1],key,high,if options.rtl { left } else { right },r.high,handle_limit(r,true,a)) {
         return false
     }
     if visible.is_empty() { return true }
     let first = f.scene.len()
-    slider_rail(mut f,low,left,right)
-    slider_knob(mut f,low,left)
-    slider_knob(mut f,high,right)
+    slider_rail(mut f,low,std.num.min(low_x,high_x),std.num.max(low_x,high_x))
+    slider_knob(mut f,low,slider_thumb(low,low_x))
+    slider_knob(mut f,high,slider_thumb(high,high_x))
     if style.disabled { f.scene.fade_from(first,0.5) }
     true
 }

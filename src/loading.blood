@@ -16,17 +16,26 @@ priv struct LoadingPaint {
     priv fps: f32 = 30.0
     priv essential: bool = false
     priv paused: bool = false
+    priv right_to_left: bool = false
+}
+
+// Rune feedback::unit_progress maps NaN and negative zero to positive zero.
+priv fn unit_progress(value: f32) -> f32 {
+    if value > 0.0 { std.num.min(value,1.0) } else { 0.0 }
+}
+
+priv fn progress_value_text(fraction: Option<f32>, value_text: str) -> str {
+    if value_text.is_empty() && fraction is .Some(ratio) {
+        return "${(ratio*100.0).round().to_u32()}%"
+    }
+    value_text.clone()
 }
 
 priv fn indicator(name: str, label: str, style: LoadingPaint, value_text: str = "") -> El {
-    let value = value_text.clone()
     let paint = style
-    if paint.fraction is .Some(part) {
-        let ratio = if part > 0.0 { std.num.min(part,1.0) } else { 0.0 }
-        paint.fraction = .Some(ratio)
-        if value.is_empty() { value = "${(ratio*100.0).round().to_u32()}%" }
-    }
-    El { loading: .Some(paint),timing: .Still,name: label.clone(),role: .Some(.ProgressBar),value,
+    if paint.fraction is .Some(part) { paint.fraction = .Some(unit_progress(part)) }
+    let value = progress_value_text(paint.fraction,value_text)
+    El { drawing: .Loading(paint),timing: .Still,name: label.clone(),role: .Some(.ProgressBar),value,
         group_state: .{ indeterminate: paint.fraction.is_none() } }.named(name)
 }
 
@@ -42,7 +51,7 @@ pub fn progress(name: str, label: str, value: Option<f32>, color: Option<u32> = 
 priv fn loading_square(move item: El, size: f32) -> El {
     let side = positive_size(size)
     if side == 0.0 {
-        item.loading = .None
+        item.drawing = .None
         item.role = .None
     }
     item.size(side,side)
@@ -54,27 +63,51 @@ pub fn progress_circle(name: str, label: str, value: f32, size: f32 = 16.0, thic
     loading_square(indicator(name,label,.{ kind: .Circle,color,track,fraction: .Some(value),thickness },value_text),size)
 }
 
-/// Paused retains its angle. Reduced motion shows the resting pose unless Essential.
+/// Paused retains its angle. EssentialPaused also displays the held angle
+/// under reduced motion, matching Rune's independent essential and pause flags.
 @derive(Copy)
-pub enum LoaderMode { Normal, Paused, Essential }
+pub enum LoaderMode { Normal, Paused, Essential, EssentialPaused }
 
 /// A rotating arc. Pause holds the current angle until resumed.
 pub fn loader(name: str, label: str = "Loading", size: f32 = 16.0, color: Option<u32> = .None,
     mode: LoaderMode = .Normal, fps: f32 = 30.0, period_ns: u64 = 900000000) -> El {
-    loading_square(indicator(name,label,.{ kind: .Ring,color,paused: mode is .Paused,essential: mode is .Essential,fps,
+    let paused = mode is .Paused | .EssentialPaused
+    let essential = mode is .Essential | .EssentialPaused
+    loading_square(indicator(name,label,.{ kind: .Ring,color,paused,essential,fps,
         period_ns: if period_ns == 0 { 900000000 } else { period_ns } }),size)
 }
 
 /// Radar dots share a wall clock. A zero rate uses display cadence.
+/// Right-to-left flow reflects the dot positions without resetting the clock.
 pub fn spinner(name: str, label: str = "Loading", size: f32 = 18.0, color: Option<u32> = .None,
-    essential: bool = false, fps: f32 = 30.0) -> El {
-    loading_square(indicator(name,label,.{ kind: .Radar,color,essential,fps,period_ns: 1800000000 }),size)
+    essential: bool = false, fps: f32 = 30.0, right_to_left: bool = false) -> El {
+    loading_square(indicator(name,label,.{ kind: .Radar,color,essential,fps,right_to_left,period_ns: 1800000000 }),size)
+}
+
+priv fn skeleton_bar(height: f32, color: Option<u32>, fps: f32, radius: f32) -> El {
+    if positive_size(height) == 0.0 { return el().h(0.0).motion(.Still) }
+    El { drawing: .Loading(.{ kind: .Placeholder,color,fps,period_ns: 2000000000 }),timing: .Still }.h(height).radius(positive_size(radius))
 }
 
 /// A decorative placeholder. Use .size(d,d).radius(d/2) for an avatar.
-pub fn skeleton(height: f32 = 14.0, color: Option<u32> = .None, fps: f32 = 30.0) -> El {
-    if positive_size(height) == 0.0 { return el().h(0.0) }
-    El { loading: .Some(.{ kind: .Placeholder,color,fps,period_ns: 2000000000 }) }.h(height).radius(4.0)
+/// For a paragraph use skeleton(14.0,.None,30.0,.Some(3)).named("summary").
+/// Name sibling stacks separately to scope their line keys. The last of
+/// multiple lines occupies 60% of the available width. Pass right_to_left
+/// for a paragraph whose short line starts at the right edge.
+pub fn skeleton(height: f32 = 14.0, color: Option<u32> = .None, fps: f32 = 30.0,
+    lines: Option<u64> = .None, radius: f32 = 4.0, right_to_left: bool = false) -> El {
+    let .Some(count) = lines else { return skeleton_bar(height,color,fps,radius) }
+    let h = positive_size(height)
+    let stack = col().gap(8.0).motion(.Still)
+    if count == 0 { return stack.h(0.0) }
+    for i in 0u64..count {
+        let bar = skeleton_bar(h,color,fps,radius).named("line-${i}")
+        if count > 1 && i+1 == count {
+            let start = if right_to_left { Alignment.End } else { Alignment.Start }
+            stack.push(row().h(h).align(start,.Start).child(bar.w_fraction(0.6)))
+        } else { stack.push(move bar) }
+    }
+    stack.h(h*count.to_f32()+8.0*(count-1).to_f32())
 }
 
 // Difference modulo a period. Both operands are smaller than the period.
@@ -104,12 +137,13 @@ priv fn loading_phase(mut f: Frame, load: LoadingPaint, key: u64, live: bool) ->
         f.animation.clocks.next.push(.{ key,id: property,value: .{ revision: period,start,settled: load.paused } })
     }
     if f.reduced_motion && !load.essential {
-        return if load.kind is .Radar { 0.22 } else if load.kind is .Bar { 0.5 } else { 0.0 }
+        return if load.kind is .Bar { 0.5 } else { 0.0 }
     }
+    let fps = if load.fps.is_finite() && load.fps > 0.0 { std.num.max(1.0,load.fps) } else { 0.0 }
     if live && !load.paused && load.period_ns > 1 {
-        let fps = if load.fps.is_finite() && load.fps > 0.0 { std.num.max(1.0,load.fps) } else { 0.0 }
-        let interval = if fps > 0.0 { (1000000000.0/fps.to_f64()).round().to_u64() } else { 0 }
-        if interval <= f.animation.interval { f.animation.playing = true }
+        // An explicit Rune rate uses a timer even when it equals or exceeds
+        // the display rate. Sub-nanosecond periods cannot advance this clock.
+        if fps == 0.0 || fps > 1000000000.0 { f.animation.playing = true }
         else {
             // Round each absolute tick, never a repeated interval. Split
             // whole seconds off first to retain precision on long uptimes.
@@ -125,16 +159,36 @@ priv fn loading_phase(mut f: Frame, load: LoadingPaint, key: u64, live: bool) ->
             if due > f.time_ns { f.animation.waiting = .Some(std.num.min(due,f.animation.waiting ?? due)) }
         }
     }
+    if load.kind is .Radar {
+        // Rune DotCycle.sample_clock holds the last GPU sample even when
+        // unrelated input causes an earlier paint. Our deadlines round to
+        // the nearest nanosecond, so include that half-nanosecond tolerance.
+        let seconds = elapsed.to_f64()/1000000000.0
+        if fps > 0.0 {
+            let hz = fps.to_f64()
+            seconds = ((seconds+0.0000000005)*hz).floor()/hz
+        }
+        let period = load.period_ns.to_f32()/1000000000.0
+        let turns = seconds/period.to_f64()
+        return (turns-turns.floor()).to_f32()
+    }
     Timeline { duration_ns: load.period_ns,cycles: 0 }.at(elapsed).progress
 }
 
-priv fn loading_ink(color: u32, alpha: f32) -> u32 {
+priv fn scaled_ink_alpha(color: u32, alpha: f32) -> u32 {
     (color & 0xffffff00) | ((color & 255).to_f32()*alpha).round().to_u32()
 }
 
 // Clockwise phase in thousandths, starting at twelve. Each square ring
 // has uneven angular steps except for the eight dots nearest the centre.
-priv fn radar_alpha(i: u64, phase: f32) -> f32 {
+priv fn radar_alpha(i: u64, phase: f32, still: bool) -> f32 {
+    // Rune samples the still pose at 0.22 before rounding the dot angles.
+    if still {
+        let pose: [f32;25] = [0.225,0.254,0.337,0.496,0.591,
+            0.208,0.225,0.337,0.591,0.831,0.2,0.2,0.64,1.0,1.0,
+            0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2,0.2]
+        return pose[i]
+    }
     if i == 12 { return 0.64 }
     let angles: [f32;25] = [875.0,926.0,0.0,74.0,125.0,
         824.0,875.0,0.0,125.0,176.0,750.0,750.0,0.0,250.0,250.0,
@@ -150,16 +204,63 @@ priv fn radar_alpha(i: u64, phase: f32) -> f32 {
     if t > 985.0-behind { return 0.2+0.8*(t-(985.0-behind))/15.0 }
     if t >= 480.0 { return 0.2 }
     let fade: [f32;13] = [0.64,0.634,0.611,0.558,0.463,0.369,0.305,0.263,0.236,0.218,0.207,0.202,0.2]
-    let p = std.num.max(t,ahead+15.0)/40.0
+    // The first trail stop is rounded independently of the regular 4% stops.
+    let off = ahead+15.0
+    let level = if inner { 0.613 } else if ahead == 37.0 { 0.627 } else { 0.634 }
+    if t <= off { return 1.0+(level-1.0)*((t-ahead)/15.0) }
+    if t < 80.0 { return level+(fade[2]-level)*((t-off)/(80.0-off)) }
+    let p = t/40.0
     let j = p.to_u64()
-    let trail = fade[j]+(fade[j+1]-fade[j])*(p-j.to_f32())
-    1.0+(trail-1.0)*std.num.min(1.0,(t-ahead)/15.0)
+    fade[j]+(fade[j+1]-fade[j])*(p-j.to_f32())
 }
 
-priv fn loading_arc(mut f: Frame, center: Point, radius: f32, width: f32, ink: u32, start: f32, part: f32) {
+// Rune feedback::circle_segment_count. Find the first chord count whose
+// sagitta is at most 0.05 DIP, without requiring an inverse cosine.
+priv fn progress_segments(radius: f32) -> u64 {
+    let low = 32u64
+    let high = 128u64
+    if radius <= 0.0 || !radius.is_finite() { return low }
+    // At small kit sizes the minimum 32 chords already meet the tolerance.
+    let limit = 1.0-0.05/radius
+    if limit <= 0.995184727f32 { return low } // cos(pi/32)
+    if limit > 0.999698819f32 { return high } // cos(pi/128)
+    while low < high {
+        let mid = (low+high)/2
+        let (_,cosine) = (3.141592654f32/mid.to_f32()).sin_cos()
+        if cosine >= limit { high = mid } else { low = mid+1 }
+    }
+    low
+}
+
+// Rune kit-loader-arc, M8 2 A6 6 0 0 1 13.258 10.89. The rounded SVG
+// endpoint shifts the circle centre slightly left. Rotate that offset
+// with the arc about the icon centre, keeping the track concentric.
+priv fn loader_path(center: Point, radius: f32, phase: f32) -> VectorPath {
+    let angle = phase*6.283185307
+    let (s,c) = angle.sin_cos()
+    let dx = radius*(-0.00012704223/6.0)
+    let origin = Point { x: center.x+dx*c,y: center.y+dx*s }
+    let path = VectorPath.new()
+    path.arc(origin,radius,radius,angle-1.570775153,2.073330692)
+    move path
+}
+
+priv fn loading_arc(mut f: Frame, center: Point, radius: f32, width: f32, ink: u32, part: f32, segments: u64) {
     if part <= 0.0 || width <= 0.0 || (ink & 255) == 0 { return }
     let path = VectorPath.new()
-    path.arc(center,radius,radius,(start-0.25)*6.283185307,part*6.283185307)
+    if segments == 0 {
+        path.arc(center,radius,radius,-1.570796327,6.283185307)
+    } else {
+        let steps = std.num.max(1u64,(part*segments.to_f32()).ceil().to_u64())
+        let count = if part >= 1.0 { steps } else { steps+1 }
+        for i in 0u64..count {
+            let angle = -1.570796327f32+part*6.283185307*(i.to_f32()/steps.to_f32())
+            let (s,c) = angle.sin_cos()
+            let x = center.x+radius*c
+            let y = center.y+radius*s
+            if i == 0 { path.move_to(x,y) } else { path.line_to(x,y) }
+        }
+    }
     if part >= 1.0 { path.close() }
     let _ = f.draw_path(path,0,ink,width)
 }
@@ -194,27 +295,43 @@ priv fn paint_loading(mut f: Frame, load: LoadingPaint, key: u64, area: Rect, th
             if load.fraction.is_none() { f.scene.unclip() }
         }
         .Radar => {
-            let u = size/16.0
+            // Rune emit_gpu_dots scales each axis independently. Only the
+            // corner radius follows the smaller scale.
+            let ux = area.w/16.0
+            let uy = area.h/16.0
+            let radius = 0.48*std.num.min(ux,uy)
+            let still = f.reduced_motion && !load.essential
             for i in 0u64..25 {
-                let x = center.x+((i%5).to_f32()*3.0-7.0)*u
-                let y = center.y+((i/5).to_f32()*3.0-7.0)*u
-                f.scene.fill(Rect.new(x,y,2.0*u,2.0*u),loading_ink(ink,radar_alpha(i,phase)),0.48*u)
+                let column = if load.right_to_left { 4-i%5 } else { i%5 }
+                let x = area.x+(column.to_f32()*3.0+1.0)*ux
+                let y = area.y+((i/5).to_f32()*3.0+1.0)*uy
+                f.scene.fill(Rect.new(x,y,2.0*ux,2.0*uy),scaled_ink_alpha(ink,radar_alpha(i,phase,still)),radius)
             }
         }
         .Placeholder => {
             let levels: [f32;9] = [1.0,0.981,0.927,0.846,0.75,0.654,0.573,0.519,0.5]
-            let p = std.num.min(phase,1.0-phase)*16.0
-            let i = std.num.min(7u64,p.to_u64())
-            let alpha = levels[i]+(levels[i+1]-levels[i])*(p-i.to_f32())
-            f.scene.fill(area,loading_ink(ink,alpha),rounding)
+            // Keep the interpolation in forward time on both halves, as
+            // Rune Cycle.sample does before applying translucent fill.
+            let p = phase*16.0
+            let i = std.num.min(15u64,p.to_u64())
+            let a = levels[std.num.min(i,16-i)]
+            let b = levels[std.num.min(i+1,15-i)]
+            let alpha = a+(b-a)*(p-i.to_f32())
+            f.scene.fill(area,scaled_ink_alpha(ink,alpha),rounding)
         }
         .Circle | .Ring => {
             let outer = size*0.4375
             let width = std.num.min(outer,positive_size(load.thickness ?? size*0.125))
             if width <= 0.0 { return }
             let radius = outer-width*0.5
-            loading_arc(mut f,center,radius,width,load.track ?? loading_ink(ink,0.2),0.0,1.0)
-            loading_arc(mut f,center,radius,width,ink,phase,load.fraction ?? 0.33)
+            let segments = if load.kind is .Circle { progress_segments(radius) } else { 0 }
+            loading_arc(mut f,center,radius,width,load.track ?? scaled_ink_alpha(ink,0.2),1.0,segments)
+            if load.fraction is .Some(part) {
+                loading_arc(mut f,center,radius,width,ink,part,segments)
+            } else if (ink & 255) != 0 {
+                let path = loader_path(center,radius,phase)
+                let _ = f.draw_path(path,0,ink,width)
+            }
         }
     }
 }

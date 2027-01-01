@@ -1,0 +1,274 @@
+namespace salty
+
+test "memo keeps the first build and bypasses duplicate ids" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,120.0))
+    let cache = MemoCache.new()
+    cache.begin(f)
+    let first = cache.memo(7,1) { _ => text("first") }
+    let second = cache.memo(7,1) { _ => text("duplicate") }
+    assert first.caption == "first" && second.caption == "duplicate"
+    cache.apply()
+    cache.begin(f)
+    let hit = cache.memo(7,1) { _ => text("unexpected") }
+    assert hit.caption == "first"
+}
+
+test "memo builds only for changed inputs and applied omissions" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,120.0))
+    let cache = MemoCache.new()
+    let builds: u64 = 0
+    for pass in 0..8 {
+        if pass == 3 { f.set_reduced_motion(true) }
+        if pass == 4 { f.scale = 2.0 }
+        if pass == 5 || pass == 6 {
+            cache.begin(f,1)
+            if pass == 6 { cache.apply() }
+        }
+        cache.begin(f,if pass >= 2 { 1 } else { 0 })
+        let root = cache.memo(3,if pass >= 1 { 9 } else { 8 }) { id =>
+            builds += 1
+            text("item").key(id)
+        }
+        assert root.id == 3
+        cache.apply()
+        assert builds == [1u64,2,3,4,5,5,6,6][pass]
+    }
+}
+
+test "memo mounts fresh children under reordered parents and drops hidden targets" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,120.0))
+    f.set_reduced_motion(true)
+    let cache = MemoCache.new()
+    let builds: u64 = 0
+    for pass in 0..4 {
+        f.begin_at(.{ width:320.0,height:120.0 },pass*10000000)
+        cache.begin(f)
+        let tag = cache.memo(17,1) { id =>
+            builds += 1
+            row().h(38.0).on_press(id,"Gate").child(text("Gate"))
+        }
+        let panel = row().key(14).w(100.0).h(38.0)
+        if pass != 2 { panel.push(move tag) }
+        let root = row()
+        if pass > 0 { root.push(el().w(80.0).key(15)) }
+        root.push(move panel)
+        if pass == 0 { root.push(el().w(80.0).key(15)) }
+        assert f.show(move root)
+        f.commit()
+        cache.apply()
+        assert builds == 1
+        if pass == 2 {
+            assert f.access.entry(17).is_none() && f.target_bounds(17).is_none()
+        } else {
+            let bounds = f.target_bounds(17) ?? Rect.new(-1.0,0.0,0.0,0.0)
+            assert bounds.x == if pass == 0 { 0.0 } else { 80.0 }
+            assert f.hit(bounds.center().x,bounds.center().y) == 17 && f.access.entry(17).is_some()
+        }
+    }
+}
+
+test "virtual memo rows build only for the mounted window and evict departed items" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,320.0))
+    let cache = MemoCache.new()
+    let builds = 0u64
+    for pass in 0..4 {
+        f.begin_at(.{ width:360.0,height:320.0 },pass*10000000)
+        cache.begin(f)
+        let rows = f.virtual_rows("Rows",1000,40.0) { i =>
+            let item = if pass == 2 && i == 0 { 999 } else if pass == 2 && i == 999 { 0 } else { i }
+            cache.memo(item,0) { id =>
+                builds += 1
+                text("Read $id").named("item-$id")
+            }
+        }
+        assert f.show(col().named("page").child(rows.grow()))
+        f.commit()
+        cache.apply()
+        assert builds == [9u64,9,10,11][pass]
+    }
+}
+
+test "region replaces conditional dependencies and notices removal without following recycled slots" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,120.0))
+    let cache = MemoCache.new()
+    let store = Store.new<str>()
+    let choice = store.insert("left")
+    let left = store.insert("A")
+    let right = store.insert("B")
+    let builds = 0u64
+    for pass in 0..7 {
+        if pass == 1 { assert store.set(right,"C") }
+        if pass == 2 { assert store.set(choice,"right") }
+        if pass == 3 { assert store.set(left,"D") }
+        if pass == 4 { assert store.remove(right) }
+        if pass == 5 { let _ = store.insert("replacement") }
+        cache.begin(f,if pass == 6 { 1 } else { 0 })
+        let root = cache.region(9,store) { mut reads =>
+            builds += 1
+            let side = reads.read(store,choice) ?? ""
+            let key = if side == "left" { left } else { right }
+            text(reads.read(store,key) ?? "missing")
+        }
+        cache.apply()
+        assert root.caption == ["A","A","C","C","missing","missing","missing"][pass]
+        assert builds == [1u64,1,2,2,3,3,4][pass]
+    }
+}
+
+test "region invalidates on store replacement and never aliases a zero version memo" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,640.0,120.0))
+    let cache = MemoCache.new()
+    for pass in 0..2 {
+        let store = Store.new<str>()
+        let value = if pass == 0 { "first" } else { "second" }
+        let key = store.insert(value.clone())
+        cache.begin(f)
+        let root = cache.region(7,store) { mut reads => text(reads.read(store,key) ?? "") }
+        assert root.caption == value
+        cache.apply()
+    }
+    cache.begin(f)
+    let normal = cache.memo(7,0) { _ => text("normal") }
+    assert normal.caption == "normal"
+}
+
+test "provider replacement invalidates nested regions and restores siblings" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,120.0))
+    let cache = MemoCache.new()
+    let store = Store.new<str>()
+    let key = store.insert("entry")
+    let outer = Provided.new<str>("dark")
+    let inner = Provided.new<str>("blue")
+    let builds = 0u64
+    let siblings = 0u64
+    for pass in 0..4 {
+        if pass == 2 { outer = Provided.new<str>("dark") }
+        cache.begin(f)
+        let root = cache.provide(outer) { mut parent =>
+            parent.provide(inner) { mut child =>
+                child.region(7,store) { mut reads =>
+                    builds += 1
+                    text(reads.read(store,key) ?? "")
+                }
+            }
+        }
+        let sibling = cache.memo(8,0) { _ =>
+            siblings += 1
+            text("stable")
+        }
+        cache.apply()
+        assert root.caption == "entry" && sibling.caption == "stable"
+        assert builds == [1u64,1,2,2][pass] && siblings == 1
+    }
+}
+
+// Rune rune-core/src/tracked/pool_tests.rs, record_key_dedups_consecutive_duplicates_and_finish_dedups_non_consecutive.
+test "region folds repeated reads during build and across intervening reads at finish" {
+    let store = Store.new<u64>()
+    let a = store.insert(1)
+    let b = store.insert(2)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,120.0))
+    let cache = MemoCache.new()
+    let builds = 0u64
+    for pass in 0..3 {
+        if pass == 2 { assert store.set(b,3) }
+        cache.begin(f)
+        let _ = cache.region(7,store) { mut reads =>
+            builds += 1
+            for _ in 0..5 { let _ = reads.read(store,a) }
+            assert reads.dependencies.len() == 1
+            for _ in 0..3 { let _ = reads.read(store,b) }
+            assert reads.dependencies.len() == 2
+            for _ in 0..2 { let _ = reads.read(store,a) }
+            assert reads.dependencies.len() == 3
+            text("tracked")
+        }
+        cache.apply()
+        assert cache.entries.get_view(7) is .Some(entry) && entry.reads is .Some(saved) &&
+            saved.dependencies.len() == 2
+        assert builds == [1u64,1,2][pass]
+    }
+}
+
+test "virtual row memos rebuild the mounted window when a provider changes" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,320.0))
+    let cache = MemoCache.new()
+    let label = Provided.new<str>("Read")
+    let builds = 0u64
+    for pass in 0..4 {
+        if pass == 2 { label = Provided.new<str>("Open") }
+        f.begin_at(.{ width:360.0,height:320.0 },pass*10000000)
+        cache.begin(f)
+        let rows = cache.provide(label) { mut scoped =>
+            f.virtual_rows("Rows",1000,40.0) { i =>
+                scoped.memo(i,0) { id =>
+                    builds += 1
+                    text("${label.value()} $id").named("item-$id")
+                }
+            }
+        }
+        assert f.show(col().named("page").child(rows.grow()))
+        f.commit()
+        cache.apply()
+        assert builds == [9u64,9,18,18][pass]
+    }
+}
+
+test "tracked cutoff skips region builds and a reload clears both kinds of entries" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,120.0))
+    let cache = MemoCache.new()
+    let s = Store.new<str>()
+    let key = s.insert("stable")
+    let regions = 0u64
+    let memos = 0u64
+    for pass in 0..5 {
+        if pass == 1 { assert !s.set_if_changed(key,"stable") }
+        if pass == 2 { assert s.touch(key) }
+        if pass == 3 { cache.clear() }
+        cache.begin(f)
+        let tracked = cache.region(1,s) { mut reads =>
+            regions += 1
+            text(reads.read(s,key) ?? "")
+        }
+        let fixed = cache.memo(2,0) { _ =>
+            memos += 1
+            text("unchanged")
+        }
+        cache.apply()
+        assert tracked.caption == "stable" && fixed.caption == "unchanged"
+        assert regions == [1u64,1,2,3,3][pass]
+        assert memos == [1u64,1,1,2,2][pass]
+    }
+}
+
+test "region resize invalidation follows only the axes read on the latest build" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,120.0))
+    let cache = MemoCache.new()
+    let store = Store.new<bool>()
+    let horizontal = store.insert(true)
+    let builds = 0u64
+    let both = 0u64
+    for pass in 0..6 {
+        if pass == 1 { f.bounds.h = 180.0 }
+        if pass == 2 { f.bounds.w = 640.0 }
+        if pass == 3 { assert store.set(horizontal,false) }
+        if pass == 4 { f.bounds.w = 320.0 }
+        if pass == 5 { f.bounds.h = 180.25 }
+        cache.begin(f)
+        let item = cache.region(7,store) { mut reads =>
+            builds += 1
+            let wide = reads.read(store,horizontal) ?? false
+            let side = if wide { reads.window_width() } else { reads.window_height() }
+            text(if side > 200.0 { "wide" } else { "short" })
+        }
+        let _ = cache.region(8,store) { mut reads =>
+            both += 1
+            let size = reads.window_size()
+            el().size(size.0,size.1)
+        }
+        cache.apply()
+        assert item.caption == if pass < 3 { "wide" } else { "short" }
+        assert builds == [1u64,1,2,3,3,4][pass]
+        assert both == [1u64,2,3,3,4,5][pass]
+    }
+}

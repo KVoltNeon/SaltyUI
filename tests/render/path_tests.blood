@@ -35,6 +35,91 @@ test "a reversing icon keeps its radius and hit box and settles immediately with
     assert (end.x-12.0).abs() < 0.001 && (end.y-4.0).abs() < 0.001
 }
 
+test "affine inverse rejects unstable scales and rounds translation only once" {
+    assert Transform2D { xx: 1e-13 }.inverse().is_none()
+    assert Transform2D { xx: 1e13 }.inverse().is_none()
+    assert Transform2D { xx: 1e-10 }.inverse().is_some()
+    let m = Transform2D { xx: 3.0, xy: 2.0, tx: 20000002.0, ty: 10000000.0 }
+    let .Some(inv) = m.inverse() else { assert false; return }
+    assert inv.tx == -2.0f32/3.0 && inv.ty == -10000000.0
+}
+
+test "inverse point subtracts the origin before scaling a distant path" {
+    let m = Transform2D { xx:3.0,tx:100000000.0 }
+    let .Some(p) = m.unmap(.{ x:100000008.0,y:5.0 }) else { assert false; return }
+    assert p.x == 8.0f32/3.0 && p.y == 5.0
+    assert m.unmap(.{ x:std.f32.NAN,y:0.0 }).is_none()
+    assert Transform2D { yy:0.0 }.unmap(p).is_none()
+}
+
+test "an overflowing inverse translation can still unmap a nearby point" {
+    let m = Transform2D { xx:0.5,tx:std.f32.MAX }
+    assert m.inverse().is_none()
+    let .Some(origin) = m.unmap(.{ x:std.f32.MAX,y:0.0 }) else { assert false; return }
+    assert origin.x == 0.0 && origin.y == 0.0
+    assert m.unmap(.{ x:0.0,y:0.0 }).is_none()
+}
+
+test "transformed quad pixels follow center edges and fractional clip reach" {
+    let m = Transform2D { xx:-1.0,tx:10.5,ty:0.5 }
+    let r = Rect.new(0.0,0.0,10.0,10.0)
+    let (x0,y0,x1,y1) = m.pixel_bounds(r,Rect.new(2.25,3.75,4.0,5.0),20,20)
+    assert x0 == 1 && y0 == 3 && x1 == 7 && y1 == 10
+    let (a,b,c,d) = m.pixel_bounds(r,Rect.new(0.0,0.0,20.0,20.0),20,20)
+    assert a == 0 && b == 0 && c == 10 && d == 10
+    for clip in [Rect.new(12.0,0.0,1.0,1.0),Rect.new(0.0,0.0,0.0,1.0),
+        Rect.new(0.0,0.0,std.f32.NAN,10.0)] {
+        let (l,t,h,v) = m.pixel_bounds(r,clip,20,20)
+        assert l == 0 && t == 0 && h == 0 && v == 0
+    }
+}
+
+test "pixel clipping clamps infinite affine spans and rejects indeterminate corners" {
+    let huge = Transform2D { xx:std.f32.MAX,yy:std.f32.MAX }
+    let clip = Rect.new(0.0,0.0,640.0,480.0)
+    let (x0,y0,x1,y1) = huge.pixel_bounds(Rect.new(-11.0,-11.0,22.0,22.0),clip,640,480)
+    assert x0 == 0 && y0 == 0 && x1 == 640 && y1 == 480
+    let invalid = Transform2D { xx:std.f32.INFINITY }
+    let (l,t,h,v) = invalid.pixel_bounds(clip,clip,640,480)
+    assert l == 0 && t == 0 && h == 0 && v == 0
+}
+
+test "pixel clipping retains odd target dimensions beyond f32 integer precision" {
+    let m = Transform2D {}
+    let r = Rect.new(0.0,0.0,20000000.0,20000000.0)
+    let (x0,y0,x1,y1) = m.pixel_bounds(r,r,16777217,16777219)
+    assert x0 == 0 && y0 == 0 && x1 == 16777217 && y1 == 16777219
+    let (l,t,h,v) = m.pixel_bounds(r,r,-1,20)
+    assert l == 0 && t == 0 && h == 0 && v == 0
+}
+
+test "affine bounds propagate indeterminate corners before rejecting inverted input" {
+    let id = Transform2D {}
+    let invalid = Transform2D { tx:std.f32.NAN }
+    for bounds in [id.forward_bounds(Rect.new(0.0,0.0,std.f32.INFINITY,10.0)),
+        invalid.forward_bounds(Rect.new(10.0,0.0,-5.0,20.0)),
+        id.forward_bounds(Rect.new(10.0,std.f32.NAN,-5.0,20.0))] {
+        assert bounds.x.is_nan() && bounds.y.is_nan() && bounds.w.is_nan() && bounds.h.is_nan()
+    }
+    let m = Transform2D { xx:2.0,yy:3.0,tx:1.0,ty:-2.0 }
+    assert m.forward_bounds(Rect.new(3.0,4.0,0.0,0.0)) == Rect.new(7.0,10.0,0.0,0.0)
+}
+
+test "affine bounds include off-diagonal extrema and degenerate edges" {
+    let m = Transform2D { xx:1.0,xy:-2.0,yx:1.0,yy:1.0,tx:0.5,ty:-0.5 }
+    let r = Rect.new(1.0,2.0,4.0,3.0)
+    assert m.forward_bounds(r) == Rect.new(-8.5,2.5,10.0,7.0)
+    assert m.forward_bounds(Rect.new(1.0,2.0,0.0,3.0)) == Rect.new(-8.5,2.5,6.0,3.0)
+    let flip = Transform2D { xx:-2.0,yy:0.5,tx:10.0 }
+    assert flip.inverse_bounds(flip.forward_bounds(r)) == .Some(r)
+    let inverted = Rect.new(0.0,1.0,-1.0,2.0)
+    assert m.forward_bounds(inverted) == Rect.new(0.0,0.0,0.0,0.0)
+    assert m.inverse_bounds(inverted).is_none()
+    assert Transform2D { xx:0.0 }.inverse_bounds(r).is_none()
+    assert Transform2D { xy:std.f32.NAN }.forward_bounds(r).w.is_nan()
+    assert m.inverse_bounds(Rect.new(0.0,0.0,std.f32.INFINITY,1.0)).is_none()
+}
+
 test "affine composition follows call order and pointer coordinates round trip" {
     let a = Transform2D {}.scale(2.0, 3.0).rotate(1.5707963).translate(10.0, 20.0)
     let p = a.map(Point { x: 4.0, y: 5.0 })

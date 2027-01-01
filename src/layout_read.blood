@@ -1,0 +1,123 @@
+namespace salty
+
+// Rune 4db55851, rune-el/src/runtime/layout_read.rs, moved.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+priv fn observed_layout(nodes: [ControlInfo], key: u64) -> Option<Rect> {
+    if key == 0 { return .None }
+    for node in nodes {
+        if node.key == key && !node.exiting { return .Some(node.target) }
+    }
+    .None
+}
+
+priv fn layout_delta(a: Rect, b: Rect) -> bool {
+    (a.x-b.x).abs() > 0.5 || (a.y-b.y).abs() > 0.5 ||
+        (a.w-b.w).abs() > 0.5 || (a.h-b.h).abs() > 0.5
+}
+
+/// Compare committed inspection snapshots against the last reported layout.
+/// Appearance and removal count. Drawn motion alone does not.
+pub fn UiSnapshot.layout_moved(s: UiSnapshot, before: UiSnapshot, key: u64) -> bool {
+    let now = observed_layout(s.nodes,key)
+    let prior = observed_layout(before.nodes,key)
+    if now is .Some(a) && prior is .Some(b) {
+        return s.window != before.window || layout_delta(a,b)
+    }
+    now.is_some() != prior.is_some()
+}
+
+// Rune 4db55851, rune-runtime/src/runtime/layout_read/reports.rs.
+/// Keep one watch per named element. Enable inspection before the first frame.
+pub struct LayoutWatch {
+    priv key: u64 = 0
+    priv window: u64 = 0
+    priv scale: f32 = 0.0
+    priv last: Option<Rect> = .None
+}
+
+/// Forget the previous report so the next observation starts fresh.
+pub fn LayoutWatch.cancel(mut w: LayoutWatch) { w.last = .None }
+
+/// Poll after each commit. Small deltas accumulate against the last report.
+/// A missing or exiting element clears the watch without emitting a rectangle.
+pub fn LayoutWatch.observe(mut w: LayoutWatch, f: Frame, key: u64) -> Option<Rect> {
+    let .Some(rect) = observed_layout(f.details,key) else {
+        w.cancel()
+        return .None
+    }
+    if w.window == f.index && w.key == key && w.scale == f.scale &&
+        w.last is .Some(previous) && !layout_delta(rect,previous) { return .None }
+    w.key = key
+    w.window = f.index
+    w.scale = f.scale
+    w.last = .Some(rect)
+    .Some(rect)
+}
+
+// Rune 4db55851, rune-el/src/el/virtual_list/window.rs.
+/// Half-open row ranges after viewport insets. Empty ranges are always 0..0.
+@derive(Copy)
+pub struct VisibleRows {
+    pub overlapping: RowRange
+    pub fully_visible: RowRange
+}
+
+priv fn row_start_boundary(rows: RowHeights, edge: f64) -> u64 {
+    if edge <= 0.0 { return 0 }
+    if edge > rows.total() { return rows.len() }
+    seek_row(rows,edge,false)+1
+}
+
+/// List position within its scroll content and active sticky coverage in points.
+@derive(Copy)
+pub struct RowViewport {
+    pub top: f64 = 0.0
+    pub pad_start: f64 = 0.0
+    pub pad_end: f64 = 0.0
+    pub tail: f64 = 0.0
+    pub end_inset: f64 = 0.0
+    pub nested: bool = false
+    pub sole_scroll_child: bool = false
+    pub sticky_leading: f64 = 0.0
+    pub sticky_trailing: f64 = 0.0
+}
+
+priv fn row_cover(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 { value } else { 0.0 }
+}
+
+/// Observe the actual viewport, without overscan or clamping rubber-band motion.
+/// Explicit insets and sticky cover overlap on each edge.
+pub fn RowHeights.visible_rows_with_inset(rows: RowHeights, offset: f64, viewport: f32,
+    leading: f64 = 0.0, trailing: f64 = 0.0, pinned: bool = false, placement: RowViewport = .{}) -> VisibleRows {
+    let span = positive_size(viewport).to_f64()
+    let scroll = if offset.is_finite() { offset } else { 0.0 }
+    let start = if placement.top.is_finite() { placement.top } else { 0.0 }
+    let tail = row_cover(placement.tail)
+    let inset = row_cover(placement.end_inset)
+    let pad = row_cover(placement.pad_start)
+    let extent = pad+rows.total()+row_cover(placement.pad_end)
+    let origin = if !pinned { scroll-start }
+        else if placement.nested || (!placement.sole_scroll_child && tail > 0.0) { extent+tail+inset-span }
+        else { std.num.max(scroll,std.num.max(0.0,start+extent+inset-span))-start }
+    let empty = padded_rows(0,0,rows.len(),0,origin)
+    let detail = VisibleRows { overlapping:empty,fully_visible:empty }
+    let lead = std.num.max(row_cover(leading),row_cover(placement.sticky_leading))
+    let trail = std.num.max(row_cover(trailing),row_cover(placement.sticky_trailing))
+    let top = origin+lead-pad
+    let bottom = origin+span-trail-pad
+    if lead+trail >= span || rows.total() == 0.0 || top >= bottom ||
+        top >= rows.total() || bottom <= 0.0 { return detail }
+    let first = seek_row(rows,std.num.max(0.0,top),true)
+    let end = row_start_boundary(rows,std.num.min(bottom,rows.total()))
+    if first >= end { return detail }
+    detail.overlapping = padded_rows(first,end,rows.len(),0,origin)
+    // Containment tolerates one point of clipping but still requires overlap.
+    let start_full = std.num.max(first,row_start_boundary(rows,top-1.0))
+    let end_full = if bottom+1.0 >= rows.total() { end }
+        else { std.num.min(end,seek_row(rows,bottom+1.0,true)) }
+    if start_full < end_full {
+        detail.fully_visible = padded_rows(start_full,end_full,rows.len(),0,origin)
+    }
+    detail
+}

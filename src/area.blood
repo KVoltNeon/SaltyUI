@@ -1,0 +1,229 @@
+namespace salty
+
+// Rune rune-shape/src/{area,planar,path}. Retain the flattened subpaths so
+// repeated containment queries and affine transforms do not resample curves.
+@derive(Copy, Eq)
+pub enum FillRule { NonZero, EvenOdd, InverseNonZero, InverseEvenOdd }
+
+pub fn FillRule.is_inverse(rule: FillRule) -> bool {
+    rule == .InverseNonZero || rule == .InverseEvenOdd
+}
+
+pub fn FillRule.is_even_odd(rule: FillRule) -> bool {
+    rule == .EvenOdd || rule == .InverseEvenOdd
+}
+
+pub fn FillRule.non_inverse(rule: FillRule) -> FillRule {
+    if rule.is_even_odd() { .EvenOdd } else { .NonZero }
+}
+
+pub fn FillRule.inverted(rule: FillRule) -> FillRule {
+    if rule.is_inverse() { return rule.non_inverse() }
+    if rule.is_even_odd() { .InverseEvenOdd } else { .InverseNonZero }
+}
+
+pub struct Area {
+    priv fill: FillRule
+    priv points: Vec<Point>
+    priv ends: Vec<u64>
+    priv extent: Option<(Point,Point)> = .None
+    priv rounded: Option<(Rect,[f32;4])> = .None
+}
+
+/// Minimum and maximum finite contour coordinates, even for inverse fills.
+pub fn Area.bounds(area: Area) -> Option<(Point,Point)> { area.extent }
+
+priv fn Area.measure(mut area: Area) {
+    for p in area.points {
+        if !p.x.is_finite() || !p.y.is_finite() { continue }
+        if area.extent is .Some((lo,hi)) {
+            area.extent = .Some((
+                Point { x:std.num.min(lo.x,p.x),y:std.num.min(lo.y,p.y) },
+                Point { x:std.num.max(hi.x,p.x),y:std.num.max(hi.y,p.y) }))
+        } else { area.extent = .Some((p,p)) }
+    }
+}
+
+priv fn area_distance(a: Point, b: Point) -> f32 {
+    let x = b.x.to_f64()-a.x.to_f64()
+    let y = b.y.to_f64()-a.y.to_f64()
+    (x*x+y*y).sqrt().to_f32()
+}
+
+priv fn Area.finish_contour(mut area: Area, start: u64) {
+    if area.points.len()-start < 3 { area.points.truncate(start) }
+    else { area.ends.push(area.points.len()) }
+}
+
+/// Add one closed contour. A trailing move without segments is replaced.
+pub fn VectorPath.polygon(mut path: VectorPath, points: [Point]) {
+    if points.len() < 2 { return }
+    if path.open && path.nodes[path.nodes.len()-1].op == 'M' { let _ = try path.nodes.pop() }
+    path.move_to(points[0].x,points[0].y)
+    for i in 1..points.len() { path.line_to(points[i].x,points[i].y) }
+    path.close()
+}
+
+pub fn Area.new(path: VectorPath, rule: FillRule) -> Area {
+    let area = Area { fill:rule,points:[],ends:[] }
+    if path.failed { return move area }
+    let start = 0u64
+    for node in path.nodes {
+        if node.op == 'M' {
+            area.finish_contour(start)
+            start = area.points.len()
+        }
+        if node.op == 'Z' { continue }
+        if node.op != 'C' { area.points.push(node.p); continue }
+        let a = area.points[area.points.len()-1]
+        let length = area_distance(a,node.a)+area_distance(node.a,node.b)+area_distance(node.b,node.p)
+        let n = if length.is_nan() { 1u64 } else {
+            std.num.clamp(((length/0.1).sqrt()*0.5).ceil(),1.0,256.0).to_u64()
+        }
+        for i in 1..n+1 {
+            let t = i.to_f32()/n.to_f32()
+            let u = 1.0-t
+            let b0 = u*u*u
+            let b1 = 3.0*u*u*t
+            let b2 = 3.0*u*t*t
+            let b3 = t*t*t
+            area.points.push(Point {
+                x:b0*a.x+b1*node.a.x+b2*node.b.x+b3*node.p.x,
+                y:b0*a.y+b1*node.a.y+b2*node.b.y+b3*node.p.y })
+        }
+    }
+    area.finish_contour(start)
+    area.measure()
+    move area
+}
+
+pub fn Area.rule(area: Area) -> FillRule { area.fill }
+
+pub fn Area.transformed(area: Area, matrix: Transform2D) -> Area {
+    let out = Area { fill:area.fill,points:[],ends:[] }
+    let det = matrix.xx*matrix.yy-matrix.xy*matrix.yx
+    if !valid_matrix(matrix) || !det.is_finite() || det.abs() <= 1e-12 { return move out }
+    if shape_identity(matrix) { return area.duplicate_geometry() }
+    for p in area.points { out.points.push(matrix.map(p)) }
+    for end in area.ends { out.ends.push(end) }
+    out.measure()
+    move out
+}
+
+priv fn area_crossing(a: Point, b: Point, q: Point) -> i32 {
+    if (a.y <= q.y) == (b.y <= q.y) { return 0 }
+    let cross = (b.x.to_f64()-a.x.to_f64())*(q.y.to_f64()-a.y.to_f64()) -
+        (b.y.to_f64()-a.y.to_f64())*(q.x.to_f64()-a.x.to_f64())
+    if a.y <= q.y && cross > 0.0 { return 1 }
+    if a.y > q.y && cross < 0.0 { return -1 }
+    0
+}
+
+/// Test the half-open horizontal ray against every implicitly closed contour.
+pub fn Area.contains(area: Area, q: Point) -> bool {
+    if !q.x.is_finite() || !q.y.is_finite() { return false }
+    if area.extent is .Some((lo,hi)) {
+        if q.x < lo.x || q.y < lo.y || q.x > hi.x || q.y > hi.y { return area.fill.is_inverse() }
+    } else { return area.fill.is_inverse() }
+    let winding: i32 = 0
+    let start = 0u64
+    for end in area.ends {
+        let first = end
+        let previous = end
+        for i in start..end {
+            let p = area.points[i]
+            if !p.x.is_finite() || !p.y.is_finite() { continue }
+            if first == end { first = i }
+            else { winding += area_crossing(area.points[previous],p,q) }
+            previous = i
+        }
+        if first != end { winding += area_crossing(area.points[previous],area.points[first],q) }
+        start = end
+    }
+    match area.fill {
+        .NonZero => winding != 0
+        .EvenOdd => winding % 2 != 0
+        .InverseNonZero => winding == 0
+        .InverseEvenOdd => winding % 2 == 0
+    }
+}
+
+priv fn Area.duplicate_geometry(area: Area) -> Area {
+    Area { fill:area.fill,points:area.points.clone(),ends:area.ends.clone(),
+        extent:area.extent,rounded:area.rounded }
+}
+
+pub fn Area.rotated(area: Area, radians: f32, pivot: Point) -> Area {
+    if !shape_rotation(radians,pivot) {
+        return area.duplicate_geometry()
+    }
+    let (s,c) = radians.sin_cos()
+    let points: Vec<Point> = []
+    for p in area.points { points.push(rotate_point(p,pivot,s,c)) }
+    let out = Area { fill:area.fill,points:move points,ends:area.ends.clone() }
+    out.measure()
+    move out
+}
+
+priv fn clean_radii(radii: [f32;4]) -> [f32;4] {
+    let r: [f32;4] = [0.0f32;4]
+    for i in 0..4u64 {
+        if radii[i].is_finite() && radii[i] > 0.0 { r[i] = radii[i] }
+    }
+    r
+}
+
+/// Preserve sanitized input radii before CSS overlap adjustment.
+pub fn Area.rounded_rect(area: Area) -> Option<(Rect,[f32;4])> { area.rounded }
+
+/// Flatten clockwise from the top left. All corners share the scale needed
+/// to fit the most constrained side, preserving the ratios between radii.
+pub fn rounded_rect_points(rect: Rect, radii: [f32;4]) -> Vec<Point> {
+    let points: Vec<Point> = []
+    if rect.is_empty() || !rect.x.is_finite() || !rect.y.is_finite() ||
+        !rect.w.is_finite() || !rect.h.is_finite() { return move points }
+    let r = clean_radii(radii)
+    let scale = 1.0f32
+    for i in 0..4u64 {
+        let side = if i % 2 == 0 { rect.w } else { rect.h }
+        let total = r[i]+r[(i+1)%4]
+        if total > side { scale = std.num.min(scale,side/total) }
+    }
+    let quarter = std.f32.TAU*0.25
+    for i in 0..4u64 {
+        let radius = r[i]*scale
+        let x = if i == 0 || i == 3 { rect.x+radius } else { rect.right()-radius }
+        let y = if i < 2 { rect.y+radius } else { rect.bottom()-radius }
+        if radius <= 0.0001 { points.push(Point { x,y }); continue }
+        let start = ((i+2)%4).to_f32()*quarter
+        let end = ((i+2)%4+1).to_f32()*quarter
+        let count = std.num.clamp(((radius*quarter/0.1).sqrt()*0.5).ceil(),2.0,64.0).to_u64()
+        for step in 0..count+1 {
+            let (s,c) = (start+(end-start)*(step.to_f32()/count.to_f32())).sin_cos()
+            let p = Point { x:x+radius*c,y:y+radius*s }
+            if points.is_empty() || area_distance(points[points.len()-1],p) > 0.0001 { points.push(p) }
+        }
+    }
+    if (r[0]+r[1]+r[2]+r[3] > 0.0 && scale > 0.0) && points.len() > 2 &&
+        area_distance(points[0],points[points.len()-1]) <= 0.0001 {
+        let _ = try points.pop()
+    }
+    move points
+}
+
+pub fn Area.from_rounded_rect(rect: Rect, radii: [f32;4], rule: FillRule) -> Area {
+    if !rect.right().is_finite() || !rect.bottom().is_finite() {
+        return Area { fill:rule,points:[],ends:[] }
+    }
+    let area = Area { fill:rule,points:rounded_rect_points(rect,radii),ends:[] }
+    area.finish_contour(0)
+    area.measure()
+    if area.extent is .Some((lo,hi)) && lo.x < hi.x && lo.y < hi.y {
+        area.rounded = .Some((rect,clean_radii(radii)))
+    } else {
+        area.points.clear()
+        area.ends.clear()
+        area.extent = .None
+    }
+    move area
+}

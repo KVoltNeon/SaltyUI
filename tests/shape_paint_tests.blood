@@ -1,0 +1,164 @@
+namespace salty
+
+test "shape gradient normalizes before sampling hard stops and transparent fades" {
+    let red = 0xff0000ffu32
+    let blue = 0x0000ffffu32
+    let g = Gradient.linear(.{x:0.0,y:0.0},.{x:100.0,y:0.0},[
+        GradientStop.new(1.5,blue),GradientStop.new(std.f32.INFINITY,0),
+        GradientStop.new(0.5,red),GradientStop.new(-0.2,red),GradientStop.new(0.5,blue)])
+    assert g.stops().len() == 4 && g.stops()[0].offset == 0.0 && g.stops()[3].offset == 1.0
+    assert g.sample(0.5) == red && g.sample(0.501) == blue
+    assert g.sample(std.f32.INFINITY) == red
+    let fade = Gradient.vertical(red,0)
+    assert fade.sample(0.5) == 0xff000080
+    let one = Gradient.linear_angle(1.0,[GradientStop.new(0.4,red)])
+    assert one.stops().len() == 2 && one.stops()[1].offset == 1.0
+    assert Gradient.radial(.{x:1.0,y:1.0},.{x:0.0,y:1.0},one.stops()).is_empty()
+    let many = Vec.filled<GradientStop>(65,GradientStop.new(1.0,blue))
+    many[64] = GradientStop.new(0.0,red)
+    let capped = Gradient.linear_angle(0.0,many)
+    assert capped.stops().len() == 64 && capped.sample(0.0) == red
+}
+
+test "area winding closes contours, distinguishes holes and survives reflection" {
+    let path = VectorPath.new()
+    for d in [0.0f32,2.0f32] {
+        path.move_to(d,d)
+        path.line_to(10.0-d,d)
+        path.line_to(10.0-d,10.0-d)
+        path.line_to(d,10.0-d)
+    }
+    let center = Point { x:5.0,y:5.0 }
+    assert Area.new(path,.NonZero).contains(center)
+    assert !Area.new(path,.InverseNonZero).contains(center)
+    let ring = Area.new(path,.EvenOdd)
+    assert !ring.contains(center) && ring.contains(.{x:0.0,y:1.0})
+    assert !ring.contains(.{x:10.0,y:1.0})
+    let flipped = ring.transformed(Transform2D {}.scale(-1.0,1.0).translate(20.0,0.0))
+    assert flipped.contains(.{x:19.0,y:1.0}) && !flipped.contains(.{x:15.0,y:5.0})
+    let tiny = ring.transformed(Transform2D {}.scale(1e-7,1e-7))
+    assert !tiny.contains(.{x:1e-7,y:1e-7})
+    let inverse = Area.new(path,.InverseEvenOdd)
+    assert inverse.contains(center) && inverse.contains(.{x:20.0,y:5.0})
+    assert !inverse.contains(.{x:std.f32.INFINITY,y:0.0})
+    path.clear()
+    path.arc(center,3.0,3.0,0.0,6.283185307)
+    let disk = Area.new(path,.NonZero)
+    assert disk.contains(center) && !disk.contains(.{x:7.5,y:7.5})
+}
+
+test "rounded area sanitizes each corner and applies one CSS overlap factor" {
+    let rect = Rect.new(0.0,0.0,40.0,20.0)
+    let radii: [f32;4] = [6.0,-3.0,std.f32.NAN,std.f32.INFINITY]
+    let area = Area.from_rounded_rect(rect,radii,.EvenOdd)
+    let corner = Point { x:0.1,y:0.1 }
+    assert area.rule() == .EvenOdd && !area.contains(corner)
+    assert area.contains(rect.center()) && area.contains(.{x:39.9,y:19.9})
+    let opposite = area.rotated(std.f32.TAU*0.5,rect.center())
+    assert opposite.contains(corner) && !opposite.contains(.{x:39.9,y:19.9})
+    let large = Area.from_rounded_rect(rect,[40.0,20.0,0.0,0.0],.NonZero)
+    assert !large.contains(.{x:4.0,y:4.0}) && large.contains(.{x:36.0,y:4.0})
+    let invalid = Area.from_rounded_rect(Rect.new(0.0,0.0,0.0,20.0),radii,.InverseEvenOdd)
+    assert invalid.contains(corner)
+}
+
+test "rotating and dimming shape gradients leaves the original stops intact" {
+    let stops = [GradientStop.new(0.0,0xff0000ff),GradientStop.new(1.0,0x0000ff80)]
+    let origin = Point { x:0.0,y:0.0 }
+    let g = Gradient.radial(.{x:20.0,y:0.0},.{x:10.0,y:4.0},stops)
+    let quarter = std.f32.TAU*0.25
+    let turned = g.rotated(quarter,origin).with_alpha(0.5)
+    assert turned.kind() is .Radial { center,radius,rotation } &&
+        center.x.abs() < 0.0001 && (center.y-20.0).abs() < 0.0001 &&
+        radius.x == 10.0 && radius.y == 4.0 && rotation == quarter
+    assert turned.sample(0.0) == 0xff000080 && turned.sample(1.0) == 0x0000ff40
+    assert g.sample(0.0) == 0xff0000ff && g.with_alpha(std.f32.NAN).sample(1.0) == 0x0000ff80
+    let linear = Gradient.linear(origin,.{x:100.0,y:0.0},stops).rotated(quarter,origin)
+    assert linear.kind() is .Linear { end,.. } && end.x.abs() < 0.0001 && (end.y-100.0).abs() < 0.0001
+    let angled = Gradient.linear_angle(0.0,stops).rotated(quarter,origin)
+    assert angled.kind() is .LinearAngle(angle) && angle == quarter
+}
+
+test "opposite SVG contours cancel nonzero winding and retain transformed bounds" {
+    let path = VectorPath.from_svg("M0 0H40V40H0Z M10 10V30H30V10Z")
+    let ring = Area.new(path,.NonZero)
+    assert ring.contains(.{x:5.0,y:5.0}) && !ring.contains(.{x:20.0,y:20.0})
+    let moved = ring.transformed(Transform2D {}.translate(10.0,-20.0))
+    assert moved.bounds() is .Some((lo,hi)) && lo.x == 10.0 && lo.y == -20.0 &&
+        hi.x == 50.0 && hi.y == 20.0
+    let inverse = Area.new(path,ring.rule().inverted())
+    assert inverse.rule().non_inverse() == ring.rule()
+    assert inverse.contains(.{x:100.0,y:100.0}) && !inverse.contains(.{x:5.0,y:5.0})
+}
+
+test "gradient geometry follows reflections and rejects collapsed directions" {
+    let vertical = Gradient.vertical(0xff0000ff,0x0000ffff)
+    let flip = Transform2D { yy:-1.0 }
+    let reflected = vertical.transformed(flip)
+    assert reflected.kind() is .LinearAngle(angle) && angle.abs() < 0.00001
+    assert vertical.transformed(Transform2D { yy:0.0 }).is_empty()
+    let near = Gradient.linear_angle(5e-7,vertical.stops()).transformed(Transform2D { xx:1e6 })
+    assert near.kind() is .LinearAngle(slope) && (slope-0.4636476).abs() < 0.0001
+    let line = Gradient.linear(.{x:0.0,y:0.0},.{x:10.0,y:0.0},vertical.stops())
+    assert line.transformed(Transform2D { xx:0.0,tx:5.0,ty:2.0 }).is_empty()
+    let moved = line.transformed(Transform2D { xx:-1.0,tx:12.0 })
+    assert moved.kind() is .Linear { start,end } && start.x == 12.0 && end.x == 2.0
+    assert moved.sample(1.0) == 0x0000ffff
+}
+
+test "affine ellipse gradients preserve narrow axes and reject rank one matrices" {
+    let origin = Point { x:0.0,y:0.0 }
+    let stops = [GradientStop.new(0.0,0xffffffff),GradientStop.new(1.0,0)]
+    let ellipse = Gradient.radial(origin,.{x:10.0,y:4.0},stops)
+    let turned = ellipse.rotated(std.f32.TAU*0.25,origin)
+    let stretched = turned.transformed(Transform2D { xx:2.0 })
+    assert stretched.kind() is .Radial { radius,rotation,.. } &&
+        radius.x == 8.0 && radius.y == 10.0 && rotation == 0.0
+    let tilted = ellipse.rotated(std.f32.TAU*0.125,origin)
+    assert tilted.transformed(Transform2D { xx:3.0,yx:5.0,xy:6.0,yy:10.0 }).is_empty()
+    let circle = Gradient.radial(origin,.{x:1.0,y:1.0},stops)
+    let needle = circle.transformed(Transform2D { xx:0.5,yx:1e6,xy:0.01,yy:0.0 })
+    assert needle.kind() is .Radial { radius:axes,.. } && (axes.y-0.01).abs() < 0.0001
+}
+
+test "rounded clip metadata survives identity only and retains unscaled radii" {
+    let box = Rect.new(0.0,0.0,40.0,20.0)
+    let clip = Area.from_rounded_rect(box,[40.0,-3.0,std.f32.NAN,std.f32.INFINITY],.EvenOdd)
+    assert clip.rounded_rect() is .Some((rect,r)) && rect == box && r[0] == 40.0 &&
+        r[1] == 0.0 && r[2] == 0.0 && r[3] == 0.0
+    assert clip.transformed(Transform2D { tx:1e-7 }).rounded_rect().is_some()
+    assert clip.transformed(Transform2D { tx:2.0 }).rounded_rect().is_none()
+    assert clip.rotated(std.f32.TAU*0.25,box.center()).rounded_rect().is_none()
+    let flat = Area.from_rounded_rect(Rect.new(1e20,0.0,1.0,20.0),[0.0f32;4],.NonZero)
+    assert flat.rounded_rect().is_none() && flat.bounds().is_none()
+}
+
+test "shape gradient stable sort distinguishes negative zero from clamped offsets" {
+    let left = GradientStop.new(-0.5,0xff0000ff)
+    let zero = GradientStop.new(std.f32.from_bits(0x80000000),0x00ff00ff)
+    let right = GradientStop.new(0.0,0x0000ffff)
+    let pair = Gradient.linear_angle(0.0,[left,zero])
+    assert pair.stops()[0].offset.to_bits() == 0x80000000 && pair.sample(0.0) == zero.color
+    let many = Gradient.linear_angle(0.0,[left,right,zero])
+    assert many.stops()[0].color == zero.color && many.stops()[1].color == left.color &&
+        many.stops()[2].color == right.color
+}
+
+test "a crossing star replaces a dangling move and winds twice at its center" {
+    let path = VectorPath.new()
+    let center = Point { x:100.0,y:100.0 }
+    path.polygon([center])
+    assert path.len() == 0
+    path.move_to(-500.0,-500.0)
+    let points: Vec<Point> = []
+    for i in 0..5u64 {
+        let angle = (2*i).to_f32()*std.f32.TAU/5.0-std.f32.TAU*0.25
+        let (s,c) = angle.sin_cos()
+        points.push(Point { x:100.0+80.0*c,y:100.0+80.0*s })
+    }
+    path.polygon(points)
+    assert path.len() == 6
+    let star = Area.new(path,.NonZero)
+    assert star.bounds() is .Some((lo,_)) && lo.x > 0.0 && lo.y > 0.0
+    assert star.contains(center) && !Area.new(path,.EvenOdd).contains(center)
+}

@@ -15,6 +15,9 @@ pub struct IconStyle {
     pub offset_x: f32 = 0.0
     pub offset_y: f32 = 0.0
     pub color: IconColor = .Foreground
+    /// Button-only ink overrides. A press inherits hover when unset.
+    pub icon_hover: Option<u32> = .None
+    pub icon_pressed: Option<u32> = .None
 }
 
 /// A parsed, owned SVG path ready for scaling. Empty defaults distinguish
@@ -121,13 +124,23 @@ priv fn symbol_pair(mut f: Frame, key: u64, bounds: Rect, on: bool, a: Icon, b: 
 }
 
 priv fn paint_icon(mut f: Frame, bounds: Rect, icon: Icon, style: WidgetStyle, foreground: u32, scale: f32,
-    key: u64 = 0, angle: f32 = 0.0) -> bool {
+    key: u64 = 0, angle: f32 = 0.0, interactive: bool = false, icon_only: bool = false) -> bool {
     if !icon.valid() || !paintable(bounds, scale) { return false }
     let s = icon.style
     let d = std.num.min(icon.diameter(style.theme) * scale, std.num.min(bounds.w, bounds.h))
     let center = bounds.center()
     let rect = Rect.new(center.x + (s.offset_x - 0.5) * d, center.y + (s.offset_y - 0.5) * d, d, d)
     let color = icon_color(s.color, style, foreground)
+    // Rune 4db55851 controls/actions/icon_button.rs. Live overrides apply
+    // only while this button owns the pointer, never to an adjacent glyph.
+    if interactive && key != 0 && !f.paint_only && control_hovered(f,key,false) {
+        if icon_only && style.intent == .GhostMuted && s.color is .Foreground &&
+            (f.pressed == key || (control_hover(style.theme) & 255) != 0) {
+            color = style.theme.text
+        }
+        color = s.icon_hover ?? color
+        if f.pressed == key { color = s.icon_pressed ?? color }
+    }
     f.scene.clip(bounds)
     let ok = true
     if icon.disclosure && d == 16.0 && f.scale == 1.0 && angle.is_finite() {
@@ -236,3 +249,51 @@ pub fn Icon.redo() -> Icon { Icon.outline("M15 4 L21 10 L15 16 M21 10 H10 Q3 10 
 pub fn Icon.download() -> Icon { Icon.outline("M12 3 V15 M6 9 L12 15 L18 9 M4 15 V20 H20 V15") }
 pub fn Icon.pin() -> Icon { Icon.outline("M12 22 C9 18 4.5 14 4.5 9.5 C4.5 -0.5 19.5 -0.5 19.5 9.5 C19.5 14 15 18 12 22 Z M14.5 9.5 C14.5 13 9.5 13 9.5 9.5 C9.5 6 14.5 6 14.5 9.5 Z") }
 pub fn Icon.expand() -> Icon { Icon.outline("M3 9 V3 H9 M15 3 H21 V9 M21 15 V21 H15 M9 21 H3 V15") }
+
+// Rune Kit tokens/glyphs.rs at 4db55851 (MIT, copyright 2026 Anomaly,
+// see NOTICE.md). Keep the native 16-unit view box and one-DIP outline.
+priv fn kit_glyph(path: str, filled: bool = false) -> Icon {
+    Icon.new(path,.{ view_box:Rect.new(0.0,0.0,16.0,16.0),size:16.0,fill:filled,
+        stroke:if filled { 0.0 } else { 1.0 } })
+}
+
+pub fn Icon.copy_glyph() -> Icon { kit_glyph("M4.5 4.5V2.5H13.5V11.5H11.5M2.5 4.5H11.5V13.5H2.5V4.5Z") }
+pub fn Icon.check_small() -> Icon { kit_glyph("M3.53564 8.17857L6.39279 11.75L12.4642 4.25") }
+pub fn Icon.caret_right() -> Icon { kit_glyph("M6 4L10 8L6 12V4Z",true) }
+pub fn Icon.triangle_down() -> Icon { kit_glyph("M4 6H12L8 10.5L4 6Z",true) }
+pub fn Icon.chevrons_left() -> Icon { kit_glyph("M8.5 5L5.5 8L8.5 11M11.5 5L8.5 8L11.5 11") }
+pub fn Icon.chevrons_right() -> Icon { kit_glyph("M4.5 5L7.5 8L4.5 11M7.5 5L10.5 8L7.5 11") }
+
+/// Opt into reflection for a directional symbol in a right-to-left group.
+/// Pass the resolved group direction when constructing the icon. The label,
+/// target and optical center stay in place. Reflection happens before paint.
+pub fn Icon.mirror_in_rtl(move icon: Icon, rtl: bool) -> Icon {
+    if !rtl || !icon.valid() { return move icon }
+    let center = icon.style.view_box.center().x
+    let data = Vec.with_capacity<u8>(icon.data.len())
+    let pos = 0u64
+    // Parsed curves already include both control points. Reflect those too,
+    // so the same command sequence remains suitable for a toggle morph.
+    while pos < icon.data.len() {
+        let op = icon.data[pos]
+        data.push(op)
+        pos += 1
+        let count: u64 = if op == 'C' { 3 } else if op == 'Z' { 0 } else { 1 }
+        for _ in 0..count {
+            let x = std.f32.from_bits(std.bytes.load_u32_le(icon.data,pos))
+            let reflected = center + (center-x)
+            if !reflected.is_finite() {
+                icon.data.clear()
+                return move icon
+            }
+            data.push_u32_le(reflected.to_bits())
+            data.push_u32_le(std.bytes.load_u32_le(icon.data,pos+4))
+            pos += 8
+        }
+    }
+    icon.data = move data
+    // The specialized painters use fixed, unreflected silhouettes.
+    icon.disclosure = false
+    icon.playback = .None
+    move icon
+}

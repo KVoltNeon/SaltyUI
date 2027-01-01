@@ -1,0 +1,143 @@
+namespace salty
+
+// Rune Headless 4db55851 diff/parse.rs, MIT copyright 2026 Anomaly, see NOTICE.md.
+priv fn diff_header_line(mut file: FileDiff, line: str) {
+    if line.starts_with("old mode ") {
+        file.old_mode = .Some(diff_trim(line[9..line.len()]))
+    } else if line.starts_with("new mode ") {
+        file.new_mode = .Some(diff_trim(line[9..line.len()]))
+    } else if line.starts_with("new file mode ") {
+        file.new_mode = .Some(diff_trim(line[14..line.len()]))
+        file.status = .Added
+        file.old_path = .None
+    } else if line.starts_with("deleted file mode ") {
+        file.old_mode = .Some(diff_trim(line[18..line.len()]))
+        file.status = .Deleted
+        file.new_path = .None
+    } else if line.starts_with("rename from ") {
+        file.old_path = .Some(diff_unquote(diff_trim(line[12..line.len()])))
+        file.status = .Renamed
+    } else if line.starts_with("rename to ") {
+        file.new_path = .Some(diff_unquote(diff_trim(line[10..line.len()])))
+        file.status = .Renamed
+    } else if line.starts_with("copy from ") {
+        file.old_path = .Some(diff_unquote(diff_trim(line[10..line.len()])))
+        file.status = .Copied
+    } else if line.starts_with("copy to ") {
+        file.new_path = .Some(diff_unquote(diff_trim(line[8..line.len()])))
+        file.status = .Copied
+    } else if line.starts_with("similarity index ") {
+        let s = diff_trim(line[17..line.len()])
+        let end = s.len()
+        while end > 0 && s.byte(end-1) == 37 { end -= 1 }
+        file.similarity = .None
+        if diff_uint(s[0..end]) is .Some(n) && n <= 255 { file.similarity = .Some(n.to_u8()) }
+    } else if line.starts_with("index ") {
+        let rest = diff_trim(line[6..line.len()])
+        for i in 0..rest.len() {
+            if rest.byte(i) != 32 { continue }
+            if file.old_mode.is_none() { file.old_mode = .Some(rest[i+1..rest.len()].clone()) }
+            if file.new_mode.is_none() { file.new_mode = .Some(rest[i+1..rest.len()].clone()) }
+            break
+        }
+    } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
+        file.binary = true
+    }
+}
+
+priv fn diff_quoted_end(s: str) -> Option<u64> {
+    let escaped = false
+    for i in 1..s.len() {
+        if escaped { escaped = false }
+        else if s.byte(i) == 92 { escaped = true }
+        else if s.byte(i) == 34 { return .Some(i+1) }
+    }
+    .None
+}
+
+// Octal escapes represent bytes, so decode the whole path only after unescaping.
+priv fn diff_unquote(p: str) -> str {
+    if p.len() < 2 || !p.starts_with("\"") || !p.ends_with("\"") { return p.clone() }
+    let bytes: Vec<u8> = []
+    let i = 1u64
+    let end = p.len()-1
+    while i < end {
+        let c = p.byte(i)
+        i += 1
+        if c != 92 || i == end { bytes.push(c); continue }
+        let d = p.byte(i)
+        i += 1
+        if d >= 48 && d <= 55 {
+            let value = d.to_u32()-48
+            let limit = i+2
+            while i < limit && i < end && p.byte(i) >= 48 && p.byte(i) <= 55 {
+                value = value*8+p.byte(i).to_u32()-48
+                i += 1
+            }
+            bytes.push((value%256).to_u8())
+        } else {
+            match d {
+                97 => bytes.push(7)
+                98 => bytes.push(8)
+                102 => bytes.push(12)
+                118 => bytes.push(11)
+                110 => bytes.push(10)
+                116 => bytes.push(9)
+                114 => bytes.push(13)
+                _ => bytes.push(d)
+            }
+        }
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+priv fn diff_strip_prefix(s: str) -> str {
+    let path = diff_unquote(s)
+    if path.starts_with("a/") || path.starts_with("b/") { return path[2..path.len()].clone() }
+    move path
+}
+
+priv fn diff_path_pair(mut file: FileDiff, rest: str, split: u64, quoted: bool) {
+    let a = diff_strip_prefix(rest[0..split].clone())
+    let start = if quoted { split+diff_trim_left(rest[split..rest.len()]) } else { split+1 }
+    let b = diff_strip_prefix(rest[start..rest.len()].clone())
+    file.old_path = .Some(move a)
+    file.new_path = .Some(move b)
+}
+
+priv fn diff_git_paths(mut file: FileDiff, rest: str) {
+    let n = rest.len()
+    if rest.starts_with("\"") && diff_quoted_end(rest) is .Some(end) {
+        diff_path_pair(mut file,rest,end,true)
+        return
+    }
+    // Identical names can themselves contain " b/". Prefer their midpoint.
+    let half = n/2
+    if n%2 == 1 && half >= 2 && rest.byte(half) == 32 && rest.starts_with("a/")
+        && rest[half+1..n].starts_with("b/") && rest[2..half] == rest[half+3..n] {
+        diff_path_pair(mut file,rest,half,false)
+        return
+    }
+    for i in 0..n {
+        if rest.byte(i) != 32 { continue }
+        let tail = rest[i+1..n]
+        if tail.starts_with("b/") || tail.starts_with("\"b/") {
+            diff_path_pair(mut file,rest,i,false)
+            return
+        }
+    }
+}
+
+priv fn diff_path_of(s: str) -> Option<str> {
+    let end = s.len()
+    if s.starts_with("\"") {
+        end = diff_quoted_end(s) ?? s.len()
+    } else {
+        for i in 0..s.len() {
+            if s.byte(i) == 9 { end = i; break }
+        }
+    }
+    let path = s[0..diff_trim_right(s[0..end])].clone()
+    if path == "/dev/null" { return .None }
+    .Some(diff_strip_prefix(path))
+}

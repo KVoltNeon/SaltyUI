@@ -1,0 +1,758 @@
+namespace salty
+
+// Rune 4db55851, rune-paint/src/effects_pod.rs, LayerMotionBlurDraw.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+/// Shutter displacement in device pixels. The matrix maps pivot-relative
+/// positions to velocities. For pure translation set xx and yy to zero.
+@derive(Copy)
+pub struct LayerMotionBlurDraw {
+    priv bounds: Rect
+    priv pivot: Point
+    priv field: Transform2D
+    priv radius: f32
+    priv smooth: bool
+    priv reach: Point
+}
+
+priv fn shutter_clean(v: f32) -> f32 {
+    if v.is_finite() && v != 0.0 { v } else { 0.0 }
+}
+
+priv fn shutter_velocity(m: Transform2D, pivot: Point, pos: Point) -> Point {
+    let x = pos.x-pivot.x
+    let y = pos.y-pivot.y
+    Point { x:m.tx+m.xx*x+m.xy*y, y:m.ty+m.yx*x+m.yy*y }
+}
+
+/// Sum nested displacements at the child's pivot before radius limiting.
+pub fn LayerMotionBlurDraw.compose_fields(parent_pivot: Point, parent: Transform2D,
+    child_pivot: Point, child: Transform2D) -> Transform2D {
+    let v = shutter_velocity(parent,parent_pivot,child_pivot)
+    Transform2D {
+        xx:shutter_clean(child.xx+parent.xx), xy:shutter_clean(child.xy+parent.xy),
+        yx:shutter_clean(child.yx+parent.yx), yy:shutter_clean(child.yy+parent.yy),
+        tx:shutter_clean(child.tx+v.x), ty:shutter_clean(child.ty+v.y)
+    }
+}
+
+priv fn shutter_length(v: Point) -> f32 {
+    // Widen before squaring so large finite displacements can still be capped.
+    let x = v.x.to_f64()
+    let y = v.y.to_f64()
+    (x*x+y*y).sqrt().to_f32()
+}
+
+priv fn shutter_sample(d: LayerMotionBlurDraw, pos: Point) -> (Point,f32) {
+    let v = shutter_velocity(d.field,d.pivot,pos)
+    let length = shutter_length(v)
+    if !length.is_finite() || length <= 0.0 { return (Point { x:0.0,y:0.0 },0.0) }
+    if length <= d.radius { return (v,length) }
+    let scale = d.radius/length
+    (Point { x:v.x*scale,y:v.y*scale },d.radius)
+}
+
+/// Skip empty layers and sub-quarter-pixel motion. Reach includes the
+/// pivot even when it is outside the box, as in Rune's layer planner.
+pub fn LayerMotionBlurDraw.new(bounds: Rect, pivot: Point, field: Transform2D,
+    max_radius: f32, smooth_shutter: bool) -> Option<LayerMotionBlurDraw> {
+    let r = Rect.new(shutter_clean(bounds.x),shutter_clean(bounds.y),
+        shutter_clean(bounds.w),shutter_clean(bounds.h))
+    let radius = std.num.min(shutter_clean(max_radius),128.0)
+    if radius < 0.25 || r.is_empty() { return .None }
+    let d = LayerMotionBlurDraw {
+        bounds:r, pivot:.{ x:shutter_clean(pivot.x),y:shutter_clean(pivot.y) },
+        field:.{ xx:shutter_clean(field.xx),xy:shutter_clean(field.xy),
+            yx:shutter_clean(field.yx),yy:shutter_clean(field.yy),
+            tx:shutter_clean(field.tx),ty:shutter_clean(field.ty) },
+        radius, smooth:smooth_shutter, reach:.{ x:0.0,y:0.0 }
+    }
+    let longest = 0.0f32
+    for p in [Point { x:r.x,y:r.y },Point { x:r.right(),y:r.y },
+        Point { x:r.x,y:r.bottom() },Point { x:r.right(),y:r.bottom() },d.pivot] {
+        let (v,length) = shutter_sample(d,p)
+        longest = std.num.max(longest,length)
+        d.reach.x = std.num.max(d.reach.x,v.x.abs())
+        d.reach.y = std.num.max(d.reach.y,v.y.abs())
+    }
+    if longest < 0.25 { return .None }
+    d.reach.x = std.num.min(d.reach.x,radius)*0.5
+    d.reach.y = std.num.min(d.reach.y,radius)*0.5
+    return .Some(d)
+}
+
+pub fn LayerMotionBlurDraw.velocity_at(d: LayerMotionBlurDraw, pos: Point) -> Point {
+    shutter_sample(d,pos).0
+}
+
+priv fn shutter_taps(length: f32) -> u32 {
+    if length < 0.25 { 1 } else { std.num.clamp(length.ceil(),3.0,64.0).to_u32() }
+}
+
+pub fn LayerMotionBlurDraw.tap_count_at(d: LayerMotionBlurDraw, pos: Point) -> u32 {
+    shutter_taps(shutter_sample(d,pos).1)
+}
+
+pub fn LayerMotionBlurDraw.smear_bounds(d: LayerMotionBlurDraw) -> Rect {
+    Rect.new(d.bounds.x-d.reach.x,d.bounds.y-d.reach.y,
+        d.bounds.w+2.0*d.reach.x,d.bounds.h+2.0*d.reach.y)
+}
+
+pub fn LayerMotionBlurDraw.translate(mut d: LayerMotionBlurDraw, dx: f32, dy: f32) {
+    d.bounds.x += dx
+    d.bounds.y += dy
+    d.pivot.x += dx
+    d.pivot.y += dy
+}
+
+priv fn shutter_weight(smooth: bool, t: f32) -> f32 {
+    if !smooth { return 1.0 }
+    let (_,cosine) = (std.f32.TAU*t).sin_cos()
+    0.5*(1.0+cosine)
+}
+
+/// Normalized alpha of a solid box after box or raised-cosine shutter sampling.
+pub fn LayerMotionBlurDraw.eval_box_coverage(d: LayerMotionBlurDraw, pos: Point) -> f32 {
+    let (v,length) = shutter_sample(d,pos)
+    let count = shutter_taps(length)
+    let inv = 1.0f32/count.to_f32()
+    let total = 0.0f32
+    let covered = 0.0f32
+    for k in 0..count.to_u64() {
+        let t = (k.to_f32()+0.5)*inv-0.5
+        let weight = shutter_weight(d.smooth,t)
+        if d.bounds.contains(pos.x-t*v.x,pos.y-t*v.y) { covered += weight }
+        total += weight
+    }
+    covered/std.num.max(total,0.0001)
+}
+
+// Rune 4db55851, rune-cpu-boot/src/software_fx/filters.rs.
+// Outside the layer each individual bilinear neighbour is transparent.
+priv fn layer_texel(buf: Vec<[f32;4]>, w: u32, h: u32, x: i64, y: i64) -> [f32;4] {
+    if x < 0 || y < 0 || x >= w.to_i64() || y >= h.to_i64() { return [0.0f32;4] }
+    buf[y.to_u64()*w.to_u64()+x.to_u64()]
+}
+
+priv fn layer_bilinear(buf: Vec<[f32;4]>, w: u32, h: u32, px: f32, py: f32) -> [f32;4] {
+    let lx = px-0.5
+    let ly = py-0.5
+    if !lx.is_finite() || !ly.is_finite() { return [0.0f32;4] }
+    let x = lx.floor().to_i64()
+    let y = ly.floor().to_i64()
+    let fx = lx-lx.floor()
+    let fy = ly-ly.floor()
+    let a = layer_texel(buf,w,h,x,y)
+    let b = layer_texel(buf,w,h,x+1,y)
+    let c = layer_texel(buf,w,h,x,y+1)
+    let d = layer_texel(buf,w,h,x+1,y+1)
+    let result: [f32;4] = [0.0f32;4]
+    for i in 0..4u64 {
+        let top = a[i]+(b[i]-a[i])*fx
+        let bottom = c[i]+(d[i]-c[i])*fx
+        result[i] = top+(bottom-top)*fy
+    }
+    result
+}
+
+/// Apply the CPU shutter to a row-major, premultiplied RGBA layer.
+/// The origin positions the layer in device pixels. Invalid extents leave it intact.
+pub fn LayerMotionBlurDraw.apply_motion_blur_f32(d: LayerMotionBlurDraw,
+    mut buf: Vec<[f32;4]>, w: u32, h: u32, origin: Point) {
+    let size = w.to_u64()*h.to_u64()
+    if size == 0 || size > buf.len() { return }
+    let output = Vec.with_capacity<[f32;4]>(size)
+    for y in 0..h.to_u64() {
+        let ly = y.to_f32()+0.5
+        for x in 0..w.to_u64() {
+            let lx = x.to_f32()+0.5
+            let v = d.velocity_at(.{ x:origin.x+lx,y:origin.y+ly })
+            // The CPU path measures the rounded, radius-limited vector again.
+            let taps = shutter_taps(shutter_length(v))
+            if taps == 1 {
+                output.push(buf[y*w.to_u64()+x])
+                continue
+            }
+            let inv = 1.0f32/taps.to_f32()
+            let acc: [f32;4] = [0.0f32;4]
+            let total = 0.0f32
+            for k in 0..taps.to_u64() {
+                let t = (k.to_f32()+0.5)*inv-0.5
+                let pixel = layer_bilinear(buf,w,h,lx-t*v.x,ly-t*v.y)
+                let weight = shutter_weight(d.smooth,t)
+                for i in 0..4u64 { acc[i] += pixel[i]*weight }
+                total += weight
+            }
+            let scale = 1.0f32/std.num.max(total,0.0001)
+            for i in 0..4u64 { acc[i] *= scale }
+            output.push(acc)
+        }
+    }
+    std.mem.swap(mut buf,mut output)
+}
+
+// Rune 4db55851, rune-ref/src/blend.rs.
+@derive(Copy)
+pub enum Separable { Multiply, Screen, Overlay, SoftLight }
+
+priv fn separable_channel(mode: Separable, s: f32, b: f32) -> f32 {
+    if mode is .Multiply { return b*s }
+    if mode is .Screen { return b+s-b*s }
+    if mode is .Overlay {
+        if b <= 0.5 { return 2.0*b*s }
+        return 1.0-2.0*(1.0-b)*(1.0-s)
+    }
+    if s <= 0.5 { return b-(1.0-2.0*s)*b*(1.0-b) }
+    let d = if b <= 0.25 { ((16.0*b-12.0)*b+4.0)*b } else { b.sqrt() }
+    b+(2.0*s-1.0)*(d-b)
+}
+
+/// Reference source-over blend in the caller's working color space.
+/// Both pixels are premultiplied RGBA. Normalize additive light first.
+pub fn Separable.composite(mode: Separable, src: [f32;4], dst: [f32;4]) -> [f32;4] {
+    let sa = src[3]
+    let da = dst[3]
+    let result: [f32;4] = [0.0f32;4]
+    for i in 0..3u64 {
+        let s = if sa > 0.0 { src[i]/sa } else { 0.0f32 }
+        let b = if da > 0.0 { dst[i]/da } else { 0.0f32 }
+        result[i] = src[i]*(1.0-da)+sa*da*separable_channel(mode,s,b)+dst[i]*(1.0-sa)
+    }
+    result[3] = sa+da*(1.0-sa)
+    result
+}
+
+// Rune 4db55851, rune-paint/src/effects_pod.rs and
+// rune-cpu-boot/src/software_fx/filters.rs, MIT copyright 2026 Anomaly.
+@derive(Copy)
+pub struct ScrollFadeBlurEdge {
+    pub strip_width_px: f32 = 0.0
+    pub sigma_edge_px: f32 = 0.0
+}
+
+pub fn ScrollFadeBlurEdge.is_active(e: ScrollFadeBlurEdge) -> bool {
+    e.strip_width_px.is_finite() && e.strip_width_px > 0.0 &&
+        e.sigma_edge_px.is_finite() && e.sigma_edge_px > 0.001
+}
+
+@derive(Copy)
+pub struct LayerScrollFadeBlurDraw {
+    priv clip: [f32;4]
+    priv edges: [ScrollFadeBlurEdge;4]
+}
+
+/// Clip coordinates and edges are ordered left, top, right, bottom in device pixels.
+pub fn LayerScrollFadeBlurDraw.new(clip: [f32;4], edges: [ScrollFadeBlurEdge;4]) -> Option<LayerScrollFadeBlurDraw> {
+    let d = LayerScrollFadeBlurDraw { clip,edges }
+    let active = false
+    for i in 0..4u64 {
+        d.clip[i] = shutter_clean(clip[i])
+        if edges[i].is_active() {
+            d.edges[i].sigma_edge_px = std.num.min(edges[i].sigma_edge_px,64.0)
+            active = true
+        } else { d.edges[i] = ScrollFadeBlurEdge {} }
+    }
+    if !active || d.clip[2] <= d.clip[0] || d.clip[3] <= d.clip[1] { return .None }
+    .Some(d)
+}
+
+pub fn LayerScrollFadeBlurDraw.translate(mut d: LayerScrollFadeBlurDraw, dx: f32, dy: f32) {
+    d.clip[0] += dx
+    d.clip[1] += dy
+    d.clip[2] += dx
+    d.clip[3] += dy
+}
+
+pub fn LayerScrollFadeBlurDraw.eval_sigma(d: LayerScrollFadeBlurDraw, edge: u64, pos: Point) -> f32 {
+    if edge >= 4 || !d.edges[edge].is_active() { return 0.0 }
+    let e = d.edges[edge]
+    let inward = if edge == 0 { pos.x-d.clip[0] } else if edge == 1 { pos.y-d.clip[1] }
+        else if edge == 2 { d.clip[2]-pos.x } else { d.clip[3]-pos.y }
+    let t = std.num.clamp(1.0-inward/e.strip_width_px,0.0,1.0)
+    e.sigma_edge_px*t*t
+}
+
+// Unlike motion blur, restrict progressive blur taps to visible pixel centers.
+@derive(Copy)
+priv struct FadeSampler {
+    priv w: u32
+    priv h: u32
+    priv limits: [f32;4]
+}
+
+priv fn FadeSampler.sample(s: FadeSampler, pixels: Vec<[f32;4]>, x: f32, y: f32) -> [f32;4] {
+    layer_bilinear(pixels,s.w,s.h,std.num.clamp(x,s.limits[0],s.limits[2]),
+        std.num.clamp(y,s.limits[1],s.limits[3]))
+}
+
+priv fn FadeSampler.gaussian(s: FadeSampler, pixels: Vec<[f32;4]>, x: f32, y: f32,
+    horizontal: bool, sigma: f32) -> [f32;4] {
+    let acc = s.sample(pixels,x,y)
+    if sigma <= 0.05 { return acc }
+    let radius = (3.0*sigma).ceil()
+    let step = std.num.max(radius/96.0,1.0)
+    let factor = 0.5f32/(sigma*sigma)
+    let total = 1.0f32
+    for k in 0..48u64 {
+        let first = (k.to_f32()*2.0+1.0)*step
+        if first > radius { break }
+        let second = first+step
+        let a = (-(first*first)*factor).to_f64().exp().to_f32()
+        let b = if second <= radius { (-(second*second)*factor).to_f64().exp().to_f32() } else { 0.0f32 }
+        let weight = a+b
+        let offset = first+step*(b/std.num.max(weight,0.00000001))
+        let dx = if horizontal { offset } else { 0.0f32 }
+        let dy = if horizontal { 0.0f32 } else { offset }
+        let left = s.sample(pixels,x-dx,y-dy)
+        let right = s.sample(pixels,x+dx,y+dy)
+        for i in 0..4u64 { acc[i] += (right[i]+left[i])*weight }
+        total += 2.0*weight
+    }
+    let scale = 1.0f32/total
+    for i in 0..4u64 { acc[i] *= scale }
+    acc
+}
+
+priv fn fade_splits(lo: f32, hi: f32, first: ScrollFadeBlurEdge, last: ScrollFadeBlurEdge) -> (f32,f32) {
+    let a = lo.floor()
+    let b = hi.ceil()
+    if first.is_active() {
+        let limit = if last.is_active() { std.num.clamp((lo+(hi-lo)*0.5).round(),a,b) } else { b }
+        a = std.num.clamp((lo+first.strip_width_px).ceil(),a,limit)
+    }
+    if last.is_active() { b = std.num.clamp((hi-last.strip_width_px).floor(),a,b) }
+    (a,b)
+}
+
+/// Apply the two CPU passes to a premultiplied layer. Top and bottom own the
+/// corners. Side strips read padding across those rows from the original layer.
+pub fn LayerScrollFadeBlurDraw.apply_scroll_fade_blur_f32(d: LayerScrollFadeBlurDraw,
+    mut buf: Vec<[f32;4]>, w: u32, h: u32, origin: Point) {
+    if w == 0 || h == 0 || buf.len() < w.to_u64()*h.to_u64() { return }
+    if !origin.x.is_finite() || !origin.y.is_finite() { return }
+    let c = d.clip
+    for v in c { if !v.is_finite() { return } }
+    if c[2] <= c[0] || c[3] <= c[1] { return }
+    let (top,bottom) = fade_splits(c[1],c[3],d.edges[1],d.edges[3])
+    let (left,right) = fade_splits(c[0],c[2],d.edges[0],d.edges[2])
+    let width = w.to_f32()
+    let height = h.to_f32()
+    let lo_x = std.num.clamp(c[0]-origin.x+0.5,0.5,width-0.5)
+    let lo_y = std.num.clamp(c[1]-origin.y+0.5,0.5,height-0.5)
+    let s = FadeSampler { w,h,limits:[lo_x,lo_y,
+        std.num.clamp(c[2]-origin.x-0.5,lo_x,width-0.5),
+        std.num.clamp(c[3]-origin.y-0.5,lo_y,height-0.5)] }
+    let source = buf.clone()
+    let temp = source.clone()
+    for edge in [1u64,3,0,2] {
+        if !d.edges[edge].is_active() { continue }
+        let side = edge == 0 || edge == 2
+        let x0 = if edge == 2 { right } else { c[0].floor() }
+        let x1 = if edge == 0 { left } else { c[2].ceil() }
+        let y0 = if edge == 1 { c[1].floor() } else if side { top } else { bottom }
+        let y1 = if edge == 3 { c[3].ceil() } else if side { bottom } else { top }
+        if x0 >= x1 || y0 >= y1 { continue }
+        let start = std.num.clamp((x0-origin.x).floor(),0.0,width).to_u64()
+        let end = std.num.clamp((x1-origin.x).ceil(),0.0,width).to_u64()
+        let first = std.num.clamp((y0-origin.y).floor(),0.0,height).to_u64()
+        let last = std.num.clamp((y1-origin.y).ceil(),0.0,height).to_u64()
+        if start >= end || first >= last { continue }
+        let pad = if side { (3.0*d.edges[edge].sigma_edge_px).ceil().to_u64() } else { 0u64 }
+        let padded = std.num.max(first,pad)-pad
+        for y in padded..std.num.min(last+pad,h.to_u64()) {
+            let ly = y.to_f32()+0.5
+            for x in start..end {
+                let lx = x.to_f32()+0.5
+                let sigma = d.eval_sigma(edge,.{ x:origin.x+lx,y:origin.y+ly })
+                temp[y*w.to_u64()+x] = s.gaussian(source,lx,ly,side,sigma)
+            }
+        }
+        for y in first..last {
+            let ly = y.to_f32()+0.5
+            for x in start..end {
+                let lx = x.to_f32()+0.5
+                let sigma = d.eval_sigma(edge,.{ x:origin.x+lx,y:origin.y+ly })
+                buf[y*w.to_u64()+x] = s.gaussian(temp,lx,ly,!side,sigma)
+            }
+        }
+    }
+}
+
+// Rune 4db55851, rune-light/src/resolve.rs and shaders/composite.wgsl.
+// Inputs and outputs here are linear. The target handles sRGB encoding.
+@derive(Copy)
+pub enum ResolveMode { Sdr, Headroom(f32), Linear }
+
+@derive(Copy, Eq)
+pub enum OutputAlpha { Opaque, Premultiplied }
+
+@derive(Copy)
+pub struct OutputResolve {
+    pub mode: ResolveMode = .Sdr
+    pub alpha: OutputAlpha = .Opaque
+}
+
+pub fn ResolveMode.sanitized(mode: ResolveMode) -> ResolveMode {
+    if mode is .Headroom(h) && (!h.is_finite() || h <= 1.0) { return .Sdr }
+    mode
+}
+
+pub fn OutputResolve.sdr() -> OutputResolve { OutputResolve {} }
+pub fn OutputResolve.linear() -> OutputResolve { OutputResolve { mode:.Linear } }
+pub fn OutputResolve.headroom(h: f32) -> OutputResolve {
+    OutputResolve { mode:ResolveMode.Headroom(h).sanitized() }
+}
+
+pub fn OutputResolve.with_alpha(r: OutputResolve, alpha: OutputAlpha) -> OutputResolve {
+    OutputResolve { mode:r.mode,alpha }
+}
+
+/// Only RGBA16Float and RGBA32Float support extended linear output.
+pub fn OutputResolve.effective_for(r: OutputResolve, float_target: bool) -> OutputResolve {
+    if !float_target { return OutputResolve { alpha:r.alpha } }
+    OutputResolve { mode:r.mode.sanitized(),alpha:r.alpha }
+}
+
+priv fn light_shoulder(value: f32, h: f32) -> f32 {
+    let knee = 0.8f32*h
+    let span = std.num.max(h-knee,0.000001)
+    let over = std.num.max(value-knee,0.0)
+    std.num.min(value,knee)+span*(1.0-(-over/span).to_f64().exp().to_f32())
+}
+
+/// Resolve lit surface and text samples after shading. Air radiance is additive
+/// and can remain visible even where surface and text have zero coverage.
+pub fn OutputResolve.composite(r: OutputResolve, surface: [f32;4], text: [f32;4],
+    air: [f32;3], exposure: f32, float_target: bool) -> [f32;4] {
+    let target = r.effective_for(float_target)
+    let preserve = target.alpha == .Premultiplied
+    let base_a = if preserve { std.num.clamp(surface[3],0.0,1.0) } else { 1.0f32 }
+    let text_a = if preserve { std.num.clamp(text[3],0.0,1.0) } else { text[3] }
+    let limit = if target.mode is .Headroom(h) { h } else { 1.0f32 }
+    let result: [f32;4] = [0.0f32;4]
+    for i in 0..3u64 {
+        let color = surface[i]*(1.0-text_a)+text[i]+air[i]*(1.0-0.6*text_a)
+        let value = color*exposure
+        result[i] = if target.mode is .Linear { value } else { light_shoulder(value,limit) }
+    }
+    result[3] = if preserve { base_a+text_a*(1.0-base_a) } else { 1.0f32 }
+    result
+}
+
+// Rune 4db55851, rune-cpu-boot/src/software_fx/blend.rs. Keep alpha
+// linear through the BGRA8 transfer and round bytes to nearest even.
+priv fn encode_bgra_linear(c: [f32;4]) -> [u8;4] {
+    [box_step(srgb_unit(c[2])*255.0).to_u8(),box_step(srgb_unit(c[1])*255.0).to_u8(),
+        box_step(srgb_unit(c[0])*255.0).to_u8(),box_step(c[3]*255.0).to_u8()]
+}
+
+/// Source-over a premultiplied linear RGBA color onto a BGRA8 sRGB row.
+/// A partial pixel at the end of the row is left untouched.
+pub fn over_row_linear(mut row: [u8], color: [f32;4]) {
+    let s: [f32;4] = [0.0f32;4]
+    for i in 0..4u64 {
+        if color[i].is_finite() { s[i] = std.num.clamp(color[i],0.0,1.0) }
+    }
+    if s[0] == 0.0 && s[1] == 0.0 && s[2] == 0.0 && s[3] == 0.0 { return }
+    let keep = 1.0f32-s[3]
+    let pixel = encode_bgra_linear(s)
+    for i in 0..(row.len()/4) {
+        let at = i*4
+        if keep > 0.0 {
+            pixel = encode_bgra_linear([
+                s[0]+decode_srgb(row[at+2].to_u32())*keep,
+                s[1]+decode_srgb(row[at+1].to_u32())*keep,
+                s[2]+decode_srgb(row[at].to_u32())*keep,
+                s[3]+row[at+3].to_f32()*(1.0/255.0)*keep])
+        }
+        for channel in 0..4u64 { row[at+channel] = pixel[channel] }
+    }
+}
+
+// Rune 4db55851, rune-light/src/prim.rs and cpu.rs, analytic occluders.
+@derive(Copy)
+pub struct Prim {
+    priv bounds: Rect
+    priv corners: [f32;4] = [0.0f32;4]
+    priv bottom: f32 = 0.0
+    priv top: f32 = 0.0
+    priv casts: bool = false
+    priv annulus: bool = false
+    priv polygon: bool = false
+}
+
+pub fn Prim.rect(x: f32, y: f32, w: f32, h: f32) -> Prim {
+    Prim { bounds:Rect.new(x,y,w,h) }
+}
+
+pub fn Prim.radii(p: Prim, radii: [f32;4]) -> Prim {
+    let result = p
+    result.corners = radii
+    result
+}
+
+pub fn Prim.radius(p: Prim, radius: f32) -> Prim { p.radii([radius;4]) }
+
+pub fn Prim.circle(x: f32, y: f32, radius: f32) -> Prim {
+    let diameter = radius*2.0
+    if !x.is_finite() || !y.is_finite() || radius <= 0.0 || !diameter.is_finite() {
+        return Prim.rect(0.0,0.0,0.0,0.0)
+    }
+    Prim.rect(x-radius,y-radius,diameter,diameter).radius(radius)
+}
+
+pub fn Prim.ring(x: f32, y: f32, inner: f32, outer: f32) -> Prim {
+    let hole = std.num.max(shutter_clean(inner),0.0)
+    let result = Prim.circle(x,y,outer)
+    if result.bounds.is_empty() || hole >= outer {
+        return Prim { bounds:Rect.new(0.0,0.0,0.0,0.0),annulus:true }
+    }
+    if hole == 0.0 { return result }
+    result.annulus = true
+    result.corners = [outer,hole,0.0,0.0]
+    result
+}
+
+pub fn Prim.on(p: Prim, z: f32) -> Prim {
+    let result = p
+    result.bottom = z
+    result.top = z
+    result
+}
+
+pub fn Prim.raised(p: Prim, height: f32) -> Prim {
+    let result = p
+    result.top = p.bottom+height
+    result.casts = height > 0.0
+    result
+}
+
+pub fn Prim.floating(p: Prim, bottom: f32, top: f32) -> Prim {
+    let result = p
+    result.bottom = bottom
+    result.top = top
+    result.casts = true
+    result
+}
+
+priv fn light_distance(p: Prim, x: f32, y: f32, edges: [[f32;4]]) -> f32 {
+    if p.polygon { return polygon_distance(edges,p.corners[0],p.corners[1],x,y) }
+    let w = p.bounds.w*0.5
+    let h = p.bounds.h*0.5
+    let dx = x-p.bounds.x-w
+    let dy = y-p.bounds.y-h
+    if p.annulus {
+        let outer = p.corners[0]
+        let inner = p.corners[1]
+        if outer <= inner || outer <= 0.0 { return 10000.0 }
+        let d = shutter_length(.{ x:dx,y:dy })
+        return std.num.max(d-outer,inner-d)
+    }
+    let index = if dx > 0.0 { if dy > 0.0 { 2u64 } else { 1u64 } }
+        else if dy > 0.0 { 3u64 } else { 0u64 }
+    let r = p.corners[index]
+    let limit = std.num.min(w,h)
+    if r < 0.0 {
+        // Continuous corner approximation in the shader's local quadrant.
+        let extent = 1.5286648f32*std.num.min(-r,limit)
+        let qx = w-dx.abs()
+        let qy = h-dy.abs()
+        let vx = extent-qx
+        let vy = extent-qy
+        if vx <= 0.0 || vy <= 0.0 { return std.num.max(-qx,-qy) }
+        let u = vy.to_f64().atan2(vx.to_f64()).to_f32()*(8.0/std.f32.TAU)-1.0
+        let u2 = u*u
+        return (vx*vx+vy*vy).sqrt()-extent*(1.1460229+u2*(-0.37573161+u2*(0.30796609-0.07724354*u2)))
+    }
+    let radius = std.num.min(r,limit)
+    let a = dx.abs()-w+radius
+    let b = dy.abs()-h+radius
+    std.num.min(std.num.max(a,b),0.0)+shutter_length(.{ x:std.num.max(a,0.0),y:std.num.max(b,0.0) })-radius
+}
+
+/// Nearest 2D occluder distance and its bottom and top elevations.
+pub fn Prim.field(prims: [Prim], pos: Point, edges: [[f32;4]] = []) -> [f32;3] {
+    let best: [f32;3] = [10000.0,0.0,0.0]
+    for p in prims {
+        if !p.casts { continue }
+        let d = light_distance(p,pos.x,pos.y,edges)
+        if d < best[0] { best = [d,p.bottom,p.top] }
+    }
+    best
+}
+
+priv fn light_slab(d: f32, bottom: f32, top: f32, z: f32) -> f32 {
+    let dz = std.num.max(z-top,bottom-z)
+    shutter_length(.{ x:std.num.max(d,0.0),y:std.num.max(dz,0.0) })+std.num.min(std.num.max(d,dz),0.0)
+}
+
+/// Distance to the union of slabs. The nearest 2D shape can be far above the receiver.
+pub fn Prim.scene_sd(prims: [Prim], q: [f32;3], edges: [[f32;4]] = []) -> f32 {
+    let best = 10000.0f32
+    for p in prims {
+        if !p.casts { continue }
+        let d = light_distance(p,q[0],q[1],edges)
+        best = std.num.min(best,light_slab(d,p.bottom,p.top,q[2]))
+    }
+    best
+}
+
+@derive(Copy)
+pub struct Light {
+    pub pos: [f32;4]
+    pub color: [f32;4] = [1.0,1.0,1.0,2400.0]
+    pub axis: [f32;4] = [0.0,0.0,-1.0,0.0]
+    pub extra: [f32;4] = [0.0,0.0,1.0,1.0]
+}
+
+pub fn Light.point(x: f32, y: f32, z: f32) -> Light { Light { pos:[x,y,z,12.0] } }
+
+pub fn Light.radius(light: Light, radius: f32) -> Light {
+    let result = light
+    result.pos[3] = radius
+    result
+}
+
+pub fn Light.softness(light: Light, softness: f32) -> Light {
+    let result = light
+    result.extra[3] = softness
+    result
+}
+
+/// Soft shadow visibility over the analytic field. Widen before subtracting
+/// opposite large positions so the ray still has a finite direction.
+pub fn Light.estimate(light: Light, prims: [Prim], receiver: [f32;3], edges: [[f32;4]] = []) -> f32 {
+    let radius = light.pos[3].to_f64()*light.extra[3].to_f64()
+    let x = light.pos[0].to_f64()-receiver[0].to_f64()
+    let y = light.pos[1].to_f64()-receiver[1].to_f64()
+    let z = light.pos[2].to_f64()-receiver[2].to_f64()
+    let distance = (x*x+y*y+z*z).sqrt()
+    if distance == 0.0 || !distance.is_finite() || !radius.is_finite() { return 1.0 }
+    let dx = (x/distance).to_f32()
+    let dy = (y/distance).to_f32()
+    let dz = (z/distance).to_f32()
+    let theta = std.num.max((radius/distance).to_f32(),0.001)
+    let highest = 0.0f32
+    for p in prims { if p.casts { highest = std.num.max(highest,p.top) } }
+    let t = 0.75f32
+    let visibility = 1.0f32
+    let previous = 10000000000.0f32
+    for _ in 0..64 {
+        if t.to_f64() >= distance-radius { break }
+        let height = receiver[2]+dz*t
+        if dz >= 0.0 && height > highest+0.5 { break }
+        let sample = Prim.field(prims,.{ x:receiver[0]+dx*t,y:receiver[1]+dy*t },edges)
+        let h = light_slab(sample[0],sample[1],sample[2],height)
+        if !h.is_finite() {
+            if h < 0.0 { visibility = -1.0 }
+            break
+        }
+        if h <= 0.0 {
+            visibility = std.num.min(visibility,h/(t*theta))
+        } else {
+            let offset = h*h/(2.0*previous)
+            let gap = std.num.max(h*h-offset*offset,0.0).sqrt()
+            visibility = std.num.min(visibility,gap/(std.num.max(t-offset,0.001)*theta))
+        }
+        previous = std.num.max(h,0.001)
+        if visibility <= -1.0 { break }
+        let next = t+std.num.clamp(h.abs(),0.6+t*0.012,96.0)
+        if !next.is_finite() || next <= t { break }
+        t = next
+    }
+    let k = std.num.clamp(0.5+0.5*visibility,0.0,1.0)
+    k*k*(3.0-2.0*k)
+}
+
+// Rune 4db55851, rune-light/src/poly.rs. Each Prim retains an edge range,
+// so a missing or cleared buffer never turns a polygon into its bounding box.
+pub struct PolygonBuffer {
+    priv segments: Vec<[f32;4]> = []
+}
+
+pub fn PolygonBuffer.new() -> PolygonBuffer { PolygonBuffer {} }
+pub fn PolygonBuffer.len(b: PolygonBuffer) -> u64 { b.segments.len() }
+pub fn PolygonBuffer.is_empty(b: PolygonBuffer) -> bool { b.segments.is_empty() }
+pub fn PolygonBuffer.clear(mut b: PolygonBuffer) { b.segments.clear() }
+pub fn PolygonBuffer.edges(b: PolygonBuffer) -> [[f32;4]] { b.segments.view_of() }
+
+priv fn append_light_contour(mut b: PolygonBuffer, points: [Point]) -> bool {
+    if points.len() < 3 { return true }
+    for p in points { if !p.x.is_finite() || !p.y.is_finite() { return true } }
+    let start = b.len()
+    let previous = points[0]
+    for i in 1..(points.len()+1) {
+        let p = if i == points.len() { points[0] } else { points[i] }
+        if p.x == previous.x && p.y == previous.y { continue }
+        if b.len() >= 16777216 { return false }
+        b.segments.push([previous.x,previous.y,p.x,p.y])
+        previous = p
+    }
+    if b.len()-start < 3 { b.segments.truncate(start) }
+    true
+}
+
+priv fn finish_light_polygon(mut b: PolygonBuffer, start: u64, valid: bool) -> Prim {
+    let empty = Prim { bounds:Rect.new(0.0,0.0,0.0,0.0),polygon:true }
+    if !valid || b.len()-start < 3 { b.segments.truncate(start); return empty }
+    let x0 = b.segments[start][0]
+    let y0 = b.segments[start][1]
+    let x1 = x0
+    let y1 = y0
+    for i in start..b.len() {
+        let e = b.segments[i]
+        x0 = std.num.min(x0,e[0])
+        y0 = std.num.min(y0,e[1])
+        x1 = std.num.max(x1,e[0])
+        y1 = std.num.max(y1,e[1])
+    }
+    let w = x1-x0
+    let h = y1-y0
+    if !w.is_finite() || !h.is_finite() { b.segments.truncate(start); return empty }
+    Prim { bounds:Rect.new(x0,y0,w,h),polygon:true,
+        corners:[start.to_f32(),(b.len()-start).to_f32(),0.0,0.0] }
+}
+
+pub fn PolygonBuffer.push_polygon(mut b: PolygonBuffer, points: [Point]) -> Prim {
+    let start = b.len()
+    let valid = append_light_contour(mut b,points)
+    finish_light_polygon(mut b,start,valid)
+}
+
+/// Even-odd contours support holes regardless of winding direction.
+pub fn PolygonBuffer.push_contours(mut b: PolygonBuffer, contours: [Vec<Point>]) -> Prim {
+    let start = b.len()
+    for points in contours {
+        if !append_light_contour(mut b,points) { return finish_light_polygon(mut b,start,false) }
+    }
+    finish_light_polygon(mut b,start,true)
+}
+
+priv fn polygon_distance(edges: [[f32;4]], first: f32, size: f32, x: f32, y: f32) -> f32 {
+    let total = std.num.min(edges.len(),16777216u64)
+    if !first.is_finite() || !size.is_finite() || first < 0.0 || size < 3.0 ||
+        first > total.to_f32() || size > total.to_f32() { return 10000.0 }
+    let start = (first+0.5).to_u64()
+    let count = (size+0.5).to_u64()
+    if start+count > total { return 10000.0 }
+    let best = 100000000000000000000.0f32
+    let sign = 1.0f32
+    for i in start..(start+count) {
+        let e = edges[i]
+        let dx = e[2]-e[0]
+        let dy = e[3]-e[1]
+        let wx = x-e[0]
+        let wy = y-e[1]
+        let length2 = std.num.max(dx*dx+dy*dy,0.000000000001)
+        let t = std.num.clamp((wx*dx+wy*dy)/length2,0.0,1.0)
+        let vx = wx-dx*t
+        let vy = wy-dy*t
+        let distance2 = vx*vx+vy*vy
+        if distance2 < best { best = distance2 }
+        let a = y >= e[1]
+        let b = y < e[3]
+        let c = dx*wy > dy*wx
+        if (a && b && c) || (!a && !b && !c) { sign = -sign }
+    }
+    sign*best.sqrt()
+}

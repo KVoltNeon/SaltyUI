@@ -1,0 +1,186 @@
+namespace salty
+
+// Adapted from rune-speech fake_tests.rs and machine_tests.rs at 4db55851.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+test "speech voice loading and word callbacks retain byte boundaries" {
+    let s = FakeSpeech {}
+    assert s.voices_loaded && s.voices().is_empty()
+    s.voices_loaded = false
+    s.set_voices([])
+    assert s.voices_loaded && s.voices().is_empty()
+    s.voices_loaded = false
+    s.refresh_voices()
+    assert s.voices_loaded
+    s.set_voices([SpeechVoice { id:"en-us-1",name:"Alex",language:"en-US",quality:.Enhanced,is_default:true }])
+    assert s.voices()[0].name == "Alex"
+    let loaded = s.take_events()
+    assert loaded.len() == 3 && loaded[2] is .VoicesChanged
+    let id = s.speak("Hello 😀 world",.{ voice:"en-us-1",rate:1.25,pitch:1.1,volume:0.8 })
+    assert s.state() == .Speaking && s.spoken()[0].options.voice == "en-us-1"
+    assert s.step_word() == .Some(SpeechRange { start:0,end:5 })
+    assert s.step_word() == .Some(SpeechRange { start:6,end:10 })
+    s.pause()
+    assert s.state() == .Paused
+    s.resume()
+    assert s.emit_word_utf16(9,5) && s.active_word() == .Some(SpeechRange { start:11,end:16 })
+    assert s.emit_sentence(0,99) && s.active_sentence() == .Some(SpeechRange { start:0,end:16 })
+    assert s.step_word() == .Some(SpeechRange { start:11,end:16 })
+    assert s.step_word().is_none()
+    assert s.finish_active() && s.state() == .Idle
+    assert s.active_word().is_none() && s.active_sentence().is_none()
+    let events = s.take_events()
+    assert events.len() == 9 && events[0] is .Started(first) && first == id
+    assert events[3] is .Paused(_) && events[4] is .Resumed(_) && events[8] is .Finished(_)
+}
+
+test "speech cancellation advances past blanks and replacement cancels in order" {
+    let s = FakeSpeech {}
+    let a = s.enqueue("A")
+    let b = s.enqueue("B")
+    let blank = s.enqueue(" \t\n")
+    let c = s.enqueue("C")
+    assert s.cancel(b) && !s.cancel(b) && s.queued_count() == 2
+    assert s.cancel(a) && s.active_utterance() == .Some(c)
+    let d = s.enqueue("D")
+    let e = s.speak("E")
+    let events = s.take_events()
+    assert events.len() == 5 && s.stop_count() == 2 && s.active_utterance() == .Some(e)
+    assert events[0] is .Cancelled(i) && i == b
+    assert events[1] is .Cancelled(j) && j == a
+    assert events[2] is .Finished(k) && k == blank
+    assert events[3] is .Cancelled(l) && l == c
+    assert events[4] is .Cancelled(m) && m == d
+    s.stop()
+    assert s.state() == .Idle && !s.finish_active()
+}
+
+test "speech interruption needs resume and failures drain unavailable work" {
+    let s = FakeSpeech {}
+    let _ = s.speak("one",.{ rate:8.0,pitch:0.1,volume:-1.0 })
+    let spoken = s.spoken()
+    assert spoken[0].options.rate == 4.0 && spoken[0].options.pitch == 0.5
+    assert spoken[0].options.volume == 0.0 && spoken[0].options.audio_session == .DuckOthers
+    assert s.interrupt_active()
+    s.pause()
+    assert s.state() == .Interrupted
+    s.resume()
+    s.resume()
+    let b = s.enqueue("two")
+    let c = s.enqueue("three")
+    assert s.fail_active(.Backend("error")) && s.active_utterance() == .Some(b)
+    s.available = false
+    assert s.finish_active() && s.state() == .Idle
+    let events = s.take_events()
+    assert events.len() == 5 && events[0] is .Interrupted(_) && events[1] is .Resumed(_)
+    assert events[2] is .Failed(_,.Backend(_)) && events[3] is .Finished(_)
+    assert events[4] is .Failed(id,.Unavailable(_)) && id == c
+    assert s.spoken().len() == 2 && s.take_events().is_empty()
+}
+
+test "speech prioritizes lifecycle events and ignores split UTF8" {
+    let s = FakeSpeech {}
+    let _ = s.speak("😀 don't re-enter")
+    assert s.emit_started() && s.emit_started()
+    assert s.emit_word(1,4) && s.active_word().is_none()
+    assert s.emit_word_utf16(0,1) && s.active_word() == .Some(SpeechRange { start:0,end:4 })
+    assert s.emit_word_utf16(1,1) && s.active_word() == .Some(SpeechRange { start:0,end:4 })
+    assert s.step_word() == .Some(SpeechRange { start:0,end:4 })
+    assert s.step_word() == .Some(SpeechRange { start:5,end:10 })
+    assert s.step_word() == .Some(SpeechRange { start:11,end:19 })
+    for _ in 0..300 { assert s.emit_word(0,4) }
+    assert s.finish_active()
+    let events = s.take_events()
+    assert events.len() == 256 && events[0] is .Started(_) && events[255] is .Finished(_)
+    let _ = s.speak("active")
+    let _ = s.enqueue(std.text.repeat("x",1048577))
+    assert s.state() == .Speaking && s.queued_count() == 0
+    assert s.take_events()[0] is .Failed(_,.InvalidInput(_))
+}
+
+test "speech UTF16 boundaries follow the active queued voice and text" {
+    let s = FakeSpeech {}
+    let a = s.enqueue("a😀b",.{ voice:"en",language:"en-US" })
+    let b = s.enqueue("世界",.{ voice:"zh",language:"zh-CN" })
+    assert s.emit_word_utf16(2,0) && s.active_word() == .Some(SpeechRange { start:1,end:1 })
+    assert s.emit_word_utf16(2,1) && s.active_word() == .Some(SpeechRange { start:1,end:5 })
+    assert s.emit_word_utf16(1,std.u64.MAX) && s.active_word() == .Some(SpeechRange { start:1,end:6 })
+    assert s.cancel(a) && s.active_utterance() == .Some(b)
+    let spoken = s.spoken()
+    assert spoken[1].options.voice == "zh" && spoken[1].options.language == "zh-CN"
+    assert s.emit_word_utf16(1,1) && s.active_word() == .Some(SpeechRange { start:3,end:6 })
+    assert s.emit_word_utf16(std.u64.MAX,1) && s.active_word() == .Some(SpeechRange { start:6,end:6 })
+    s.stop()
+    assert !s.emit_word_utf16(0,1)
+}
+
+test "speech cancels in FIFO order across older and newly enqueued requests" {
+    let s = FakeSpeech {}
+    let a = s.enqueue("a")
+    let b = s.enqueue("b")
+    let c = s.enqueue("c")
+    let d = s.enqueue("d")
+    assert s.finish_active() && s.active_utterance() == .Some(b)
+    let e = s.enqueue("e")
+    let f = s.enqueue("f")
+    assert s.queued_count() == 4
+    assert s.cancel(c) && s.cancel(f) && s.queued_count() == 2
+    s.stop()
+    assert s.queued_count() == 0 && s.stop_count() == 1
+    let events = s.take_events()
+    assert events.len() == 6
+    assert events[0] is .Finished(first) && first == a
+    assert events[1] is .Cancelled(second) && second == c
+    assert events[2] is .Cancelled(third) && third == f
+    assert events[3] is .Cancelled(fourth) && fourth == b
+    assert events[4] is .Cancelled(fifth) && fifth == d
+    assert events[5] is .Cancelled(sixth) && sixth == e
+}
+
+test "paused and interrupted speech stays active until cancelled and resets ranges" {
+    let s = FakeSpeech {}
+    assert !s.is_active() && !s.is_speaking()
+    let a = s.speak("first")
+    let b = s.enqueue("second",.{ voice:"manual",language:"fr-FR" })
+    assert s.emit_word(0,5) && s.emit_sentence(0,5)
+    s.pause()
+    assert s.is_active() && s.is_paused() && !s.is_speaking()
+    assert s.cancel(a) && !s.cancel(a)
+    assert s.active_utterance() == .Some(b) && s.is_speaking()
+    assert s.active_word().is_none() && s.active_sentence().is_none()
+    assert s.interrupt_active() && s.is_interrupted() && s.is_active()
+    assert !s.is_paused() && !s.is_speaking()
+    assert s.cancel(b) && !s.is_active() && !s.is_interrupted()
+    s.resume()
+    assert s.stop_count() == 2 && s.state() == .Idle
+    let events = s.take_events()
+    assert events.len() == 6 && events[2] is .Paused(_) && events[3] is .Cancelled(_)
+    assert events[4] is .Interrupted(_) && events[5] is .Cancelled(_)
+}
+
+test "voice requests survive catalog replacement and clear on a default utterance" {
+    let s = FakeSpeech {}
+    s.set_voices([SpeechVoice { id:"alice",name:"Alice",language:"en-GB" }])
+    let first = s.speak("first")
+    let next = s.enqueue("next",.{ voice:"alice",language:"en-GB" })
+    s.set_voices([])
+    assert s.cancel(first) && s.active_utterance() == .Some(next)
+    let _ = s.enqueue("default")
+    assert s.finish_active()
+    let spoken = s.spoken()
+    assert spoken[1].options.voice_id() is .Some(id) && id == "alice"
+    assert spoken[1].options.language_tag() is .Some(tag) && tag == "en-GB"
+    assert spoken[2].options.voice_id().is_none() && spoken[2].options.language_tag().is_none()
+}
+
+test "speech request getters and queued synthesis share normalized values" {
+    let opts = SpeechOptions { rate:std.f32.NAN,pitch:3.0,volume:-std.f32.INFINITY,audio_session:.Exclusive }
+    assert opts.rate_value() == 1.0 && opts.pitch_value() == 2.0 && opts.volume_value() == 1.0
+    assert opts.audio_session_policy() == .Exclusive
+    let s = FakeSpeech {}
+    let _ = s.speak("normalized",opts)
+    let spoken = s.spoken()
+    assert spoken[0].options.rate == opts.rate_value()
+    assert spoken[0].options.pitch == opts.pitch_value()
+    assert spoken[0].options.volume == opts.volume_value()
+    assert spoken[0].options.audio_session == opts.audio_session_policy()
+}

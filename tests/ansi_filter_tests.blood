@@ -1,0 +1,76 @@
+namespace salty
+
+// Pinned Rune ansi_log/tests.rs structured line metadata and OSC 8 validation.
+test "ANSI severity uses the first ASCII word and accepts Rune aliases" {
+    assert detect_log_level("2026-12-18T12:34:56.789Z INFO started") == .Some(LogLevel.Info)
+    assert detect_log_level("[12:34:57.001] WARN slow query") == .Some(LogLevel.Warn)
+    assert detect_log_level("ERROR failed at src/main.rs:42:7") == .Some(LogLevel.Error)
+    assert detect_log_level("error_count=0 ok 2WARN INFO3 _ERR") is .None
+    assert detect_log_level("éTrAcE: debug") == .Some(LogLevel.Trace)
+    assert detect_log_level("dbg") == .Some(LogLevel.Debug)
+    assert detect_log_level("DEBUG") == .Some(LogLevel.Debug)
+    assert detect_log_level("Warning") == .Some(LogLevel.Warn)
+    assert detect_log_level("err") == .Some(LogLevel.Error)
+    for word in ["fatal","critical","panic"] {
+        assert detect_log_level(word) == .Some(LogLevel.Fatal)
+    }
+    let levels = [LogLevel.Trace,LogLevel.Debug,LogLevel.Info,LogLevel.Warn,LogLevel.Error,LogLevel.Fatal]
+    for i in 0..levels.len() {
+        assert levels[i].rank() == i && detect_log_level(levels[i].text()) == .Some(levels[i])
+    }
+}
+
+test "ANSI timestamps retain fractions and numeric offsets" {
+    assert detect_timestamp("2026-12-18T12:34:56.789Z INFO started") == .Some((0u64,24u64))
+    assert detect_timestamp("[12:34:57.001] WARN slow query") == .Some((1u64,13u64))
+    assert detect_timestamp(" \t[2026-12-18t12:34:56,5+05:30]") == .Some((3u64,30u64))
+    assert detect_timestamp("12:34:56-0400") == .Some((0u64,13u64))
+    assert detect_timestamp("12:34:56.") == .Some((0u64,8u64))
+    assert detect_timestamp("prefix 12:34:56") is .None
+    assert detect_timestamp("[") is .None
+}
+
+test "ANSI paths use byte ranges, strip punctuation and skip URLs" {
+    let refs = detect_file_paths("ERROR failed at src/main.rs:42:7 (see https://example.com/a.rs)")
+    assert refs.len() == 1
+    assert refs[0] == FilePathSpan { start:16,end:32,path:"src/main.rs",line:.Some(42),column:.Some(7) }
+    assert detect_file_paths(")]}>").is_empty()
+    let paths = detect_file_paths("(src/a.rs:1) [src/b.rs] {src/c.rs} <src/d.rs>")
+    assert paths.len() == 4
+    assert paths[0].path == "src/a.rs" && paths[0].line == .Some(1)
+    assert paths[1].path == "src/b.rs" && paths[1].line is .None
+    assert paths[2].path == "src/c.rs" && paths[2].line is .None
+    assert paths[3].path == "src/d.rs" && paths[3].line is .None
+    let more = detect_file_paths("é 文/a.rs:3. C:\\dir\\a.cs:4294967295 x/a.rs:4294967296 x/.hidden")
+    assert more.len() == 2 && more[0].start == 3 && more[0].end == 13
+    assert more[1].line == .Some(4294967295u32)
+}
+
+priv fn ansi_uri_trial(raw: str) -> Option<str> {
+    let packet: Vec<u8> = [27,93,56,59,59]
+    for i in 0..raw.len() { packet.push(raw.byte(i)) }
+    ansi_osc8(packet.view_of())
+}
+
+test "OSC 8 closes rejected URIs and preserves valid editor links" {
+    let invalid: Vec<u8> = [27,93,56,59,59,97,98,58,255]
+    assert ansi_osc8(invalid.view_of()) == .Some("")
+    assert ansi_osc8(invalid.view_of()[..4]) is .None
+    for uri in [
+        "", "javascript:alert(1)", "JaVaScRiPt:alert(1)", "data:text/html,x", "vbscript:msgbox(1)",
+        " javascript:alert(1)", "   JaVaScRiPt:alert(1)", " data:text/html,<svg onload=alert(1)>",
+        " data:text/html,x", " vbscript:msgbox(1)", "\u{a0}javascript:alert(1)",
+        "\u{2003}data:text/plain,x", "\u{3000}vbscript:msgbox(1)", "\u{a0}https://example.com",
+        "\tjavascript:alert(1)", "\u{1}javascript:alert(1)", "\u{7f}javascript:alert(1)",
+        "\u{85}javascript:alert(1)", "\u{9b}javascript:alert(1)", "\thttps://example.com",
+        "\u{85}https://example.com", "\u{feff}javascript:alert(1)", "java\u{200b}script:alert(1)",
+        "java script:alert(1)", "https://example.com/a b", "   ", "//evil.example/path",
+        "/etc/passwd", "relative/path", ":alert(1)", "1abc:foo", "c:/Windows/System32",
+        "http:", "javascript:", "https://example.com/a\u{2003}b", "https://example.com/\u{9b}"
+    ] { assert ansi_uri_trial(uri) == .Some("") }
+    for uri in [
+        "https://example.com/path?a=1&b=2#frag", "http://example.com", "file:///repo/src/lib.rs",
+        "mailto:user@example.com", "vscode://file/src/lib.rs:10:5", "custom+v1.0-rc:target"
+    ] { assert ansi_uri_trial(uri) == .Some(uri.clone()) }
+    assert ansi_uri_trial(" https://example.com/trimmed ") == .Some("https://example.com/trimmed")
+}

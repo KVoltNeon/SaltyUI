@@ -1,0 +1,209 @@
+namespace salty
+
+// Rune 4db55851, rune-runtime/runtime/input/{touch/hold,long_press,press_run}
+// (MIT, 2026 Anomaly, see NOTICE.md).
+@derive(Copy, Eq)
+pub enum TouchHoldPolicy { DirectTimer, ConfirmingTimer, HostContextMenu }
+
+@derive(Copy, Eq)
+pub enum HoldPointer { Mouse, Touch, Pen }
+
+/// A zero ID means the host did not identify the pointer. Pressure is
+/// normalized on entry, including stationary stylus updates.
+@derive(Copy)
+pub struct HoldSample {
+    pub pointer: HoldPointer
+    pub id: u64 = 0
+    pub pressure: Option<f32> = .None
+}
+
+priv fn hold_pressure(value: Option<f32>) -> Option<f32> {
+    if value is .Some(v) && v.is_finite() {
+        if v <= 0.0 { return .Some(0.0) }
+        return .Some(std.num.min(v,1.0f32))
+    }
+    .None
+}
+
+/// Supply the winning primary contact after hit testing. Clock values are seconds.
+/// Set explicit_target to false for ordinary secondary holds or a nested
+/// payload source that owns the timer ahead of the long press target.
+@derive(Copy)
+pub struct HoldStart {
+    pub origin: Point
+    pub now: f64
+    pub event_time: f64
+    pub pointer: HoldPointer = .Touch
+    pub pointer_id: u64 = 0
+    pub pressure: Option<f32> = .None
+    pub policy: TouchHoldPolicy = .DirectTimer
+    pub explicit_target: bool = true
+    /// Stable Frame input key for commit-time liveness tracking.
+    pub target: u64 = 0
+    pub delay: f64 = 0.0
+    pub runtime_delay: f64 = 0.5
+    pub click_slop: f32 = 4.0
+}
+
+@derive(Copy)
+pub enum HoldEvent {
+    Start(HoldStart), SecondDown(u64), Move(Point), Tick(f64), Confirm(u32), HostHold, Release, Cancel
+}
+
+/// Process cancel_confirm before scheduling a replacement wake or firing.
+/// fire contains the last in-slop position. Consume the click on suppress_click.
+@derive(Copy)
+pub struct HoldEffects {
+    pub cancel_confirm: bool = false
+    pub wake_at: Option<f64> = .None
+    pub confirm: Option<u32> = .None
+    pub sample: Option<HoldSample> = .None
+    pub fire: Option<Point> = .None
+    pub suppress_click: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum HoldPhase { Idle, Armed, Confirming, Fired }
+
+/// Keep one instance per pointer stream across attempts. Feed SecondDown
+/// when another finger joins and Cancel on scroll takeover or host blur.
+pub struct LongPressHold {
+    priv phase: HoldPhase = .Idle
+    priv attempt: u32 = 0
+    priv due: f64 = 0.0
+    priv policy: TouchHoldPolicy = .DirectTimer
+    priv secondary: bool = false
+    priv target: u64 = 0
+    priv sample: HoldSample = .{ pointer: .Touch }
+    priv click_slop: f32 = 4.0
+    priv origin: Point = .{ x: 0.0, y: 0.0 }
+    priv pos: Point = .{ x: 0.0, y: 0.0 }
+}
+
+pub fn LongPressHold.new() -> LongPressHold { LongPressHold {} }
+
+pub fn LongPressHold.deadline(h: LongPressHold) -> Option<f64> {
+    if h.phase == .Armed { .Some(h.due) } else { .None }
+}
+
+/// Call after committing a frame. Only registered, enabled targets survive
+/// a commit. A rejected paint leaves the preceding frame in force.
+pub fn LongPressHold.sync(mut h: LongPressHold, f: Frame) -> HoldEffects {
+    if f.staging || (h.phase != .Armed && h.phase != .Confirming) { return HoldEffects {} }
+    if !f.focused || (!h.secondary && h.target != 0 && !f.order.contains(h.target)) {
+        return h.step(.Cancel)
+    }
+    HoldEffects {}
+}
+
+priv fn hold_due(start: HoldStart, policy: TouchHoldPolicy) -> f64 {
+    let duration = start.runtime_delay
+    if !duration.is_finite() || duration <= 0.0 { duration = 0.5 }
+    if start.explicit_target && start.delay.is_finite() && start.delay > 0.0 {
+        duration = start.delay
+    }
+    if policy == .HostContextMenu && duration < 1.7 { duration = 1.7 }
+    let lag = start.now - start.event_time
+    if policy != .DirectTimer && lag > 0.0 && lag < duration { duration -= lag }
+    start.now + duration
+}
+
+priv fn hold_within_slop(pointer: HoldPointer, dx: f32, dy: f32, click_slop: f32) -> bool {
+    if pointer == .Touch { return dx*dx + dy*dy <= 64.0 }
+    dx.abs() <= click_slop && dy.abs() <= click_slop
+}
+
+// Rune runtime/input/pointer/telemetry::drag_telemetry and
+// long_press::step_mouse_long_press_move retain the last matching sample.
+/// Use for moves with host telemetry. Coordinate-only moves retain the
+/// previous sample. Both paths apply the same drift cancellation.
+pub fn LongPressHold.move_sample(mut h: LongPressHold, at: Point, sample: HoldSample) -> HoldEffects {
+    // A touch move belongs only to its finger. A different finger's
+    // coordinates must not invalidate a pending confirmation.
+    if h.sample.pointer == .Touch && (sample.pointer != .Touch ||
+        (sample.id != 0 && h.sample.id != 0 && sample.id != h.sample.id)) { return HoldEffects {} }
+    let effect = h.step(.Move(at))
+    if (h.phase == .Armed || h.phase == .Confirming) && sample.pointer == h.sample.pointer &&
+        (sample.id == 0 || h.sample.id == 0 || sample.id == h.sample.id) {
+        if sample.id != 0 { h.sample.id = sample.id }
+        h.sample.pressure = hold_pressure(sample.pressure)
+    }
+    effect
+}
+
+/// For ordinary touch holds resolve the target at the original down point
+/// when the timer, confirmation or host menu arrives. Pass false if neither
+/// a secondary action nor a payload can take the hold. A tap then survives.
+pub fn LongPressHold.step(mut h: LongPressHold, event: HoldEvent, has_target: bool = true) -> HoldEffects {
+    let confirming = h.phase == .Confirming
+    let pending = confirming || h.phase == .Armed
+    match event {
+        .Start(s) => {
+            h.sample = HoldSample { pointer:s.pointer,id:s.pointer_id,pressure:hold_pressure(s.pressure) }
+            h.secondary = s.pointer == .Touch && !s.explicit_target
+            h.target = s.target
+            h.policy = s.policy
+            if s.pointer != .Touch {
+                h.policy = .DirectTimer
+            } else if s.explicit_target && s.policy == .HostContextMenu {
+                h.policy = .ConfirmingTimer
+            }
+            if h.attempt == 4294967295u32 { h.attempt = 0 } else { h.attempt += 1 }
+            h.origin = s.origin
+            h.pos = s.origin
+            h.click_slop = s.click_slop
+            h.due = hold_due(s,h.policy)
+            h.phase = .Armed
+            return HoldEffects { cancel_confirm: confirming, wake_at: .Some(h.due) }
+        }
+        .SecondDown(id) => {
+            // Rune touch_machine::SecondDown cancels pending recognition
+            // both on pinch takeover and when no pinch handler exists.
+            if !pending || h.sample.pointer != .Touch || id == h.sample.id { return HoldEffects {} }
+            h.phase = .Idle
+            return HoldEffects { cancel_confirm: confirming }
+        }
+        .Move(at) => {
+            if pending && !hold_within_slop(h.sample.pointer,at.x-h.origin.x,at.y-h.origin.y,h.click_slop) {
+                h.phase = .Idle
+                return HoldEffects { cancel_confirm: confirming }
+            }
+            if pending { h.pos = at }
+            return HoldEffects {}
+        }
+        .Tick(now) => {
+            if h.phase != .Armed || !(now >= h.due) { return HoldEffects {} }
+            if !h.secondary && !has_target {
+                h.phase = .Idle
+                return HoldEffects {}
+            }
+            if h.policy != .DirectTimer {
+                h.phase = .Confirming
+                return HoldEffects { confirm: .Some(h.attempt) }
+            }
+        }
+        .Confirm(id) => {
+            if !confirming || h.attempt != id { return HoldEffects {} }
+        }
+        .HostHold => {
+            if !pending || h.policy != .HostContextMenu { return HoldEffects {} }
+        }
+        .Release => {
+            let fired = h.phase == .Fired
+            h.phase = .Idle
+            return HoldEffects { cancel_confirm: confirming, suppress_click: fired }
+        }
+        .Cancel => {
+            h.phase = .Idle
+            return HoldEffects { cancel_confirm: confirming }
+        }
+    }
+    let cancel = confirming && event is .HostHold
+    // Rune touch::commit_touch_hold consumes the timer even on a miss.
+    if !has_target {
+        h.phase = .Idle
+        return HoldEffects { cancel_confirm: cancel }
+    }
+    h.phase = .Fired
+    HoldEffects { cancel_confirm: cancel,sample: .Some(h.sample), fire: .Some(h.pos), suppress_click: true }
+}

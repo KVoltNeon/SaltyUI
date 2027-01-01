@@ -1,0 +1,101 @@
+namespace salty
+
+test "quit consent preserves the strongest reason and relaunch until cancellation" {
+    let out = Commands.new()
+    out.request_relaunch(.Unknown)
+    out.request_quit(.Update)
+    out.request_quit()
+    assert out.take_quit_consent() == .Some(.Request { after:.Relaunch,reason:.Update })
+    assert out.take_quit_consent().is_none()
+    out.request_quit(.SessionEnd)
+    out.request_relaunch(.Update)
+    assert out.take_quit_consent() == .Some(.Request { after:.Relaunch,reason:.SessionEnd })
+    out.request_relaunch(.Update)
+    out.cancel_quit()
+    assert out.quit_consent == .Some(.Cancel)
+    out.request_quit()
+    assert out.take_quit_consent() == .Some(.Request { after:.Exit,reason:.User })
+}
+
+test "app visibility coalesces independently of quit consent" {
+    let out = Commands.new()
+    out.hide_app()
+    out.cancel_quit()
+    out.unhide_app()
+    assert out.take_app_hide_request() == .Some(.Unhide)
+    assert out.take_app_hide_request().is_none()
+    assert out.take_quit_consent() == .Some(.Cancel)
+    out.unhide_app()
+    out.hide_app()
+    assert out.take_app_hide_request() == .Some(.Hide)
+}
+
+test "deferred update resumes consent with one wake and preserves relaunch" {
+    let state = QuitConsentState.Idle
+    let out = Commands.new()
+    out.request_relaunch()
+    assert state.drain(mut out,true) == .Some(.WakeLoop)
+    out.request_quit(.Update)
+    assert state.drain(mut out,true).is_none()
+    assert state.decided(.Defer).is_none()
+    assert state == .Deferred { after:.Relaunch,reason:.Update }
+    out.request_quit()
+    assert state.drain(mut out,true) == .Some(.WakeLoop)
+    assert state.decided(.Quit) == .Some(.ExecuteAction { after:.Relaunch,reason:.Update })
+    assert state == .Idle && state.decided(.Quit).is_none()
+}
+
+test "quit cancellation discards deferred relaunch and shutdown cannot restart" {
+    let state = QuitConsentState.Idle
+    let out = Commands.new()
+    out.request_relaunch(.Update)
+    assert state.drain(mut out,true) == .Some(.WakeLoop)
+    assert state.decided(.Defer).is_none()
+    out.cancel_quit()
+    assert state.drain(mut out,true).is_none()
+    assert state == .Idle && state.decided(.Quit).is_none()
+    out.request_quit()
+    assert state.drain(mut out,false) == .Some(.ExecuteAction { after:.Exit,reason:.User })
+    out.request_relaunch(.SessionEnd)
+    assert state.drain(mut out,false) == .Some(.ExecuteAction { after:.Exit,reason:.SessionEnd })
+    assert state == .Idle
+}
+
+test "programmatic quit rechecks deferred restart and abandons it at OS shutdown" {
+    let state = QuitConsentState.Idle
+    let out = Commands.new()
+    assert state.programmatic_quit().is_none()
+    out.request_relaunch(.Update)
+    assert state.drain(mut out,true) == .Some(.WakeLoop)
+    assert state.decided(.Defer).is_none()
+    assert state.programmatic_quit() == .Some(.WakeLoop)
+    assert state.programmatic_quit() == .Some(.ExecuteAction { after:.Relaunch,reason:.Update })
+    assert state == .Idle
+    out.request_quit()
+    assert state.drain(mut out,true) == .Some(.WakeLoop)
+    assert state.decided(.Defer).is_none()
+    assert state.programmatic_quit(.Relaunch) == .Some(.WakeLoop)
+    state.os_session_end()
+    assert state == .Idle && state.decided(.Quit).is_none()
+}
+
+priv fn dirty_quit_host(index: u64, reason: QuitReason) -> Option<QuitResponse> {
+    assert reason == .Update && index < 4
+    if index == 1 { return .None }
+    if index == 3 { return .Some(.Defer) }
+    .Some(.Quit)
+}
+
+test "consent skips finished windows and stops at the first prompt" {
+    let state = QuitConsentState.Idle
+    let out = Commands.new()
+    out.request_quit(.Update)
+    assert state.drain(mut out,true) == .Some(.WakeLoop)
+    assert state.ask_hosts([.None,.Some(1),.Some(2),.Some(3),.Some(4)],dirty_quit_host).is_none()
+    assert state == .Deferred { after:.Exit,reason:.Update }
+    assert state.ask_hosts([.Some(4)],dirty_quit_host).is_none()
+    out.request_quit()
+    assert state.drain(mut out,true) == .Some(.WakeLoop)
+    let action = state.ask_hosts([.None,.Some(1),.Some(2)],dirty_quit_host)
+    assert action == .Some(.ExecuteAction { after:.Exit,reason:.Update })
+}

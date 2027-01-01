@@ -1,0 +1,209 @@
+namespace salty
+
+// Port of Rune headless roving.rs and list_nav.rs at 4db55851.
+// MIT, copyright 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+pub enum RovingAxis { Vertical, Horizontal, Both }
+
+@derive(Copy, Eq)
+pub enum NavStep { Up, Down, Home, End, PageUp(u64), PageDown(u64) }
+
+@derive(Copy, Eq)
+pub enum RovingOutcome { Moved(u64), Activate(u64), Escape, Ignored }
+
+pub struct RovingItem {
+    pub label: str
+    pub disabled: bool = false
+}
+
+/// Keep one index for the group's tab stop. Apply Moved to focus and
+/// Activate to the command separately. Use Horizontal for toolbars.
+pub struct RovingFocus {
+    pub axis: RovingAxis = .Vertical
+    pub wrap: bool = true
+    pub page_size: u64 = 10
+    pub space_activates: bool = false
+    pub require_active: bool = false
+    pub type_ahead_enabled: bool = true
+    priv active: Option<u64> = .None
+    priv prefix: str = ""
+    priv typed_ns: u64 = 0
+}
+
+/// Return the active index, if the group has one.
+pub fn RovingFocus.current(r: RovingFocus) -> Option<u64> { r.active }
+
+/// Set or clear the active index and discard the current search prefix.
+pub fn RovingFocus.set_active(mut r: RovingFocus, index: Option<u64>) {
+    r.active = index
+    r.prefix = ""
+}
+
+/// Whether keyboard type-ahead is enabled and the prefix is still live.
+pub fn RovingFocus.is_type_ahead_active(r: RovingFocus, now_ns: u64) -> bool {
+    r.type_ahead_enabled && roving_prefix_live(r,now_ns)
+}
+
+priv fn roving_prefix_live(r: RovingFocus, now_ns: u64) -> bool {
+    !r.prefix.is_empty() && now_ns >= r.typed_ns && now_ns-r.typed_ns <= 1000000000
+}
+
+/// Clear the search prefix without changing the active index.
+pub fn RovingFocus.reset_type_ahead(mut r: RovingFocus) { r.prefix = "" }
+
+/// Match committed text directly. The type_ahead_enabled option only
+/// gates keyboard handling, so callers can provide their own text route.
+pub fn RovingFocus.type_ahead(mut r: RovingFocus, text: str, now_ns: u64, items: [RovingItem]) -> Option<u64> {
+    let n = items.len()
+    let live = roving_prefix_live(r,now_ns)
+    if n == 0 || (std.text.trim(text).is_empty() && !(live && text == " ")) {
+        return .None
+    }
+    if !live { r.prefix = "" }
+    r.typed_ns = now_ns
+    r.prefix.push(tree_lower(text))
+    let chars = std.text.chars(r.prefix)
+    let .Some(first) = chars.next() else { return .None }
+    let first_end = chars.at
+    let cycle = true
+    while chars.next() is .Some(c) {
+        if c != first { cycle = false; break }
+    }
+    let end = if cycle { first_end } else { r.prefix.len() }
+    let i = 0u64
+    if r.active is .Some(cur) {
+        i = cur%n
+        if cycle { i = (i+1)%n }
+    }
+    for _ in 0..n {
+        if items[i].disabled { i = (i+1)%n; continue }
+        if roving_prefix_matches(items[i].label,r.prefix[0..end]) {
+            r.active = .Some(i)
+            return .Some(i)
+        }
+        i = (i+1)%n
+    }
+    .None
+}
+
+// Most action labels can be compared without allocating a folded copy.
+// Fall back to the tree's Unicode case mapping at a non-ASCII scalar.
+priv fn roving_prefix_matches(label: str, prefix: str) -> bool {
+    for i in 0..prefix.len() {
+        if i >= label.len() { return false }
+        let c = label.byte(i)
+        if c >= 128 || prefix.byte(i) >= 128 { return tree_lower(label).starts_with(prefix) }
+        if c >= 'A' && c <= 'Z' { c += 32 }
+        if c != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn roving_seek(n: u64, start: u64, back: bool, disabled: u64 -> bool) -> Option<u64> {
+    let i = start
+    while i < n {
+        if !disabled(i) { return .Some(i) }
+        if back {
+            if i == 0 { break }
+            i -= 1
+        } else { i += 1 }
+    }
+    .None
+}
+
+/// Choose the initial tab stop when the group has no current index.
+pub fn RovingFocus.first_enabled(items: [RovingItem]) -> Option<u64> {
+    roving_seek(items.len(),0,false,{ i => items[i].disabled })
+}
+
+/// Find the last enabled item, or return None for an empty or disabled group.
+pub fn RovingFocus.last_enabled(items: [RovingItem]) -> Option<u64> {
+    if items.is_empty() { return .None }
+    roving_seek(items.len(),items.len()-1,true,{ i => items[i].disabled })
+}
+
+/// Feed key presses and committed text from the focused group. Space is
+/// delivered as key 32 for activation and as text for a live prefix.
+pub fn RovingFocus.handle_key(mut r: RovingFocus, e: Event, items: [RovingItem], now_ns: u64,
+    rtl: bool = false) -> RovingOutcome {
+    if e.control() || e.alt() || (e.data.modifiers & 16) != 0 { return .Ignored }
+    if e.kind == .Text {
+        if r.type_ahead_enabled && r.type_ahead(e.text,now_ns,items) is .Some(i) { return .Moved(i) }
+        return .Ignored
+    }
+    if e.kind != .KeyDown || e.shift() { return .Ignored }
+    let key = e.data.key
+    if key == 27 { r.prefix = ""; return .Escape }
+    let n = items.len()
+    let cur = r.active ?? n
+    if key == 13 || (key == 32 && r.space_activates && !r.is_type_ahead_active(now_ns)) {
+        r.prefix = ""
+        if cur < n && !items[cur].disabled { return .Activate(cur) }
+        if !r.require_active && RovingFocus.first_enabled(items) is .Some(i) {
+            r.active = .Some(i)
+            return .Activate(i)
+        }
+        return .Ignored
+    }
+    let step: NavStep = match key {
+        33 => .PageUp(r.page_size)
+        34 => .PageDown(r.page_size)
+        35 => .End
+        36 => .Home
+        37 | 39 => {
+            if r.axis == .Vertical { return .Ignored }
+            if (key == 37) != rtl { .Up } else { .Down }
+        }
+        38 | 40 => {
+            if r.axis == .Horizontal { return .Ignored }
+            if key == 38 { .Up } else { .Down }
+        }
+        _ => return .Ignored
+    }
+    if r.step(step,items) is .Some(i) { return .Moved(i) }
+    .Ignored
+}
+
+/// Resolve logical motion independently of the physical arrow direction.
+/// Paging always clamps. A disabled landing row yields to an enabled one
+/// farther in the requested direction before searching back toward the start.
+pub fn RovingFocus.step(mut r: RovingFocus, step: NavStep, items: [RovingItem]) -> Option<u64> {
+    r.reset_type_ahead()
+    let found = resolve_roving_step(r.active,step,items.len(),r.wrap,{ i => items[i].disabled })
+    if found.is_some() { r.active = found }
+    found
+}
+
+// Keep the Rune index-based resolver shared with tab strips without allocating
+// a temporary RovingItem vector for every repeated key.
+priv fn resolve_roving_step(active: Option<u64>, step: NavStep, n: u64, wrap: bool,
+    disabled: u64 -> bool) -> Option<u64> {
+    if n == 0 { return .None }
+    let cur = active ?? n
+    let back = step is .Up | .End | .PageUp(_)
+    let edge = if back { n-1 } else { 0u64 }
+    let target = edge
+    let fallback = edge
+    let reverse = false
+    let distance = match step {
+        .PageUp(rows) => rows
+        .PageDown(rows) => rows
+        _ => 0u64
+    }
+    if step is .PageUp(_) | .PageDown(_) {
+        let page = if distance == 0 { 1u64 } else { distance }
+        if cur >= n { target = 0 }
+        else if back { target = if cur < page { 0u64 } else { cur-page } }
+        else { target = if page >= n-cur { n-1 } else { cur+page } }
+        fallback = target
+        reverse = true
+    } else if (step is .Up | .Down) && cur < n {
+        target = if back { if cur == 0 { n } else { cur-1 } } else { cur+1 }
+        if !wrap { fallback = cur; reverse = true }
+    }
+    let found = roving_seek(n,target,back,disabled)
+    if found.is_none() && (reverse || target != fallback) {
+        found = roving_seek(n,fallback,back != reverse,disabled)
+    }
+    found
+}

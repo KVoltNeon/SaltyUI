@@ -1,0 +1,245 @@
+namespace salty
+
+// Analytic rounded-box coverage and Evan Wallace shadow integration from
+// Rune 4db55851, rune-paint/shaders/shader.wgsl and clip.wgsl (MIT, 2026 Anomaly).
+// Sample at device pixel centers. Keep premultiplied channels fractional
+// through the border blend, then hand the resulting tile to the host.
+@derive(Copy)
+priv struct BoxInk {
+    priv r: f32
+    priv g: f32
+    priv b: f32
+    priv a: f32
+}
+
+priv fn ink_fraction(channel: f32, part: u32) -> f32 {
+    channel.round()+((part & 255).to_f32()-128.0)/256.0
+}
+
+priv fn box_ink(color: u32, detail: u32) -> BoxInk {
+    let a = (color & 255).to_f32()
+    let k = a/255.0
+    let r = (color >> 24).to_f32()*k
+    let g = ((color >> 16) & 255).to_f32()*k
+    let b = ((color >> 8) & 255).to_f32()*k
+    if detail == 0 { return BoxInk { r,g,b,a } }
+    BoxInk { r:ink_fraction(r,detail >> 24),g:ink_fraction(g,detail >> 16),
+        b:ink_fraction(b,detail >> 8),a:ink_fraction(a,detail) }
+}
+
+priv fn box_byte(c: f32) -> u32 { std.num.clamp(c,0.0,255.0).round().to_u32() }
+
+// Rune rune-cpu-boot/src/blend.rs. The low mantissa byte after
+// adding 1.5 * 2^23 gives the nearest integer with ties to even.
+priv fn box_step(channel: f32) -> u32 {
+    (std.num.clamp(channel,0.0,255.0)+12582912.0).to_bits() & 255
+}
+
+// The pinned Vulkan knob and shadow samples match a fixed-point
+// intermediate with 12 fractional bits. Rails, focus and text retain
+// ordinary nearest-even conversion.
+priv fn box_component(channel: f32, fixed: bool) -> u32 {
+    if !fixed { return box_step(channel) }
+    box_step((channel*(4096.0/255.0)).floor()*(255.0/4096.0))
+}
+
+priv fn box_pixel(c: BoxInk, amount: f32, fixed: bool = false) -> u32 {
+    if amount <= 0.0 { return 0 }
+    (box_component(c.a*amount,fixed) << 24) | (box_component(c.r*amount,fixed) << 16) |
+        (box_component(c.g*amount,fixed) << 8) | box_component(c.b*amount,fixed)
+}
+
+priv fn shadow_erf(x: f32) -> f32 {
+    let a = x.abs()
+    let r = 1.0+(0.278393+(0.230389+0.078108*a*a)*a)*a
+    let result = 1.0-1.0/(r*r*r*r)
+    if x < 0.0 { -result } else { result }
+}
+
+@derive(Copy)
+priv struct ShadowRow {
+    priv span: f32
+    priv weight: f32
+}
+
+priv fn shadow_row(y: f32, half_w: f32, half_h: f32, radius: f32, sigma: f32,
+    offset: f32, step: f32) -> ShadowRow {
+    let delta = std.num.min(0.0,half_h-radius-(y-offset).abs())
+    let curve = std.num.max(0.0,radius*radius-delta*delta).sqrt()
+    let gaussian = (-(offset*offset)/(2.0*sigma*sigma)).to_f64().exp().to_f32()/(2.5066283*sigma)
+    ShadowRow { span:half_w-radius+curve,weight:0.5*gaussian*step }
+}
+
+priv fn shadow_band(x: f32, band: ShadowRow, factor: f32) -> f32 {
+    band.weight*(shadow_erf((x+band.span)*factor)-shadow_erf((x-band.span)*factor))
+}
+
+// Rune clip.wgsl dither_pcg2d. Use 64-bit intermediates for the
+// shader's wrapping 32-bit products. Grain travels with the caster.
+priv fn shadow_grain(x: f32, y: f32) -> f32 {
+    let a = (x.floor().to_i64()+4294967296).to_u64() & 0xffffffff
+    let b = (y.floor().to_i64()+4294967296).to_u64() & 0xffffffff
+    let vx = (a*1664525+1013904223) & 0xffffffff
+    let vy = (b*1664525+1013904223) & 0xffffffff
+    for _ in 0..2 {
+        vx = (vx+vy*1664525) & 0xffffffff
+        vy = (vy+vx*1664525) & 0xffffffff
+        vx = vx ^ (vx >> 16)
+        vy = vy ^ (vy >> 16)
+    }
+    ((vx >> 8).to_f32()+(vy >> 8).to_f32())/16777216.0-1.0
+}
+
+priv fn shadow_pixels(mut pixels: Vec<u8>, ink: BoxInk, grain_x: f32, grain_y: f32, count: u64,
+    w: f32, h: f32, radius: f32, sigma: f32, cutout: f32) {
+    // Dither in rect-local coordinates. Reconstructing them from the
+    // center can move a boundary sample into the preceding grain cell.
+    let left = grain_x-w
+    let y = grain_y-h
+    let start = std.num.clamp(-3.0*sigma,y-h,y+h)
+    let step = (std.num.clamp(3.0*sigma,y-h,y+h)-start)*0.25
+    let a = shadow_row(y,w,h,radius,sigma,start+0.5*step,step)
+    let b = shadow_row(y,w,h,radius,sigma,start+1.5*step,step)
+    let c = shadow_row(y,w,h,radius,sigma,start+2.5*step,step)
+    let d = shadow_row(y,w,h,radius,sigma,start+3.5*step,step)
+    let k = 0.70710678/sigma
+    for i in 0..count {
+        let x = left+i.to_f32()
+        let alpha = shadow_band(x,a,k)+shadow_band(x,b,k)+shadow_band(x,c,k)+shadow_band(x,d,k)
+        if cutout != 0.0 {
+            let dx = std.num.max(0.0,x.abs()-w+radius)
+            let dy = std.num.max(0.0,(y+cutout).abs()-h+radius)
+            alpha *= std.num.clamp(0.5+(dx*dx+dy*dy).sqrt()-radius,0.0,1.0)
+        }
+        let value = alpha*ink.a
+        if sigma > 0.5 && value > 0.0 {
+            let t = std.num.min(1.0,value*0.25)
+            let grain = shadow_grain(grain_x+i.to_f32(),grain_y)*3.0*t*t*(3.0-2.0*t)
+            alpha = std.num.clamp(value+grain,0.0,255.0)/ink.a
+        }
+        pixels.push_u32_le(box_pixel(ink,alpha,true))
+    }
+}
+
+priv fn covered_box_pixel(ink: BoxInk, edge: BoxInk, paint: BoxPaint, distance: f32, stroke: f32) -> u32 {
+    let outer = std.num.clamp(0.5-distance,0.0,1.0)
+    if outer == 0.0 { return 0 }
+    if paint is .Rim { opacity,.. } {
+        let band = opacity*(outer-std.num.clamp(0.5-distance-stroke,0.0,1.0))
+        let fill = outer*(1.0-band)
+        return box_pixel(BoxInk { r:ink.r*fill+edge.r*band,g:ink.g*fill+edge.g*band,
+            b:ink.b*fill+edge.b*band,a:ink.a*fill+edge.a*band },1.0,true)
+    }
+    if stroke == 0.0 { return box_pixel(ink,outer) }
+    box_pixel(ink,outer-std.num.clamp(0.5-distance-stroke,0.0,1.0))
+}
+
+// Whole-pixel translations do not change coverage. Cache only small
+// premultiplied tiles, with at most 16 images of 4,096 pixels per frame.
+@derive(Copy, Eq)
+priv struct TileKey {
+    priv shape: PaintCommand
+    priv scale: f32
+    priv width: u32
+    priv height: u32
+}
+
+priv struct BoxTile {
+    priv key: TileKey
+    priv data: Vec<u8>
+}
+
+priv struct BoxTiles {
+    priv entries: Vec<BoxTile> = []
+    priv next: u64 = 0
+}
+
+priv fn tile_index(tiles: BoxTiles, key: TileKey) -> Option<u64> {
+    for i in 0..tiles.entries.len() {
+        if tiles.entries[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn retain_tile(mut tiles: BoxTiles, key: TileKey, move data: Vec<u8>) {
+    if key.width.to_u64()*key.height.to_u64() > 4096 { return }
+    let tile = BoxTile { key,data:move data }
+    if tiles.entries.len() < 16 { tiles.entries.push(move tile) }
+    else {
+        tiles.entries[tiles.next] = move tile
+        tiles.next = (tiles.next+1)%16
+    }
+}
+
+priv fn draw_distance_box(mut tiles: BoxTiles, hwnd: u64, rect: Rect, color: u32,
+    radius: f32, stroke: f32, detail: u32, paint: BoxPaint, scale: f32, opacity: f32) -> bool needs { Graphics } {
+    if scale < 1.0 || scale > 4.0 || !scale.is_finite() { return false }
+    let pad = if paint is .Shadow { sigma,.. } { 3.0*sigma*scale } else { stroke*scale*0.5 }
+    let x = (rect.x*scale-pad).floor()
+    let y = (rect.y*scale-pad).floor()
+    let width = (rect.right()*scale+pad).ceil()-x
+    let height = (rect.bottom()*scale+pad).ceil()-y
+    if width <= 0.0 || height <= 0.0 || !(width*height <= 262144.0) { return false }
+    let local = Rect.new(rect.x*scale-x,rect.y*scale-y,rect.w,rect.h)
+    let key = TileKey { shape:.Box { rect:local,color,radius,stroke,detail,paint,opacity },
+        scale,width:width.to_u32(),height:height.to_u32() }
+    if tile_index(tiles,key) is .Some(i) {
+        Graphics.premium(hwnd,14,x/scale,y/scale,width/scale,height/scale,tiles.entries[i].data,key.width,key.height,0.0,0.0)
+        return true
+    }
+    let pixels: Vec<u8> = []
+    let ink = box_ink(color,detail)
+    let edge = if paint is .Rim { color:rim,.. } { box_ink(rim,0) } else { ink }
+    if opacity < 1.0 {
+        ink = BoxInk { r:ink.r*opacity,g:ink.g*opacity,b:ink.b*opacity,a:ink.a*opacity }
+        edge = BoxInk { r:edge.r*opacity,g:edge.g*opacity,b:edge.b*opacity,a:edge.a*opacity }
+    }
+    let line = if paint is .Rim { .. } { slider_line(1.0,scale) } else { stroke*scale }
+    let w = rect.w*scale*0.5
+    let h = rect.h*scale*0.5
+    let r = radius*scale
+    let left = 0.5-local.x-w
+    let top = 0.5-local.y-h
+    let count = width.to_u64()
+    for j in 0..height.to_u64() {
+        let v = top+j.to_f32()
+        if paint is .Shadow { sigma,offset_y,translucent } {
+            shadow_pixels(mut pixels,ink,0.5-local.x,0.5-local.y+j.to_f32(),count,w,h,r,sigma*scale,
+                if opacity < 1.0 || translucent { offset_y*scale } else { 0.0 })
+            continue
+        }
+        let b = v.abs()-h+r
+        let dy = std.num.max(0.0,b)
+        for i in 0..count {
+            let a = (left+i.to_f32()).abs()-w+r
+            let dx = std.num.max(0.0,a)
+            let distance = std.num.min(0.0,std.num.max(a,b))+(dx*dx+dy*dy).sqrt()-r-stroke*scale*0.5
+            pixels.push_u32_le(covered_box_pixel(ink,edge,paint,distance,line))
+        }
+    }
+    Graphics.premium(hwnd,14,x/scale,y/scale,width/scale,height/scale,pixels,key.width,key.height,0.0,0.0)
+    retain_tile(mut tiles,key,move pixels)
+    true
+}
+
+// Presence opacity modulates each incoming primitive. Disabled controls
+// instead fade the composited layer, except for a lone mixed-state track.
+priv fn fade_shapes(mut s: Scene, first: u64, alpha: f32, scale: f32) {
+    if alpha >= 1.0 || first >= s.len() { return }
+    if !(std.os.target() is .Linux) || !(scale >= 1.0 && scale <= 4.0) {
+        s.fade_from(first,alpha)
+        return
+    }
+    for i in first..s.len() {
+        if !(s.commands[i] is .Box { paint,rect,.. } && paint != .Native &&
+            (rect.w+10.0)*(rect.h+10.0)*scale*scale <= 262144.0) {
+            s.fade_from(first,alpha)
+            return
+        }
+    }
+    for i in first..s.len() {
+        if s.commands[i] is .Box { paint,rect,color,radius,stroke,detail,opacity } {
+            s.commands[i] = .Box { paint,rect,color,radius,stroke,detail,opacity:std.num.clamp(alpha,0.0,1.0)*opacity }
+        }
+    }
+}

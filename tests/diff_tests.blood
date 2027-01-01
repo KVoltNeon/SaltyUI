@@ -1,0 +1,66 @@
+namespace salty
+
+// Rune Headless 4db55851 diff/tests.rs and fast_diff_tests.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+test "diff preserves file boundaries and line numbers across a mixed patch" {
+    let patch = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n"
+    patch.push("@@ -1,3 +1,4 @@ fn main()\n alpha\n-beta\n+BETA\n+gamma\n delta\n\\ No newline at end of file\n")
+    patch.push("diff --git a/old.txt b/new.txt\nrename from old.txt\nrename to new.txt\n")
+    patch.push("diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n")
+    let files = parse_diff(patch)
+    assert files.len() == 3 && files[0].path() == "src/lib.rs"
+    assert files[0].additions() == 2 && files[0].deletions() == 1 && files[0].last_line() == 4
+    assert files[0].hunks[0].section == "fn main()" && files[0].hunks[0].lines[4].no_newline
+    assert files[0].line_text(.{side:.Old,line:2}) == .Some("beta")
+    assert files[0].line_text(.{side:.New,line:3}) == .Some("gamma")
+    assert files[1].status == .Renamed && files[1].old_path == .Some("old.txt") && files[1].path() == "new.txt"
+    assert files[2].status == .Modified && files[2].binary && files[2].last_line() == 0
+}
+
+test "diff accepts CRLF and trimmed blanks without consuming a trailing newline as context" {
+    let patch = "diff --git a/one.rs b/one.rs\n--- a/one.rs\n+++ b/one.rs\n@@ -1,4 +1,4 @@ fn one()\n"
+    patch.push(" top\n\n-old\n+new\n bot\n\\ No newline at end of file\n")
+    patch.push("diff --git a/two.rs b/two.rs\n--- a/two.rs\n+++ b/two.rs\n@@ -1 +1 @@\n-p\n+q\n@@ -10 +10 @@\n-r\n+s\n")
+    patch.push("--- not-a-file\n+++ also-not-a-file\nplain text\n--- a/bare.txt\n+++ b/bare.txt\n@@ -1 +1 @@\n-x\n+y\n")
+    let files = parse_diff(patch)
+    assert files.len() == 3 && files[0].hunks[0].lines[1].kind == .Context
+    assert files[0].hunks[0].lines[1].text.is_empty() && files[0].hunks[0].lines[4].no_newline
+    assert files[1].hunks.len() == 2 && files[2].path() == "bare.txt"
+    assert parse_diff(patch[0..patch.len()-1]) == files
+    assert parse_diff(patch.replace("\n","\r\n")) == files
+    let short = "--- a/s\n+++ b/s\n@@ -1,3 +1,3 @@\n a\n-b\n+c\n"
+    assert parse_diff(short)[0].hunks[0].lines.len() == 3
+    assert parse_diff("$short\n")[0].hunks[0].lines.len() == 4
+    assert parse_diff("").is_empty()
+}
+
+test "diff shrinks truncated hunk counts and saturates individual line numbers" {
+    let patch = "--- a/x\n+++ b/x\n@@ -0,0 +1 @@\n+new\n@@ -4294967295,3 +4,100000 @@  tail  \n keep\n-gone\n+here\n\\ No newline at end of file\n"
+    let files = parse_diff(patch)
+    let h = files[0].hunks[1]
+    assert h.old_count == 2 && h.new_count == 2
+    assert h.first_u64(.Old) == 4294967295 && h.end_u64(.Old) == 4294967297
+    assert files[0].last_line() == 4294967295 && h.lines[1].old == .Some(4294967295)
+    assert files[0].line_text(.{side:.Old,line:0}).is_none()
+    assert files[0].line_text(.{side:.New,line:5}) == .Some("here")
+    assert h.header() == "@@ -4294967295,2 +4,2 @@ tail"
+}
+
+test "diff ignores invalid ranges and keeps anchors after the final representable line" {
+    let files = parse_diff("diff --git a/x b/x\n@@ -4294967296 +1 @@\n+skip\n@@ -+1 +2 @@\n-a\n+b\n@@ -4294967295,0 +8,0 @@\n")
+    assert files[0].hunks.len() == 2
+    assert files[0].hunks[1].first_u64(.Old) == 4294967296 && files[0].hunks[1].first(.Old) == 4294967295
+    assert files[0].patch() == "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +2 @@\n-a\n+b\n@@ -4294967295,0 +8,0 @@\n"
+    let huge = parse_diff("diff --git a/t.rs b/t.rs\n@@ -1,4096 +1,4096 @@\n keep\n@@ -5000,100000 +5000,100000 @@\n@@ -9000,8192 +9000,8192 @@\n-gone\n+here\n")
+    assert huge[0].hunks.len() == 3 && huge[0].hunks[0].lines.len() == 1
+    assert huge[0].hunks[1].lines.is_empty() && huge[0].hunks[2].lines.len() == 2
+    assert huge[0].line_text(.{side:.New,line:5000}).is_none()
+}
+
+test "diff side lookups distinguish additions, deletions and absent context" {
+    let files = parse_diff("--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\u{3000}hello\u{a0}\n+new\n--- a/old\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n")
+    assert files.len() == 2 && files[0].sole_side() == .Some(.New) && files[1].sole_side() == .Some(.Old)
+    assert files[0].hunks[0].section == "hello" && files[1].path() == "old"
+    assert files[0].line_text(.{side:.Old,line:1}).is_none() && files[1].line_text(.{side:.New,line:1}).is_none()
+    assert files[0].hunks[0].first(.Old) == 1 && files[1].hunks[0].end_u64(.New) == 1
+}

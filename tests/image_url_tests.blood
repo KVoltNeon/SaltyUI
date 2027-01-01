@@ -1,0 +1,195 @@
+namespace salty
+
+// Rune Image 4db55851 from_url_tests.rs, MIT copyright 2026 Anomaly, see NOTICE.md.
+test "native URLs accept paths and local file URLs and refuse network and devices" {
+    for s in ["assets/logo.png","C:\\art\\x.png","com0.png","lpt10","raw%20name"] {
+        assert (ImageUrl.url(s,16.0,2.0).file_path() ?? "") == s
+    }
+    assert (ImageUrl.url("file:///tmp/a%20b.png",1.0,1.0).file_path() ?? "") == "/tmp/a b.png"
+    assert (ImageUrl.url("FILE://localhost/tmp/x.png",1.0,1.0).file_path() ?? "") == "/tmp/x.png"
+    assert (ImageUrl.url("file:/%c3%A9+%25",1.0,1.0).file_path() ?? "") == "/é+%"
+    for s in ["https://example.com/a.png","data:image/png;base64,AAAA","file:relative.png","file:///bad%zz.png",
+        "\\\\host\\share\\a.png","file:////host/share/a.png","\\\\.\\NUL","\\\\?\\C:\\a.png","file://remote/x",
+        "file:/%2fhost/x","file:/%5Chost","file:/%ff","file:/abc%","file:/a%3","file:/%43ON.png",
+        "/??/folder","aux","a/PrN.foo","a\\COM1.thing","a/lpt9","/\\a"] {
+        let source = ImageUrl.url(s,16.0,2.0)
+        assert source.file_path().is_none() && source.source_url == s
+    }
+}
+
+test "URL sets choose the narrowest sufficient file and keep every size" {
+    let sources: Vec<(str,u32)> = [("https://example.com/a-1280.avif",1280),("https://example.com/a-640.avif",640)]
+    let phone = ImageUrl.url_set(sources,300.0,2.0)
+    assert phone.source_url == sources[1].0 && phone.pixels == 640
+    assert (phone.source_set ?? "") == "https://example.com/a-640.avif 640w, https://example.com/a-1280.avif 1280w"
+    assert ImageUrl.url_set(sources,310.0,2.0) == phone
+    assert ImageUrl.url_set(sources,320.0,2.0) == phone
+    assert ImageUrl.url_set(sources,320.1,2.0).source_url == sources[0].0
+    assert ImageUrl.url_set(sources,900.0,2.0).pixels == 1280
+    assert ImageUrl.url(phone.source_url,300.0,2.0).source_set.is_none()
+}
+
+test "URL selection preserves ties and handles empty sets and capped raster sizes" {
+    let ties: Vec<(str,u32)> = [("a",32),("b",0),("c",32)]
+    assert ImageUrl.url_set(ties,31.5,1.0).source_url == "a"
+    assert ImageUrl.url_set(ties,33.0,1.0).source_url == "c"
+    assert ImageUrl.url_set(ties,0.0,1.0).pixels == 1
+    assert ImageUrl.url_set([],1.1,2.0) == ImageUrl.url("",1.1,2.0)
+    assert ImageUrl.url("",1.1,2.0).pixels == 3
+    assert ImageUrl.url("",2000.0,2.0).pixels == 1024
+    assert ImageUrl.url("",std.f32.NAN,2.0).pixels == 1
+}
+
+test "native URL errors name the original input and distinguish the failure" {
+    assert ImageUrl.url("file:/a%20b",1.0,1.0).file_path_result() is .Ok(path) && path == "/a b"
+    assert ImageUrl.url("file:/%ff",1.0,1.0).file_path_result() is .Err(bad) && bad == "file:/%ff: not a valid file URL"
+    for s in ["file:/%43ON","aux"] {
+        assert ImageUrl.url(s,1.0,1.0).file_path_result() is .Err(device) &&
+            device == "${s}: UNC and device paths are disallowed"
+    }
+    for s in ["https://example.com/a","file:relative","file://remote/a"] {
+        assert ImageUrl.url(s,1.0,1.0).file_path_result() is .Err(remote) &&
+            remote == "${s}: only web fetches URLs; on native fetch the bytes and call ImageCache::load"
+    }
+}
+
+test "response checks status and declared and actual lengths independently" {
+    let limits = ImageLimits { max_encoded_bytes:3 }
+    let unavailable = ImageResponse.new(404,"/a.svg","","100",limits)
+    assert !unavailable.push([])
+    assert unavailable.finish() is .Err(status) && status == "HTTP 404"
+    for header in ["4","2, 4","18446744073709551616000"] {
+        let over = ImageResponse.new(200,"/a.svg","",header,limits)
+        assert !over.push([])
+        assert over.finish() is .Err(size) && size == "response exceeds maximum size of 3 bytes"
+    }
+    for header in ["","1","4,invalid","4,"] {
+        let stream = ImageResponse.new(200,"/a.svg","",header,limits)
+        assert stream.push([1,2]) && stream.push([3])
+        assert !stream.push([4]) && !stream.push([])
+        stream.cancel()
+        assert stream.finish() is .Err(error) && error == "response exceeds maximum size of 3 bytes"
+    }
+}
+
+test "response cancellation wins over late chunks and SVG routes bypass raster headers" {
+    let stale = ImageResponse.new(200,"/icon.SVG","","")
+    assert stale.push([1])
+    stale.cancel()
+    assert !stale.push([2])
+    assert stale.finish() is .Err(aborted) && aborted == "fetch aborted"
+    let by_path = ImageResponse.new(200,"/icon.SVGZ","Application/Octet-Stream; charset=utf-8","")
+    assert by_path.push([31,139])
+    assert by_path.finish() is .Ok(z) && z.svg && z.mime == "application/octet-stream" && z.bytes.len() == 2
+    let by_type = ImageResponse.new(200,"/icon"," Image/SVG+XML ; charset=utf-8","")
+    assert by_type.push([60,62])
+    assert by_type.finish() is .Ok(xml) && xml.svg && xml.mime == "image/svg+xml"
+}
+
+test "preflight PNG and JPEG dimensions before handing off encoded bytes" {
+    let png: Vec<u8> = [137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,3,0,0,0,2]
+    let response = ImageResponse.new(200,"/image","image/png","24",ImageLimits { max_encoded_bytes:24 })
+    assert response.push(png[0..8]) && response.push(png[8..24])
+    assert response.finish() is .Ok(image) && !image.svg && image.bytes.len() == 24 && image.bytes[23] == 2
+    let limits = ImageLimits {}
+    for i in 8..24 { assert limits.check_header(png[0..i]) is .Err(short) && short == "invalid PNG header" }
+    let small = ImageLimits { max_alloc:23 }
+    assert small.check_header(png) is .Err(memory) && memory == "3×2 exceeds maximum decoded size"
+    png[19] = 0
+    assert limits.check_header(png) is .Err(zero) && zero == "0×2 has zero dimension"
+    let jpeg: Vec<u8> = [255,216,255,224,0,3,0,255,255,194,0,8,8,0,2,32,0]
+    assert limits.check_header(jpeg).is_ok()
+    jpeg[16] = 1
+    assert limits.check_header(jpeg) is .Err(side) && side == "8193×2 is over 8192 pixels a side"
+    jpeg[5] = 1
+    assert limits.check_header(jpeg) is .Err(segment) && segment == "invalid JPEG header"
+}
+
+test "a later GIF frame cannot bypass the browser decode budget" {
+    let gif: Vec<u8> = [71,73,70,56,57,97,1,0,1,0,0,0,0,
+        33,249,4,0,0,0,0,0,
+        44,0,0,0,0,1,0,1,0,0,2,1,0,0,
+        44,0,0,0,0,4,0,4,0,0,2,0,59]
+    let limits = ImageLimits { max_pixels:15 }
+    assert limits.check_header(gif[0..35]).is_ok()
+    assert limits.check_header(gif[0..36]) is .Err(short) && short == "invalid GIF header"
+    let response = ImageResponse.new(200,"/a.gif","image/gif","",limits)
+    assert response.push(gif)
+    assert response.finish() is .Err(error) && error == "4×4 exceeds maximum decoded size"
+}
+
+test "BMP accepts top down heights and rejects negative widths" {
+    let b: Vec<u8> = [66,77,0,0,0,0,0,0,0,0,0,0,0,0,40,0,0,0,3,0,0,0,254,255,255,255]
+    let limits = ImageLimits { max_pixels:6 }
+    assert limits.check_header(b).is_ok()
+    b[22] = 253
+    assert limits.check_header(b) is .Err(size) && size == "3×3 exceeds maximum decoded size"
+    b[21] = 255
+    assert limits.check_header(b) is .Err(bad) && bad == "invalid BMP header"
+}
+
+test "check every ICO and CUR payload using its own bounds and mask height" {
+    let icon: Vec<u8> = [0,0,1,0,2,0,
+        1,1,0,0,0,0,0,0,8,0,0,0,38,0,0,0,
+        1,1,0,0,0,0,0,0,24,0,0,0,46,0,0,0,
+        12,0,0,0,2,0,4,0,
+        137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,0,1,0,0,0,1]
+    let limits = ImageLimits { max_pixels:4 }
+    assert limits.check_header(icon).is_ok()
+    icon[2] = 2
+    assert limits.check_header(icon).is_ok()
+    icon[69] = 5
+    assert limits.check_header(icon) is .Err(size) && size == "1×5 exceeds maximum decoded size"
+    icon[37] = 255
+    assert limits.check_header(icon) is .Err(offset) && offset == "invalid ICO header"
+}
+
+test "WebP inspects padded chunks and nested lossless bitstreams inside frames" {
+    let webp: Vec<u8> = [82,73,70,70,70,0,0,0,87,69,66,80,
+        86,80,56,88,10,0,0,0,2,0,0,0,0,0,0,0,0,0,
+        74,85,78,75,1,0,0,0,42,0,
+        65,78,77,70,30,0,0,0,
+        0,0,0,0,0,0,0,0,0,0,0,0,1,0,0,0,
+        86,80,56,76,5,0,0,0,47,0,0,0,0,0]
+    let limits = ImageLimits { max_side:4 }
+    assert limits.check_header(webp).is_ok()
+    webp[73] = 4
+    assert limits.check_header(webp) is .Err(inner) && inner == "5×1 is over 4 pixels a side"
+    webp[54] = 5
+    assert limits.check_header(webp) is .Err(frame) && frame == "6×1 is over 4 pixels a side"
+    webp[24] = 6
+    assert limits.check_header(webp) is .Err(canvas) && canvas == "7×1 is over 4 pixels a side"
+}
+
+test "lossy WebP masks scaling flags and validates the keyframe signature" {
+    let b: Vec<u8> = [82,73,70,70,22,0,0,0,87,69,66,80,
+        86,80,56,32,10,0,0,0,0,0,0,157,1,42,2,192,1,128]
+    let limits = ImageLimits { max_pixels:2 }
+    assert limits.check_header(b).is_ok()
+    b[20] = 1
+    assert limits.check_header(b) is .Err(error) && error == "invalid WebP VP8 header"
+}
+
+test "WebP exact side and decoded byte ceilings hold even with loose caller limits" {
+    // VP8L packs two 14-bit values, both one less than the decoded side.
+    let lossless: Vec<u8> = [82,73,70,70,18,0,0,0,87,69,66,80,
+        86,80,56,76,5,0,0,0,47,255,223,255,7,0]
+    let limits = ImageLimits { max_side:9000 }
+    assert limits.check_header(lossless).is_ok()
+    let tighter = ImageLimits { max_alloc:268435455 }
+    assert tighter.check_header(lossless) is .Err(bytes) && bytes == "8192×8192 exceeds maximum decoded size"
+    lossless[22] = 31
+    lossless[23] = 0
+    lossless[24] = 8
+    assert limits.check_header(lossless) is .Err(height) && height == "8192×8193 is over 8192 pixels a side"
+    assert limits.check_header(lossless[0..24]) is .Err(short) && short == "invalid WebP VP8L header"
+}
+
+test "WebP extended canvas cannot hide a standalone oversized bitstream" {
+    let webp: Vec<u8> = [82,73,70,70,36,0,0,0,87,69,66,80,
+        86,80,56,88,10,0,0,0,0,0,0,0,15,0,0,15,0,0,
+        86,80,56,76,5,0,0,0,47,0,32,0,0,0]
+    let r = ImageResponse.new(200,"/art.webp","image/webp","44")
+    assert r.push(webp[0..30]) && r.push(webp[30..44])
+    assert r.finish() is .Err(side) && side == "8193×1 is over 8192 pixels a side"
+}

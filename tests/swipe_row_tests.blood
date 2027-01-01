@@ -3,6 +3,7 @@ namespace salty
 priv struct SwipeCase {
     priv state: SwipeRows = SwipeRows.new()
     priv rtl: bool = false
+    priv motion: Option<Curve> = .None
     priv dark: bool = true
     priv removed_first: bool = false
     priv scroll: bool = false
@@ -20,7 +21,7 @@ impl Application for SwipeCase {
             let key = f.identified("swipe-$id")
             let width = f.bounds.w
             let slot = el().named("slot-$id").size(width,40.0).clip()
-            let x = p.state.position(mut f,key)
+            let x = p.state.position(mut f,key,p.motion)
             if x != 0.0 {
                 let left = x > 0.0
                 let leading = left != p.rtl
@@ -119,6 +120,59 @@ test "a wheel cannot leave a swipe grab without its captured foreground" {
     assert f.scroll_info(f.path(["items"])) is .Some(info) && info.offset == 80.0
 }
 
+priv fn swipe_menu_frame(mut f: Frame, menu: Menu<u64>, width: f32) {
+    f.begin_at(.{ width:360.0,height:180.0 },f.time_ns+16666667)
+    assert f.show_actions<u64>(col().pad(10.0).child(button("record","Record",1u64).size(width,40.0)))
+    assert f.context_menu(["record"],menu,"Actions")
+    f.commit()
+}
+
+test "swipe context fallback anchors Menu and Shift F10 inside the row and secondary clicks at release" {
+    for width in [80.0f32,320.0,240.0] {
+        let p = SwipeCase {}
+        let f = swipe_frame(p)
+        let id = f.identified("swipe-1")
+        swipe_event(mut p,mut f,.Down,10,100.0)
+        swipe_event(mut p,mut f,.Up,50,150.0)
+        assert p.state.offset(id) == 76.0
+        let menu = Menu.new<u64>(80)
+        assert menu.add(81,"Pin",10u64)
+        let out = Commands.new()
+        f.set_reduced_motion(true)
+        swipe_menu_frame(mut f,menu,width)
+        assert f.request_focus(f.path(["record"]))
+        let bounds = Rect.new(10.0,10.0,width,40.0)
+        let modified = Event { kind:.KeyDown,data:.{ key:93,modifiers:1 } }
+        assert p.state.handle_context_menu(mut menu,bounds,modified,f,mut out) is .Ignored
+        assert p.state.offset(id) == 76.0
+        if width == 240.0 {
+            let down = Event { kind:.Down,data:.{ key:2,x:40.0,y:20.0 } }
+            let up = Event { kind:.Up,data:.{ key:2,x:92.0,y:34.0 } }
+            assert p.state.handle_context_menu(mut menu,bounds,down,f,mut out) is .Consumed
+            let _ = p.state.handle_context_menu(mut menu,bounds,.{ kind:.Cancel,data:.{} },f,mut out)
+            let _ = p.state.handle_context_menu(mut menu,bounds,up,f,mut out)
+            assert menu.anchor.is_none() && p.state.offset(id) == 76.0
+            assert p.state.handle_context_menu(mut menu,bounds,down,f,mut out) is .Consumed
+            assert p.state.handle_context_menu(mut menu,bounds,up,f,mut out) is .Changed
+            let .Some(anchor) = menu.anchor else { assert false; return }
+            assert anchor.pointer && anchor.point.x == 92.0 && anchor.point.y == 34.0
+        } else {
+            let key = if width < 100.0 { 93u64 } else { 121u64 }
+            let open = Event { kind:.KeyDown,data:.{ key,modifiers:if key == 93 { 0 } else { 1 } } }
+            assert p.state.handle_context_menu(mut menu,bounds,open,f,mut out) is .Changed
+            let .Some(anchor) = menu.anchor else { assert false; return }
+            assert anchor.point.x == (if width < 100.0 { 50.0 } else { 58.0 }) && anchor.point.y == 30.0
+        }
+        assert p.state.offset(id) == 0.0 && p.action == 0
+        swipe_menu_frame(mut f,menu,width)
+        assert f.popup_trigger() == 80 && f.has_focus(81) && f.access.actionable(81)
+        let enter = Event { kind:.KeyDown,data:.{ key:13 } }
+        assert p.state.handle_context_menu(mut menu,bounds,enter,f,mut out) is .Run(10)
+        swipe_menu_frame(mut f,menu,width)
+        assert f.popup_trigger() == 0 && f.has_focus(f.path(["record"]))
+    }
+}
+
 test "modified Escape leaves an open tray for an unmodified dismissal" {
     let p = SwipeCase {}
     let f = swipe_frame(p)
@@ -192,6 +246,36 @@ test "slow reveal tests each tray threshold and only one row stays open" {
     swipe_event(mut p,mut f,.Up,2800,10.0,55.0)
     assert p.state.offset(first) == 0.0 && p.state.offset(f.identified("swipe-2")) == -152.0
     assert p.taps == 0 && p.replies == 2
+}
+
+test "dismiss a swipe for context actions without duplicate reveals or a stale click" {
+    let p = SwipeCase {}
+    let f = swipe_frame(p)
+    f.set_reduced_motion(true)
+    let id = f.identified("swipe-1")
+    let other = f.identified("swipe-2")
+    assert p.state.close() == .Ignored
+    swipe_event(mut p,mut f,.Down,10,120.0)
+    swipe_event(mut p,mut f,.Move,30,140.0)
+    swipe_event(mut p,mut f,.Up,40,140.0)
+    assert p.state.offset(id) == 76.0 && p.replies == 1
+    draw_at(p,mut f,.{ width:360.0,height:120.0 },50000000)
+    swipe_event(mut p,mut f,.Down,60,120.0)
+    swipe_event(mut p,mut f,.Move,250,110.0)
+    swipe_event(mut p,mut f,.Up,450,110.0)
+    assert p.state.offset(id) == 76.0 && p.replies == 1
+    assert p.state.close_row(other) == .Ignored
+    assert p.state.close_row(id) == .Closed(id)
+    assert p.state.exposed(id,76.0) == 0.0
+    draw_at(p,mut f,.{ width:360.0,height:120.0 },460000000)
+    swipe_event(mut p,mut f,.Down,470,160.0)
+    swipe_event(mut p,mut f,.Move,490,140.0)
+    assert p.state.close() == .Closed(id)
+    swipe_event(mut p,mut f,.Up,500,140.0)
+    assert p.state.offset(id) == 0.0 && p.taps == 0 && p.replies == 1
+    swipe_event(mut p,mut f,.Down,510,160.0)
+    swipe_event(mut p,mut f,.Up,520,160.0)
+    assert p.taps == 1
 }
 
 test "RTL flick, escape and lost release restore the previous tray and suppress clicks" {
@@ -269,6 +353,36 @@ test "interrupt a settling reveal from the presented offset and activate only an
     assert p.action == 10 && p.taps == 0 && p.state.offset(id) == 0.0
 }
 
+test "custom settling springs pause on press and cancel back to the original tray" {
+    for width in [180.0f32,640.0] {
+        let p = SwipeCase { motion:.Some(Tempo.Drift.curve()) }
+        let f = swipe_frame(p)
+        let size = Packet { width,height:120.0 }
+        let id = f.identified("swipe-1")
+        draw_at(p,mut f,size,10000000)
+        swipe_event(mut p,mut f,.Down,50,100.0)
+        swipe_event(mut p,mut f,.Move,100,150.0)
+        draw_at(p,mut f,size,100000000)
+        assert f.target_bounds(id) is .Some(body) && body.x == 50.0
+        swipe_event(mut p,mut f,.Up,150,150.0)
+        draw_at(p,mut f,size,150000000)
+        draw_at(p,mut f,size,200000000)
+        let .Some(box) = f.target_bounds(id) else { assert false; return }
+        assert box.x > 50.0 && box.x < 60.0
+        swipe_event(mut p,mut f,.Down,210,110.0)
+        draw_at(p,mut f,size,400000000)
+        assert f.target_bounds(id) is .Some(held) && held.x == box.x
+        swipe_event(mut p,mut f,.Move,410,90.0)
+        draw_at(p,mut f,size,420000000)
+        assert f.target_bounds(id) is .Some(dragged) && (dragged.x-(box.x-20.0)).abs() < 0.01
+        swipe_event(mut p,mut f,.Cancel,430,90.0)
+        f.set_reduced_motion(true)
+        draw_at(p,mut f,size,440000000)
+        assert f.target_bounds(id) is .Some(rest) && rest.x == 76.0
+        assert p.replies == 1 && p.taps == 0
+    }
+}
+
 test "only released, exposed pixels activate a settling tray on either edge" {
     for left in [true,false] {
         let p = SwipeCase {}
@@ -313,6 +427,18 @@ test "Escape between press and release rejects the stale action before repaint" 
     swipe_event(mut p,mut f,.KeyDown,170,25.0)
     swipe_event(mut p,mut f,.Up,180,25.0)
     assert p.action == 0 && p.state.offset(f.identified("swipe-1")) == 0.0
+}
+
+test "same timestamp swipe moves advance the baseline without creating a flick" {
+    for sign in [1.0f32,-1.0f32] {
+        let p = SwipeCase {}
+        let f = swipe_frame(p)
+        swipe_event(mut p,mut f,.Down,10,180.0)
+        swipe_event(mut p,mut f,.Move,10,180.0+sign*10.0)
+        assert p.state.offset(f.identified("swipe-1")) == sign*10.0
+        swipe_event(mut p,mut f,.Up,30,180.0+sign*11.0)
+        assert p.state.offset(f.identified("swipe-1")) == 0.0 && p.replies == 0
+    }
 }
 
 test "paused release ignores final jitter while fresh flicks and reversals respect both directions" {

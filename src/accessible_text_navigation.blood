@@ -1,0 +1,315 @@
+namespace salty
+
+// Rune 4db55851 rune-a11y/src/long_text.rs. MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+pub enum AccessibleTextUnit { Character, Word, Line, Paragraph, Document }
+
+@derive(Copy)
+priv struct AccessibleMark {
+    priv offset: u64 = 0
+    priv utf16: u64 = 0
+    priv lines: u64 = 0
+    priv soft: bool = false
+    priv usv: u64 = 0
+}
+
+/// Immutable UTF-8 snapshot with optional visual line boundaries.
+/// Checkpoints belong to the snapshot so offset queries cannot reuse stale text.
+pub struct AccessibleText {
+    priv value: str
+    priv marks: Vec<AccessibleMark>
+    priv has_wraps: bool
+}
+
+priv fn AccessibleMark.advance(mut m: AccessibleMark, s: str) {
+    m.soft = false
+    let width = std.text.scalar_len(s.byte(m.offset))
+    if s.byte(m.offset) == '\n' { m.lines += 1 }
+    m.offset += width
+    m.usv += 1
+    m.utf16 += if width == 4 { 2u64 } else { 1u64 }
+}
+
+/// Supply sorted visual starts, including both edges of undrawn gaps.
+/// Invalid, duplicate and hard line boundaries do not introduce extra rows.
+pub fn AccessibleText.new(s: str, wraps: [u64] = []) -> AccessibleText {
+    let w = 0u64
+    let m = AccessibleMark {}
+    let marks: Vec<AccessibleMark> = [m]
+    while m.offset < s.len() {
+        m.advance(s)
+        while w < wraps.len() && wraps[w] < m.offset { w += 1 }
+        if w < wraps.len() && wraps[w] == m.offset && m.offset < s.len() && s.byte(m.offset-1) != '\n' {
+            m.soft = true
+            m.lines += 1
+        }
+        if m.soft || m.offset - marks[marks.len()-1].offset >= 65536 { marks.push(m) }
+    }
+    if m.offset != marks[marks.len()-1].offset { marks.push(m) }
+    AccessibleText { value:s.clone(), marks:move marks, has_wraps: !wraps.is_empty() }
+}
+
+pub fn AccessibleText.clamp(t: AccessibleText, i: u64) -> u64 {
+    std.text.floor_char_boundary(t.value,std.num.min(i,t.value.len()))
+}
+
+pub fn AccessibleText.slice(t: AccessibleText, a: u64, b: u64) -> view str {
+    t.value[t.clamp(std.num.min(a,b))..t.clamp(std.num.max(a,b))]
+}
+
+@derive(Copy, Eq)
+priv enum AccessibleIndex { Byte, Utf16, Usv, Lines }
+
+priv fn AccessibleMark.index(m: AccessibleMark, kind: AccessibleIndex) -> u64 {
+    if kind == .Lines { return m.lines }
+    if kind == .Byte { m.offset } else if kind == .Utf16 { m.utf16 } else { m.usv }
+}
+
+// A UTF-16 offset inside a surrogate pair resolves after that scalar.
+priv fn AccessibleText.locate(t: AccessibleText, kind: AccessibleIndex, target: u64) -> AccessibleMark {
+    let low = 0u64
+    let high = t.marks.len()
+    while low+1 < high {
+        let mid = low+(high-low)/2
+        // Equal newline counts can span many marks inside one long line.
+        let key = t.marks[mid].index(kind)
+        if key < target || (kind != .Lines && key == target) { low = mid } else { high = mid }
+    }
+    // A visual start is itself a checkpoint. No LF in the source marks it.
+    if kind == .Lines && high < t.marks.len() && t.marks[high].soft && t.marks[high].lines == target {
+        return t.marks[high]
+    }
+    let m = t.marks[low]
+    while m.offset < t.value.len() && m.index(kind) < target { m.advance(t.value) }
+    m
+}
+
+pub fn AccessibleText.utf16(t: AccessibleText, i: u64) -> u64 { t.locate(.Byte,t.clamp(i)).utf16 }
+pub fn AccessibleText.usv(t: AccessibleText, i: u64) -> u64 { t.locate(.Byte,t.clamp(i)).usv }
+pub fn AccessibleText.from_utf16(t: AccessibleText, units: u64) -> u64 { t.locate(.Utf16,units).offset }
+pub fn AccessibleText.from_usv(t: AccessibleText, count: u64) -> u64 { t.locate(.Usv,count).offset }
+pub fn AccessibleText.checked_from_usv(t: AccessibleText, count: u64) -> Option<u64> {
+    if count > t.marks[t.marks.len()-1].usv { .None } else { .Some(t.from_usv(count)) }
+}
+
+priv fn accessible_space(s: str, i: u64) -> bool {
+    std.text.is_whitespace(std.text.decode_char_bounded(s,i,s.len()).c)
+}
+
+pub fn AccessibleText.is_start(t: AccessibleText, at: u64, unit: AccessibleTextUnit) -> bool {
+    let i = t.clamp(at)
+    if i == 0 || unit == .Character { return true }
+    if unit == .Document { return false }
+    if unit == .Word {
+        return i < t.value.len() && !accessible_space(t.value,i) && accessible_space(t.value,t.clamp(i-1))
+    }
+    if t.value.byte(i-1) == '\n' { return true }
+    unit == .Line && t.has_wraps && t.locate(.Byte,i).soft
+}
+
+pub fn AccessibleText.next(t: AccessibleText, at: u64, unit: AccessibleTextUnit) -> u64 {
+    if unit == .Document { return t.value.len() }
+    let i = t.clamp(at)
+    if unit == .Line && t.has_wraps { return t.line_offset(t.line_of(i)+1) }
+    while i < t.value.len() {
+        i += std.text.scalar_len(t.value.byte(i))
+        if t.is_start(i,unit) { break }
+    }
+    i
+}
+
+pub fn AccessibleText.prev(t: AccessibleText, at: u64, unit: AccessibleTextUnit) -> u64 {
+    if unit == .Document { return 0 }
+    let i = t.clamp(at)
+    if unit == .Line && t.has_wraps && i > 0 { return t.line_offset(t.line_of(i-1)) }
+    while i > 0 {
+        i = t.clamp(i-1)
+        if t.is_start(i,unit) { break }
+    }
+    i
+}
+
+pub fn AccessibleText.range_at_offset(t: AccessibleText, at: u64, unit: AccessibleTextUnit,
+    upstream: bool = false) -> (u64,u64) {
+    if unit == .Line && t.has_wraps {
+        let row = t.line_of(at,upstream)
+        return (t.line_offset(row),t.line_offset(row+1))
+    }
+    let start = if t.is_start(at,unit) { t.clamp(at) } else { t.prev(at,unit) }
+    (start,t.next(start,unit))
+}
+
+/// Return the final byte offset and signed number of units actually moved.
+pub fn AccessibleText.step(t: AccessibleText, at: u64, unit: AccessibleTextUnit, count: i32) -> (u64,i32) {
+    let i = t.clamp(at)
+    let moved = 0i32
+    while moved < count && i < t.value.len() {
+        i = t.next(i,unit)
+        moved += 1
+    }
+    while moved > count && i > 0 {
+        i = t.prev(i,unit)
+        moved -= 1
+    }
+    (i,moved)
+}
+
+/// At a soft wrap an upstream caret belongs to the preceding visual row.
+pub fn AccessibleText.line_of(t: AccessibleText, at: u64, upstream: bool = false) -> u64 {
+    let mark = t.locate(.Byte,t.clamp(at))
+    if upstream && mark.soft { return mark.lines-1 }
+    mark.lines
+}
+
+/// Includes the terminating LF. A final LF starts an empty line.
+pub fn AccessibleText.line(t: AccessibleText, n: u64) -> Option<(u64,u64)> {
+    let total = t.marks[t.marks.len()-1].lines
+    if n > total { return .None }
+    let start = t.locate(.Lines,n).offset
+    let end = if n == total { t.value.len() } else { t.locate(.Lines,n+1).offset }
+    .Some((start,end))
+}
+
+priv fn AccessibleText.span(t: AccessibleText, a: u64, b: u64, kind: AccessibleIndex) -> (u64,u64) {
+    let start = t.locate(.Byte,t.clamp(std.num.min(a,b)))
+    let end = t.clamp(std.num.max(a,b))
+    let last = start
+    if end - start.offset <= 65536 {
+        while last.offset < end { last.advance(t.value) }
+    } else {
+        last = t.locate(.Byte,end)
+    }
+    (start.index(kind),last.index(kind)-start.index(kind))
+}
+
+/// Ordered selection start and length in UTF-16 code units.
+pub fn AccessibleText.utf16_span(t: AccessibleText, a: u64, b: u64) -> (u64,u64) {
+    t.span(a,b,.Utf16)
+}
+
+/// Ordered selection start and length in Unicode scalar values.
+pub fn AccessibleText.usv_span(t: AccessibleText, a: u64, b: u64) -> (u64,u64) {
+    t.span(a,b,.Usv)
+}
+
+// Rune rune-a11y/src/long_text/drawn.rs.
+priv fn AccessibleText.line_offset(t: AccessibleText, line: u64) -> u64 {
+    if line > t.marks[t.marks.len()-1].lines { return t.value.len() }
+    t.locate(.Lines,line).offset
+}
+
+/// Return the new byte range and signed page count. Carets stay collapsed.
+/// A selection starts at its containing page and expands only after movement.
+pub fn AccessibleText.move_page_range(t: AccessibleText, start: u64, end: u64,
+    page: u64, count: i32) -> (u64,u64,i32) {
+    if count == 0 { return (start,end,0i32) }
+    let size = std.num.max(page,1u64)
+    let index = t.line_of(start)
+    let initial = index / size
+    let caret = start == end
+    let target = initial
+    let moved = 0i32
+    let lines = t.marks[t.marks.len()-1].lines
+    // Skip entire pages arithmetically. Only the destination needs a byte lookup.
+    if count > 0 {
+        if t.clamp(start) == t.value.len() && caret { return (start,end,0i32) }
+        let limit = lines / size
+        if lines % size != 0 || !t.value.is_empty() && !t.value.ends_with("\n") { limit += 1 }
+        target = std.num.min(limit,initial.saturating_add(count.to_u64()))
+        moved = (target-initial).to_i32()
+    } else {
+        // The first backward move from inside a page lands on its own start.
+        let inside = caret && t.clamp(start) > t.line_offset(initial*size)
+        let extra = if inside { 1u64 } else { 0u64 }
+        let steps = std.num.min(initial+extra,(-count.to_i64()).to_u64())
+        target = initial+extra-steps
+        moved = -std.num.min(steps,std.i32.MAX.to_u64()).to_i32()
+    }
+    if moved == 0 { return (start,end,0i32) }
+    if target > lines / size { return (t.value.len(),t.value.len(),moved) }
+    let first = target*size
+    let current = t.line_offset(first)
+    let last = if caret || current == t.value.len() { current } else { t.line_offset(first.saturating_add(size)) }
+    (current,last,moved)
+}
+
+/// A drawn run's byte range. A linked run continues its preceding visual line
+/// only when both ranges touch.
+@derive(Copy)
+pub struct DrawnLine {
+    pub start: u64
+    pub end: u64
+    pub previous_on_line: bool = false
+}
+
+// Rune long_text/drawn.rs drawn_state and visual_lines.
+priv fn drawn_order(a: DrawnLine, b: DrawnLine) -> std.Ordering {
+    if a.start != b.start { return if a.start < b.start { .Less } else { .Greater } }
+    if a.end < b.end { .Less } else if a.end > b.end { .Greater } else { .Equal }
+}
+
+/// Build a navigation snapshot from partially mounted visual lines. Retain
+/// hard breaks in gaps and join adjacent fragments of the same visual row.
+pub fn AccessibleText.from_drawn(s: str, drawn: [DrawnLine]) -> AccessibleText {
+    let runs: Vec<(DrawnLine,u64)> = []
+    let sorted = true
+    for run in drawn {
+        let start = std.text.floor_char_boundary(s,std.num.min(run.start,s.len()))
+        let end = std.text.floor_char_boundary(s,std.num.min(run.end,s.len()))
+        let line = DrawnLine { start, end:std.num.max(start,end), previous_on_line:run.previous_on_line }
+        if !runs.is_empty() && drawn_order(runs[runs.len()-1].0,line) == .Greater { sorted = false }
+        let ordinal = runs.len()
+        runs.push((line,ordinal))
+    }
+    if !sorted {
+        // Equal spans keep their first published continuation flag.
+        runs.sort_by(|a: (DrawnLine,u64),b: (DrawnLine,u64)| -> std.Ordering {
+            let order = drawn_order(a.0,b.0)
+            if order != .Equal { return order }
+            if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal }
+        })
+    }
+    let wraps: Vec<u64> = []
+    let previous: Option<DrawnLine> = .None
+    for entry in runs {
+        let line = entry.0
+        if previous is .Some(last) {
+            if line.start < last.end || line.start == last.start && line.end == last.end { continue }
+            if line.previous_on_line && last.end == line.start {
+                wraps[wraps.len()-1] = line.end
+                previous = .Some(line)
+                continue
+            }
+        }
+        wraps.push(line.start)
+        wraps.push(line.end)
+        previous = .Some(line)
+    }
+    AccessibleText.new(s,wraps)
+}
+
+/// Read the focused editor's published text, using only rows from the same
+/// committed frame. Masked fields and live composition expose no editor mark.
+pub fn Frame.accessible_text(f: Frame, key: u64) -> Option<AccessibleText> {
+    if f.before_paint.is_some() || f.staging || f.blurred || !f.has_focus(key) || f.composing_field != 0 { return .None }
+    let .Some(mark) = f.access.editor else { return .None }
+    if mark.key != key || mark.first >= f.access.strings.len() { return .None }
+    let .Some(i) = field_hit(f,key) else { return .None }
+    if f.fields[i].masked { return .None }
+    let end = mark.first
+    while end < f.access.strings.len() && f.access.strings.byte(end) != 0 { end += 1 }
+    if end == f.access.strings.len() { return .None }
+    let bytes = f.access.strings.view_of()[mark.first..end]
+    if f.fields[i].area is .Some(area) {
+        if bytes.len() != area.text.len() { return .None }
+        for j in 0..bytes.len() {
+            if bytes[j] != area.text.byte(j) { return .None }
+        }
+        let starts: Vec<u64> = []
+        for row in area.rows { starts.push(row.first) }
+        return .Some(AccessibleText.new(area.text,starts))
+    }
+    let value: Option<str> = try std.text.from_utf8_slice(bytes)
+    let .Some(text) = value else { return .None }
+    .Some(AccessibleText.new(text))
+}

@@ -1,0 +1,200 @@
+namespace salty
+
+// Rune 4db55851, rune-kit-core shell/pane and rune-headless split_drag/ratio.
+// MIT, copyright 2026 Anomaly, see NOTICE.md.
+/// App-owned sidebar or inspector. Use shown_width for layout and width for persistence.
+pub struct PaneState {
+    priv current: f32 = 248.0
+    priv requested: f32 = 248.0
+    priv initial: f32 = 248.0
+    priv low: f32 = 160.0
+    priv high: f32 = 480.0
+    priv opened: bool = true
+    priv peeking: bool = false
+    priv collapse: bool = true
+    priv threshold: f32 = 0.0
+    priv stops: Vec<f32> = []
+}
+
+/// Start open with a reset width in points. The initial range is 160 to 480.
+pub fn PaneState.new(width: f32 = 248.0) -> PaneState {
+    let w = if width.is_finite() { width } else if width > 0.0 { 480.0 } else { 160.0 }
+    let p = PaneState { requested: w, initial: w }
+    p.set_width(w)
+    move p
+}
+
+/// Reapply the saved request so widening a range can recover an initially clipped width.
+pub fn PaneState.range(move p: PaneState, low: f32, high: f32) -> PaneState {
+    p.low = if low.is_finite() { std.num.max(low,1.0) } else { 160.0 }
+    p.high = std.num.max(p.low,if high.is_nan() { 480.0 } else { high })
+    let w = p.requested
+    p.set_width(w)
+    move p
+}
+
+/// Restore a saved width without changing the double-click reset width.
+pub fn PaneState.with_width(move p: PaneState, width: f32) -> PaneState {
+    if width.is_finite() { p.requested = width }
+    p.set_width(width)
+    move p
+}
+
+/// Start closed while retaining the saved width.
+pub fn PaneState.collapsed(move p: PaneState) -> PaneState { p.opened = false; p.peeking = false; move p }
+/// Return the stored width even when the pane is hidden.
+pub fn PaneState.width(p: PaneState) -> f32 { p.current }
+/// Return zero for a closed pane, including a floating peek.
+pub fn PaneState.shown_width(p: PaneState) -> f32 { if p.opened { p.current } else { 0.0 } }
+/// Report the saved open state before narrow layout hides any panes.
+pub fn PaneState.is_open(p: PaneState) -> bool { p.opened }
+/// Change the saved open state and end a peek when docking.
+pub fn PaneState.set_open(mut p: PaneState, opened: bool) {
+    if p.opened != opened { p.peeking = false }
+    p.opened = opened
+}
+/// Open a closed or peeking pane, or close an open one.
+pub fn PaneState.toggle(mut p: PaneState) {
+    let next = !p.opened
+    p.set_open(next)
+}
+/// Float a closed sidebar over the main content without changing its saved openness.
+pub fn PaneState.peek(mut p: PaneState) { if !p.opened { p.peeking = true } }
+/// Whether the closed sidebar currently floats above the main content.
+pub fn PaneState.is_peeking(p: PaneState) -> bool { p.peeking }
+/// Dismiss the floating sidebar without docking it.
+pub fn PaneState.end_peek(mut p: PaneState) { p.peeking = false }
+/// Return the lower resize bound in points.
+pub fn PaneState.min_width(p: PaneState) -> f32 { p.low }
+/// Return the upper resize bound in points.
+pub fn PaneState.max_width(p: PaneState) -> f32 { p.high }
+/// Whether the current width matches the reset width in the active range.
+pub fn PaneState.is_default(p: PaneState) -> bool { p.current == p.default_width() }
+/// Round the original width and clamp it to the active range.
+pub fn PaneState.default_width(p: PaneState) -> f32 { std.num.clamp(p.initial.round(),p.low,p.high) }
+/// Restore the original width within the active range without changing visibility.
+pub fn PaneState.reset_width(mut p: PaneState) { p.current = p.default_width() }
+/// Round and clamp a finite width without snapping or changing visibility.
+pub fn PaneState.set_width(mut p: PaneState, width: f32) {
+    if width.is_finite() { p.current = std.num.clamp(width.round(),p.low,p.high) }
+}
+
+/// Choose whether dragging below half the minimum closes the pane.
+pub fn PaneState.auto_collapse(move p: PaneState, enabled: bool) -> PaneState {
+    p.set_auto_collapse(enabled)
+    move p
+}
+/// Change the collapse threshold behavior for subsequent drags.
+pub fn PaneState.set_auto_collapse(mut p: PaneState, enabled: bool) { p.collapse = enabled }
+/// Whether dragging below half the minimum closes the pane.
+pub fn PaneState.auto_collapse_enabled(p: PaneState) -> bool { p.collapse }
+
+/// Set the inclusive snap distance in points for drag updates.
+pub fn PaneState.snap(move p: PaneState, threshold: f32) -> PaneState {
+    p.set_snap(threshold)
+    move p
+}
+/// Change the snap distance. Nonpositive or nonfinite values disable snapping.
+pub fn PaneState.set_snap(mut p: PaneState, threshold: f32) {
+    p.threshold = if threshold.is_finite() && threshold > 0.0 { threshold } else { 0.0 }
+}
+/// Return the current snap distance in points, or zero when disabled.
+pub fn PaneState.snap_threshold(p: PaneState) -> f32 { p.threshold }
+
+/// Add up to eight snap targets alongside the default width.
+pub fn PaneState.detents(move p: PaneState, widths: [f32]) -> PaneState {
+    p.set_detents(widths)
+    move p
+}
+/// Preserve the requested values. Only drag resolution rounds them to whole points.
+pub fn PaneState.snap_detents(p: PaneState) -> [f32] { p.stops.view_of() }
+/// Replace the extra snap targets with the first eight finite widths.
+pub fn PaneState.set_detents(mut p: PaneState, widths: [f32]) {
+    p.stops.clear()
+    for width in widths {
+        if width.is_finite() { p.stops.push(width) }
+        if p.stops.len() == 8 { break }
+    }
+}
+
+/// Collapse retains the last width. Equal distances favor the default, then declaration order.
+pub fn PaneState.drag_to(mut p: PaneState, width: f32) {
+    let opened = !p.collapse || !(width < p.low * 0.5)
+    p.set_open(opened)
+    if !p.opened { return }
+    let target = width
+    if p.threshold > 0.0 && width.is_finite() {
+        let best = p.default_width()
+        let distance = (best-width).abs()
+        for requested in p.stops {
+            let stop = requested.round()
+            if stop < p.low || stop > p.high { continue }
+            let d = (stop-width).abs()
+            if d < distance { best = stop; distance = d }
+        }
+        if distance <= p.threshold { target = best }
+    }
+    p.set_width(target)
+}
+
+// Rune 4db55851 shell/split/narrow.rs, suppress the inspector before the sidebar.
+/// Supply the allocated width and the two app-owned pane states. When necessary
+/// remove the inspector first, then the sidebar, without changing saved openness.
+pub fn split_view(width: f32, sidebar: PaneState, move leading: El, move main: El,
+    inspector: PaneState, move trailing: El, main_min_width: f32 = 0.0, frame: f32 = 8.0) -> El {
+    let inset = if frame.is_finite() { positive_size(frame) } else { 8.0 }
+    let left = sidebar.is_open()
+    let right = inspector.is_open()
+    if width.is_finite() && width > 0.0 && main_min_width.is_finite() && main_min_width > 0.0 {
+        let a = if left { sidebar.width() } else { inset }
+        if right && width-a-inspector.width() < main_min_width { right = false }
+        let b = if right { inspector.width() } else { inset }
+        if left && width-sidebar.width()-b < main_min_width { left = false }
+    }
+    // Keep the main child's slot stable. A suppressed pane leaves no input targets.
+    let shell = el().clip()
+    shell.direct_layout = true
+    let root = row()
+    root.direct_layout = true
+    root.stretch = true
+    let peek = sidebar.is_peeking()
+    let floating = el().w(sidebar.width()).clip().motion(.Still)
+    if left {
+        root.push(leading.w(sidebar.width()).grow(0.0).clip())
+    } else {
+        root.push(el().w(inset))
+        if peek {
+            // Shield blank areas too. Children paint above the existing split barrier.
+            floating.split = .Shield
+            floating.push(move leading)
+        }
+    }
+    root.push(main.w(-1.0).grow().clip())
+    root.push(if right { trailing.w(inspector.width()).grow(0.0).clip() } else { el().w(inset) })
+    shell.push(move root)
+    if peek { shell.push(move floating) }
+    move shell
+}
+
+/// Apply Rune's main width constraint after resizing a docked side pane.
+/// Pass the opposite pane's visibility before the resize. The result records
+/// whether a cancelled resize needs to reopen that pane. Enable sidebar_peek
+/// only when resizing the leading sidebar with floating previews configured.
+pub fn apply_main_min_resize(mut pane: PaneState, mut other: PaneState, width: f32,
+    main_min_width: f32, other_visible: bool, sidebar_peek: bool = false, frame: f32 = 8.0) -> bool {
+    if !pane.is_open() || !width.is_finite() || width <= 0.0 ||
+        !main_min_width.is_finite() || main_min_width <= 0.0 { return false }
+    let inset = if frame.is_finite() { positive_size(frame) } else { 8.0 }
+    let docked = other_visible && other.is_open()
+    let opposite = if docked { other.width() } else { inset }
+    if width-pane.width()-opposite >= main_min_width { return false }
+    if sidebar_peek {
+        pane.set_open(false)
+        pane.peek()
+        return false
+    }
+    if docked { other.set_open(false) }
+    let limit = std.num.max(pane.min_width(),width-inset-main_min_width)
+    if pane.width() > limit { pane.set_width(limit) }
+    docked
+}

@@ -290,3 +290,77 @@ test "large live exits paint beyond the retained picture cap without a ghost" {
         else { assert f.scene.len() > 4096 }
     }
 }
+
+test "oversized guarded pages cancel a press when the next page reuses its key" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,120.0,100.0))
+    f.begin_at(.{ width: 120.0,height: 100.0 },0)
+    let body = el().on_press(7,"Continue")
+    for _ in 0u64..600 {
+        body.push(el().fill(0xaa9988ff).border(0x445566ff).shadow().opacity(0.9).clip())
+    }
+    assert f.show(page(55,1,move body).guarded())
+    f.commit()
+    assert f.scene.len() > 4096 && f.replacements.len() == 1
+    assert f.replacements[0].revision_only && f.replacements[0].visible.len() == 0
+    let a = DrawerInput {}
+    let out = Commands.new()
+    let point = Packet { key: 1,x: 4.0,y: 4.0 }
+    let _ = dispatch(mut a,mut f,.{ kind: .Down,data: point },mut out)
+    assert f.pressed == 7
+    f.begin_at(.{ width: 120.0,height: 100.0 },10000000)
+    assert f.show(page(55,2,el().on_press(7,"Continue")).guarded())
+    f.commit()
+    assert f.pressed == 0 && f.hit(4.0,4.0) == 7 && f.access.actionable(7)
+    assert !f.replacements[0].revision_only && !f.replacements[0].progress.active()
+}
+
+test "a capped replacement releases the guard and the very next change can dissolve" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,120.0,100.0))
+    for revision in 1u64..9 {
+        f.begin_at(.{ width: 120.0,height: 100.0 },revision*10000000)
+        assert f.show(page(55,revision,el().fill(0x112233ff).on_press(7,"Continue")).guarded())
+        f.commit()
+        assert f.scene.is_balanced()
+        if revision == 7 {
+            assert !f.replacements[0].progress.active() && f.hit(4.0,4.0) == 7
+            assert f.access.actionable(7)
+        }
+    }
+    assert f.replacements[0].progress.active() && f.replacements[0].interruptions == 0
+    assert f.hit(4.0,4.0) == 0 && !f.access.contains(7)
+}
+
+test "a replacement never replays half of an enclosing clip" {
+    let bounds = Rect.new(0.0,0.0,120.0,100.0)
+    let f = Frame.new(0,0,bounds)
+    for step in 0u64..3 {
+        f.begin_at(.{ width: 120.0,height: 100.0 },step*10000000)
+        f.scene.clip(bounds)
+        f.scene.fill(bounds,0x112233ff)
+        if step == 0 { f.transition_from(0,55,1,bounds) }
+        if step == 2 { f.transition_from(1,55,3,bounds) }
+        f.scene.unclip()
+        if step == 1 { f.transition_from(1,55,2,bounds) }
+        f.commit()
+        assert f.scene.is_balanced() && !f.animating()
+        if step < 2 { assert f.replacements.is_empty() }
+        else { assert f.replacements.len() == 1 && f.replacements[0].visible.len() == 1 }
+    }
+}
+
+test "landing retires the outgoing picture and restores guarded input in one commit" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,100.0))
+    for ms in [0u64,10,60,2000] {
+        let revision = if ms == 0 { 1u64 } else { 2u64 }
+        f.begin_at(.{ width:320.0,height:100.0 },ms*1000000)
+        let body = el().fill(0x112233ff).on_press(revision,"Read").child(text("Version $revision"))
+        assert f.show(page(55,revision,move body).guarded())
+        f.commit()
+        assert f.scene.is_balanced()
+        if ms == 10 || ms == 60 {
+            assert f.replacements[0].previous.len() > 0 && !f.access.contains(2)
+        }
+    }
+    assert f.replacements[0].previous.len() == 0 && f.replacements[0].previous.bytes.is_empty()
+    assert f.hit(4.0,4.0) == 2 && f.access.actionable(2) && !f.animating()
+}

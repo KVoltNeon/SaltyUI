@@ -52,6 +52,30 @@ test "multi search rewards contiguous word starts, keeps tied order and matches 
     assert p.len() == 8 && p.active() == 10
 }
 
+// Rune 4db55851 combobox/filter_fast_tests.rs, detail ties and Unicode cases.
+test "search takes the better of label and detail and keeps source order for ties" {
+    for multiple in [false,true] {
+        let p = Picker.new(1,2,12)
+        assert p.add(10,"alpha")
+        assert p.add(11,"ALPHA")
+        assert p.add(12,"beta",false,"","alpha")
+        assert p.add(13,"alpha")
+        assert p.add(14,"alpha",false,"","zzzz alpha")
+        assert p.add(15,"a_l_p_h_a",false,"","alpha")
+        assert !p.add(16,"invalid",false,"","a\u{0}b")
+        assert p.add(16,"other",false,"","Élan")
+        if multiple { assert p.select_many([12]) }
+        else { p.compact = true }
+        p.search(" ALPHA ")
+        assert p.matches == [0u64,1,2,3,4,5] && p.active() == 10
+        p.search("él")
+        assert p.len() == 1 && p.active() == 16 && p.selected_ids() == [12u64]
+        assert p.remove(12) && p.selected_ids().is_empty() && p.active() == 16
+        p.search("alpha")
+        assert p.len() == 5 && p.active() == 10
+    }
+}
+
 priv struct TagProbe {
     priv choices: Picker
     priv disabled: bool = false
@@ -321,4 +345,264 @@ test "a prompted multi picker animates wrapping once and keeps an authored Still
         }
         assert app.toggles == [103u64] && !app.choices.open
     }
+}
+
+test "RTL arrows enter and traverse open and closed chips without changing selection" {
+    for width in [260.0f32,780.0] {
+        let app = TagProbe { choices: tag_picker() }
+        app.choices.chip_rtl = true
+        let f = tag_frame(app,width)
+        let _ = f.request_focus(10)
+        assert f.has_focus(10)
+        for open in [false,true] {
+            if open { tag_event(mut app,mut f,.Activate,10) }
+            tag_event(mut app,mut f,.KeyDown,39)
+            assert f.find_key(10,"chip-104") == .Some(f.focus)
+            tag_event(mut app,mut f,.KeyDown,39)
+            assert f.find_key(10,"chip-101") == .Some(f.focus)
+            let out = Commands.new()
+            assert app.choices.handle(.{ kind: .KeyDown,data: .{ key: 39 } },f,mut out) == .Consumed
+            assert out.items.is_empty()
+            tag_event(mut app,mut f,.KeyDown,37)
+            assert f.find_key(10,"chip-104") == .Some(f.focus)
+            tag_event(mut app,mut f,.KeyDown,37)
+            assert f.focus == (if open { 11 } else { 10 })
+            assert app.choices.selected_ids() == [101u64,104] && app.toggles.is_empty()
+        }
+    }
+}
+
+test "inline lists wrap and reveal typed options without using popup page size or filtering" {
+    for width in [260.0f32,780.0] {
+        let p = tag_picker()
+        let bounds = Rect.new(0.0,0.0,width,82.0)
+        let f = Frame.new(0,0,bounds)
+        f.focused = true
+        f.focus = 10
+        assert f.selection_list(p,bounds,"Tags")
+        f.commit()
+        assert p.handle_list(.{ kind: .KeyDown,data: .{ key: 34 } },f) == .Changed
+        assert p.active() == 108
+        assert p.handle_list(.{ kind: .Text,data: .{},text: "v" },f) == .Changed
+        assert p.active() == 105
+        assert p.handle_list(.{ kind: .Text,data: .{},text: "o" },f) == .Changed
+        assert p.active() == 108 && p.len() == 8 && p.query().is_empty()
+        f.begin(.{ width,height: 82.0 })
+        assert f.selection_list(p,bounds,"Tags")
+        f.commit()
+        assert f.access.actionable(108) && !f.access.contains(101)
+        assert p.handle_list(.{ kind: .KeyDown,data: .{ key: 40 } },f) == .Changed
+        assert p.active() == 101 && p.selected_ids() == [101u64,104]
+        let single = Picker.new(20,0)
+        assert single.add(201,"First") && single.add(202,"Second") && single.add(203,"Last",true)
+        f.begin(.{ width,height: 82.0 })
+        f.focus = 20
+        assert f.selection_list(single,bounds,"Items")
+        f.commit()
+        assert single.handle_list(.{ kind: .KeyDown,data: .{ key: 38 } },f) == .Changed
+        assert single.active() == 202 && single.selected == 0
+    }
+}
+
+test "localized chip removal names follow item identities through reorder and popup mounting" {
+    for width in [260.0f32,780.0] {
+        let app = TagProbe { choices: tag_picker() }
+        let f = tag_frame(app,width)
+        let key = f.find_key(10,"remove-104") ?? 0
+        let .Some(i) = f.access.entries.find_index({ node => node.key == key }) else { assert false; return }
+        assert semantic_name_at(f,i) == "Remove Design"
+        app.choices.chip_remove_pattern = "{label} entfernen"
+        assert app.choices.reorder([108,107,106,105,103,101,102,104])
+        tag_event(mut app,mut f,.Activate,10)
+        let .Some(j) = f.access.entries.find_index({ node => node.key == key }) else { assert false; return }
+        assert semantic_name_at(f,j) == "Design entfernen"
+        assert f.access.find(key,.Button).is_some()
+        app.choices.chip_remove_pattern = "{label} / {label}"
+        tag_event(mut app,mut f,.KeyDown,27)
+        let .Some(k) = f.access.entries.find_index({ node => node.key == key }) else { assert false; return }
+        assert semantic_name_at(f,k) == "Design / Design"
+    }
+}
+
+test "inline lists can clamp arrows and reserve Space while Enter still activates" {
+    let p = tag_picker()
+    p.list_wrap = false
+    p.list_space_activates = false
+    let box = Rect.new(0.0,0.0,260.0,123.0)
+    let f = Frame.new(0,0,box)
+    f.focused = true
+    f.focus = 10
+    assert f.selection_list(p,box,"Tags")
+    f.commit()
+    assert p.handle_list(.{ kind: .KeyDown,data: .{ key: 38 } },f) == .Changed
+    assert p.active() == 101
+    assert p.handle_list(.{ kind: .KeyDown,data: .{ key: 32 } },f) == .Ignored
+    assert p.handle_list(.{ kind: .Text,data: .{},text: " " },f) == .Ignored
+    assert p.selected_ids() == [101u64,104]
+    assert p.handle_list(.{ kind: .KeyDown,data: .{ key: 13 } },f) == .Chosen(101)
+    assert p.selected_ids() == [104u64]
+}
+
+test "chip removals publish a polite status once including the final open chip" {
+    for width in [260.0f32,780.0] {
+        let app = TagProbe { choices: tag_picker() }
+        let f = tag_frame(app,width)
+        let remove = f.find_key(10,"remove-104") ?? 0
+        tag_event(mut app,mut f,.Activate,remove)
+        let notice = f.find_key(10,"chip-removed-${f.revision-1}") ?? 0
+        let .Some(i) = f.access.entries.find_index({ node => node.key == notice }) else { assert false; return }
+        assert f.access.find(notice,.Status).is_some() && semantic_name_at(f,i) == "Removed Design"
+        assert f.tab_order() == [10u64]
+        tag_event(mut app,mut f,.Activate,10)
+        assert !f.access.contains(notice)
+        app.choices.chip_removed_pattern = "{label} entfernt"
+        tag_event(mut app,mut f,.KeyDown,8,"",0,true)
+        assert !f.access.contains(notice)
+        tag_event(mut app,mut f,.KeyDown,8)
+        let final_notice = f.find_key(10,"chip-removed-${f.revision-1}") ?? 0
+        let .Some(j) = f.access.entries.find_index({ node => node.key == final_notice }) else { assert false; return }
+        assert semantic_name_at(f,j) == "Audio entfernt"
+        assert app.choices.selected_ids().is_empty() && app.choices.open && f.focus == 11
+        tag_event(mut app,mut f,.KeyDown,27)
+        assert !f.access.contains(final_notice)
+        app.choices.chip_removed_pattern = " "
+        assert app.choices.select_many([101])
+        tag_event(mut app,mut f,.Activate,10)
+        tag_event(mut app,mut f,.KeyDown,37)
+        tag_event(mut app,mut f,.KeyDown,46)
+        assert app.choices.selected_ids().is_empty() && !f.access.entries.any({ node => node.role == semantic_role(.Status) })
+    }
+}
+
+test "inline paging defaults to ten rows and skips disabled targets in the travel direction" {
+    for width in [260.0f32,780.0] {
+        let p = Picker.new(10,0)
+        for i in 0..24u64 { assert p.add(100+i,"Row $i",i == 10 || i == 1) }
+        let bounds = Rect.new(0.0,0.0,width,123.0)
+        let f = Frame.new(0,0,bounds)
+        f.focused = true
+        f.focus = 10
+        assert f.selection_list(p,bounds,"Rows")
+        f.commit()
+        assert p.handle_list(.{ kind: .KeyDown,data: .{ key: 34 } },f) == .Changed
+        assert p.active() == 111
+        f.begin(.{ width,height: 123.0 })
+        assert f.selection_list(p,bounds,"Rows")
+        f.commit()
+        assert f.access.actionable(111) && !f.access.contains(100)
+        assert p.handle_list(.{ kind: .KeyDown,data: .{ key: 33 } },f) == .Changed
+        assert p.active() == 100 && p.selected == 0
+    }
+}
+
+test "queued chip removals keep the active notice and the latest eight pending messages" {
+    let p = Picker.new(10,11)
+    for i in 0..11u64 { assert p.add(100+i,"Row $i") }
+    assert p.select_many([100,101,102,103,104,105,106,107,108,109,110])
+    let app = TagProbe { choices: move p }
+    let f = tag_frame(app,780.0,420.0)
+    tag_event(mut app,mut f,.Activate,10)
+    let out = Commands.new()
+    for i in 0..11u64 {
+        let reply = app.choices.handle(.{ kind: .KeyDown,data: .{ key: 8 } },f,mut out)
+        assert reply == .Chosen(110-i)
+    }
+    assert app.choices.selected_ids().is_empty()
+    for row in [10u64,7,6,5,4,3,2,1,0] {
+        draw_at(app,mut f,.{ width: 780.0,height: 420.0 },f.time_ns+50000000)
+        let .Some(i) = f.access.entries.find_index({ node => node.role == semantic_role(.Status) }) else { assert false; return }
+        assert semantic_name_at(f,i) == "Removed Row $row"
+        if row > 0 { assert f.animation_deadline().is_some() }
+    }
+}
+
+test "inline typeahead propagates a first miss and retains unmatched continuations until timeout" {
+    let p = tag_picker()
+    let box = Rect.new(0.0,0.0,260.0,123.0)
+    let f = Frame.new(0,0,box)
+    f.focused = true
+    f.focus = 10
+    assert f.selection_list(p,box,"Tags")
+    f.commit()
+    assert p.handle_list(.{ kind: .Text,data: .{},text: "z",time_ns: 1 },f) == .Ignored
+    assert p.handle_list(.{ kind: .Text,data: .{},text: "v",time_ns: 2 },f) == .Consumed
+    assert p.active() == 101
+    assert p.handle_list(.{ kind: .Text,data: .{},text: "v",time_ns: 1000000003 },f) == .Changed
+    assert p.active() == 105
+    assert p.handle_list(.{ kind: .Text,data: .{},text: "v",time_ns: 1000000004 },f) == .Changed
+    assert p.active() == 107
+    assert p.handle_list(.{ kind: .Text,data: .{},text: "o",time_ns: 1000000005 },f) == .Consumed
+    assert p.active() == 107 && p.selected_ids() == [101u64,104]
+}
+
+test "identical removal announcements on consecutive frames have distinct live identities" {
+    let app = TagProbe { choices: tag_picker() }
+    app.choices.chip_removed_pattern = "Removed"
+    let f = tag_frame(app)
+    tag_event(mut app,mut f,.Activate,10)
+    let previous = 0u64
+    for _ in 0..2 {
+        tag_event(mut app,mut f,.KeyDown,8)
+        let .Some(i) = f.access.entries.find_index({ node => node.role == semantic_role(.Status) }) else { assert false; return }
+        assert semantic_name_at(f,i) == "Removed"
+        assert previous != f.access.entries[i].key
+        previous = f.access.entries[i].key
+    }
+}
+
+test "two-step Backspace respects caret selection and repeat with externally filtered tags" {
+    for width in [260.0f32,780.0] {
+        let app = TagProbe { choices: tag_picker() }
+        app.choices.backspace_focuses_chip = true
+        app.choices.external_filter(true)
+        app.choices.close_on_choose = .Some(true)
+        let f = tag_frame(app,width)
+        tag_event(mut app,mut f,.Activate,10)
+        tag_event(mut app,mut f,.KeyDown,8,"",0,true)
+        assert f.focus == 11 && app.toggles.is_empty()
+        tag_event(mut app,mut f,.Text,0,"x")
+        tag_event(mut app,mut f,.KeyDown,8)
+        assert f.focus == 11 && app.choices.query().is_empty() && app.toggles.is_empty()
+        tag_event(mut app,mut f,.Text,0,"unmatched")
+        tag_event(mut app,mut f,.KeyDown,36)
+        tag_event(mut app,mut f,.KeyDown,8)
+        assert f.find_key(10,"chip-104") == .Some(f.focus)
+        assert app.choices.selected_ids() == [101u64,104] && app.choices.query() == "unmatched"
+        tag_event(mut app,mut f,.KeyDown,8,"",0,true)
+        assert app.toggles.is_empty()
+        tag_event(mut app,mut f,.KeyDown,8)
+        assert f.find_key(10,"chip-101") == .Some(f.focus)
+        assert app.choices.open && app.toggles == [104u64] && app.choices.len() == 8
+        tag_event(mut app,mut f,.KeyDown,46)
+        assert f.focus == 11 && app.choices.open && app.choices.selected_ids().is_empty()
+        assert app.choices.query() == "unmatched"
+    }
+}
+
+test "inline lists yield keys without an enabled option and exclude disabled Unicode prefix matches" {
+    let p = Picker.new(10,11)
+    assert p.add(101,"İzmir",true) && p.add(102,"İstanbul") && p.add(103,"ΟΣ")
+    assert p.select_many([103])
+    p.search("İzm")
+    let box = Rect.new(0.0,0.0,260.0,123.0)
+    let f = Frame.new(0,0,box)
+    f.focused = true
+    f.focus = 10
+    assert f.selection_list(p,box,"Cities")
+    f.commit()
+    assert p.len() == 1 && p.active() == 0
+    for key in [13u64,32,34,36,38,40] {
+        assert p.handle_list(.{ kind: .KeyDown,data: .{ key } },f) == .Ignored
+    }
+    p.external_filter(true)
+    f.begin(.{ width: 260.0,height: 123.0 })
+    assert f.selection_list(p,box,"Cities")
+    f.commit()
+    assert p.handle_list(.{ kind: .Text,data: .{},text: "ος",time_ns: 1 },f) == .Changed
+    assert p.active() == 103
+    assert p.handle_list(.{ kind: .Text,data: .{},text: "i\u{307}",time_ns: 1000000002 },f) == .Changed
+    assert p.active() == 102 && p.selected_ids() == [103u64]
+    f.focused = false
+    assert p.handle_list(.{ kind: .KeyDown,data: .{ key: 13 } },f) == .Ignored
+    assert p.selected_ids() == [103u64]
 }

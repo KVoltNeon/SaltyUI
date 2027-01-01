@@ -1,35 +1,95 @@
 namespace salty
 
-// Header navigation and geometry follow Rune 4db55851, rune-kit-core/containers/accordion.
+// Header and panel behavior follows Rune 4db55851, rune-kit-core/containers/{accordion,collapsible}.
 // MIT copyright 2026 Anomaly, see NOTICE.md.
 
 @derive(Copy)
-priv enum AccordionPart { None, Header { phase: f32,group: u64 }, Panel }
+priv enum AccordionPart { None, Group, Member, Band, Header { phase: f32,group: u64,outer: bool }, Panel }
 
 /// A named group of accordion_item children. The app controls which panels are open.
 pub fn accordion(name: str, label: str) -> El {
     let group = col().named(name)
+    group.accordion_part = .Group
     group.role = .Some(.Group)
     group.name = label.clone()
     move group
 }
 
+/// Per-item overrides. Use .Some(0) for a transparent fill. Leading elements
+/// and a custom title are decorative and share the trigger's action and name.
+pub struct DisclosureStyle {
+    pub header_fill: Option<u32> = .None
+    pub hover_fill: Option<u32> = .None
+    pub content_fill: Option<u32> = .None
+    pub leading: Vec<El> = []
+    pub title_with: Option<El> = .None
+    /// Independent controls beside the title, under "inline-" followed by the item name.
+    pub inline_trailing: Vec<El> = []
+    /// Independent controls at the far edge, under "trailing-" followed by the item name.
+    pub trailing: Vec<El> = []
+}
+
 /// Use one item for a disclosure, or siblings in an accordion for header navigation.
 /// The trigger uses name and the panel uses "panel-" followed by name.
+/// A nonblank a11y_label names the trigger and its region without changing the visible title.
 pub fn accordion_item<T: std.Json>(name: str, title: str, open: bool, message: T, move content: El,
-    disabled: bool = false, theme: WidgetTheme = .{}) -> El {
-    let header = row().named(name).h(32.0).padding(12.0,0.0).gap(8.0)
-        .fill(theme.canvas).hover_fill(theme.selection).press_scale(1.0).border(theme.divider)
-        .press(title,message).expanded(open).disabled(disabled)
-        .child(text(title).font(theme.size).grow())
-        .child(el().size(14.0,14.0))
-    header.inset_focus = true
-    let panel = col().named("panel-$name").fill(theme.subtle).border(theme.divider).child(move content)
+    disabled: bool = false, theme: WidgetTheme = .{}, a11y_label: str = "", move style: DisclosureStyle = .{}) -> El {
+    // Rune Collapsible and AccordionItem preserve nonblank labels verbatim.
+    let label = if a11y_label.trim().is_empty() { title.clone() } else { a11y_label.clone() }
+    let fill = style.header_fill ?? theme.canvas
+    let header = row().named(name).h(32.0).gap(8.0)
+        .hover_fill(style.hover_fill ?? theme.selection).press_scale(1.0)
+        .press(label,message).expanded(open).disabled(disabled)
+    let panel = col().named("panel-$name").fill(style.content_fill ?? theme.subtle).border(theme.divider).child(move content)
         .shown(open,.{ restore: if disabled && !open { "" } else { name.clone() },exit: .Settle })
+    let caption = style.title_with.take() ?? text(title).font(theme.size)
+    header = header.children(move style.leading)
+    header.push(caption.grow())
+    header.push(el().size(14.0,14.0))
+    header.accordion_part = .Header { phase:0.0,group:0,outer:false }
+    header.inset_focus = true
+    if style.inline_trailing.is_empty() && style.trailing.is_empty() {
+        header = header.padding(12.0,0.0).fill(fill).border(theme.divider)
+    } else {
+        // Keep controls outside the button. An anonymous row preserves both
+        // the trigger path and the panel's sibling focus restoration target.
+        let band = row().h(32.0).padding(12.0,0.0).gap(8.0).fill(fill).border(theme.divider)
+        band.accordion_part = .Band
+        if style.inline_trailing.is_empty() {
+            band.push(header.grow())
+        } else {
+            band.push(move header)
+            band.push(row().named("inline-$name").gap(6.0).children(move style.inline_trailing))
+            band.push(spacer())
+        }
+        if !style.trailing.is_empty() {
+            band.push(row().named("trailing-$name").gap(6.0).children(move style.trailing))
+        }
+        header = move band
+    }
     panel.accordion_part = .Panel
     panel.role = .Some(.Region)
-    panel.name = title.clone()
+    panel.name = move label
     col().child(move header).child(move panel)
+}
+
+// A grouped chevron follows the actions. Standalone disclosures keep it in the trigger.
+priv fn prepare_accordion_member(mut item: El) {
+    if item.children.len() < 2 || !(item.children[1].accordion_part is .Panel) { return }
+    item.accordion_part = .Member
+    if item.children[0].accordion_part is .Band {
+        let slot = item.children[0].children[0].children.pop() ?? el()
+        item.children[0].push(move slot)
+    }
+}
+
+// Anonymous items use the stable trigger id even when sibling controls appear.
+priv fn accordion_row_key(item: El) -> u64 {
+    if item.id != 0 || item.children.is_empty() { return item.id }
+    let first = item.children[0]
+    if first.accordion_part is .Band { return first.children[0].id }
+    if first.accordion_part is .Header { .. } { return first.id }
+    item.id
 }
 
 // The arrow uses the panel's sampled position, including on a reversal.

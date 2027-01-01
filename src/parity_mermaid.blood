@@ -1,0 +1,320 @@
+namespace salty
+
+// Rune 4db55851, rune-mermaid/src/{header,syntax,chart/pie}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+pub struct MermaidSlice {
+    pub label: str
+    pub value: f64
+    pub start: f32 = -90.0
+    pub sweep: f32 = 0.0
+    pub percentage: str = ""
+}
+
+pub struct MermaidPie {
+    pub title: str = ""
+    pub show_data: bool = false
+    pub slices: Vec<MermaidSlice> = []
+}
+
+// Numeric references share the # prefix with CSS colours. Only inspect
+// the leading directive and trailing property, without folding a whole line.
+priv fn mermaid_style_number(s: str, hash: u64) -> bool {
+    let trimmed = s.trim()
+    let end = 0u64
+    while end < trimmed.len() && end < 10 {
+        let b = trimmed.byte(end)
+        if !(b >= 65 && b <= 90) && !(b >= 97 && b <= 122) { break }
+        end += 1
+    }
+    if end < trimmed.len() && std.text.is_whitespace(std.text.decode_char_bounded(trimmed,end,trimmed.len()).c) {
+        let word = std.text.ascii_lower_str(trimmed[..end].clone())
+        if word == "style" || word == "classdef" || word == "linkstyle" { return true }
+    }
+    let digits = s.len()-hash-1
+    if digits != 3 && digits != 4 && digits != 6 { return false }
+    let prefix = s[..hash].trim()
+    if !prefix.ends_with(":") { return false }
+    let name = prefix[..prefix.len()-1].trim()
+    let start = name.len()
+    while start > 0 {
+        let at = std.text.floor_char_boundary(name,start-1)
+        let c = std.text.decode_char_bounded(name,at,start).c
+        if !std.text.is_alphanumeric(c) && c != 95 && c != 45 { break }
+        start = at
+        if name.len()-start > 16 { return false }
+    }
+    let prop = std.text.ascii_lower_str(name[start..].clone())
+    prop == "fill" || prop == "stroke" || prop == "color" || prop == "background" || prop == "background-color"
+}
+
+priv fn mermaid_entity_tail(s: str) -> bool {
+    let start = s.len()
+    while start > 0 && s.len()-start <= 6 {
+        start -= 1
+        let b = s.byte(start)
+        if b == 35 || b == 38 {
+            let tail = std.text.ascii_lower_str(s[start..].clone())
+            if tail == "&amp" || tail == "&lt" || tail == "&gt" || tail == "&quot" ||
+                tail == "&apos" || tail == "#quot" || tail == "#apos" { return true }
+            if b != 35 || start+1 == s.len() { return false }
+            for j in start+1..s.len() {
+                if s.byte(j) < 48 || s.byte(j) > 57 { return false }
+            }
+            return !mermaid_style_number(s,start)
+        }
+    }
+    false
+}
+
+// Consume each escape once. Decoding &amp;lt; must leave the literal &lt;.
+priv fn mermaid_escape(s: str, quoted: bool) -> (u64,str) {
+    if s.starts_with("\\n") { return (2,"\n") }
+    if quoted && s.starts_with("\\\"") { return (2,"\"") }
+    if s.starts_with("&quot;") || s.starts_with("#quot;") { return (6,"\"") }
+    if s.starts_with("&apos;") || s.starts_with("#apos;") { return (6,"'") }
+    if s.starts_with("#59;") { return (4,";") }
+    if s.starts_with("#35;") { return (4,"#") }
+    if s.starts_with("&amp;") { return (5,"&") }
+    if s.starts_with("&lt;") { return (4,"<") }
+    if s.starts_with("&gt;") { return (4,">") }
+    if s.len() >= 4 && s.byte(0) == 60 && (s.byte(1) == 66 || s.byte(1) == 98) &&
+        (s.byte(2) == 82 || s.byte(2) == 114) {
+        if s.byte(3) == 62 { return (4,"\n") }
+        if s[3..].starts_with("/>") { return (5,"\n") }
+        if s[3..].starts_with(" />") { return (6,"\n") }
+    }
+    (0,"")
+}
+
+priv fn pie_clean(raw: str) -> str {
+    let t = raw.trim()
+    let quoted = t.len() >= 2 && t.byte(0) == 34 && t.byte(t.len()-1) == 34
+    let inner = if quoted { t[1..t.len()-1].trim().clone() } else { t.clone() }
+    let wrapped = inner.len() >= 2 && inner.byte(0) == 96 && inner.byte(inner.len()-1) == 96 &&
+        !inner[1..inner.len()-1].contains("\u{60}")
+    let s = if wrapped { inner[1..inner.len()-1].clone() } else { move inner }
+    let out = ""
+    let line = ""
+    let start = 0u64
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b != 35 && b != 38 && b != 60 && b != 92 { i += 1; continue }
+        let (n,replacement) = mermaid_escape(s[i..],quoted)
+        if n == 0 { i += 1; continue }
+        line.push(s[start..i])
+        if replacement == "\n" {
+            out.push(line.trim())
+            out.push("\n")
+            line = ""
+        } else { line.push(replacement) }
+        i += n
+        start = i
+    }
+    if start == 0 { return s.trim().clone() }
+    line.push(s[start..])
+    if line.is_empty() && out.ends_with("\n") { return out[..out.len()-1].clone() }
+    out.push(line.trim())
+    move out
+}
+
+priv fn mermaid_word(s: str, word: str) -> bool {
+    if !s.starts_with(word) { return false }
+    s.len() == word.len() || std.text.is_whitespace(std.text.decode_char_bounded(s,word.len(),s.len()).c)
+}
+
+priv fn pie_statement(mut p: MermaidPie, raw: str, limit: u64) -> bool {
+    let stmt = raw.trim()
+    let show = stmt.starts_with("showData")
+    if show { p.show_data = true }
+    let s = if show { stmt[8..].trim().clone() } else { stmt.clone() }
+    if mermaid_word(s,"title") {
+        p.title = pie_clean(s[5..])
+        return true
+    }
+    if s.starts_with("accTitle") || s.starts_with("accDescr") || s.starts_with("%%") { return true }
+    let at = s.len()
+    while at > 0 && s.byte(at-1) != 58 { at -= 1 }
+    if at == 0 { return true }
+    let parsed: Option<f64> = try std.num.parse_f64(s[at..].trim())
+    let .Some(value) = parsed else { return true }
+    if !value.is_finite() || value <= 0.0 { return true }
+    if p.slices.len() >= limit { return false }
+    p.slices.push(MermaidSlice { label:pie_clean(s[..at-1]),value })
+    true
+}
+
+priv fn pie_line(mut p: MermaidPie, line: str, limit: u64) -> bool {
+    let quoted = false
+    let escaped = false
+    let depth = 0u64
+    let start = 0u64
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if escaped { escaped = false; continue }
+        if quoted && b == 92 { escaped = true; continue }
+        if b == 34 { quoted = !quoted; continue }
+        if quoted { continue }
+        if b == 40 || b == 91 || b == 123 { depth += 1 }
+        if (b == 41 || b == 93 || b == 125) && depth > 0 { depth -= 1 }
+        if b == 59 && depth == 0 && !mermaid_entity_tail(line[start..i]) {
+            if !pie_statement(mut p,line[start..i],limit) { return false }
+            start = i+1
+        }
+    }
+    pie_statement(mut p,line[start..],limit)
+}
+
+/// Parse a Mermaid pie diagram. Invalid slices are skipped. Return None on
+/// unsupported headers, empty diagrams or a breached item budget.
+pub fn MermaidPie.parse(source: str, max_items: u64 = 400) -> Option<MermaidPie> {
+    let limit = std.num.clamp(max_items,1u64,1500u64)
+    let p = MermaidPie {}
+    let directive = false
+    let front = false
+    let first = true
+    let header = false
+    let fallback = ""
+    for raw in source.split("\n") {
+        let line = raw.trim().clone()
+        if directive || line.starts_with("%%{") {
+            directive = true
+            let .Some(end) = std.text.find_sub_in(line,0,line.len(),"}%%") else { continue }
+            directive = false
+            line = line[end+3..].trim().clone()
+        }
+        if line.is_empty() || line.starts_with("%%") { continue }
+        if first {
+            first = false
+            if line == "---" { front = true; continue }
+        }
+        if front {
+            if line == "---" { front = false }
+            if line.starts_with("title:") {
+                let title = pie_clean(line[6..])
+                if !title.is_empty() { fallback = move title }
+            }
+            continue
+        }
+        if !header {
+            if !mermaid_word(line,"pie") && !line.starts_with("pie;") {
+                return .None
+            }
+            header = true
+            line = line[3..].clone()
+        }
+        if !pie_line(mut p,line,limit) { return .None }
+    }
+    if p.slices.is_empty() { return .None }
+    if p.title.is_empty() { p.title = move fallback }
+    // Divide first so a pair of near-maximum doubles still yields two halves.
+    let largest = 0.0f64
+    for s in p.slices { largest = std.num.max(largest,s.value) }
+    let total = 0.0f64
+    for s in p.slices { total += s.value/largest }
+    let angle = -90.0f32
+    for i in 0..p.slices.len() {
+        let fraction = (p.slices[i].value/largest)/total
+        let sweep = fraction.to_f32()*360.0
+        p.slices[i].start = angle
+        p.slices[i].sweep = sweep
+        let pct = std.text.fmt_f64_fixed_ties_even(fraction*100.0,0)
+        p.slices[i].percentage = "$pct%"
+        angle += sweep
+    }
+    .Some(move p)
+}
+
+@derive(Copy)
+pub struct MermaidPieLayout {
+    pub center: Point
+    pub legend: Point
+    pub row_height: f32
+}
+
+/// Supply measured legend width (including swatches and gaps), maximum
+/// label height, base line height and available content width in DIPs.
+pub fn MermaidPie.layout(p: MermaidPie, room: f32, legend_width: f32, label_height: f32,
+                         line_height: f32) -> MermaidPieLayout {
+    let row = std.num.max(12.0f32,std.num.max(label_height,line_height))+6.0
+    let h = p.slices.len().to_f32()*row-6.0
+    if 232.0+legend_width <= room {
+        let height = std.num.max(200.0f32,h)
+        return MermaidPieLayout { center:.{x:100.0,y:height/2.0},legend:.{x:232.0,y:(height-h)/2.0},row_height:row }
+    }
+    MermaidPieLayout { center:.{x:std.num.max(100.0f32,legend_width/2.0),y:100.0},
+        legend:.{x:std.num.max(0.0f32,100.0-legend_width/2.0),y:220.0},row_height:row }
+}
+
+priv fn pie_point(center: Point, distance: f32, degrees: f32) -> Point {
+    let (sn,cs) = (degrees*(std.f32.TAU/360.0)).sin_cos()
+    Point { x:center.x+distance*cs,y:center.y+distance*sn }
+}
+
+/// Return the percentage center only when the measured text fits its chord.
+pub fn MermaidPie.percentage_at(p: MermaidPie, i: u64, center: Point, width: f32) -> Option<Point> {
+    if i >= p.slices.len() { return .None }
+    if p.slices.len() == 1 { return .Some(center) }
+    let half = p.slices[i].sweep/2.0
+    let (sn,_) = (std.num.min(90.0f32,half)*(std.f32.TAU/360.0)).sin_cos()
+    if width+6.0 > 132.0*sn { return .None }
+    .Some(pie_point(center,66.0,p.slices[i].start+half))
+}
+
+/// Closed fill path for Frame.draw_path, with at most 90 angular steps.
+pub fn MermaidPie.slice_path(p: MermaidPie, i: u64, center: Point) -> VectorPath {
+    let path = VectorPath.new()
+    if i >= p.slices.len() { return move path }
+    let start = p.slices[i].start
+    let sweep = p.slices[i].sweep
+    let steps = std.num.clamp((sweep/4.0).ceil().to_u64(),2u64,90u64)
+    // Rune's arc interpolates the rounded endpoints, including on thin slices.
+    let span = (start+sweep)-start
+    let first = pie_point(center,100.0,start)
+    path.move_to(first.x,first.y)
+    for k in 1..steps+1 {
+        let pt = pie_point(center,100.0,start+span*k.to_f32()/steps.to_f32())
+        path.line_to(pt.x,pt.y)
+    }
+    if p.slices.len() > 1 { path.line_to(center.x,center.y) }
+    path.close()
+    move path
+}
+
+/// Rune pie::number uses two decimal places with trailing zeroes removed.
+pub fn MermaidPie.legend_value(p: MermaidPie, i: u64) -> Option<str> {
+    if !p.show_data || i >= p.slices.len() { return .None }
+    let value = std.text.fmt_f64_fixed_ties_even(p.slices[i].value,2)
+    if !value.contains(".") { return .Some(move value) }
+    let end = value.len()
+    while end > 0 && value.byte(end-1) == 48 { end -= 1 }
+    if end > 0 && value.byte(end-1) == 46 { end -= 1 }
+    .Some(value[..end].clone())
+}
+
+/// Measure each name and optional showData value separately in the base font.
+/// A row's combined width determines whether the whole legend fits beside the pie.
+pub fn MermaidPie.measured_layout(p: MermaidPie, room: f32, names: Vec<TextMetrics>,
+        values: Vec<TextMetrics>, font_size: f32, line_height: f32) -> Option<MermaidPieLayout> {
+    if names.len() != p.slices.len() || (p.show_data && values.len() != names.len()) { return .None }
+    let width = 0.0f32
+    let height = 0.0f32
+    for i in 0..names.len() {
+        let row = 20.0f32+names[i].width
+        height = std.num.max(height,names[i].height)
+        if p.show_data {
+            row += values[i].width+8.0
+            height = std.num.max(height,values[i].height)
+        }
+        width = std.num.max(width,row)
+    }
+    // canvas/model.rs sanitizes the base font before the pie derives its row height.
+    let size = if font_size.is_finite() && font_size > 0.0 {
+        std.num.clamp(font_size,0.5f32,1024.0f32)
+    } else { 13.0f32 }
+    let line = if line_height.is_finite() && line_height > 0.0 {
+        std.num.min(line_height,4096.0f32)
+    } else { size*1.25 }
+    .Some(p.layout(room,width,height,line))
+}

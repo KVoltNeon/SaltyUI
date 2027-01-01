@@ -43,6 +43,22 @@ class CheckChangedMappingTests(unittest.TestCase):
                 check = next(c for c in plan.checks if c.name == "blood-test")
                 self.assertIn("tests/binding_tests.blood", check.argv)
 
+    def test_standalone_models_have_focused_suites(self) -> None:
+        for module in cc._MODEL_MODULES:
+            with self.subTest(module=module):
+                suite = f"tests/{module}_tests.blood"
+                self.assertTrue((REPO_ROOT / suite).is_file())
+                plan = self._plan([f"src/{module}.blood"])
+                self.assertEqual(plan.mode, "focused")
+                self.assertIn(suite, next(c.argv for c in plan.checks if c.name == "blood-test"))
+
+    def test_showreel_pose_samples_follow_the_spring(self) -> None:
+        pose = "examples/showreel/shock.blood"
+        for path in (pose, "src/motion.blood"):
+            plan = self._plan([path])
+            self.assertEqual(plan.mode, "focused")
+            self.assertIn(pose, next(c.argv for c in plan.checks if c.name == "blood-test"))
+
     def test_composite_controls_recheck_their_shared_routing(self) -> None:
         for modules, suites in (
             (("table", "tree", "element_scroll"), ("table", "tree", "element_scroll", "command_queue")),
@@ -60,6 +76,24 @@ class CheckChangedMappingTests(unittest.TestCase):
             (("sortable", "swipe_row"), ("sortable", "swipe_row", "dispatch", "element_scroll")),
             (("dialog", "sheet", "hover_card"), ("element_popup", "dispatch")),
             (("navigation", "split_pane"), ("split_pane", "page_navigation")),
+            (("diff", "diff_ansi", "diff_paths", "diff_export", "diff_pairs", "diff_similarity", "diff_words"),
+             ("diff", "diff_ansi", "diff_paths", "diff_export", "diff_pairs", "diff_similarity", "diff_words")),
+            (("ansi_log", "ansi_parser", "ansi_style", "ansi_filter"),
+             ("ansi_log", "ansi_parser", "ansi_style", "ansi_filter")),
+            (("find",), ("document", "text_area", "ansi_log")),
+            (("zoom_pan",), ("zoom_pan", "gesture", "geometry", "node_graph")),
+            (("chart", "chart_labels", "chart_scale", "chart_values", "line_chart", "bar_chart"),
+             ("chart", "chart_labels", "chart_scale", "chart_values", "line_chart", "bar_chart")),
+            (("element", "element_layout", "element_paint"), ("chart", "loading")),
+            (("services",), ("chart",)),
+            (("node_graph",), ("node_graph", "zoom_pan")),
+            (("image_zoom", "zoom_pan"), ("image_zoom", "zoom_pan")),
+            (("media_viewer",), ("media_viewer", "geometry")),
+            (("line_selection",), ("line_selection", "document", "diff")),
+            (("document", "diff"), ("line_selection",)),
+            (("syntax", "rich_spans_pills"), ("syntax", "rich_spans_pills")),
+            (("dock",), ("dock", "geometry")),
+            (("clip_timeline",), ("clip_timeline",)),
         ):
             for module in modules:
                 with self.subTest(module=module):
@@ -780,6 +814,29 @@ class CheckChangedGitAndExecutionTests(unittest.TestCase):
                 plan = cc.Plan("focused", [], [check], [], [])
                 self.assertEqual(cc.execute_plan(plan, REPO_ROOT, os.environ.copy()), expected)
                 self.assertEqual("PASS [blood-test]" in stdout.getvalue(), expected == 0)
+
+    def test_brief_preserves_commands_status_and_one_complete_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = ["--root", tmp, "--paths", "BOARD.md", "--brief"]
+            log = root / "build/checks.log"
+            for code in (0, 7):
+                script = f"import sys; print('start-{code}'); print('middle\\n' * 100); print('end'); sys.exit({code})"
+                check = cc.Check("probe", [sys.executable, "-c", script], "reason", [])
+                plan = cc.Plan("focused", ["BOARD.md"], [check], [cc.SkippedCheck("gui", "host", [])], [])
+                with patch.object(cc, "build_plan", return_value=plan), \
+                        redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                    self.assertEqual(cc.main([*args, "--plan"]), 0)
+                    self.assertEqual(log.exists(), code != 0)
+                    self.assertEqual(cc.main([*args, "--run"]), code)
+                self.assertIn("Skipped: gui", out.getvalue())
+                self.assertNotIn("middle", out.getvalue())
+                self.assertEqual("FAIL" in err.getvalue(), bool(code))
+                self.assertLess(err.getvalue().count("middle"), 12)
+                saved = log.read_text(encoding="utf8")
+                self.assertIn(cc.format_plan(plan), saved)
+                self.assertEqual(saved.count("middle\n"), 100)
+                self.assertEqual(list(log.parent.iterdir()), [log])
 
     def test_isolated_builds_overlap_but_gui_and_workspace_have_exclusive_access(self) -> None:
         barrier = Barrier(2, timeout=5)

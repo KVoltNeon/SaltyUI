@@ -1,0 +1,189 @@
+namespace salty
+
+// Rune long_text_tests.rs checkpoint_utf16_and_usv_round_trip_beyond_64k.
+// Prefix lengths independently counted with Python UTF-8 and UTF-16LE codecs.
+test "AccessibleText maps Rune's 4000 lines across a checkpoint" {
+    let s = ""
+    for i in 0..4000 { s.push("line-$i 😀 café\n") }
+    let t = AccessibleText.new(s)
+    assert s.len() == 82890
+    let bytes = [0u64,10,65536,70000,41445,82890]
+    let floors = [0u64,7,65533,70000,41445,82890]
+    let scalars = [0u64,7,52841,56456,33341,66890]
+    let units = [0u64,7,56014,59842,35367,70890]
+    for i in 0..bytes.len() {
+        assert t.clamp(bytes[i]) == floors[i]
+        assert t.utf16(bytes[i]) == units[i]
+        assert t.usv(bytes[i]) == scalars[i]
+        assert t.from_utf16(units[i]) == floors[i]
+        assert t.from_usv(scalars[i]) == floors[i]
+    }
+    assert t.checked_from_usv(66891) is .None
+    assert t.checked_from_usv(66890) == .Some(82890u64)
+    assert t.from_usv(999999) == s.len()
+    assert t.from_utf16(8) == 11
+}
+
+test "AccessibleText logical word stops include punctuation and Unicode whitespace" {
+    let t = AccessibleText.new("  hi!\u{a0}😀\t?\n")
+    assert t.step(0,.Word,10) == (14u64,4i32)
+    assert t.step(100,.Word,-10) == (0u64,-4i32)
+    assert t.range_at_offset(9,.Word) == (7u64,12u64)
+    assert t.slice(12,9) == "😀\t"
+    assert t.prev(7,.Word) == 2
+    assert t.step(9,.Character,0) == (7u64,0i32)
+    assert t.step(9,.Character,1) == (11u64,1i32)
+}
+
+test "AccessibleText preserves empty logical lines and scalar boundaries" {
+    let t = AccessibleText.new("e\u{301}\r\n\nX\n")
+    assert t.next(0,.Character) == 1
+    assert t.prev(3,.Character) == 1
+    assert t.range_at_offset(4,.Line) == (0u64,5u64)
+    assert t.range_at_offset(5,.Paragraph) == (5u64,6u64)
+    assert t.range_at_offset(8,.Line) == (8u64,8u64)
+    assert t.step(8,.Line,-2) == (5u64,-2i32)
+    assert t.range_at_offset(99,.Document) == (0u64,8u64)
+    let empty = AccessibleText.new("")
+    assert empty.step(10,.Word,-1) == (0u64,0i32)
+    assert empty.checked_from_usv(0) == .Some(0u64)
+}
+
+test "AccessibleText selects logical lines across repeated checkpoint counts" {
+    let s = "😀\n"
+    for i in 0..8192 { s.push("abcdefgh") }
+    s.push("\r\n\n")
+    let t = AccessibleText.new(s)
+    assert t.line_of(3) == 0
+    assert t.line_of(65542) == 1
+    assert t.line_of(99999) == 3
+    assert t.line(0) == .Some((0u64,5u64))
+    assert t.line(1) == .Some((5u64,65543u64))
+    assert t.line(2) == .Some((65543u64,65544u64))
+    assert t.line(3) == .Some((65544u64,65544u64))
+    assert t.line(4).is_none()
+    assert t.utf16_span(99999,2) == (0u64,65542u64)
+    assert t.usv_span(2,99999) == (0u64,65541u64)
+    assert t.utf16_span(5,4) == (2u64,1u64)
+    assert t.usv_span(5,4) == (1u64,1u64)
+    let empty = AccessibleText.new("")
+    assert empty.line(0) == .Some((0u64,0u64))
+    assert empty.line(1).is_none()
+}
+
+test "AccessibleText moves carets and selections by logical pages" {
+    let t = AccessibleText.new("a\n😀\n\nc\nd")
+    assert t.move_page_range(2,2,2,-1) == (0u64,0u64,-1i32)
+    assert t.move_page_range(2,5,2,-1) == (2u64,5u64,0i32)
+    assert t.move_page_range(2,6,2,1) == (7u64,10u64,1i32)
+    assert t.move_page_range(7,8,2,-1) == (0u64,7u64,-1i32)
+    assert t.move_page_range(8,9,2,1) == (10u64,11u64,1i32)
+    assert t.move_page_range(8,9,2,99) == (11u64,11u64,2i32)
+    assert t.move_page_range(11,11,2,-99) == (0u64,0u64,-3i32)
+    assert t.move_page_range(3,3,0,1) == (7u64,7u64,1i32)
+    assert t.move_page_range(3,6,0,0) == (3u64,6u64,0i32)
+}
+
+test "AccessibleText counts EOF once even on a page boundary" {
+    let t = AccessibleText.new("x\ny\n")
+    assert t.move_page_range(0,1,2,std.i32.MAX) == (4u64,4u64,1i32)
+    assert t.move_page_range(4,4,2,std.i32.MIN) == (0u64,0u64,-1i32)
+    assert t.move_page_range(0,0,std.u64.MAX,2) == (4u64,4u64,1i32)
+    let empty = AccessibleText.new("")
+    assert empty.move_page_range(0,0,1,1) == (0u64,0u64,0i32)
+}
+
+// Rune long_text_tests.rs virtualized_long_text_page_navigation_crosses_undrawn_gap_without_stalling.
+test "AccessibleText keeps page moves progressing across undrawn wrapped gaps" {
+    let t = AccessibleText.new("abcdefghijkl",[0,2,4,8,10,12])
+    assert t.line_of(4,true) == 1
+    assert t.line_of(4) == 2
+    assert t.line(2) == .Some((4u64,8u64))
+    assert t.range_at_offset(4,.Line,true) == (2u64,4u64)
+    assert t.range_at_offset(4,.Line) == (4u64,8u64)
+    assert t.range_at_offset(4,.Paragraph) == (0u64,12u64)
+    assert t.move_page_range(0,4,2,1) == (4u64,10u64,1i32)
+    assert t.move_page_range(4,10,2,1) == (10u64,12u64,1i32)
+    assert t.move_page_range(10,12,2,-1) == (4u64,10u64,-1i32)
+    assert t.move_page_range(4,10,2,-1) == (0u64,4u64,-1i32)
+    assert t.move_page_range(4,4,2,1) == (10u64,10u64,1i32)
+    assert t.step(12,.Line,-9) == (0u64,-5i32)
+}
+
+test "AccessibleText combines soft starts with hard lines and scalar checkpoints" {
+    let t = AccessibleText.new("a😀b\nxy\n",[0,1,1,2,5,7,8,10,99])
+    assert t.line(0) == .Some((0u64,1u64))
+    assert t.line(1) == .Some((1u64,5u64))
+    assert t.line(2) == .Some((5u64,7u64))
+    assert t.line(3) == .Some((7u64,8u64))
+    assert t.line(4) == .Some((8u64,10u64))
+    assert t.line(5) == .Some((10u64,10u64))
+    assert t.line(6).is_none()
+    assert t.line_of(7,true) == 3
+    assert t.from_utf16(2) == 5
+    assert t.utf16_span(1,8) == (1u64,5u64)
+    assert t.usv_span(1,8) == (1u64,4u64)
+}
+
+// Rune long_text_tests.rs line_in_and_line_of_in_count_partial_gap_lines_consistently.
+test "AccessibleText maps drawn rows and partial gaps back to every byte" {
+    let t = AccessibleText.from_drawn("ab\ncdef\nghij",[
+        DrawnLine { start:10,end:12 }, DrawnLine { start:0,end:1 }
+    ])
+    let edges = [0u64,1,3,8,10,12]
+    for n in 0..edges.len()-1 {
+        assert t.line(n) == .Some((edges[n],edges[n+1]))
+        for i in edges[n]..edges[n+1] { assert t.line_of(i) == n }
+    }
+    assert t.line_of(12) == 4
+    assert t.line(5).is_none()
+}
+
+test "AccessibleText merges touching fragments and discards duplicate or overlapping runs" {
+    let t = AccessibleText.from_drawn("a😀bcdef",[
+        DrawnLine { start:7,end:99,previous_on_line:true },
+        DrawnLine { start:0,end:2 },
+        DrawnLine { start:1,end:5,previous_on_line:true },
+        DrawnLine { start:1,end:5 },
+        DrawnLine { start:3,end:6 }
+    ])
+    assert t.line(0) == .Some((0u64,5u64))
+    assert t.line(1) == .Some((5u64,7u64))
+    assert t.line(2) == .Some((7u64,10u64))
+    assert t.line(3).is_none()
+}
+
+test "AccessibleText reads only the focused committed editor and its measured wraps" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,240.0))
+    f.focused = true
+    f.focus = 10
+    let value = "One two three four five six seven eight nine ten"
+    let note = Field.multiline(10,value)
+    for width in [88.0f32,320.0f32] {
+        f.begin(.{ width:360.0,height:240.0 })
+        assert f.text_field(note,Rect.new(0.0,0.0,width,160.0),"Notes")
+        assert f.accessible_text(10).is_none()
+        f.commit()
+        let snapshot = f.accessible_text(10)
+        assert snapshot is .Some(t) && t.slice(0,value.len()) == value
+        assert f.fields[0].area is .Some(area) && snapshot is .Some(t) &&
+            t.line_of(value.len())+1 == area.rows.len()
+        assert f.accessible_text(11).is_none()
+    }
+    f.focused = false
+    assert f.accessible_text(10).is_none()
+}
+
+test "AccessibleText never reuses an editor mark after masking the field" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,80.0))
+    f.focused = true
+    f.focus = 10
+    let editor = Field.new(10,"hello")
+    for masked in [false,true] {
+        editor.masked = masked
+        f.begin(.{ width:240.0,height:80.0 })
+        assert f.text_field(editor,Rect.new(0.0,0.0,200.0,40.0),"Editor")
+        f.commit()
+        assert f.accessible_text(10).is_none() == masked
+    }
+}

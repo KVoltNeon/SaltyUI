@@ -136,6 +136,28 @@ test "multiline forms share El focus and preserve the pinned two-editor sequence
     }
 }
 
+test "plain fields preserve tabs and fold only interior single-line break runs" {
+    let packet = "\r\nA\tB\u{0}\u{7}é\n\r\u{2028}\u{2029}字 \nC\r D\n\t\n"
+    let expected = "A\tB\u{7}é 字 C D \t"
+    let d = Field.new(10,"old")
+    let f = area_frame()
+    let out = Commands.new()
+    d.document.select(0,true)
+    f.begin(.{ width: 320.0, height: 300.0 })
+    assert f.mount_actions<u64>(View.field("input",d,"Name").on(12u64))
+    f.commit()
+    for kind in [Kind.Paste,Kind.Text] {
+        let event = area_event(kind,packet)
+        assert f.change<u64>(event) is .Some(change) && change.change is .Text(value) && value == expected
+        assert d.handle(event,f,mut out) && d.document.text() == expected
+        d.document.undo()
+        assert d.document.selected() == "old"
+    }
+    let empty = area_event(.Paste,"\r\n\u{2028}")
+    assert f.change<u64>(empty).is_none() && d.handle(empty,f,mut out)
+    assert d.document.selected() == "old" && !d.document.can_undo()
+}
+
 test "multiline input preserves tabs and line breaks across paste history and typed changes" {
     let d = Field.multiline(10,"a\r\nb\rc",1,3,true)
     let f = area_frame()
@@ -143,11 +165,11 @@ test "multiline input preserves tabs and line breaks across paste history and ty
     f.begin(.{ width: 320.0, height: 300.0 })
     assert f.mount_actions<u64>(View.field("input",d,"Notes").on(12u64))
     f.commit()
-    assert d.document.text() == "a\nb\nc"
+    assert d.document.text() == "a\nb\rc"
     let paste = area_event(.Paste,"\r\n\tD\u{0}\u{2028}E\u{2029}F")
     assert f.change<u64>(paste) is .Some(change) && change.change is .Text(value) && value == "\n\tD\nE\nF"
-    assert d.handle(paste,f,mut out) && d.document.text() == "a\nb\nc\n\tD\nE\nF"
-    assert d.handle(area_key(90,2),f,mut out) && d.document.text() == "a\nb\nc"
+    assert d.handle(paste,f,mut out) && d.document.text() == "a\nb\rc\n\tD\nE\nF"
+    assert d.handle(area_key(90,2),f,mut out) && d.document.text() == "a\nb\rc"
     assert d.handle(area_key(89,2),f,mut out) && d.document.lines() == 6
     assert !d.handle(area_key(13,2),f,mut out)
     assert d.handle(area_key(13,3),f,mut out) && d.document.lines() == 6
@@ -157,6 +179,58 @@ test "multiline input preserves tabs and line breaks across paste history and ty
     let reply = area_event(.Copied,d.document.text().to_owned())
     assert d.handle(reply,f,mut out) && d.document.text().is_empty()
     assert d.handle(area_key(90,2),f,mut out) && d.document.lines() == 7
+}
+
+test "text area commit retains lone CR through layout, selection and undo" {
+    for width in [120.0f32,460.0] {
+        let d = Field.multiline(10,"old")
+        let f = area_frame()
+        let out = Commands.new()
+        let _ = show_area(mut f,d,width)
+        d.document.select(0,true)
+        assert d.handle(area_event(.Text,"é\r字\r\nend"),f,mut out)
+        let _ = show_area(mut f,d,width)
+        assert d.document.text() == "é\r字\nend" && d.document.lines() == 3
+        assert d.document.line(1) == "字" && d.document.start(1) == 3
+        assert f.access.find(10,.Editor,.{ focused:true,multiline:true }).is_some()
+        d.document.undo()
+        assert d.document.selected() == "old"
+    }
+}
+
+test "unshifted word arrows collapse an existing field selection before moving by words" {
+    for multi in [false,true] {
+        let d = if multi { Field.multiline(10,"ab cd ef") } else { Field.new(10,"ab cd ef") }
+        let f = area_frame()
+        let out = Commands.new()
+        let _ = show_area(mut f,d)
+        for reverse in [false,true] {
+            for right in [false,true] {
+                d.document.select(if reverse { 6 } else { 1 },false)
+                d.document.select(if reverse { 1 } else { 6 },true)
+                assert d.handle(area_key(if right { 39 } else { 37 },2),f,mut out)
+                let expected = if right { 6u64 } else { 1u64 }
+                assert d.document.caret() == expected && d.document.selected().is_empty()
+            }
+        }
+        assert !d.document.can_undo() && out.items.is_empty()
+    }
+}
+
+test "single-line vertical arrows move to the ends and Shift keeps the original anchor" {
+    for locked in [false,true] {
+        let d = Field.new(10,"ab字cd")
+        d.read_only = locked
+        let f = area_frame()
+        let out = Commands.new()
+        let _ = show_area(mut f,d)
+        d.document.select(2,false)
+        assert d.handle(area_key(38,1),f,mut out) && d.document.selected() == "ab"
+        assert d.handle(area_key(40,1),f,mut out) && d.document.selected() == "字cd"
+        assert d.handle(area_key(38),f,mut out) && d.document.caret() == 0
+        assert d.handle(area_key(40),f,mut out) && d.document.caret() == 7
+        assert d.document.selected().is_empty() && !d.document.can_undo()
+    }
 }
 
 test "Ctrl paragraph jumps use hard breaks and preserve Shift anchors through soft wraps" {
@@ -318,6 +392,99 @@ test "IME preedit over multiline selection stays temporary and cannot submit or 
     let _ = dispatch(mut app,mut f,area_event(.Composition,"未"),mut out)
     let _ = dispatch(mut app,mut f,area_event(.Blur,""),mut out)
     assert !app.note.composing()
+}
+
+// Supply the measured UTF-8 hit separately, as the native command queue does.
+priv fn editor_press(mut d: Field, f: Frame, when_ns: u64, at: u64, modifiers: u32 = 0) {
+    let out = Commands.new()
+    assert d.handle(Event { kind:.Down,time_ns:when_ns,data:.{ key:1,x:38.0,y:12.0,modifiers } },f,mut out)
+    assert out.items.len() == 1 && out.items[0] is .Hit { .. }
+    assert d.handle(Event { kind:.Hit,data:.{ kind:3,key:at,modifiers } },f,mut out)
+}
+
+// Rune rune-text/src/segmenter/tests.rs, 4db55851, MIT (NOTICE.md).
+test "editor hit words keep contractions and decimals but split letter punctuation and adjacent emoji" {
+    let text = "can't foo.bar 1.5 1,000.50 a:b 😀😀 hi"
+    let words = ["can't"," ","foo",".","bar"," ","1.5"," ","1,000.50"," ","a",":","b"," ","😀","😀"," ","hi"]
+    for multi in [false,true] {
+        let d = if multi { Field.multiline(10,"first\n$text") } else { Field.new(10,text) }
+        let first = if multi { 6u64 } else { 0u64 }
+        for word in words {
+            let last = first+word.len()
+            let at = first
+            while at < last {
+                d.document.select(at,false)
+                let (a,b) = field_unit(d.document,false,false)
+                assert a == first && b == last
+                at = next_edge(d.document.text(),at)
+            }
+            first = last
+        }
+        assert first == d.document.text().len()
+    }
+}
+
+test "moving beyond click slop preserves the word drag but starts a fresh click run" {
+    for multi in [false,true] {
+        let d = if multi { Field.multiline(10,"one two\nthree") } else { Field.new(10,"one two") }
+        let f = area_frame()
+        let out = Commands.new()
+        let _ = show_area(mut f,d)
+        f.pressed = 10
+        editor_press(mut d,f,1000000000,1)
+        editor_press(mut d,f,1100000000,1)
+        assert d.handle(Event { kind:.Move,data:.{ x:43.0,y:12.0 } },f,mut out)
+        assert d.handle(Event { kind:.Hit,data:.{ kind:5,key:5 } },f,mut out)
+        assert d.document.selected() == "one two"
+        editor_press(mut d,f,1200000000,1)
+        assert d.document.caret() == 1 && d.document.selected().is_empty()
+        editor_press(mut d,f,1300000000,1)
+        assert d.handle(Event { kind:.Move,data:.{ x:42.0,y:16.0 } },f,mut out)
+        assert d.handle(Event { kind:.Hit,data:.{ kind:5,key:1 } },f,mut out)
+        editor_press(mut d,f,1400000000,1)
+        let expected = if multi { "one two\n" } else { "one two" }
+        assert d.document.selected() == expected
+        editor_press(mut d,f,1500000000,1)
+        assert d.document.selected() == expected
+    }
+}
+
+test "field double click extends whole words in both directions and triple click includes the break" {
+    for multi in [false,true] {
+        for width in [120.0f32,460.0] {
+            let d = if multi { Field.multiline(10,"a café z\nnext") } else { Field.new(10,"a café z") }
+            let f = area_frame()
+            let out = Commands.new()
+            d.read_only = multi
+            let _ = show_area(mut f,d,width)
+            f.pressed = 10
+            editor_press(mut d,f,1000000000,4)
+            assert d.document.caret() == 4 && d.document.selected().is_empty()
+            editor_press(mut d,f,1500000000,4)
+            let word = if std.os.target() is .Windows { "café " } else { "café" }
+            assert d.document.selected() == word
+            assert d.handle(Event { kind:.Hit,data:.{ kind:5,key:0 } },f,mut out)
+            assert d.document.selected() == "a $word" && d.document.caret() == 0
+            assert d.handle(Event { kind:.Hit,data:.{ kind:5,key:8 } },f,mut out)
+            assert d.document.selected() == "café z" && d.document.caret() == 9
+            editor_press(mut d,f,1600000000,4)
+            let paragraph = if multi { "a café z\n" } else { "a café z" }
+            assert d.document.selected() == paragraph
+            if multi {
+                assert d.handle(Event { kind:.Hit,data:.{ kind:5,key:12 } },f,mut out)
+                assert d.document.selected() == d.document.text()
+            }
+            editor_press(mut d,f,2100000001,4)
+            assert d.document.selected().is_empty()
+            editor_press(mut d,f,2200000000,2,1)
+            assert d.document.selected() == "ca"
+            editor_press(mut d,f,2300000000,4)
+            assert d.document.selected().is_empty()
+            assert !d.handle(area_event(.Blur,""),f,mut out)
+            editor_press(mut d,f,2400000000,4)
+            assert d.document.selected().is_empty() && !d.document.can_undo()
+        }
+    }
 }
 
 test "multiline pointer hits use the committed row and dragging across a hard break extends selection" {
@@ -680,6 +847,36 @@ test "routed preedit supplies displayed bytes until the pointer reply and retire
     }
 }
 
+test "preedit offsets use the full break run and commit keeps the same insertion" {
+    for multi in [false,true] {
+        let d = if multi { Field.multiline(10,"old") } else { Field.new(10,"old") }
+        let f = area_frame()
+        let out = Commands.new()
+        d.document.select(0,true)
+        let _ = show_area(mut f,d,120.0)
+        let packet = "\r\nA\r\n\nB\n C\r"
+        let expected = if multi { "\nA\n\nB\n C\r" } else { "A B C" }
+        let input = area_event(.Composition,packet)
+        // After the leading CRLF, after the interior CRLF, after the
+        // remaining LF and immediately before the explicit ASCII space.
+        let keys = [3u64,6,7,9]
+        let single = [0u64,1,2,3]
+        let area = [1u64,3,4,6]
+        for i in 0..keys.len() {
+            input.data.key = keys[i]
+            assert d.handle(input,f,mut out) && d.composing()
+            let offset = if multi { area[i] } else { single[i] }
+            assert d.preedit == expected && d.preedit_cursor == offset
+            assert d.document.selected() == "old" && !d.document.can_undo()
+        }
+        let _ = show_area(mut f,d,460.0)
+        assert d.handle(area_event(.Text,packet),f,mut out) && !d.composing()
+        assert d.document.text() == expected
+        d.document.undo()
+        assert d.document.selected() == "old"
+    }
+}
+
 test "preedit cursor follows normalized UTF-8 across hard lines without moving the saved selection" {
     for multi in [false,true] {
         let d = if multi { Field.multiline(10,"abc") } else { Field.new(10,"abc") }
@@ -904,6 +1101,9 @@ test "word arrows use the displayed side of an embedded run and preserve selecti
             assert app.note.handle(area_key(39,3),f,mut out) && app.note.document.caret() == 15
             assert app.note.document.first() == 15 && app.note.document.last() == 21
             assert app.note.handle(area_key(37),f,mut out) && app.note.document.caret() == 21
+            assert app.note.document.selected().is_empty()
+            app.note.document.select(15,true)
+            assert app.note.handle(area_key(37,2),f,mut out) && app.note.document.caret() == 21
             assert app.note.document.selected().is_empty()
         }
         for word in ["a א z","a אב z","a אבג z"] {
@@ -1365,5 +1565,34 @@ test "narrow wrap hangs plain trailing spaces without hanging or splitting combi
         draw_measured(app,mut f,tight,8000000)
         assert f.fields[0].area is .Some(unsplit) && unsplit.rows.len() >= 2 &&
             unsplit.rows[0].last == 5 && unsplit.rows[1].first == 5 && out.items.is_empty()
+    }
+}
+
+test "line separator retains RTL flow until a paragraph separator at compact and wide widths" {
+    provide { Graphics } {
+        for width in [180.0f32,640.0] {
+            let p = Packet { width,height:260.0 }
+            let app = NoteForm { note:Field.multiline(10),draft:Field.new(11) }
+            // Field input normalizes both separators to LF. Direct document
+            // edits preserve the authored scalars and their byte positions.
+            app.note.document.replace("שלום\u{2028}world\u{2029}abc")
+            let f = area_frame()
+            let out = Commands.new()
+            app.note.document.select(11,false)
+            draw_measured(app,mut f,p,0)
+            assert f.fields[0].area is .Some(area) && area.rows.len() == 3 &&
+                area.rows[0].rtl && area.rows[1].rtl && area.rows[1].base == .Some(true) &&
+                area.rows[1].first == 11 && area.rows[1].last == 16 &&
+                !area.rows[2].rtl && area.rows[2].first == 19
+            assert f.scene.ime_bounds() is .Some(second) && second.y >= 41.5 && second.x >= width-25.0
+            assert app.note.handle(area_key(35,1),f,mut out)
+            assert app.note.document.selected() == "world"
+            draw_measured(app,mut f,p,16000000)
+            assert app.note.handle(area_key(36),f,mut out)
+            assert app.note.document.caret() == 11 && app.note.document.selected().is_empty()
+            app.note.document.select(19,false)
+            draw_measured(app,mut f,p,32000000)
+            assert f.scene.ime_bounds() is .Some(third) && third.y >= 59.0 && (third.x-24.0).abs() < 0.5
+        }
     }
 }

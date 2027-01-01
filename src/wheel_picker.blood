@@ -3,7 +3,13 @@ namespace salty
 // Rune Kit 4db55851 wheel_picker, MIT copyright 2026 Anomaly, see NOTICE.md.
 // Positions are in rows. One column owns capture, even in a date or time group.
 pub struct Wheel {
+    /// Single picker wrapping. Civil columns use independent settings.
     pub looping: bool = false
+    pub loop_years: bool = false
+    pub loop_months: bool = true
+    pub loop_days: bool = true
+    pub loop_hours: bool = true
+    pub loop_minutes: bool = true
     pub glide: bool = false
     priv owner: u64 = 0
     priv anchor: f32 = 0.0
@@ -12,9 +18,24 @@ pub struct Wheel {
     priv moved: bool = false
     priv due: u64 = 0
     priv velocity: DragVelocity = .{}
-    priv typed_key: u64 = 0
-    priv typed_at: u64 = 0
+    priv release: WheelRelease = .None
+    priv prefixes: Vec<WheelPrefix> = []
+}
+
+// Rune gives each civil column its own typeahead clock and fragment.
+priv struct WheelPrefix {
+    priv key: u64
+    priv typed_at: u64
     priv prefix: str = ""
+}
+
+// Cancel restores an interrupted glide at its press offset. A fling seeds
+// only the first committed spring frame, including a release between paints.
+@derive(Copy)
+priv enum WheelRelease {
+    None
+    Cancelled { key: u64, selected: u64, count: u64 }
+    Fling { key: u64, revision: u64, speed: f32, target: f32, time: u64 }
 }
 
 /// Keep one gesture owner beside a picker or a date/time field.
@@ -65,12 +86,15 @@ priv fn wheel_current(p: Picker) -> Option<u64> {
     wheel_nearest(p,i.to_f32(),false)
 }
 
-priv fn wheel_choice_step(p: Picker, current: u64, step: f32, looping: bool) -> u64 {
+priv fn wheel_choice_step(p: Picker, current: u64, step: i64, looping: bool) -> u64 {
     let n = p.matches.len()
-    let start = wheel_bound(current.to_f32()+step,n,looping,false).to_u64()
+    let size = n.to_i64()
+    let raw = current.to_i64()+step
+    let start = if looping { ((raw%size+size)%size).to_u64() }
+        else { std.num.clamp(raw,0,size-1).to_u64() }
     for i in 0..n {
-        if !looping && (if step < 0.0 { i > start } else { i+start >= n }) { break }
-        let at = if step < 0.0 { (start+n-i)%n } else { (start+i)%n }
+        if !looping && (if step < 0 { i > start } else { i+start >= n }) { break }
+        let at = if step < 0 { (start+n-i)%n } else { (start+i)%n }
         if !p.choices[p.matches[at]].disabled { return at }
     }
     wheel_nearest(p,start.to_f32(),false) ?? current
@@ -90,9 +114,18 @@ priv fn wheel_prefix(mut w: Wheel, p: Picker, key: u64, at: u64, now: u64, text:
         if c > 32 && !(c >= 127 && c <= 159) && !std.text.is_whitespace(c) { std.text.push_char(mut clean,c) }
     }
     if clean.is_empty() { return .None }
-    if key != w.typed_key || now < w.typed_at || now-w.typed_at > 750000000 { w.prefix = "" }
-    w.typed_key = key
-    w.typed_at = now
+    let slot = if w.prefixes.find_index({ item => item.key == key }) is .Some(i) { i }
+        else { w.prefixes.find_index({ item => now.saturating_sub(item.typed_at) > 750000000 }) ?? w.prefixes.len() }
+    if slot == w.prefixes.len() {
+        w.prefixes.push(WheelPrefix {key,typed_at:now})
+    } else if w.prefixes[slot].key != key || now.saturating_sub(w.prefixes[slot].typed_at) > 750000000 {
+        w.prefixes[slot] = WheelPrefix {key,typed_at:now}
+    }
+    w.prefixes[slot].typed_at = now
+    wheel_match(mut w.prefixes[slot],p,at,clean)
+}
+
+priv fn wheel_match(mut w: WheelPrefix, p: Picker, at: u64, clean: str) -> Option<u64> {
     let fragment = std.text.lower(clean)
     let retry = !w.prefix.is_empty()
     w.prefix.push(fragment)
@@ -107,13 +140,15 @@ priv fn wheel_prefix(mut w: Wheel, p: Picker, key: u64, at: u64, now: u64, text:
 priv fn wheel_input(mut w: Wheel, mut p: Picker, key: u64, looping: bool,
     e: Event, f: Frame, mut out: Commands) -> PickerReply {
     if key == 0 || (e.kind is .KeyDown | .Text | .Wheel) && (e.data.modifiers & 16) != 0 { return .Ignored }
-    if e.kind is .Blur | .Cancel { w.prefix = "" }
     let now = if e.time_ns == 0 { f.time_ns } else { e.time_ns }
     let held = w.owner == key
     let box = f.target_bounds(key)
     let current = wheel_current(p)
     if held && (e.kind is .Cancel | .Blur || box.is_none() || current.is_none() ||
         w.due == 0 && !captured_press(f,key)) {
+        if w.due == 0 && e.kind is .Cancel | .Blur && (w.origin-w.origin.round()).abs() > 0.0001 {
+            w.release = .Cancelled { key,selected:p.selected,count:p.len() }
+        }
         w.owner = 0
         return .Changed
     }
@@ -123,7 +158,7 @@ priv fn wheel_input(mut w: Wheel, mut p: Picker, key: u64, looping: bool,
     let from = f.animated_value(key,WHEEL_TRACK) ?? at.to_f32()
     let packet = e.data
     if e.kind == .Down && packet.key == 1 && f.pressed == key {
-        w.prefix = ""
+        w.release = .None
         w.owner = key
         w.anchor = packet.y
         w.origin = from
@@ -150,9 +185,16 @@ priv fn wheel_input(mut w: Wheel, mut p: Picker, key: u64, looping: bool,
             if p.choices[p.matches[i]].disabled { return .Consumed }
             return wheel_commit(mut p,i)
         }
-        let v = -drag_speed(w.velocity,now)/WHEEL_ROW
-        let extra = if v.abs() < 0.6 || f.reduced_motion { 0.0f32 } else { std.num.clamp(v/5.5,-40.0,40.0) }
-        let next = wheel_nearest(p,w.offset+extra,looping) ?? at
+        let speed = -drag_speed(w.velocity,now)/WHEEL_ROW
+        let extra = if speed.abs() < 0.6 { 0.0f32 } else { std.num.clamp(speed/5.5,-40.0,40.0) }
+        let projected = w.offset+extra
+        let next = wheel_nearest(p,projected,looping) ?? at
+        if w.glide && !f.reduced_motion {
+            // Preserve complete turns of a fling. Only the final snap takes the shortest arc.
+            let target = if looping { (projected+wheel_delta(projected,next.to_f32(),n,true)).round() }
+                else { next.to_f32() }
+            w.release = .Fling { key,revision:f.revision,speed,target,time:now }
+        }
         let reply = wheel_commit(mut p,next)
         return if reply == .Consumed { .Changed } else { reply }
     }
@@ -162,10 +204,26 @@ priv fn wheel_input(mut w: Wheel, mut p: Picker, key: u64, looping: bool,
         let reply = wheel_commit(mut p,next)
         return if reply == .Consumed { .Changed } else { reply }
     }
-    let step = 0.0f32
-    if e.kind == .Wheel && !e.alt() && !e.control() && f.hit(packet.x,packet.y) == key {
+    let step = 0i64
+    if e.kind == .Adjust {
+        // Only the published spinbutton accepts AccessKit step and set-value.
+        if packet.key != key { return .Ignored }
+        let .Some(node) = f.access.entry(key) else { return .Ignored }
+        if node.role != semantic_role(.SpinButton) || (node.state & (2 | 256 | OFFSCREEN)) != 0 { return .Ignored }
+        if packet.delta == 0.0 {
+            if !packet.x.is_finite() { return .Ignored }
+            let .Some(target) = wheel_nearest(p,packet.x,looping) else { return .Ignored }
+            w.owner = 0
+            w.release = .None
+            return wheel_commit(mut p,target)
+        }
+        if packet.delta != 1.0 && packet.delta != -1.0 { return .Ignored }
+        step = if packet.delta > 0.0 { 1 } else { -1 }
+    } else if e.kind == .Wheel && !e.alt() && !e.control() && f.hit(packet.x,packet.y) == key {
         if !packet.delta.is_finite() || packet.delta == 0.0 { return .Ignored }
-        w.prefix = ""
+        if packet.key == 1 && packet.delta.abs() <= std.f32.EPSILON { return .Ignored }
+        if packet.delta.abs() < std.f32.EPSILON { return .Consumed }
+        w.release = .None
         if packet.key == 1 {
             let start = if held { w.offset } else { from }
             w.offset = wheel_bound(start-packet.delta*80.0/WHEEL_ROW,n,looping,false)
@@ -174,27 +232,28 @@ priv fn wheel_input(mut w: Wheel, mut p: Picker, key: u64, looping: bool,
             overlay_wake(mut out,key,now,w.due)
             return .Changed
         }
-        step = -packet.delta.round()
-        if step == 0.0 { step = if packet.delta < 0.0 { 1.0 } else { -1.0 } }
+        step = std.num.clamp(-packet.delta.to_f64().round(),-2147483648.0,2147483647.0).to_i64()
+        if step == 0 { step = if packet.delta < 0.0 { 1 } else { -1 } }
     } else if f.has_focus(key) && !e.alt() && !e.control() && f.pending_focus.is_none() {
         if e.kind == .Text {
             let .Some(target) = wheel_prefix(mut w,p,key,at,now,e.text) else { return .Ignored }
             w.owner = 0
+            w.release = .None
             return wheel_commit(mut p,target)
         }
         if e.kind != .KeyDown { return .Ignored }
         step = match packet.key {
-            38 => -1.0f32
-            40 => 1.0
-            33 => -5.0
-            34 => 5.0
-            36 => -at.to_f32()
-            35 => (n-1-at).to_f32()
+            38 => -1i64
+            40 => 1
+            33 => -5
+            34 => 5
+            36 => -at.to_i64()
+            35 => (n-1-at).to_i64()
             _ => return .Ignored
         }
-        w.prefix = ""
     } else { return .Ignored }
     w.owner = 0
+    w.release = .None
     let next = wheel_choice_step(p,at,step,looping && !(e.kind == .KeyDown && (packet.key == 35 || packet.key == 36)))
     wheel_commit(mut p,next)
 }
@@ -203,7 +262,9 @@ priv fn wheel_input(mut w: Wheel, mut p: Picker, key: u64, looping: bool,
 /// Precise wheels use the column key as a settle timer.
 pub fn Wheel.handle(mut w: Wheel, mut p: Picker, e: Event, f: Frame, mut out: Commands) -> PickerReply {
     let looping = w.looping && p.len() > 1
-    wheel_input(mut w,mut p,f.identified("wheel/${p.trigger}"),looping,e,f,mut out)
+    let key = f.identified("wheel/${p.trigger}")
+    if e.kind == .Activate { return wheel_activate(mut w,mut p,key,looping,e.data.key,f,mut out) }
+    wheel_input(mut w,mut p,key,looping,e,f,mut out)
 }
 
 // Keep the neutral blue on the indicator when readable. Preserve the hue
@@ -224,32 +285,87 @@ priv fn wheel_ink(t: WidgetTheme, band: u32) -> u32 {
     control_color(accent,pole,hi)
 }
 
+@derive(Copy)
+pub enum WheelRole {
+    SpinButton
+    ListBox
+}
+
+priv fn wheel_row_name(id: u64, slot: u64, looping: bool) -> str {
+    if looping { "row-$id-s$slot" } else { "row-$id" }
+}
+
+priv fn wheel_row_index(raw: f32, count: u64, looping: bool) -> Option<u64> {
+    if !looping && (raw < 0.0 || raw >= count.to_f32()) { return .None }
+    .Some(wheel_bound(raw,count,looping,false).to_u64())
+}
+
+// Recheck the painted option against the current choices before committing.
+priv fn wheel_activate(mut w: Wheel, mut p: Picker, key: u64, looping: bool, target: u64,
+    f: Frame, mut out: Commands) -> PickerReply {
+    let .Some(node) = f.access.entry(target) else { return .Ignored }
+    if key == 0 || node.role != semantic_role(.ListItem) || !f.access.actionable(target) { return .Ignored }
+    let .Some(at) = wheel_current(p) else { return .Ignored }
+    let position = f.animated_value(key,WHEEL_TRACK) ?? at.to_f32()
+    if looping { position = wheel_wrap(position,p.len()) }
+    for slot in 0..7u64 {
+        let raw = position.floor()+slot.to_f32()-3.0
+        let .Some(i) = wheel_row_index(raw,p.len(),looping) else { continue }
+        let item = p.choices[p.matches[i]]
+        if !item.disabled && f.find_key(key,wheel_row_name(item.id,slot,looping)) == .Some(target) {
+            w.owner = 0
+            w.release = .None
+            out.send(.Focus(key))
+            return wheel_commit(mut p,i)
+        }
+    }
+    .Ignored
+}
+
 priv fn wheel_column<T: std.Json>(mut f: Frame, p: Picker, w: Wheel, key: u64, looping: bool,
-    name: str, label: str, action: T, width: f32, t: WidgetTheme) -> El {
+    name: str, label: str, action: T, width: f32, t: WidgetTheme, role: WheelRole = .SpinButton) -> El {
     let count = p.matches.len()
     let root = el().named(name).size(width,5.0*WHEEL_ROW).press(label,action)
         .hover(0).press_scale(1.0).radius(t.radius).clip()
-    root.role = .Some(.SpinButton)
+    root.role = if role is .ListBox { .Some(.List) } else { .Some(.SpinButton) }
     let .Some(selected) = wheel_current(p) else { return root.disabled(true) }
     let direct = key != 0 && w.owner == key
     let position = selected.to_f32()
     if key != 0 {
         let prior = f.animated_value(key,WHEEL_TRACK) ?? position
-        let glide = !direct && w.glide && !f.reduced_motion
-        let target = if direct { w.offset } else { prior+wheel_delta(prior,position,count,looping) }
+        let restored = w.release is .Cancelled { key:k,selected:id,count:n } &&
+            k == key && id == p.selected && n == count
+        let glide = !direct && !restored && w.glide && !f.reduced_motion
+        let target = if direct { w.offset } else if restored { w.origin }
+            else { (prior+wheel_delta(prior,position,count,looping)).round() }
+        let changed = 0u64
+        let speed = 0.0f32
+        let start: Option<f32> = .None
+        if glide {
+            if w.release is .Fling { key:k,revision,speed:v,target:landing,time } &&
+                k == key && revision == f.revision && wheel_delta(landing,position,count,looping) == 0.0 {
+                target = landing
+                changed = time
+                speed = v
+                start = .Some(w.offset)
+            } else if looping && f.animated_target(key,WHEEL_TRACK) is .Some(goal) &&
+                wheel_delta(goal,position,count,true) == 0.0 {
+                target = goal
+            }
+        }
         let curve: Curve = if glide { .Spring { seconds:0.28,bounce:0.0 } } else { Tempo.Still.curve() }
-        position = f.animate_since(key,WHEEL_TRACK,target,curve,control_start(f))
+        position = animate_scalar(mut f,key,WHEEL_TRACK,target,curve,control_start(f,changed),speed,start)
     }
     if looping { position = wheel_wrap(position,count) }
-    let active = if direct { wheel_nearest(p,position,looping) ?? selected } else { selected }
+    let active = if position == selected.to_f32() { selected }
+        else { wheel_nearest(p,position,looping) ?? selected }
     root.value = p.choices[p.matches[active]].label.clone()
     let band = control_track(t)
     root.push(el().absolute(2.0,2.0*WHEEL_ROW).size(std.num.max(0.0,width-4.0),WHEEL_ROW)
         .radius(t.radius).fill(band).border(control_separator(t)))
     for slot in 0..7u64 {
         let raw = position.floor()+slot.to_f32()-3.0
-        if !looping && (raw < 0.0 || raw >= count.to_f32()) { continue }
-        let i = wheel_bound(raw,count,looping,false).to_u64()
+        let .Some(i) = wheel_row_index(raw,count,looping) else { continue }
         let item = p.choices[p.matches[i]]
         let distance = raw-position
         let current = active == i && distance.abs() < 0.5
@@ -258,31 +374,62 @@ priv fn wheel_column<T: std.Json>(mut f: Frame, p: Picker, w: Wheel, key: u64, l
         let base = if distance.abs() <= 2.0 { 1.0-0.5*edge } else { 0.5-0.15*(distance.abs()-2.0) }
         let opacity = fade*(if item.disabled { std.num.max(0.15,base*0.42) } else { base })
         let ink = if item.disabled { t.disabled } else if current { wheel_ink(t,band) } else { t.muted }
-        let cell = text(item.label).absolute(0.0,(distance+2.0)*WHEEL_ROW).size(width,WHEEL_ROW)
+        // The wheel track already supplies every intermediate row position.
+        let cell = text(item.label).motion(.Still).absolute(0.0,(distance+2.0)*WHEEL_ROW).size(width,WHEEL_ROW)
             .padding(8.0,0.0).center().font(14.0,if current { 500 } else { 400 }).line_height(21.0)
             .color(ink).opacity(opacity).scale(1.0-0.15*edge)
         cell.decorative_label = true
+        if role is .ListBox {
+            cell.local_name = wheel_row_name(item.id,slot,looping)
+            cell.name = if has_name(item.label) { item.label.clone() } else { label.clone() }
+            cell.role = .Some(.ListItem)
+            cell.group_state = .{selected:current,disabled:item.disabled}
+        }
         root.push(move cell)
     }
     move root
 }
 
-/// A single focusable spinbutton backed by a non-searchable Picker.
+/// A single focusable Picker. ListBox exposes each visible option to accessibility.
 /// Use its trigger as a stable, unique identity, and route events to Wheel.handle.
 pub fn Frame.wheel_picker<T: std.Json>(mut f: Frame, name: str, p: Picker, w: Wheel,
-    label: str, action: T, width: f32 = 160.0, theme: WidgetTheme = .{}) -> El {
+    label: str, action: T, width: f32 = 160.0, theme: WidgetTheme = .{}, role: WheelRole = .SpinButton) -> El {
     let id = "wheel/${p.trigger}"
     let key = f.identified(id)
-    wheel_column(mut f,p,w,key,w.looping && p.len() > 1,name,label,action,width,theme).identified(id)
+    wheel_column(mut f,p,w,key,w.looping && p.len() > 1,name,label,action,width,theme,role).identified(id)
 }
 
 // The column uses civil values plus one as choice IDs, leaving zero empty.
+// Rune resolves inverted bounds for standalone date and clock wheels.
+// Combined fields retain the segment editor's mixed-limit semantics.
+priv fn wheel_limits(field: DateTimeField) -> (DateTimeValue,DateTimeValue) {
+    let (low,high) = date_limits(field)
+    if field.kind == .Date {
+        if low.date.is_none() { low.date = CivilDate.new(1900,1,1) }
+        if high.date.is_none() { high.date = CivilDate.new(2100,12,31) }
+    }
+    if field.kind != .Both && civil_before(high,low) { (high,low) } else { (low,high) }
+}
+
+// Every column and the next edit start at the same visible endpoint.
+priv fn wheel_slots(field: DateTimeField, low: DateTimeValue, high: DateTimeValue) -> DateSlots {
+    if field.kind == .Both { return field.slots }
+    let value = date_draft(field)
+    let bound = if civil_before(value,low) { low }
+        else if civil_before(high,value) { high } else { return field.slots }
+    if bound.date is .Some(d) { return DateSlots {year:d.y,month:d.m,day:d.d} }
+    if bound.time is .Some(t) {
+        return DateSlots {hour:t.h,minute:t.min,second:t.sec,period:t.h/12,explicit_period:true}
+    }
+    field.slots
+}
+
 priv fn wheel_dates(field: DateTimeField, part: DatePart, labels: DateLabels) -> Picker {
     let p = Picker.new(0,0)
-    let s = field.slots
+    let (min,max) = wheel_limits(field)
+    let s = wheel_slots(field,min,max)
     let twelve = field.format.twelve_hour
     let current = date_part_value(s,part,twelve)
-    let (min,max) = date_limits(field)
     if current < 0 || civil_before(max,min) { return move p }
     let (low,high) = date_part_bounds(s,part,twelve)
     if part == .Year {
@@ -318,10 +465,22 @@ priv fn wheel_dates(field: DateTimeField, part: DatePart, labels: DateLabels) ->
     move p
 }
 
-priv fn wheel_cycles(part: DatePart) -> bool { !(part is .Year | .Period) }
+priv fn wheel_cycles(w: Wheel, part: DatePart) -> bool {
+    match part {
+        .Year => w.loop_years
+        .Month => w.loop_months
+        .Day => w.loop_days
+        .Hour => w.loop_hours
+        .Minute => w.loop_minutes
+        .Second => true
+        .Period => false
+    }
+}
 
 /// Show an initialized civil field as date or clock columns instead of segments.
 /// The field supplies order, steps, calendar bounds and hour cycle.
+/// Standalone date and time wheels order reversed endpoints locally.
+/// The segmented editor still validates against the original field limits.
 pub fn Frame.date_time_wheel<T: std.Json>(mut f: Frame, field: DateTimeField, wheel: Wheel,
     label: str, action: T, width: f32 = 320.0, theme: WidgetTheme = .{}, labels: DateLabels = .{}) -> El {
     let group = f.identified(field.name)
@@ -348,7 +507,7 @@ pub fn Frame.date_time_wheel<T: std.Json>(mut f: Frame, field: DateTimeField, wh
         let key = f.find_key(group,id) ?? 0
         let p = wheel_dates(field,part,labels)
         let caption = if part == .Period { date_word(labels.period,"Period") } else { date_part_label(labels,part) }
-        let cell = wheel_column(mut f,p,wheel,key,wheel_cycles(part),id,caption,action,span,theme)
+        let cell = wheel_column(mut f,p,wheel,key,wheel_cycles(wheel,part),id,caption,action,span,theme)
         cell.inactive = cell.inactive || field.disabled
         cell.group_state.read_only = field.read_only
         root.push(move cell)
@@ -357,17 +516,18 @@ pub fn Frame.date_time_wheel<T: std.Json>(mut f: Frame, field: DateTimeField, wh
 }
 
 /// Route only the targeted column. Keep a date wheel's identity separate from
-/// any other view of the same field in the window.
+/// any other view of the same field in the window. Enable minute_rollover on
+/// a time wheel to carry between the last minute step and zero in either direction.
 pub fn Wheel.handle_date(mut w: Wheel, mut field: DateTimeField, e: Event,
-    f: Frame, mut out: Commands, labels: DateLabels = .{}) -> DateTimeReply {
+    f: Frame, mut out: Commands, labels: DateLabels = .{}, minute_rollover: bool = false) -> DateTimeReply {
     let group = f.identified(field.name)
     if field.disabled || group == 0 { w.owner = 0; return .Ignored }
     if reserved_chord(e) { return .Ignored }
-    if e.kind is .Blur | .Cancel { w.prefix = "" }
     let key = match e.kind {
         .Move | .Up | .Blur | .Cancel | .Timeout => w.owner
         .Down => f.pressed
         .Wheel => f.hit(e.data.x,e.data.y)
+        .Adjust => e.data.key
         .KeyDown | .Text => if f.has_focus(f.focus) && f.pending_focus.is_none() { f.focus } else { 0 }
         _ => return .Ignored
     }
@@ -382,10 +542,35 @@ pub fn Wheel.handle_date(mut w: Wheel, mut field: DateTimeField, e: Event,
     if field.read_only { w.owner = 0; return .Ignored }
     let part = parts[i]
     let p = wheel_dates(field,part,labels)
-    let reply = wheel_input(mut w,mut p,key,wheel_cycles(part),e,f,mut out)
+    let looping = wheel_cycles(w,part)
+    let reply = wheel_input(mut w,mut p,key,looping,e,f,mut out)
     if reply == .Ignored { return .Ignored }
     let .Chosen(id) = reply else { return .Changed }
     settle_part(mut field,false)
-    edit_date_part(mut field.slots,part,(id-1).to_i32(),field.format.twelve_hour)
-    sync_date(mut field,true)
+    let (low,high) = wheel_limits(field)
+    let slots = wheel_slots(field,low,high)
+    field.slots = slots
+    let value = (id-1).to_i32()
+    if minute_rollover && field.kind == .Time && part == .Minute && field.slots.hour >= 0 {
+        // Rune compares the snapped clock minutes, even when bounds disable rows.
+        let step = std.num.clamp(field.minute_step,1,59)
+        let last = 59/step*step
+        let previous = std.num.min(last,(field.slots.minute+(step-1)/2)/step*step)
+        let hour = field.slots.hour
+        if previous == last && value == 0 {
+            edit_date_part(mut field.slots,.Hour,(hour+1)%24,false)
+        } else if previous == 0 && value == last {
+            edit_date_part(mut field.slots,.Hour,(hour+23)%24,false)
+        }
+    }
+    edit_date_part(mut field.slots,part,value,field.format.twelve_hour)
+    if field.kind == .Both { return sync_date(mut field,true) }
+    let original_min = field.min
+    let original_max = field.max
+    field.min = low
+    field.max = high
+    let result = sync_date(mut field,true)
+    field.min = original_min
+    field.max = original_max
+    result
 }

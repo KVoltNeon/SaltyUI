@@ -1,0 +1,113 @@
+namespace salty
+
+// Rune 4db55851 rune-perf/src/tests.rs. MIT copyright 2026 Anomaly, see NOTICE.md.
+test "perf counts suppressed anomalies and resets on the second boundary" {
+    let stats = PerfStats {}
+    let slow = PerfFrame { update_ms: .Some(20.0), render_ms: .Some(0.0) }
+    for _ in 0..10 { assert perf_accept(mut stats,0,slow) }
+    assert !perf_accept(mut stats,999,slow)
+    assert perf_accept(mut stats,1000,slow)
+    assert stats.total == 12 && stats.anomalies == 12 && stats.suppressed == 1
+}
+
+test "perf rejects invalid phases and accepts independent allocation spikes" {
+    let stats = PerfStats {}
+    assert !perf_accept(mut stats,0,PerfFrame { update_ms: .Some(40.0) })
+    assert !perf_accept(mut stats,1,PerfFrame { update_ms: .Some(-1.0), render_ms: .Some(40.0) })
+    assert !perf_accept(mut stats,2,PerfFrame { allocated_bytes: .Some(8388607) })
+    assert perf_accept(mut stats,3,PerfFrame { allocated_bytes: .Some(8388608) })
+    assert perf_accept(mut stats,4,PerfFrame { update_ms: .Some(10.0), render_ms: .Some(7.0) })
+    assert stats.total == 5 && stats.anomalies == 2
+}
+
+test "perf bounds recent work and retains lifetime maximum after idle" {
+    let stats = PerfStats {}
+    for n in 0..10000u64 {
+        let _ = perf_accept(mut stats,n,PerfFrame { update_ms: .Some(n.to_f64()), render_ms: .Some(0.0) })
+    }
+    let .Some(d) = perf_distribution(stats,.Work) else { assert false; return }
+    assert d.count == 600 && d.p50 == 9699.0 && d.p95 == 9969.0 && d.peak == 9999.0
+    perf_prune(mut stats,69999)
+    assert stats.count == 1
+    perf_prune(mut stats,70000)
+    assert perf_distribution(stats,.Work) is .None
+    assert (stats.max_work ?? 0.0) == 9999.0
+    let _ = perf_accept(mut stats,70001,PerfFrame {})
+    let _ = perf_accept(mut stats,70002,PerfFrame { update_ms: .Some(1.0), render_ms: .Some(2.0) })
+    let .Some(next) = perf_distribution(stats,.Work) else { assert false; return }
+    assert stats.count == 2 && next.count == 1 && next.p50 == 3.0
+}
+
+test "perf counts each available metric separately and keeps zero distinct from missing" {
+    let stats = PerfStats {}
+    assert !perf_accept(mut stats,0,PerfFrame {})
+    assert perf_distribution(stats,.Input) is .None && perf_distribution(stats,.Gpu) is .None
+    assert perf_distribution(stats,.Allocated) is .None && stats.max_bytes is .None
+    assert !perf_accept(mut stats,1,PerfFrame { gpu_ms: .Some(-1.0), input_to_frame_ms: .Some(25.0) })
+    assert !perf_accept(mut stats,2,PerfFrame { gpu_ms: .Some(0.0), allocated_bytes: .Some(0) })
+    assert !perf_accept(mut stats,3,PerfFrame { gpu_ms: .Some(60.0), allocated_bytes: .Some(4096) })
+    assert perf_distribution(stats,.Work) is .None && stats.anomalies == 0
+    let .Some(gpu) = perf_distribution(stats,.Gpu) else { assert false; return }
+    let .Some(input) = perf_distribution(stats,.Input) else { assert false; return }
+    let .Some(bytes) = perf_distribution(stats,.Allocated) else { assert false; return }
+    assert gpu.count == 2 && gpu.p50 == 0.0 && gpu.p95 == 60.0
+    assert input.count == 1 && input.peak == 25.0
+    assert bytes.count == 2 && bytes.p50 == 0.0 && bytes.peak == 4096.0
+    perf_prune(mut stats,60004)
+    assert perf_distribution(stats,.Allocated) is .None && (stats.max_bytes ?? 0) == 4096
+}
+
+test "perf snapshot separates latest from newest twenty anomalies including suppressed frames" {
+    let stats = PerfStats {}
+    for n in 0..605u64 {
+        let _ = perf_accept(mut stats,n,PerfFrame { window: 3, seq: n, source: .Some(8), outcome: .Drawn,
+            update_ms: .Some(12.0), render_ms: .Some(6.0) })
+    }
+    let _ = perf_accept(mut stats,605,PerfFrame { window: 4, seq: 9, outcome: .Unchanged, gpu_ms: .Some(-2.0) })
+    let report = perf_report(stats)
+    assert report.total == 606 && report.anomalies == 605 && report.log_suppressed == 595
+    assert report.recent_count == 600 && report.timed_count == 599
+    let .Some(last) = report.latest else { assert false; return }
+    assert last.frame.window == 4 && last.frame.outcome is .Unchanged && last.frame.gpu_ms is .None
+    assert report.recent_anomalies.len() == 20
+    for i in 0..20u64 {
+        let sample = report.recent_anomalies[i]
+        assert sample.frame.seq == 604-i && sample.frame.window == 3 && (sample.frame.source ?? 0) == 8
+    }
+    perf_prune(mut stats,60606)
+    let idle = perf_report(stats)
+    assert idle.latest is .None && idle.recent_anomalies.is_empty() && idle.total == 606
+}
+
+test "perf slow frame incidents require three matching samples within an inclusive second" {
+    let stats = PerfStats {}
+    let frame = PerfFrame { window: 1, update_ms: .Some(20.0), render_ms: .Some(0.0) }
+    let _ = perf_accept(mut stats,0,frame)
+    frame.window = 2
+    let _ = perf_accept(mut stats,100,frame)
+    frame.window = 1
+    frame.source = .Some(0)
+    let _ = perf_accept(mut stats,200,frame)
+    frame.source = .None
+    let _ = perf_accept(mut stats,300,frame)
+    assert stats.latest_rule is .None
+    let _ = perf_accept(mut stats,1000,frame)
+    assert stats.latest_rule is .Some(.LongFrames)
+    let _ = perf_accept(mut stats,1301,frame)
+    assert stats.latest_rule is .None
+    frame.update_ms = .Some(250.0)
+    let _ = perf_accept(mut stats,5000,frame)
+    assert stats.latest_rule is .Some(.Stall)
+    perf_prune(mut stats,65001)
+    assert stats.latest_rule is .None
+}
+
+test "perf suppressed records can signal stalls but allocation spikes alone cannot" {
+    let stats = PerfStats {}
+    for n in 0..10u64 {
+        assert perf_accept(mut stats,n,PerfFrame { allocated_bytes: .Some(8388608) })
+        assert stats.latest_rule is .None
+    }
+    assert !perf_accept(mut stats,10,PerfFrame { update_ms: .Some(200.0), render_ms: .Some(50.0) })
+    assert stats.latest_rule is .Some(.Stall) && stats.suppressed == 1
+}

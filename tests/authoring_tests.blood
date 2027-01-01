@@ -333,3 +333,240 @@ test "modal and fresh paints retire barriers and tab exclusions at the same time
     }
     assert f.button(7,r,"Again") && f.hit(5.0,5.0) == 7 && f.tab_order() == [7]
 }
+
+test "semantic rewind preserves capture order and distinguishes field changes" {
+    let a = SemanticNode { id:8,role:"box",rect_q:[1,2,3,4],opacity_q:1000 }
+    let b = a.clone()
+    b.id = 3
+    let c = a.clone()
+    c.id = 1
+    let base = SemanticSnapshot { revision:6,nodes:[a.clone(),b.clone(),c.clone()] }
+    let same = diff_semantic_snapshots(base,base)
+    assert same.added.is_empty() && same.updated.is_empty() && same.removed.is_empty()
+    let d = a.clone()
+    d.id = 4
+    b.parent = .Some(4)
+    b.role = "button"
+    b.static_name = .Some("save")
+    b.rect_q[0] = -1
+    b.opacity_q = 995
+    b.flags.focused = true
+    let next = SemanticSnapshot { revision:9,nodes:[move d,move b] }
+    let delta = diff_semantic_snapshots(base,next)
+    assert delta.base_revision == 6 && delta.revision == 9
+    assert delta.added.len() == 1 && delta.added[0].id == 4
+    assert delta.updated.len() == 1 && delta.updated[0].node.id == 3
+    assert delta.updated[0].changed_fields == ["parent","role","static_name","rect","opacity","flags"]
+    assert delta.removed == [8,1]
+}
+
+test "preview fixture paths bound digest slug extension and nested asset names" {
+    assert hashed_asset_rel_path("aB-4","  My 🐚 Story!  ","..Pn-G") == "assets/ab40000000000000-my-story.png"
+    assert hashed_asset_rel_path("","LPT1",".") == "assets/0000000000000000-item"
+    assert hashed_asset_rel_path("0123456789ABCDEF99","", "1234567890123") == "assets/0123456789abcdef-item.123456789012"
+    assert is_safe_relative_asset_path("assets/0123456789abcdef-interactive/snippets/rune-abc/Bridge.js")
+    assert is_safe_relative_asset_path("assets/com0.js")
+    for bad in ["../secret.js","assets/../secret.js","assets/.hidden","assets/trailing.",
+        "assets/con.js","assets/NUL.txt","assets/com1","assets/lpt9.wasm","assets/root-interactive/sub/aux.js",
+        "assets/root-interactive/bad.","assets\\file.js","https://evil.example/app.js","assets/UPPER.js",
+        "assets/has space.js","assets/foo.js?x=1","assets/a/b/c/d/e/f/g/h/i/j/k/l/m.js","assets/a//b"] {
+        assert !is_safe_relative_asset_path(bad)
+    }
+}
+
+test "semantic divergence reports missing then unexpected then changed nodes" {
+    let before = SemanticSnapshot { revision:5,nodes:[
+        SemanticNode { id:1,role:"box",rect_q:[0,0,25,35],opacity_q:1000 },
+        SemanticNode { id:2,role:"text",rect_q:[0,0,25,35],opacity_q:1000,static_name:.Some("title") }
+    ] }
+    let after = before.clone()
+    after.revision = 7
+    assert first_semantic_divergence(before,after) is .None
+    after.nodes[0].flags.moving = true
+    after.nodes[0].opacity_q = 450
+    assert first_semantic_divergence(before,after) is .Some(u) &&
+        u.detail == "capture node #1 changed fields: opacity, flags" && u.actual_revision == 7
+    after.nodes.push(SemanticNode { id:3,role:"button",rect_q:[1,2,3,4],opacity_q:1000 })
+    assert first_semantic_divergence(before,after) is .Some(a) && a.kind == "added" && a.capture_id == 3
+    after.nodes[1].id = 4
+    assert first_semantic_divergence(before,after) is .Some(r) && r.kind == "removed" &&
+        r.capture_id == 2 && r.static_name == .Some("title") && r.expected_revision == 5
+}
+
+test "preview probes stay static and stale loads cannot remount the canvas" {
+    let spec = InteractiveSpec { entry_js:"assets/start.js",wasm_asset:"assets/view.wasm",loader_js:"assets/load.js",
+        total_bytes:420,requires_jspi:true,requires_webgpu:true,supports_webgl2:false,oversized_warning:false,mount_id:"story" }
+    let caps = BrowserCapabilities { javascript_enabled:true,is_file_origin:false,webassembly:true,
+        jspi:false,webgpu:true,webgl2:true }
+    let mode = PreviewMode.StaticComparison { has_baseline:true }
+    let blocked = step_preview_mode(mut mode,.Some(spec.clone()),true,.ProbeCapabilities(caps))
+    assert blocked.len() == 2 && blocked[0] is .RenderStatic && blocked[1] is .ShowFallbackBanner(.MissingJspi)
+    let retry = step_preview_mode(mut mode,.Some(spec.clone()),true,.RequestInteractive)
+    assert retry.len() == 1 && retry[0] is .ShowFallbackBanner(.MissingJspi)
+    caps.jspi = true
+    caps.webgpu = false
+    assert check_interactive_capabilities(spec,caps) is .Err(.MissingGraphicsBackend)
+    spec.supports_webgl2 = true
+    let ready = step_preview_mode(mut mode,.Some(spec.clone()),true,.ProbeCapabilities(caps))
+    assert ready.len() == 1 && ready[0] is .RenderStatic
+    let fetch = step_preview_mode(mut mode,.Some(spec.clone()),true,.RequestInteractive)
+    assert fetch.len() == 1 && fetch[0] is .FetchInteractiveEntry(path) && path == spec.entry_js
+    assert step_preview_mode(mut mode,.Some(spec.clone()),true,.RequestInteractive).is_empty()
+    let mount = step_preview_mode(mut mode,.Some(spec.clone()),true,.InteractiveLoaded { handoff_ms:.Some(12) })
+    assert mount.len() == 1 && mount[0] is .MountInteractiveCanvas
+    let back = step_preview_mode(mut mode,.Some(spec.clone()),true,.ReturnToStatic)
+    assert back.len() == 2 && back[0] is .DisposeInteractiveCanvas && back[1] is .RenderStatic
+    assert step_preview_mode(mut mode,.Some(spec.clone()),true,.InteractiveLoaded { handoff_ms:.None }).is_empty()
+    let _ = step_preview_mode(mut mode,.Some(spec.clone()),true,.RequestInteractive)
+    let failed = step_preview_mode(mut mode,.Some(spec.clone()),true,.InteractiveFailed)
+    assert failed.len() == 2 && failed[0] is .RenderStatic && failed[1] is .ShowFallbackBanner(.LoadFailed)
+    caps.javascript_enabled = false
+    let fallback = step_preview_mode(mut mode,.None,false,.ProbeCapabilities(caps))
+    assert fallback[1] is .ShowFallbackBanner(.JavaScriptDisabled)
+}
+
+test "rewind filters secure traces and dynamic names before computing semantic changes" {
+    let strict = PrivacyPolicy.Strict
+    let empty = PrivacyPolicy.Allowlist { keys:[] }
+    let explicit = PrivacyPolicy.Allowlist { keys:["save"] }
+    assert strict.is_strict() && empty.mode_str() == "strict_allowlist"
+    assert !explicit.is_strict() && explicit.mode_str() == "explicit_key_allowlist"
+    let frame = SemanticSnapshot { revision:1,nodes:[] }
+    let node = SemanticNode { id:1,role:"input",rect_q:[0,0,4800,2200],opacity_q:1000 }
+    assert frame.record(node.clone(),strict,.Some("unlisted"))
+    assert frame.nodes[0].static_name is .None
+    let next = SemanticSnapshot { revision:2,nodes:[] }
+    assert next.record(node.clone(),explicit,.Some("another dynamic key"))
+    assert first_semantic_divergence(frame,next) is .None
+    node.id = 2
+    assert !frame.record(node.clone(),explicit,.Some("save"))
+    assert frame.nodes[1].static_name == .Some("save")
+    node.id = 3
+    node.static_name = .Some("static trace")
+    assert !frame.record(node.clone(),strict,.Some("unlisted"))
+    assert frame.nodes[2].static_name == .Some("static trace")
+    node.id = 4
+    node.flags.secure = true
+    assert frame.record(move node,explicit,.Some("save"))
+    assert frame.nodes[3].static_name is .None
+    let (name,hidden) = strict.filter_name(false,.Some(""),.None)
+    assert name is .None && !hidden
+}
+
+test "preview declarations match bundled assets, browser requirements and offline limits" {
+    let paths: Vec<str> = ["assets/start.js","assets/story.wasm","assets/loader.js"]
+    let c = CapabilitiesSpec { static_no_js:true,baseline_comparison:true,interactive_available:true,
+        requires_network:false,requires_credentials:false,requires_jspi:true,requires_webgpu:true,
+        supports_webgl2:false,multi_window:false,jspi_min_browsers:"" }
+    let spec = InteractiveSpec { entry_js:paths[0].clone(),wasm_asset:paths[1].clone(),loader_js:paths[2].clone(),
+        total_bytes:134217728,requires_jspi:true,requires_webgpu:true,supports_webgl2:false,
+        oversized_warning:true,mount_id:"story_A-4" }
+    assert c.validate(true,.Some(spec.clone()),paths) is .Ok(_)
+    assert c.validate(false,.Some(spec.clone()),paths) is .Err(_)
+    assert c.validate(true,.Some(spec.clone()),paths[0..2]) is .Err(missing) && missing.contains("references missing asset")
+    spec.total_bytes += 1
+    assert c.validate(true,.Some(spec.clone()),paths) is .Err(large) && large.contains("exceeds limit")
+    spec.total_bytes = 1
+    spec.mount_id = "unsafe id"
+    assert c.validate(true,.Some(spec.clone()),paths) is .Err(unsafe_id) && unsafe_id.contains("unsafe interactive.mount_id")
+    spec.mount_id = "story"
+    spec.entry_js = "assets/../escape.js"
+    assert c.validate(true,.Some(spec.clone()),paths) is .Err(path) && path.contains("unsafe relative asset path")
+    c.interactive_available = false
+    assert c.validate(true,.None,paths) is .Err(_)
+    c.requires_webgpu = false
+    c.requires_jspi = false
+    assert c.validate(true,.None,paths) is .Ok(_)
+    c.requires_credentials = true
+    assert c.validate(true,.None,paths) is .Err(creds) && creds.contains("credentials")
+    c.requires_network = true
+    assert c.validate(true,.None,paths) is .Err(network) && network.contains("network")
+}
+
+test "committed semantic captures preserve local identity and suppress direct labels" {
+    let r = Rect.new(-1.25,0.5,140.0,36.0)
+    let f = Frame.new(0,0,r)
+    let ids = CaptureIdTable.new()
+    assert f.semantic_snapshot(mut ids).nodes.is_empty()
+    f.enable_inspection(true)
+    assert f.access.add(700,.Editor,"Password","",r,.{ masked:true })
+    assert f.access.add(300,.Button,"Customer name","",r,.{ busy:true })
+    let policy = PrivacyPolicy.Allowlist { keys:["Customer name","Password"] }
+    let first = f.semantic_snapshot(mut ids,policy)
+    assert first.nodes.len() == 2 && first.nodes[0].id == 1 && first.nodes[1].id == 2
+    assert first.nodes[0].flags.secure && first.nodes[1].flags.busy
+    assert first.nodes[0].static_name is .None && first.nodes[1].static_name is .None
+    assert first.nodes[0].rect_q[0] == -125 && first.nodes[0].rect_q[1] == 50
+    f.access.clear()
+    assert f.access.add(300,.Button,"Changed label","",r,.{ busy:true })
+    let second = f.semantic_snapshot(mut ids,policy)
+    assert second.nodes[0].id == 2
+    let delta = diff_semantic_snapshots(first,second)
+    assert delta.removed == [1] && delta.updated.is_empty() && delta.added.is_empty()
+}
+
+test "preview assets reject case aliases, malformed digests and byte budget overflow" {
+    let c = CapabilitiesSpec { static_no_js:true,baseline_comparison:false,interactive_available:false,
+        requires_network:false,requires_credentials:false,requires_jspi:false,requires_webgpu:false,
+        supports_webgl2:false,multi_window:false,jspi_min_browsers:"" }
+    let css = HashedAsset { path:"assets/tree/Base.css",role:.ChromeCss,media_type:"text/css",bytes:67108864,
+        blake3:"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }
+    let assets: Vec<HashedAsset> = [css.clone(),css.clone()]
+    assert c.validate_assets(false,.None,assets,css.path) is .Err(dup) && dup.contains("duplicate asset")
+    assets[1].path = "assets/tree/base.css"
+    assert c.validate_assets(false,.None,assets,css.path) is .Err(collision) && collision.contains("case-colliding")
+    assets[1].path = "assets/tree/other.css"
+    assert c.validate_assets(false,.None,assets,css.path) is .Ok(_)
+    assets[1].bytes += 1
+    assert c.validate_assets(false,.None,assets,css.path) is .Err(large) && large.contains("single-asset")
+    assets[1].bytes -= 1
+    let extra = css.clone()
+    extra.path = "assets/tree/third.css"
+    extra.bytes = 1
+    assets.push(move extra)
+    assert c.validate_assets(false,.None,assets,css.path) is .Err(total) && total.contains("total bundle")
+    assets[2].blake3 = "A123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert c.validate_assets(false,.None,assets,css.path) is .Err(hash) && hash.contains("invalid blake3 digest")
+}
+
+test "semantic capture inherits masked ancestry even when the parent is modal blocked and listed later" {
+    let r = Rect.new(0.0,0.0,100.0,32.0)
+    let f = Frame.new(0,0,r)
+    f.enable_inspection(true)
+    let ids = CaptureIdTable.new()
+    let policy = PrivacyPolicy.Allowlist { keys:["icon","account"] }
+    f.details.push(ControlInfo { key:7,parent:9,name:"icon",role:"text",label:"private",bounds:r,target:r,hit:r,clip:r })
+    f.details.push(ControlInfo { key:9,name:"account",role:"editor",label:"",bounds:r,target:r,hit:r,clip:r,modal_blocked:true })
+    assert f.access.add(9,.Editor,"Account","",r,.{ masked:true })
+    let first = f.semantic_snapshot(mut ids,policy)
+    assert first.nodes[0].parent == .Some(2) && first.nodes[1].id == 2
+    assert first.nodes[0].flags.secure && first.nodes[1].flags.secure
+    assert first.nodes[0].static_name is .None && first.nodes[1].static_name is .None
+    f.details.clear()
+    f.access.clear()
+    f.details.push(ControlInfo { key:7,parent:9,name:"icon",role:"text",label:"private",bounds:r,target:r,hit:r,clip:r })
+    let second = f.semantic_snapshot(mut ids,policy)
+    assert second.nodes[0].parent is .None && second.nodes[0].id == 1
+    assert !second.nodes[0].flags.secure && second.nodes[0].static_name == .Some("icon")
+}
+
+test "viewport bundles require ordered matching widths and paired baseline assets" {
+    let paths: Vec<str> = ["assets/head.html","assets/style.css","assets/base.html"]
+    let widths: Vec<u32> = [360,1120]
+    let frames: Vec<ViewportAssets> = [
+        .{ width_px:360,height_px:800,head_html:paths[0].clone(),head_css:paths[1].clone() },
+        .{ width_px:1120,height_px:800,head_html:paths[0].clone(),head_css:paths[1].clone(),
+            baseline_html:.Some(paths[2].clone()),baseline_css:.Some(paths[1].clone()) }
+    ]
+    assert validate_viewports(frames,widths,paths) is .Ok(1)
+    frames[1].width_px = 360
+    assert validate_viewports(frames,widths,paths) is .Err(order) && order.contains("ascending")
+    frames[1].width_px = 1000
+    assert validate_viewports(frames,widths,paths) is .Err(width) && width.contains("does not match")
+    frames[1].width_px = 1120
+    frames[1].baseline_css = .None
+    assert validate_viewports(frames,widths,paths) is .Err(pair) && pair.contains("together")
+    frames[1].baseline_html = .None
+    frames[1].head_still = .Some("assets/missing.png")
+    assert validate_viewports(frames,widths,paths) is .Err(still) && still.contains("missing asset")
+}

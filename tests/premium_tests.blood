@@ -180,6 +180,168 @@ test "invalid paths leave no bytes or command in the display list" {
     assert f.scene.bytes.is_empty() && f.scene.is_balanced()
 }
 
+test "SVG path retains complete commands and reopens at the subpath origin" {
+    let path = VectorPath.from_svg("M2 3l5 1zzl4 6Q1 2 3 4C5 6")
+    assert path.len() == 6
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 80.0, 80.0))
+    assert f.draw_path(path, 0xffffffff)
+    assert f.scene.bytes.len() == 62
+    assert f.scene.bytes[18] == 'Z' && f.scene.bytes[19] == 'M'
+    assert stream_num(f.scene.bytes, 20) == 2.0 && stream_num(f.scene.bytes, 24) == 3.0
+    assert stream_num(f.scene.bytes, 29) == 6.0 && stream_num(f.scene.bytes, 33) == 9.0
+    assert f.scene.bytes[37] == 'C' && stream_num(f.scene.bytes, 58) == 4.0
+    for bad in [",M0 0L1 2", "M,0 0L1 2", "M0,,0L1 2"] {
+        let empty = VectorPath.from_svg(bad)
+        assert empty.len() == 0
+    }
+    let prefix = VectorPath.from_svg("M0 0L4 5L6,,7")
+    assert prefix.len() == 2
+}
+
+test "SVG compound view box transforms agree with area winding and drawing" {
+    let path = VectorPath.from_svg("M99 99M2 2h16v16h-16zm4 4h8v8h-8z")
+    assert path.len() == 10
+    let box = parse_view_box("0 0 20 20") ?? Rect.new(0.0, 0.0, 0.0, 0.0)
+    let viewport = Rect.new(10.0, 20.0, 80.0, 40.0)
+    let local = Transform2D.from_svg("translate(20) scale(-1 1)")
+    let matrix = local.then(view_box_transform(box, viewport))
+    let odd = Area.new(path, .EvenOdd).transformed(matrix)
+    let winding = Area.new(path, .NonZero).transformed(matrix)
+    assert odd.contains(Point { x: 62.0, y: 28.0 })
+    assert !odd.contains(Point { x: 50.0, y: 40.0 })
+    assert winding.contains(Point { x: 50.0, y: 40.0 })
+    assert !winding.contains(Point { x: 29.0, y: 40.0 })
+    let f = Frame.new(0, 0, viewport)
+    assert f.draw_path(path, 0xffffffff, 0, 1.0, matrix)
+    assert f.scene.bytes.len() == 74 && f.scene.bytes[37] == 'M'
+    assert stream_num(f.scene.bytes, 1) == 66.0 && stream_num(f.scene.bytes, 5) == 24.0
+    assert stream_num(f.scene.bytes, 38) == 58.0 && stream_num(f.scene.bytes, 42) == 32.0
+}
+
+test "coincident SVG arc after close waits for a real drawing operation" {
+    let closed = VectorPath.from_svg("M2 3L20 3Za10 10 0 010 0Z")
+    assert closed.len() == 3
+    let shape = VectorPath.from_svg("M2 3L20 3Za10 10 0 010 0l0 6h6z")
+    assert shape.len() == 7
+    let area = Area.new(shape, .EvenOdd)
+    assert area.contains(Point { x: 3.0, y: 7.0 })
+    assert !area.contains(Point { x: 19.0, y: 7.0 })
+}
+
+test "Rune path handles incomplete exponents and finite reflected controls" {
+    for raw in ["M0 0L10 10e L20 20", "M0 0L10 10E+", "M0 0L10 10e-"] {
+        let prefix = VectorPath.from_svg(raw)
+        assert prefix.len() == 2
+        let icon = Icon.new(raw)
+        assert !icon.valid()
+    }
+    let cubic = VectorPath.from_svg("M0 0C0 0 3e38 0 3e38 0S0 0 0 0")
+    let quad = VectorPath.from_svg("M0 0Q3e38 0 3e38 0T0 0")
+    assert cubic.len() == 3 && quad.len() == 3
+    let overflow = VectorPath.from_svg("M0 0C0 0 0 0 3e38 0S10 10 20 20")
+    assert overflow.len() == 2
+    let relative = VectorPath.from_svg("M3e38 0l3e38 0L10 10")
+    assert relative.len() == 1
+}
+
+test "SVG transform lists map child coordinates before the parent" {
+    let m = Transform2D.from_svg("translate(5-7),scale(2 3)matrix(1 2 3 4 5 6)")
+    let p = m.map(Point { x: 2.0, y: 3.0 })
+    assert p.x == 37.0 && p.y == 59.0
+    let pivot = Transform2D.from_svg("rotate(90, 4, 5)")
+    let q = pivot.map(Point { x: 5.0, y: 5.0 })
+    assert (q.x-4.0).abs() < 0.00001 && (q.y-6.0).abs() < 0.00001
+    let skew = Transform2D.from_svg("skewX(45) skewY(-45)")
+    assert skew.xx.abs() < 0.00001 && (skew.xy-1.0).abs() < 0.00001 && (skew.yx+1.0).abs() < 0.00001
+    let prefix = Transform2D.from_svg("translate(4) scale(1,2,3) unused(4) rotate(90")
+    assert prefix.tx == 4.0 && prefix.yy == 1.0
+    for raw in ["translate(4)scale(1e+)", "translate(4)scale(2px)", "scale(3e38)scale(2)"] {
+        let reset = Transform2D.from_svg(raw)
+        assert reset.xx == 1.0 && reset.yy == 1.0 && reset.tx == 0.0
+    }
+}
+
+test "SVG intrinsic viewport uses percentages before inferring a missing side" {
+    let box = parse_view_box("-5 10 40 20")
+    assert resolve_root_viewport("2in", "", box) is .Some(a) && a.w == 192.0 && a.h == 96.0
+    assert resolve_root_viewport("2in", "50%", box) is .Some(b) && b.w == 192.0 && b.h == 10.0
+    assert resolve_root_viewport("", "2rem", box) is .Some(c) && c.w == 48.0 && c.h == 24.0
+    assert resolve_root_viewport(" 25 % ", "2EX") is .Some(d) && d.w == 25.0 && d.h == 12.0
+    assert resolve_root_viewport("3bad", "") is .Some(e) && e.w == 100.0 && e.h == 100.0
+    assert resolve_root_viewport("0", "2px", box) is .None
+    assert resolve_root_viewport("-5%", "", box) is .None
+}
+
+test "SVG view box parses finite dimensions and maps into an offset viewport" {
+    let parsed = parse_view_box(" -2, 4\u{c}10,,20 ")
+    assert parsed is .Some(_)
+    let box = parsed ?? Rect.new(0.0, 0.0, 0.0, 0.0)
+    for bad in ["", "1 2 3", "0 0 3 4 5", "1-2 3 4", "0 0 0 4", "0 0 2 -4", "0 0 1e80 2"] {
+        assert parse_view_box(bad) is .None
+    }
+    let viewport = Rect.new(5.0, 6.0, 80.0, 40.0)
+    let path = VectorPath.from_svg("M-2 4L8 24")
+    let f = Frame.new(0, 0, viewport)
+    assert f.draw_path(path, 0, 0xffffffff, 1.0, view_box_transform(box, viewport))
+    assert stream_num(f.scene.bytes, 1) == 35.0 && stream_num(f.scene.bytes, 5) == 6.0
+    assert stream_num(f.scene.bytes, 10) == 55.0 && stream_num(f.scene.bytes, 14) == 46.0
+    let stretch = view_box_transform(box, viewport, "none slice")
+    assert stretch.xx == 8.0 && stretch.yy == 2.0 && stretch.tx == 21.0 && stretch.ty == -2.0
+    let crop = view_box_transform(box, viewport, "DeFeR xMinYMax slice")
+    assert crop.xx == 8.0 && crop.yy == 8.0 && crop.tx == 21.0 && crop.ty == -146.0
+    let right = view_box_transform(box, viewport, "xMaxYMin meet")
+    assert right.tx == 69.0 && right.ty == -2.0
+    let invalid = view_box_transform(box, Rect.new(2.0, 3.0, 0.0, 4.0))
+    assert invalid.xx == 1.0 && invalid.tx == 0.0
+}
+
+test "Rune icon decimal rounding and SVG whitespace survive recording" {
+    let r = Rect.new(0.0, 0.0, 24.0, 24.0)
+    let f = Frame.new(0, 0, r)
+    let path = "M1.5\u{c}11.7778L-11.7778 0.01e2"
+    let parsed = Icon.new(path)
+    assert parsed.valid()
+    f.icon(r, path, 0xffffffff, 1.0)
+    assert f.scene.bytes.len() == 18
+    assert stream_num(f.scene.bytes, 5).to_bits() == 0x413c71de
+    assert stream_num(f.scene.bytes, 10).to_bits() == 0xc13c71de
+    assert stream_num(f.scene.bytes, 14).to_bits() == 0x3f800001
+}
+
+test "Rune arcs reach finite endpoints across extreme radius corrections" {
+    let f = Frame.new(0, 0, Rect.new(0.0, 0.0, 24.0, 24.0))
+    for raw in ["M0 0A1e30 1e30 0 0110 0", "M0 0A1e-30 1e-30 0 0110 0", "M0 0A-2 -2 0 0110 0"] {
+        let path = VectorPath.from_svg(raw)
+        assert f.draw_path(path, 0, 0xffffffff)
+        let end = f.scene.bytes.len()
+        assert stream_num(f.scene.bytes, end-8) == 10.0 && stream_num(f.scene.bytes, end-4) == 0.0
+        f.scene.clear()
+    }
+    let line = VectorPath.from_svg("M5 5A0 1 0 015 5")
+    let empty = VectorPath.from_svg("M5 5A1 1 0 015 5")
+    assert line.len() == 2 && empty.len() == 1
+}
+
+test "SVG document paths recover only complete segments before an invalid arc" {
+    let r = Rect.new(0.0, 0.0, 24.0, 24.0)
+    let f = Frame.new(0, 0, r)
+    f.vector(r, "M0 0L5 4A2 2 0 2110 10L8 7", 0, 0xffffffff, 1.0, 24.0)
+    assert f.scene.len() == 1 && f.scene.bytes.len() == 18
+    assert stream_num(f.scene.bytes, 10) == 5.0 && stream_num(f.scene.bytes, 14) == 4.0
+    f.vector(r, "M0 0A2 2 0 2110 10", 0, 0xffffffff, 1.0, 24.0)
+    f.vector(r, "M3 4A2 2 0 013 4", 0, 0xffffffff, 1.0, 24.0)
+    f.icon(r, "M0 0L5 4A2 2 0 2110 10", 0xffffffff, 1.0)
+    assert f.scene.len() == 1 && f.scene.bytes.len() == 18
+}
+
+test "SVG document path drops coincident arcs and flattens tiny radii" {
+    let r = Rect.new(0.0, 0.0, 24.0, 24.0)
+    let f = Frame.new(0, 0, r)
+    f.vector(r, "M0 0A1 1 0 0 1 1e-10 0A1e-10 2 0 0 1 4 5", 0, 0xffffffff, 1.0, 24.0)
+    assert f.scene.bytes.len() == 18 && f.scene.bytes[9] == 'L'
+    assert stream_num(f.scene.bytes, 10) == 4.0 && stream_num(f.scene.bytes, 14) == 5.0
+}
+
 test "small unsigned vector operands agree with signs, decimals and exponents" {
     let r = Rect.new(0.0, 0.0, 24.0, 24.0)
     let f = Frame.new(0, 0, r)

@@ -10,6 +10,7 @@ priv struct Replacement {
     priv previous: Scene
     priv progress: Motion
     priv interruptions: u64 = 0
+    priv guarded: bool = false
     priv revision_only: bool = false
 }
 
@@ -63,6 +64,21 @@ priv fn reverse_commands(mut scene: Scene, start: u64, end: u64) {
 pub fn Frame.transition_from(mut f: Frame, first: u64, key: u64, revision: u64, viewport: Rect,
     opaque: bool = false, timing: Tempo = .Glide) {
     if first > f.scene.len() { return }
+    // A range that straddles an enclosing clip cannot be replayed on its
+    // own. Reject it before rotating paint or scheduling a transition.
+    let depth = 0u64
+    for i in first..f.scene.len() {
+        match f.scene.commands[i] {
+            .Clip(_) => { depth += 1 }
+            .Unclip => { if depth == 0 { return }; depth -= 1 }
+            .Premium { kind,.. } => {
+                if kind == 9 || kind == 12 { depth += 1 }
+                if kind == 10 || kind == 13 { if depth == 0 { return }; depth -= 1 }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 { return }
     if prepare_replacement(mut f,key,revision,viewport,timing,false) is .Some(next) {
         paint_replacement(mut f,first,move next,opaque)
     }
@@ -73,7 +89,7 @@ pub fn Frame.transition_from(mut f: Frame, first: u64, key: u64, revision: u64, 
 priv fn prepare_replacement(mut f: Frame, key: u64, revision: u64, viewport: Rect,
     timing: Tempo, guarded: bool) -> Option<Replacement> {
     if key == 0 || viewport.is_empty() || !finite_rect(viewport) || f.paint_only { return .None }
-    let next = Replacement { key,revision,viewport,visible: Scene.new(),previous: Scene.new(),progress: Motion.new(1.0) }
+    let next = Replacement { key,revision,viewport,guarded,visible: Scene.new(),previous: Scene.new(),progress: Motion.new(1.0) }
     if f.reduced_motion || timing == .Still {
         // Remember just the revision to cancel a press spanning two pages.
         if guarded {
@@ -87,14 +103,21 @@ priv fn prepare_replacement(mut f: Frame, key: u64, revision: u64, viewport: Rec
         let changed = revision != old.revision
         if !changed && !old.progress.active() { break }
         if old.viewport != viewport || old.revision_only { break }
-        next.interruptions = old.interruptions
+        // A settled or capped picture starts a fresh chain on the next change.
+        if old.progress.active() { next.interruptions = old.interruptions }
         if changed {
             if old.progress.active() { next.interruptions += 1 }
             if next.interruptions > 4 || !copy_picture(mut next.previous,old.visible,0) { break }
             next.progress = Motion.new(0.0)
         } else {
+            // The landing frame no longer needs outgoing paint. Test the
+            // clock before allocating and copying its retained picture.
+            let progress = old.progress
+            if !progress.tick(f.time_ns) { break }
             if !copy_picture(mut next.previous,old.previous,0) { break }
-            next.progress = old.progress
+            next.progress = progress
+            f.animation.playing = true
+            return .Some(move next)
         }
         break
     }
@@ -118,6 +141,12 @@ priv fn paint_replacement(mut f: Frame, first: u64, move next: Replacement, opaq
     } else { next.previous.clear() }
     if copy_picture(mut next.visible,f.scene,first) {
         f.pending_replacements.push(move next)
+    } else if next.guarded {
+        // An oversized picture cannot dissolve, but a held press still belongs
+        // to this revision. Drop any partially copied bytes and old paint.
+        f.pending_replacements.push(Replacement { key: next.key,revision: next.revision,
+            viewport: next.viewport,visible: Scene.new(),previous: Scene.new(),
+            progress: Motion.new(1.0),revision_only: true })
     }
 }
 

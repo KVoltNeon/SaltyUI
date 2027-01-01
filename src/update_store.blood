@@ -1,0 +1,352 @@
+namespace salty
+
+// Rune 4db55851 rune-update/src/store.rs, MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+pub enum ApplyFailureKind { MechanismBlocked, ReplacementCrashed, VerificationFailed, RollbackFailed }
+
+pub struct FailedApply {
+    pub version: str
+    pub digest: Option<str> = .None
+    pub count: u8
+    pub kind: ApplyFailureKind = .MechanismBlocked
+}
+
+pub struct InstalledRelease {
+    pub version: str
+    pub sha256: str
+    pub sequence: Option<u64> = .None
+}
+
+pub struct UpdateStoreData {
+    pub ready_version: Option<str> = .None
+    pub last_sequence: Option<SequenceState> = .None
+    pub sequences_by_channel: Map<str,SequenceState> = Map.new()
+    pub installed_release: Option<InstalledRelease> = .None
+    pub failed_apply: Option<FailedApply> = .None
+}
+
+priv fn update_digest(value: Option<str>) -> Option<str> {
+    if value is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() { return .Some(trimmed.clone()) }
+    }
+    .None
+}
+
+priv fn update_digest_equal(a: str, b: str) -> bool {
+    std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+}
+
+// A legacy receipt without a digest must still prevent a crash loop.
+pub fn FailedApply.matches_build(f: FailedApply, version: str, digest: Option<str>) -> bool {
+    if f.version != version { return false }
+    if f.digest is .Some(saved) && !saved.is_empty() {
+        if update_digest(digest) is .Some(candidate) { return update_digest_equal(saved,candidate) }
+    }
+    true
+}
+
+pub fn FailedApply.is_quarantined(f: FailedApply, version: str, digest: Option<str>) -> bool {
+    f.kind == .ReplacementCrashed && f.count >= 1 && f.matches_build(version,digest)
+}
+
+pub fn FailedApply.is_mechanism_blocked(f: FailedApply, version: str) -> bool {
+    f.kind == .MechanismBlocked && f.count >= 2 && f.version == version
+}
+
+pub fn UpdateStoreData.is_quarantined(s: UpdateStoreData, version: str, digest: Option<str>) -> bool {
+    if s.failed_apply is .Some(f) { return f.is_quarantined(version,digest) }
+    false
+}
+
+pub fn UpdateStoreData.is_mechanism_blocked(s: UpdateStoreData, version: str) -> bool {
+    if s.failed_apply is .Some(f) { return f.is_mechanism_blocked(version) }
+    false
+}
+
+pub fn UpdateStoreData.record_apply_failure(mut s: UpdateStoreData, version: str, digest: Option<str>, kind: ApplyFailureKind) {
+    let next = FailedApply { version:version.clone(), digest:update_digest(digest), count:1, kind }
+    if s.failed_apply is .Some(prev) {
+        if prev.kind == kind && prev.matches_build(version,next.digest) {
+            next.count = prev.count
+            if next.count < 255 { next.count += 1 }
+            if prev.digest is .Some(saved) { next.digest = .Some(saved.clone()) }
+        }
+    }
+    s.failed_apply = .Some(move next)
+}
+
+pub fn UpdateStoreData.installed_sha256_for(s: UpdateStoreData, current_version: str) -> Option<str> {
+    if s.installed_release is .Some(r) {
+        if r.version == current_version && !r.sha256.is_empty() { return .Some(r.sha256.clone()) }
+    }
+    .None
+}
+
+// Matching a known failed digest requires positive evidence of the installed build.
+pub fn UpdateStoreData.is_failure_already_running(s: UpdateStoreData, running_version: str, failure_version: str, failure_digest: Option<str>) -> bool {
+    if failure_version != running_version { return false }
+    if update_digest(failure_digest) is .Some(failed) {
+        if update_digest(s.installed_sha256_for(running_version)) is .Some(installed) {
+            return update_digest_equal(failed,installed)
+        }
+        return false
+    }
+    true
+}
+
+pub fn UpdateStoreData.clear_failed_apply_if_succeeded(mut s: UpdateStoreData, current_version: str) -> bool {
+    if s.failed_apply is .Some(f) {
+        if !s.is_failure_already_running(current_version,f.version,f.digest) { return false }
+    }
+    s.clear_failed_apply_on_install()
+}
+
+pub fn UpdateStoreData.clear_failed_apply_on_install(mut s: UpdateStoreData) -> bool {
+    if s.failed_apply is .None { return false }
+    s.failed_apply = .None
+    true
+}
+
+// rune-update/src/trust.rs. Apply only after authenticating the offered target.
+@derive(Eq)
+pub struct SequenceState {
+    pub last_sequence: u64
+    pub last_digest: str
+}
+
+@derive(Copy, Eq)
+pub enum UpdateSequenceError { Downgrade, Equivocation }
+
+pub fn check_monotonic_sequence(previous: Option<SequenceState>, offered_sequence: u64, offered_digest: str) -> Result<SequenceState,UpdateSequenceError> {
+    if previous is .Some(prev) {
+        if offered_sequence < prev.last_sequence { return .Err(.Downgrade) }
+        if offered_sequence == prev.last_sequence && !update_digest_equal(prev.last_digest,offered_digest) {
+            return .Err(.Equivocation)
+        }
+    }
+    .Ok(SequenceState { last_sequence:offered_sequence,last_digest:std.text.ascii_lower_str(offered_digest) })
+}
+
+pub fn UpdateStoreData.sequence_for_channel(s: UpdateStoreData, channel: str, startup_channel: str) -> Option<SequenceState> {
+    if s.sequences_by_channel.len() == 0 && channel == startup_channel { return s.last_sequence.clone() }
+    if s.sequences_by_channel.get_view(channel) is .Some(seq) { return .Some(seq.to_owned()) }
+    .None
+}
+
+pub fn UpdateStoreData.seed_legacy_sequence(mut s: UpdateStoreData, startup_channel: str) -> bool {
+    let ch = startup_channel.trim()
+    if ch.is_empty() || s.sequences_by_channel.len() != 0 { return false }
+    let .Some(legacy) = s.last_sequence else { return false }
+    s.sequences_by_channel.insert(ch.clone(),legacy.clone())
+    true
+}
+
+/// Store a verified sequence. Preserve the legacy startup channel on first switch.
+pub fn UpdateStoreData.record_channel_sequence(mut s: UpdateStoreData, channel: str, startup_channel: str, seq: SequenceState) -> bool {
+    let dirty = s.seed_legacy_sequence(startup_channel)
+    let recorded = s.sequences_by_channel.get_view(channel) is .Some(saved) && saved == seq
+    if !recorded {
+        s.sequences_by_channel.insert(channel.clone(),seq.clone())
+        dirty = true
+    }
+    let current = s.last_sequence is .Some(last) && last == seq
+    if channel == startup_channel && !current {
+        s.last_sequence = .Some(seq.clone())
+        dirty = true
+    }
+    dirty
+}
+
+// rune-update/src/schedule.rs. Clock values and intervals are monotonic nanoseconds.
+@derive(Copy, Eq)
+pub enum BuildChannel { Dev, Beta, Stable, Local, Other }
+
+pub fn ready_refresh_interval(channel: BuildChannel) -> u64 {
+    if channel == .Dev { 21600000000000u64 } else { 3600000000000u64 }
+}
+
+@derive(Copy, Eq)
+pub enum AutoCheckEffect { None, CheckNow }
+
+@derive(Copy, Eq)
+pub enum AutoCheckEvent {
+    Tick { now: u64, ready_refresh: u64 }
+    FocusChanged { focused: bool, now: u64 }
+    EnteredReady { now: u64 }
+    LeftReady
+}
+
+@derive(Copy, Eq)
+pub struct AutoCheckState {
+    priv unfocused_since: Option<u64> = .None
+    priv staged_at: Option<u64> = .None
+    priv deferred: bool = false
+}
+
+pub fn AutoCheckState.new() -> AutoCheckState { AutoCheckState {} }
+
+pub fn AutoCheckState.needs_focus_update(s: AutoCheckState, focused: bool) -> bool {
+    focused == s.unfocused_since.is_some()
+}
+
+pub fn AutoCheckState.step(mut s: AutoCheckState, event: AutoCheckEvent) -> AutoCheckEffect {
+    match event {
+        .FocusChanged { focused, now } => {
+            if focused {
+                s.unfocused_since = .None
+                if s.deferred {
+                    s.deferred = false
+                    return .CheckNow
+                }
+            } else if s.unfocused_since.is_none() { s.unfocused_since = .Some(now) }
+        }
+        .EnteredReady { now } => {
+            if s.deferred { s.unfocused_since = .Some(now) }
+            s.deferred = false
+            s.staged_at = .Some(now)
+        }
+        .LeftReady => { s.staged_at = .None }
+        .Tick { now, ready_refresh } => {
+            if s.deferred { return .None }
+            if s.staged_at is .Some(at) && now.saturating_sub(at) < ready_refresh { return .None }
+            if s.unfocused_since is .Some(since) && now.saturating_sub(since) >= 1800000000000 {
+                s.deferred = true
+                s.staged_at = .None
+                return .None
+            }
+            if s.staged_at.is_some() { s.staged_at = .Some(now) }
+            return .CheckNow
+        }
+    }
+    .None
+}
+
+pub struct StageBackoff {
+    priv version: str = ""
+    priv error: str = ""
+    priv count: u32 = 0
+    priv deadline: Option<u64> = .None
+}
+
+pub fn StageBackoff.new() -> StageBackoff { StageBackoff {} }
+pub fn StageBackoff.reset(mut b: StageBackoff) { b = StageBackoff {} }
+pub fn StageBackoff.failures(b: StageBackoff) -> u32 { b.count }
+pub fn StageBackoff.retry_at(b: StageBackoff) -> Option<u64> { b.deadline }
+pub fn StageBackoff.failed_version(b: StageBackoff) -> Option<str> {
+    if b.count == 0 { return .None }
+    .Some(b.version.clone())
+}
+
+pub fn StageBackoff.record_failure(mut b: StageBackoff, version: str, error: str, now: u64) {
+    b.count = if b.version == version { b.count.saturating_add(1) } else { 1u32 }
+    b.version = version.clone()
+    b.error = error.clone()
+    b.deadline = match b.count {
+        1 => .Some(now.saturating_add(3600000000000))
+        2 => .Some(now.saturating_add(14400000000000))
+        _ => .None
+    }
+}
+
+pub fn StageBackoff.blocks(b: StageBackoff, version: str, now: u64) -> Option<str> {
+    if b.count == 0 || b.version != version { return .None }
+    if b.deadline is .Some(at) && now >= at { return .None }
+    .Some(b.error.clone())
+}
+
+// rune-update/src/platform/mod.rs and service/worker.rs.
+pub struct LastApplyFailure {
+    pub version: str
+    pub digest: Option<str> = .None
+    pub kind: ApplyFailureKind
+    pub message: str = ""
+}
+
+/// Apply to the store transaction. Clear the platform receipt only after the
+/// transaction commits, including when the receipt describes a running build.
+pub fn UpdateStoreData.reconcile_apply_failure(mut s: UpdateStoreData, running: str, failure: Option<LastApplyFailure>, clear_running_success: bool) -> bool {
+    let dirty = clear_running_success && s.clear_failed_apply_if_succeeded(running)
+    let .Some(f) = failure else { return dirty }
+    if f.version.is_empty() || s.is_failure_already_running(running,f.version,f.digest) { return dirty }
+    s.record_apply_failure(f.version,f.digest,f.kind)
+    if f.kind == .ReplacementCrashed && s.ready_version is .Some(ready) && ready == f.version {
+        s.ready_version = .None
+    }
+    true
+}
+
+/// Without store access a same-version digest cannot be proven to be running.
+/// Keep one in-memory strike and leave the platform receipt available for retry.
+pub fn LastApplyFailure.unpersisted(f: LastApplyFailure, running: str) -> Option<FailedApply> {
+    let digest = update_digest(f.digest)
+    if f.version.is_empty() || (f.version == running && digest.is_none()) { return .None }
+    .Some(FailedApply {version:f.version.clone(),digest:move digest,count:1,kind:f.kind})
+}
+
+@derive(Eq)
+pub enum RestartFailure { Fallback(str), Invalidated, Failed }
+
+pub fn LastApplyFailure.restart_failure(f: LastApplyFailure, persisted: bool, effective: Option<FailedApply>,
+    intact: bool, staged: bool, fallback_url: Option<str>) -> RestartFailure {
+    if persisted && f.kind == .MechanismBlocked && intact &&
+        effective is .Some(saved) && saved.is_mechanism_blocked(f.version) &&
+        fallback_url is .Some(url) && !url.trim().is_empty() {
+        return .Fallback(url.trim().clone())
+    }
+    if staged { .Failed } else { .Invalidated }
+}
+
+// rune-update/src/tx/mod.rs. Advance only after the platform operation completes.
+@derive(Copy, Eq)
+pub enum TxState { Idle, Locked, Swapped, Verified, Committed, RolledBack, Failed }
+
+@derive(Copy, Eq)
+pub enum TxEvent {
+    LockAcquired, SwapSucceeded, SwapFailed, VerifySucceeded, VerifyFailed,
+    CommitSucceeded, RollbackSucceeded, RollbackFailed
+}
+
+pub fn step_tx(state: TxState, event: TxEvent) -> Option<TxState> {
+    if state == .Idle && event == .LockAcquired { return .Some(.Locked) }
+    if state == .Locked {
+        if event == .SwapSucceeded { return .Some(.Swapped) }
+        if event == .SwapFailed { return .Some(.Failed) }
+    }
+    if state == .Swapped {
+        if event == .VerifySucceeded { return .Some(.Verified) }
+        if event == .VerifyFailed { return .Some(.Swapped) }
+    }
+    if state == .Verified && event == .CommitSucceeded { return .Some(.Committed) }
+    if state == .Swapped || state == .Verified {
+        if event == .RollbackSucceeded { return .Some(.RolledBack) }
+        if event == .RollbackFailed { return .Some(.Failed) }
+    }
+    .None
+}
+
+// rune-update/src/service/mod.rs dispatch and needs_same_version_restage.
+@derive(Eq)
+pub enum RestartCheck { Restart, Rebuild, NoUpdate, Failed(str) }
+
+/// Resolve a successful restart check using its effective candidate and staged
+/// digests. Supply refreshing only for a Ready or Installing check in flight.
+pub fn UpdateStoreData.restart_check(s: UpdateStoreData, version: str, checked_digest: Option<str>,
+    refreshing: Option<str>, staged_digest: Option<str>, scheduled_only: bool, backoff: StageBackoff, now: u64) -> RestartCheck {
+    if scheduled_only {
+        if s.is_quarantined(version,checked_digest) { return .NoUpdate }
+        if backoff.blocks(version,now) is .Some(reason) { return .Failed(move reason) }
+    }
+    if refreshing is .Some(current) && current == version &&
+        staged_digest is .Some(staged) && checked_digest is .Some(checked) &&
+        !update_digest_equal(staged,checked) { return .Rebuild }
+    .Restart
+}
+
+/// A restart fallback or invalidation emits PersistClear. A transient failure
+/// with an intact staged bundle leaves it available for another attempt.
+pub fn UpdateStoreData.settle_restart_failure(mut s: UpdateStoreData, outcome: RestartFailure) -> bool {
+    if outcome == .Failed || s.ready_version.is_none() { return false }
+    s.ready_version = .None
+    true
+}

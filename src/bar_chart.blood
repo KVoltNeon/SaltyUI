@@ -1,0 +1,133 @@
+namespace salty
+
+// Rune Kit 4db55851 chart/bar.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+/// Compare one value per category. Nonfinite values leave a gap.
+pub struct BarChart {
+    priv key: str
+    priv tracking: bool = false
+    priv formatter: fn(f32) -> str
+    priv label: str = ""
+    priv bars: Vec<(str,f32)> = []
+    priv horizontal: bool = false
+    priv range: Option<(f32,f32)> = .None
+    priv height: f32 = 160.0
+    priv color: Option<u32> = .None
+    priv hovered: Option<u64> = .None
+}
+
+pub fn BarChart.new(key: str) -> BarChart { BarChart { key:key.clone(),formatter:chart_plain } }
+pub fn BarChart.label(move chart: BarChart, label: str) -> BarChart {
+    chart.label = label.clone()
+    move chart
+}
+pub fn BarChart.bar(move chart: BarChart, name: str, value: f32) -> BarChart {
+    chart.bars.push((name.clone(),value))
+    move chart
+}
+pub fn BarChart.bars(move chart: BarChart, bars: [(str,f32)]) -> BarChart {
+    for bar in bars { chart.bars.push(bar.clone()) }
+    move chart
+}
+/// Lay out one row per category with a shared zero and a trailing value.
+pub fn BarChart.horizontal(move chart: BarChart) -> BarChart { chart.horizontal = true; move chart }
+pub fn BarChart.range(move chart: BarChart, lo: f32, hi: f32) -> BarChart {
+    chart.range = .Some((lo,hi))
+    move chart
+}
+/// Set upright plot height in points. Horizontal rows use the label line height.
+pub fn BarChart.height(move chart: BarChart, h: f32) -> BarChart {
+    if h.is_finite() { chart.height = std.num.max(1.0,h) }
+    move chart
+}
+pub fn BarChart.color(move chart: BarChart, color: u32) -> BarChart {
+    chart.color = .Some(color)
+    move chart
+}
+pub fn BarChart.format(move chart: BarChart, formatter: fn(f32) -> str) -> BarChart {
+    chart.formatter = formatter
+    move chart
+}
+
+pub fn BarChart.hovered(move chart: BarChart, i: Option<u64>, tracking: bool = false) -> BarChart {
+    chart.tracking = tracking
+    chart.hovered = i
+    move chart
+}
+
+priv fn bar_tint(ink: u32, hovered: Option<u64>, i: u64) -> u32 {
+    if hovered is .Some(h) && h != i {
+        return (ink & 0xffffff00) | ((ink & 255).to_f32()*0.45).round().to_u32()
+    }
+    ink
+}
+
+priv fn bar_rows(chart: BarChart, scale: ChartScale, ink: u32, t: WidgetTheme, format: fn(f32) -> str) -> El {
+    let zero = chart_frac(scale,0.0)*100.0
+    let names = col().named("names").gap(4.0)
+    let bands = col().named("bands").grow().gap(4.0)
+    bands.role = .Some(.List)
+    bands.drawing = .ChartContainer
+    let key = chart.key.clone()
+    for i in 0..chart.bars.len() {
+        let (name,v) = chart.bars[i].clone()
+        let label = chart_text(name,t.muted,t).h(16.0)
+        label.decorative_label = true
+        names.push(move label)
+        let marks: Vec<ChartMark> = []
+        if v.is_finite() {
+            let x = chart_frac(scale,v)*100.0
+            let rect = Rect.new(std.num.min(zero,x),15.0,(x-zero).abs(),70.0)
+            marks.push(.Bar(rect,bar_tint(ink,chart.hovered,i)))
+        }
+        let value = chart_show(format,v)
+        let amount = chart_text(value,t.text,t)
+        amount.decorative_label = true
+        let line = row().named("$key-band-$i").h(16.0).gap(6.0)
+            .child(chart_canvas(move marks).grow().h(16.0)).child(move amount)
+        line.role = .Some(.ListItem)
+        line.group_state.read_only = true
+        line.drawing = .ChartBand(i)
+        line.name = "$name: $value"
+        bands.push(move line)
+    }
+    row().named("$key-plot").gap(8.0).align(.Start,.Start).child(move names).child(move bands)
+}
+
+/// The formatter receives finite ticks and values. Gaps always read as a dash.
+pub fn BarChart.build(move chart: BarChart, theme: WidgetTheme = .{}) -> El {
+    let format = chart.formatter
+    let ink = chart.color ?? chart_color(theme,0)
+    let n = chart.bars.len()
+    if chart.hovered is .Some(i) && i >= n { chart.hovered = .None }
+    let bounds = ChartBounds {}
+    for bar in chart.bars { chart_extend(mut bounds,bar.1) }
+    let scale = chart_scale([bounds.lo,bounds.hi],chart.range)
+    let root = chart_root(chart.key,chart.label)
+    if chart.horizontal { return root.child(bar_rows(chart,scale,ink,theme,format)) }
+    let zero = (1.0-chart_frac(scale,0.0))*100.0
+    let half = 35.0/std.num.max(1u64,n).to_f32()
+    let marks: Vec<ChartMark> = []
+    for i in 0..n {
+        let v = chart.bars[i].1
+        if !v.is_finite() { continue }
+        let x = chart_x(i,n)
+        let y = (1.0-chart_frac(scale,v))*100.0
+        let rect = Rect.new(x-half,std.num.min(zero,y),(x+half)-(x-half),(y-zero).abs())
+        marks.push(.Bar(rect,bar_tint(ink,chart.hovered,i)))
+    }
+    if chart.hovered is .Some(i) {
+        let (name,v) = chart.bars[i].clone()
+        root.push(row().named("readout").h(16.0).gap(6.0)
+            .child(chart_text(name,theme.muted,theme))
+            .child(chart_text(chart_show(format,v),theme.text,theme)))
+    } else if chart.tracking { root.push(row().named("readout").h(16.0)) }
+    let labels: Vec<str> = []
+    let items: Vec<str> = []
+    for (name,v) in chart.bars {
+        labels.push(name.clone())
+        let value = chart_show(format,v)
+        items.push("$name: $value")
+    }
+    root.child(chart_frame(chart.key,scale,labels,move items,chart.height,move marks,false,.None,theme,format))
+}

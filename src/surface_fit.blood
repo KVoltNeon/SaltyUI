@@ -1,0 +1,195 @@
+namespace salty
+
+// Rune 4db55851, rune-image/src/place.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+@derive(Copy, Eq)
+pub enum SurfaceFit { Fit, Fill, Stretch }
+
+@derive(Copy)
+pub struct SurfacePlace {
+    pub horizontal: Alignment = .Center
+    pub vertical: Alignment = .Center
+    pub unscaled: bool = false
+}
+
+/// Element-local logical bounds and normalized source crop endpoints.
+@derive(Copy)
+pub struct SurfacePlacement {
+    pub rect: Rect
+    pub start: Point
+    pub end: Point
+}
+
+priv fn surface_axis(size: f32, scale: f32) -> (f32,f32) {
+    let exact = size*scale
+    if exact < 131072.0 {
+        let grid = scale*64.0
+        if grid.is_finite() && grid > 0.0 {
+            let logical = (size*grid).round()/grid
+            if logical.is_finite() { exact = logical*scale }
+        }
+    }
+    let rest = if exact < 131072.0 { (exact*64.0).round()/64.0 } else { exact }
+    if rest < 0.5 { return (exact,exact) }
+    ((rest+0.5).floor(),exact)
+}
+
+priv fn surface_window(span: f32, share: f32) -> (f32,f32) {
+    let start = (1.0-span)*share
+    (start,if share == 0.5 { (1.0+span)*0.5 } else { start+span })
+}
+
+priv fn surface_extent(box_size: f32, exact: f64, fitted: f64, snap: bool) -> f32 {
+    if snap && exact-fitted < 1.0 { return box_size }
+    let value = if snap { fitted.to_f32().round() } else if exact == box_size.to_f64() { fitted.to_f32() } else {
+        (box_size.to_f64()*(fitted/exact)).to_f32()
+    }
+    std.num.clamp(value,std.num.min(box_size,1.0),box_size)
+}
+
+priv fn surface_pixels(fit: SurfaceFit, place: SurfacePlace, size: Point,
+    width: u32, height: u32, scale: f32) -> Option<SurfacePlacement> {
+    if width == 0 || height == 0 || !scale.is_finite() || scale <= 0.0 ||
+        size.x <= 0.0 || size.y <= 0.0 || !(size.x*scale).is_finite() ||
+        !(size.y*scale).is_finite() { return .None }
+    let (w,ew) = surface_axis(size.x,scale)
+    let (h,eh) = surface_axis(size.y,scale)
+    if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() { return .None }
+    let p = fit_in_exact(fit,place,Rect.new(0.0,0.0,w,h),.{ x:ew,y:eh },width,height,1.0)
+    if p.end.x <= p.start.x || p.end.y <= p.start.y { return .None }
+    .Some(p)
+}
+
+/// Device-pixel placement during motion. The exact size precedes edge
+/// rounding, so a matching aspect ratio keeps covering the snapped box.
+pub fn fit_in_exact(fit: SurfaceFit, place: SurfacePlace, rect: Rect, exact: Point,
+    width: u32, height: u32, snap_weight: f32) -> SurfacePlacement {
+    let w = rect.w
+    let h = rect.h
+    if width == 0 || height == 0 || rect.is_empty() || !w.is_finite() || !h.is_finite() {
+        return SurfacePlacement { rect,start:.{ x:0.0,y:0.0 },end:.{ x:1.0,y:1.0 } }
+    }
+    let u = if (w-w.round()).abs() < 1.0/512.0 && (h-h.round()).abs() < 1.0/512.0 &&
+        !snap_weight.is_nan() { std.num.clamp(snap_weight,0.0,1.0) } else { 0.0 }
+    let valid = positive_size(exact.x) > 0.0 && positive_size(exact.y) > 0.0
+    let ew = if valid { exact.x } else { w }
+    let eh = if valid { exact.y } else { h }
+    let kx = alignment_offset(1.0,place.horizontal).to_f32()
+    let ky = alignment_offset(1.0,place.vertical).to_f32()
+    let iw = width.to_f32()
+    let ih = height.to_f32()
+    let dw = w
+    let dh = h
+    let sw = w
+    let sh = h
+    let sx = 1.0f32
+    let sy = 1.0f32
+    if place.unscaled {
+        dw = std.num.min(w,iw)
+        dh = std.num.min(h,ih)
+        sw = dw
+        sh = dh
+        sx = dw/iw
+        sy = dh/ih
+    } else if fit == .Fit {
+        let a = ew.to_f64()
+        let b = eh.to_f64()
+        let x = width.to_f64()
+        let y = height.to_f64()
+        if a*y <= b*x {
+            dh = surface_extent(h,b,a*y/x,false)
+            sh = surface_extent(h,b,a*y/x,true)
+        } else {
+            dw = surface_extent(w,a,b*x/y,false)
+            sw = surface_extent(w,a,b*x/y,true)
+        }
+    } else if fit == .Fill {
+        let k = std.num.max(w/iw,h/ih)
+        if k > 0.0 && k.is_finite() {
+            sx = std.num.clamp(w/(iw*k),0.0,1.0)
+            sy = std.num.clamp(h/(ih*k),0.0,1.0)
+        }
+    }
+    let (x0,x1) = surface_window(sx,kx)
+    let (y0,y1) = surface_window(sy,ky)
+    let r = Rect.new(rect.x+(w-dw)*kx,rect.y+(h-dh)*ky,dw,dh)
+    if u > 0.0 {
+        let x = rect.x+((w-sw)*kx).round()
+        let y = rect.y+((h-sh)*ky).round()
+        if u >= 1.0 { r = Rect.new(x,y,sw,sh) }
+        else { r = Rect.new(r.x+(x-r.x)*u,r.y+(y-r.y)*u,dw+(sw-dw)*u,dh+(sh-dh)*u) }
+    }
+    SurfacePlacement { rect:r,start:.{ x:x0,y:y0 },end:.{ x:x1,y:y1 } }
+}
+
+/// At rest the origin is zero and placement snaps on the device pixel grid.
+pub fn SurfaceFit.placement(fit: SurfaceFit, place: SurfacePlace, size: Point,
+    width: u32, height: u32, scale: f32 = 1.0) -> Option<SurfacePlacement> {
+    let .Some(p) = surface_pixels(fit,place,size,width,height,scale) else { return .None }
+    let r = Rect.new(p.rect.x/scale,p.rect.y/scale,p.rect.w/scale,p.rect.h/scale)
+    if r.is_empty() || !r.x.is_finite() || !r.y.is_finite() ||
+        !r.w.is_finite() || !r.h.is_finite() { return .None }
+    .Some(SurfacePlacement { rect:r,start:p.start,end:p.end })
+}
+
+// Compare the logical corners before multiplying by scale. A round trip to
+// device pixels can move the exact logical edge by one representable float.
+priv fn source_axis(point: f32, scale: f32, start: f32, length: f32, clamp: bool,
+    low: f32, high: f32) -> Option<f32> {
+    let end = start+length
+    if !end.is_finite() || !point.is_finite() { return .None }
+    let px = point*scale
+    if !clamp {
+        let a = start/scale
+        let b = a+length/scale
+        if a.is_finite() && b.is_finite() {
+            if point < a || point > b { return .None }
+        } else if px < start || px > end { return .None }
+    }
+    let t = if px <= start { 0.0 } else if px >= end { 1.0 } else {
+        std.num.clamp((px-start)/length,0.0,1.0)
+    }
+    .Some(std.num.clamp(low+(high-low)*t,low,high))
+}
+
+/// Invert placement to continuous source pixels. Both image edges are
+/// inclusive. Set clamp during drags to keep the nearest visible pixel edge.
+pub fn SurfaceFit.source_point(fit: SurfaceFit, place: SurfacePlace, size: Point,
+    width: u32, height: u32, point: Point, scale: f32 = 1.0, clamp: bool = false) -> Option<Point> {
+    let .Some(p) = surface_pixels(fit,place,size,width,height,scale) else { return .None }
+    let w = width.to_f32()
+    let h = height.to_f32()
+    if source_axis(point.x,scale,p.rect.x,p.rect.w,clamp,p.start.x*w,p.end.x*w) is .Some(x) &&
+        source_axis(point.y,scale,p.rect.y,p.rect.h,clamp,p.start.y*h,p.end.y*h) is .Some(y) {
+        return .Some(Point { x,y })
+    }
+    .None
+}
+
+/// Full image bounds in device pixels before clipping to the node. A cover
+/// image may overflow on either side according to the selected alignment.
+pub fn image_rect(node: Rect, width: u32, height: u32, fit: SurfaceFit, place: SurfacePlace) -> Rect {
+    if !node.x.is_finite() || !node.y.is_finite() { return Rect.new(0.0,0.0,0.0,0.0) }
+    let empty = Rect.new(node.x,node.y,0.0,0.0)
+    if width == 0 || height == 0 || node.is_empty() || !node.w.is_finite() ||
+        !node.h.is_finite() { return empty }
+    let sw = width.to_f32()
+    let sh = height.to_f32()
+    let scale = 1.0f32
+    if !place.unscaled {
+        if fit == .Stretch { return node }
+        let a = node.w/sw
+        let b = node.h/sh
+        scale = if fit == .Fit { std.num.min(a,b) } else { std.num.max(a,b) }
+    }
+    if !scale.is_finite() || scale <= 0.0 { return empty }
+    let w = sw*scale
+    let h = sh*scale
+    let x = node.x+(node.w-w)*alignment_offset(1.0,place.horizontal).to_f32()
+    let y = node.y+(node.h-h)*alignment_offset(1.0,place.vertical).to_f32()
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() ||
+        w <= 0.0 || h <= 0.0 { return empty }
+    if (scale-1.0).abs() < 0.000001 { x = x.round(); y = y.round() }
+    Rect.new(x,y,w,h)
+}

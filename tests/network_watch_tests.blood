@@ -1,0 +1,168 @@
+namespace salty
+
+// Rune Kit 4db55851 rune-http/tests/http11.rs, rune-fs-watch/src/poll.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+test "HTTP status and body rules handle CONNECT and informational responses" {
+    let .Some(ok) = parse_http_status_line("HTTP/1.0 200 Connection established") else { assert false; return }
+    assert !ok.http11 && ok.status == 200 && ok.reason == "Connection established"
+    assert ok.bodyless(true) && !ok.bodyless(false)
+    for line in ["HTTP/1.1 100 Continue","HTTP/1.1 101","HTTP/1.1 204 No Content","HTTP/1.1 304 Not Modified"] {
+        assert parse_http_status_line(line) is .Some(s) && s.http11 && s.bodyless(false)
+    }
+    assert parse_http_status_line("HTTP/1.1 599 \tété") is .Some(last) && last.reason == "\tété" && !last.bodyless(true)
+}
+
+test "HTTP status rejects unsupported versions, malformed codes and control bytes" {
+    for line in ["","HTTP/2.0 200 OK","HTTP/1.1\t200","HTTP/1.1 20X","HTTP/1.1 099","HTTP/1.1 600",
+        "HTTP/1.1 999 Odd","HTTP/1.1 200OK","HTTP/1.1 200 a\rb","HTTP/1.1 200 \u{7f}"] {
+        assert parse_http_status_line(line) is .None
+    }
+}
+
+test "Polling merges in path order, ignores directory metadata and detects inode replacement" {
+    let poll = PollSnapshot.new([WatchEntry {path:"z"},WatchEntry {path:"a",is_dir:true},
+        WatchEntry {path:"a/x",len:7,ino:1},WatchEntry {path:"b",is_dir:true}])
+    let scan = [WatchEntry {path:"b"},WatchEntry {path:"a-"},WatchEntry {path:"a/x",len:7,ino:2},
+        WatchEntry {path:"a",is_dir:true,len:4}]
+    let events = poll.update(scan)
+    assert events.len() == 4
+    assert events[0] == WatchEvent {kind:.Modify,paths:["a/x"]}
+    assert events[1] == WatchEvent {kind:.Create,paths:["a-"]}
+    assert events[2] == WatchEvent {kind:.Modify,paths:["b"]}
+    assert events[3] == WatchEvent {kind:.Remove,paths:["z"]}
+    assert poll.update(scan).is_empty()
+    assert WatchEventKind.Rename.is_modify()
+}
+
+test "Polling retains unreadable subtrees and requests one rescan per root outage" {
+    let poll = PollSnapshot.new([WatchEntry {path:"d/a"},WatchEntry {path:"dd/b"}])
+    let lost = poll.update([],[],true)
+    assert lost.len() == 1 && lost[0].need_rescan() && lost[0].paths.is_empty()
+    assert poll.update([],[],true).is_empty()
+    let partial = poll.update([],["d"])
+    assert partial.len() == 1 && partial[0] == WatchEvent {kind:.Remove,paths:["dd/b"]}
+    assert poll.update([],[],true).len() == 1
+    let recovered = poll.update([])
+    assert recovered.len() == 1 && recovered[0] == WatchEvent {kind:.Remove,paths:["d/a"]}
+}
+
+test "HTTP head validates field limits and framing before reading a body" {
+    let raw = "HTTP/1.1 200 OK\r\nContent-Length: 5, 05\r\ncontent-length:\t5 \r\n\r\n"
+    assert parse_http_response_head(raw,1) is .None
+    let .Some(h) = parse_http_response_head(raw,2) else { assert false; return }
+    assert h.framing == .ContentLength && h.content_length == .Some(5)
+    assert h.headers.len() == 2 && h.headers[1] == HttpHeader {name:"content-length",value:"5"}
+    assert parse_http_response_head("HTTP/1.0 200 OK\r\n\r\n",0) is .Some(e) && e.framing == .UntilEof
+    assert parse_http_response_head("HTTP/1.1 200 OK\r\nTransfer-Encoding: ,ChUnKeD,\r\n\r\n",1) is .Some(c) && c.framing == .Chunked
+    assert parse_http_response_head("HTTP/1.1 304\r\nTransfer-Encoding: gzip\r\n\r\n",1) is .Some(n) && n.framing == .None
+    let tunnel = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n"
+    assert parse_http_response_head(tunnel,2) is .None
+    assert parse_http_response_head(tunnel,2,true) is .Some(t) && t.framing == .None && t.content_length is .None
+}
+
+test "HTTP head rejects malformed fields and ambiguous response lengths" {
+    for field in ["Content-Length: 5\r\nContent-Length: 6","Content-Length: 5, 6","Content-Length: 5,",
+        "Content-Length: +5","Content-Length: -1","Content-Length: ","Content-Length: 18446744073709551616",
+        "Transfer-Encoding: gzip, chunked","Transfer-Encoding: chunked, chunked","Transfer-Encoding: ,",
+        "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked","Content-Length : 5","X-Fold: a\r\n b",
+        "X-Bare: a\nb","X-Bare: a\rb","X: a\u{0}b","X: a\r\n\r\nY: b"] {
+        assert parse_http_response_head("HTTP/1.1 200 OK\r\n${field}\r\n\r\n",32) is .None
+    }
+    assert parse_http_response_head("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",1) is .None
+    assert parse_http_response_head("HTTP/1.1 200 OK\r\n",0) is .None
+}
+
+test "poll registrations reject stale scans after replacement and unwatch" {
+    let w = PollWatcher.new()
+    assert w.insert_root("",true,[]) is .None
+    let .Some(old) = w.insert_root("d",true,[]) else { assert false; return }
+    let .Some(other) = w.insert_root("dd",true,[]) else { assert false; return }
+    let scan = [WatchEntry {path:"d",is_dir:true},WatchEntry {path:"d/a"},WatchEntry {path:"d/a/x"},WatchEntry {path:"dd/b"}]
+    let all = w.update(old,scan)
+    assert all.len() == 3 && all[2] == WatchEvent {kind:.Create,paths:["d/a/x"]}
+    let .Some(next) = w.insert_root("d",false,scan) else { assert false; return }
+    assert w.update(old,[],[],true).is_empty()
+    assert w.update(next,scan).is_empty()
+    let removed = w.update(next,[])
+    assert removed.len() == 2 && removed[1] == WatchEvent {kind:.Remove,paths:["d/a"]}
+    assert w.unwatch("d") && !w.unwatch("d")
+    assert w.update(next,scan).is_empty()
+    let sibling = w.update(other,scan)
+    assert sibling.len() == 1 && sibling[0] == WatchEvent {kind:.Create,paths:["dd/b"]}
+}
+
+test "poll initial outage, recovery and recreation respect nonrecursive root depth" {
+    let w = PollWatcher.new()
+    let .Some(id) = w.insert_root("/",false,[],true) else { assert false; return }
+    assert w.update(id,[],[],true).is_empty()
+    let scan = [WatchEntry {path:"/a"},WatchEntry {path:"/a/b"}]
+    let first = w.update(id,scan)
+    assert first.len() == 1 && first[0] == WatchEvent {kind:.Create,paths:["/a"]}
+    assert w.update(id,[],[],true).len() == 1
+    assert w.update(id,[],["/"]).is_empty()
+    assert w.update(id,[]).len() == 1
+    assert w.update(id,scan) == first
+}
+
+test "HTTP interim limit resets the byte budget and preserves the final body" {
+    let early = "HTTP/1.1 103 Early Hints\r\n\r\n"
+    let final_head = "HTTP/1.1 200 OK\r\n\r\n"
+    let prefix = std.text.repeat(early,8)
+    let raw = "${prefix}${final_head}payload"
+    let .Ok(result) = read_http_final_head(raw,early.len(),0) else { assert false; return }
+    assert result.head.line.status == 200
+    assert raw[result.consumed..raw.len()] == "payload"
+    assert read_http_final_head("${early}${raw}",early.len(),0) is .Err(.InvalidResponse)
+    assert read_http_final_head(raw,early.len()-1,0) is .Err(.HeaderTooLarge)
+    assert read_http_final_head(early,early.len(),0) is .Err(.InvalidResponse)
+    assert read_http_final_head("",0,0) is .Err(.HeaderTooLarge)
+    assert read_http_final_head("HTTP/1.1 700\r\n\r\n",64,0) is .Err(.InvalidResponse)
+}
+
+test "HTTP switching protocols terminates the response chain even before another head" {
+    let upgrade = "HTTP/1.1 101 Switching Protocols\r\n\r\n"
+    let raw = "${upgrade}HTTP/1.1 200 OK\r\n\r\n"
+    let .Ok(result) = read_http_final_head(raw,upgrade.len(),0) else { assert false; return }
+    assert result.head.line.status == 101 && result.consumed == upgrade.len()
+    assert result.head.framing == .None
+}
+
+// Rune rune-http/tests/https_proxy.rs, obs-text reason and mixed encodings.
+test "HTTP preserves each valid UTF-8 field and widens invalid fields as Latin-1" {
+    let bytes: Vec<u8> = []
+    let source = "HTTP/1.1 200 Caf!\r\nX-Latin1: resum!#\r\nX-Utf8: café\r\nX-Mixed: é#\r\n\r\n"
+    for i in 0..source.len() {
+        let b = source.byte(i)
+        if b == 33 { bytes.push(233) }
+        else if b == 35 { bytes.push(255) }
+        else { bytes.push(b) }
+    }
+    let n = bytes.len()
+    bytes.push(255)
+    let .Ok(result) = read_http_final_head(bytes,n,3) else { assert false; return }
+    assert result.consumed == n && result.head.line.reason == "Café"
+    assert result.head.headers[0].value == "resuméÿ"
+    assert result.head.headers[1].value == "café"
+    assert result.head.headers[2].value == "\u{c3}\u{a9}ÿ"
+    assert read_http_final_head(bytes,n-1,3) is .Err(.HeaderTooLarge)
+    bytes[13] = 7
+    assert read_http_final_head(bytes,n,3) is .Err(.InvalidResponse)
+}
+
+test "poll watch normalizes root aliases without resolving parents or touching disk" {
+    let w = PollWatcher.new()
+    let .Some(old) = w.insert_root("./dir/./sub/",true,[]) else { assert false; return }
+    let .Some(id) = w.insert_root("dir//sub",true,[]) else { assert false; return }
+    let scan = [WatchEntry {path:"dir/sub/leaf"}]
+    assert w.update(old,scan).is_empty()
+    assert w.update(id,scan).len() == 1
+    assert w.unwatch("dir/sub/") && !w.unwatch("./dir/sub")
+    let .Some(here) = w.insert_root("././.",false,[]) else { assert false; return }
+    let local = w.update(here,[WatchEntry {path:"leaf"},WatchEntry {path:"dir/leaf"},WatchEntry {path:".."},WatchEntry {path:"/root"}])
+    assert local.len() == 1 && local[0] == WatchEvent {kind:.Create,paths:["leaf"]}
+    assert w.unwatch(".")
+    assert w.insert_root("/./dir/",true,[]).is_some()
+    assert w.unwatch("/dir")
+    assert w.insert_root("./../dir",true,[]).is_some()
+    assert !w.unwatch("dir") && w.unwatch("../dir")
+}

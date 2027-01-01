@@ -1,0 +1,211 @@
+namespace salty
+
+// Rune 4db55851 rune-psychoscript/src/{watch_tests,reload_tests}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+test "script watch filters source changes and coalesces a multi-file TS save" {
+    for path in ["init.js","init.jsx","init.ts","init.tsx","views/row.ts","views/Card.tsx","data.json"] {
+        assert is_watched_path(path)
+    }
+    for path in ["types.d.ts","Cargo.toml","icon.svg","README.md","dir/.js","a.TS"] {
+        assert !is_watched_path(path)
+    }
+    let d = ScriptDebounce.new()
+    assert !d.notify(0,.Other,["init.js"])
+    assert d.notify(100,.Modify,["a.ts"])
+    assert d.notify(110,.Create,["icon.svg","b.ts"])
+    assert !d.notify(130,.Remove,["types.d.ts"])
+    assert d.deadline_ms() == .Some(150)
+    assert !d.take_due(149)
+    assert d.take_due(150)
+    assert !d.take_due(151) && d.deadline_ms().is_none()
+}
+
+test "continuous script changes cannot postpone a snapshot beyond 500 ms" {
+    let d = ScriptDebounce.new()
+    assert d.notify(100,.Rescan,["README.md"])
+    for i in 1u64..50 { assert d.notify(100+10*i,.Modify,[]) }
+    assert !d.take_due(599) && d.take_due(600)
+    assert d.notify(601,.Remove,["data.json"])
+    assert d.deadline_ms() == .Some(641)
+}
+
+priv fn watch_prewarm(action: ScriptWatchAction) -> Option<str> {
+    assert action == .Prewarm
+    .None
+}
+
+priv fn watch_drop_spare(action: ScriptWatchAction) -> Option<str> {
+    assert action == .DropSpare
+    .None
+}
+
+priv fn watch_swap(action: ScriptWatchAction) -> Option<str> {
+    if action == .Swap(2) { return .Some("boom in render") }
+    assert action == .Swap(4)
+    .None
+}
+
+test "script watch prewarms until compilation completes and applies only the newest snapshot" {
+    let w = ScriptWatch.new(1)
+    let log: Vec<str> = []
+    assert !w.begin_save(1) && w.begin_save(3)
+    assert w.has_pending_reload()
+    assert !w.poll(mut log,watch_prewarm)
+    assert !w.poll(mut log,watch_prewarm)
+    assert !w.finish_save(2,.None)
+    assert w.finish_save(3,.None)
+    assert w.has_pending_reload()
+    assert !w.begin_save(3) && w.begin_save(4)
+    assert w.finish_save(4,.None)
+    assert w.live_revision() == 1
+    assert w.poll(mut log,watch_swap)
+    assert w.live_revision() == 4 && !w.has_pending_reload()
+    assert w.reloads() == 1 && log.is_empty()
+    assert !w.poll(mut log,watch_swap)
+}
+
+test "script watch preserves live revision across rejected swap and syntax failure then clears error" {
+    let w = ScriptWatch.new(1)
+    let log: Vec<str> = []
+    assert w.begin_save(2) && w.finish_save(2,.None)
+    assert w.poll(mut log,watch_swap)
+    assert w.live_revision() == 1 && w.last_reload_error() == .Some("boom in render")
+    assert !w.begin_save(2)
+    assert w.begin_save(4) && w.finish_save(4,.Some("syntax"))
+    assert !w.has_pending_reload()
+    assert w.poll(mut log,watch_drop_spare)
+    assert w.live_revision() == 1 && w.last_reload_error() == .Some("syntax")
+    assert w.reloads() == 0 && log == ["boom in render","syntax"]
+    assert w.begin_save(4) && w.finish_save(4,.None)
+    assert w.poll(mut log,watch_swap)
+    assert w.live_revision() == 4 && w.last_reload_error().is_none()
+    assert w.reloads() == 1 && log.len() == 2
+}
+
+test "watcher diagnostics suppress consecutive duplicates and drain independently of reload errors" {
+    let w = ScriptWatch.new(1)
+    let log: Vec<str> = []
+    w.watch_error("first")
+    w.watch_error("first")
+    for i in 0..20 { w.watch_error("error $i") }
+    assert !w.poll(mut log,watch_swap)
+    assert log.len() == 16 && log[0] == "file watcher error: first"
+    assert log[15] == "file watcher error: error 14"
+    assert !w.poll(mut log,watch_swap)
+    assert log.len() == 16 && w.last_reload_error().is_none()
+}
+
+test "script entry follows source and bytecode priority until explicitly overridden" {
+    let s = ScriptSources.new()
+    assert s.entry_path() == "init.js"
+    s.insert("init.jsx","jsx")
+    assert s.entry_path() == "init.jsx"
+    s.insert_psbc("./init.tsx",[1u8])
+    assert s.entry_path() == "init.tsx"
+    s.insert("/init.ts","ts")
+    assert s.entry_path() == "init.ts"
+    s.insert("init.js","js")
+    assert s.entry_path() == "init.js"
+    let explicit = s.entry("././views\\main.ts")
+    assert explicit.entry_path() == "views/main.ts"
+}
+
+test "script edits invalidate only matching bytecode and preserve source fallback" {
+    let s = ScriptSources.new()
+    s.insert("./views/row.ts","first")
+    s.insert_psbc("views\\row.ts",[2u8,3u8])
+    s.insert_psbc("other.ts",[4u8])
+    assert s.get("views/row.ts") == .Some("first")
+    assert s.get("./views/row.ts").is_none()
+    assert s.psbc("views/row.ts") == .Some([2u8,3u8])
+    assert s.paths() == ["other.ts","views/row.ts"]
+    s.insert("/./views/row.ts","distinct")
+    assert s.get("./views/row.ts") == .Some("distinct")
+    assert s.psbc("views/row.ts").is_some()
+    s.insert("././//views/row.ts","second")
+    assert s.get("views/row.ts") == .Some("second")
+    assert s.psbc("views/row.ts").is_none() && s.psbc("other.ts") == .Some([4u8])
+}
+
+test "script imports stay in the snapshot and distinguish missing from escaping" {
+    let s = ScriptSources.new()
+    s.insert("views/card.tsx","card")
+    s.insert("data.json","{}")
+    assert s.resolve("views/main.js","././card.jsx") == .Found("views/card.tsx")
+    assert s.resolve("views/main.js","../data") == .Found("data.json")
+    assert s.resolve("views/main.js","@self//views/card") == .Found("views/card.tsx")
+    assert s.resolve("views/main.js","../../data") == .EscapesFolder
+    assert s.resolve("views/main.js","@self/../data") == .EscapesFolder
+    assert s.resolve("init.js","./") == .EscapesFolder
+    assert s.resolve("init.js","views/card") == .Missing
+    assert s.resolve("init.js","./views/card.ts") == .Missing
+}
+
+test "script import priority matches exact extension remaps and directory fallback" {
+    let s = ScriptSources.new()
+    s.insert("part.json","{}")
+    s.insert("part/init.js","init")
+    assert s.resolve("init.js","./part") == .Found("part/init.js")
+    s.insert_psbc("part/index.jsx",[1u8])
+    assert s.resolve("init.js","./part") == .Found("part/index.jsx")
+    s.insert("part.tsx","tsx")
+    s.insert("part.ts","ts")
+    assert s.resolve("init.js","./part.js") == .Found("part.ts")
+    assert s.resolve("init.js","./part.jsx") == .Found("part.tsx")
+    s.insert("part.js","js")
+    assert s.resolve("init.js","./part") == .Found("part.js")
+    s.insert("only.d.ts","types")
+    s.insert_psbc("only.json",[1u8])
+    assert s.resolve("init.js","./only.d.ts") == .Missing
+    assert s.resolve("init.js","./only.json") == .Missing
+}
+
+// Rune task_tests.rs timer_order_tie_breaking_and_cancel_stops_delay.
+test "script timer order is stable and cancellation removes the callback once" {
+    let s = ScriptTimers.new()
+    let _ = s.delay(0.2,21)
+    let _ = s.delay(0.1,11)
+    let _ = s.delay(0.1,12)
+    let _ = s.delay(0.2,22)
+    let id = s.delay(0.15,99)
+    assert s.cancel(id) == .Some(99) && s.cancel(id).is_none()
+    assert s.next_deadline() == .Some(0.1)
+    s.set_frame_clock(0.12)
+    let first = s.begin_poll()
+    assert s.take_due(first) == .Some((11,.None))
+    assert s.take_due(first) == .Some((12,.None))
+    assert s.take_due(first).is_none() && s.next_deadline() == .Some(0.2)
+    s.set_frame_clock(0.24)
+    let second = s.begin_poll()
+    assert s.take_due(second) == .Some((21,.None))
+    assert s.take_due(second) == .Some((22,.None))
+    assert s.next_deadline().is_none()
+}
+
+test "script zero delay waits one poll and a host clock rewind cannot starve older timers" {
+    let s = ScriptTimers.new()
+    s.set_frame_clock(1.0)
+    let _ = s.delay(0.5,1,true)
+    let _ = s.delay(1.0,2)
+    s.set_frame_clock(2.0)
+    s.set_frame_clock(std.f64.NAN)
+    let turn = s.begin_poll()
+    assert s.take_due(turn) == .Some((1,.Some(1.0)))
+    s.set_frame_clock(0.0)
+    let _ = s.delay(-1.0,3)
+    assert s.take_due(turn) == .Some((2,.None))
+    assert s.take_due(turn).is_none() && s.next_deadline() == .Some(0.0)
+    let next = s.begin_poll()
+    assert s.take_due(next) == .Some((3,.None))
+}
+
+test "cancelling five thousand distant script timers preserves the first deadline" {
+    let s = ScriptTimers.new()
+    let first = s.delay(1.0,7)
+    for i in 0u64..5000 {
+        let id = s.delay(5000.0,i)
+        assert s.cancel(id) == .Some(i)
+    }
+    assert s.next_deadline() == .Some(1.0)
+    assert s.cancel(first) == .Some(7) && s.next_deadline().is_none()
+}

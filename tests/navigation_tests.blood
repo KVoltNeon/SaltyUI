@@ -162,3 +162,94 @@ test "word deletion stops at Unicode white space" {
         assert d.text() == prefix
     }
 }
+
+test "nested undo groups restore both selection directions despite later caret moves" {
+    let d = Document.new("xéz")
+    d.select(3,false)
+    d.select(1,true)
+    d.undo_group { mut outer =>
+        outer.replace("ê")
+        outer.undo_group { mut inner =>
+            inner.replace("!")
+            inner.undo()
+            assert inner.text() == "xê!z"
+        }
+        outer.select(1,false)
+        outer.select(4,true)
+    }
+    assert d.history_group_id() == 1
+    d.select(0,false)
+    d.undo()
+    assert d.text() == "xéz" && d.selected() == "é" && d.caret() == 1
+    d.replace("é")
+    assert d.can_redo() && !d.can_undo()
+    d.undo_group { mut edit =>
+        edit.redo()
+        assert edit.text() == "xéz"
+        edit.replace("a")
+        edit.select(3,true)
+        edit.replace("")
+    }
+    assert d.can_redo() && d.history_group_id() == 1
+    d.redo()
+    assert d.text() == "xê!z" && d.selected() == "ê!" && d.caret() == 4
+}
+
+test "history clearing rebases a group and byte trimming keeps the newest step" {
+    let d = Document.new("")
+    d.undo_group { mut edit =>
+        edit.replace("a")
+        edit.clear_history()
+        edit.replace("b")
+    }
+    d.undo()
+    assert d.text() == "a" && !d.can_undo()
+    d.replace("c")
+    d.replace(std.text.repeat("x",1048577))
+    let (past,future) = d.history_len()
+    assert past == 1 && future == 0
+    d.undo()
+    assert d.text() == "ac" && !d.can_undo()
+}
+
+test "plain typing joins Return but pointer selection and paste break history" {
+    let d = Document.new("")
+    let out = Commands.new()
+    assert d.edit(.{kind:.Text,data:.{},text:"é"},mut out)
+    assert d.edit(navigation(13),mut out)
+    assert d.edit(.{kind:.Text,data:.{},text:"x"},mut out)
+    assert d.history_group_id() == 1 && d.text() == "é\nx"
+    d.select(4,false)
+    assert d.edit(.{kind:.Text,data:.{},text:"y"},mut out)
+    assert d.edit(.{kind:.Paste,data:.{},text:"z"},mut out)
+    assert d.edit(.{kind:.Text,data:.{},text:"a"},mut out)
+    assert d.edit(.{kind:.Text,data:.{},text:"b"},mut out)
+    assert d.history_group_id() == 4
+    d.undo()
+    assert d.text() == "é\nxyz"
+    d.undo()
+    assert d.text() == "é\nxy"
+    d.undo()
+    assert d.text() == "é\nx"
+    d.undo()
+    assert d.text().is_empty()
+    d.redo()
+    assert d.text() == "é\nx" && d.caret() == 4
+}
+
+test "field typing coalesces but composition commits and paste remain separate" {
+    let field = Field.new(10,"")
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,200.0))
+    assert field_input(mut field,.{kind:.Text,data:.{},text:"a"},f)
+    assert field_input(mut field,.{kind:.Text,data:.{},text:"b"},f)
+    assert field_input(mut field,.{kind:.Composition,data:.{},text:"語"},f)
+    assert field_input(mut field,.{kind:.Text,data:.{},text:"語"},f)
+    assert field_input(mut field,.{kind:.Paste,data:.{},text:"z"},f)
+    assert field.document.history_group_id() == 3
+    field.document.undo()
+    assert field.document.text() == "ab語"
+    field.document.undo()
+    assert field.document.text() == "ab"
+    field.document.undo()
+    assert field.document.text().is_empty()
+}

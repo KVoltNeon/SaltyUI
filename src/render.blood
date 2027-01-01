@@ -73,8 +73,16 @@ pub fn text_hit(value: str, size: f32, weight: u32, x: f32) -> Option<u64> needs
 }
 
 @derive(Copy, Eq)
+priv enum BoxPaint {
+    Native
+    Distance
+    Rim { color: u32, opacity: f32 }
+    Shadow { sigma: f32, offset_y: f32, translucent: bool }
+}
+
+@derive(Copy, Eq)
 priv enum PaintCommand {
-    Box { rect: Rect, color: u32, radius: f32, stroke: f32, detail: u32 }
+    Box { rect: Rect, color: u32, radius: f32, stroke: f32, detail: u32, paint: BoxPaint, opacity: f32 }
     Line { x: f32, y: f32, x2: f32, y2: f32, color: u32, stroke: f32 }
     Text { rect: Rect, first: u64, last: u64, size: f32, color: u32, weight: u32, detail: u64 }
     Mark { rect: Rect, start: u64, end: u64, first: u64, last: u64, size: f32, color: u32, weight: u32, transient: bool }
@@ -191,11 +199,11 @@ priv fn finite_rect(rect: Rect) -> bool {
         rect.right().is_finite() && rect.bottom().is_finite()
 }
 
-priv fn scene_shape(mut s: Scene, rect: Rect, color: u32, radius: f32, stroke: f32, detail: u32 = 0) {
+priv fn scene_shape(mut s: Scene, rect: Rect, color: u32, radius: f32, stroke: f32, detail: u32 = 0, paint: BoxPaint = .Native) {
     if finite_rect(rect) && radius.is_finite() && stroke.is_finite() &&
         rect.w > 0.0 && rect.h > 0.0 && (color & 255) != 0 {
         let r = std.num.max(0.0, std.num.min(radius, std.num.min(rect.w, rect.h) * 0.5))
-        s.commands.push(.Box { rect, color, radius: r, stroke, detail })
+        s.commands.push(.Box { rect, color, radius: r, stroke, detail, paint, opacity:1.0 })
     }
 }
 
@@ -272,7 +280,43 @@ pub fn Scene.unclip(mut s: Scene) {
     s.commands.push(.Unclip)
 }
 
+// Linux grayscale masks use the top detail bit. The 50-bit ink
+// carried by DirectWrite commands does not set it.
+priv const MASK_TEXT: u64 = 0x8000000000000000
+
+priv struct LabelMask {
+    priv color: u32 = 0
+    priv data: Vec<u8> = []
+}
+
+// Rune 4db55851, rune-text-raster/raster/coretext_match.rs and
+// rune-paint/shaders/shader.wgsl (MIT, 2026 Anomaly). Raise glyph
+// coverage to a power interpolated in encoded RGB, before blending.
+priv fn label_channel(value: u32, part: u64) -> f32 {
+    value.to_f32()+(part & 65535).to_f32()/65536.0-0.5
+}
+
+priv fn label_mask(mut mask: LabelMask, color: u32) {
+    if mask.color == color && mask.data.len() == 1024 { return }
+    let ink = box_ink(color,0)
+    let detail = row_ink_detail(color)
+    if detail != 0 {
+        ink = BoxInk { r:label_channel(color >> 24,detail >> 32),
+            g:label_channel((color >> 16) & 255,detail >> 16),
+            b:label_channel((color >> 8) & 255,detail),a:255.0 }
+    }
+    let luma = (0.2126f32*ink.r+0.7152*ink.g+0.0722*ink.b)/std.num.max(1.0,ink.a)
+    let exponent = 1.02f32-0.19*luma
+    mask.data.clear()
+    for i in 0..256u32 {
+        mask.data.push_u32_le(box_pixel(ink,(i.to_f32()/255.0).pow(exponent)))
+    }
+    mask.color = color
+}
+
 priv struct Backdrop {
+    priv tiles: BoxTiles = BoxTiles {}
+    priv masks: Vec<LabelMask> = []
     priv commands: Vec<PaintCommand> = []
     priv bytes: Vec<u8> = []
     priv background: u32 = 0
@@ -336,7 +380,8 @@ priv fn isolated_ink(s: Scene, start: u64) -> (bool,Option<Rect>) {
     (false,.None)
 }
 
-priv fn replay(s: Scene, hwnd: u64, bg: u32, mut prior: Backdrop, reuse: bool) -> bool needs { Graphics } {
+priv fn replay(s: Scene, hwnd: u64, bg: u32, mut prior: Backdrop, reuse: bool,
+    scale: f32 = 1.0, dragging: bool = false) -> bool needs { Graphics } {
     if !s.is_balanced() { return false }
     for attempt in 0..2 {
         let started = Graphics.begin(hwnd, bg)
@@ -350,14 +395,28 @@ priv fn replay(s: Scene, hwnd: u64, bg: u32, mut prior: Backdrop, reuse: bool) -
         let grouped = false
         for i in first_command..s.len() {
             match s.commands[i] {
-                .Box { rect, color, radius, stroke, detail } => {
-                    if detail != 0 && std.os.target() is .Windows {
-                        Graphics.premium(hwnd,18,rect.x,rect.y,rect.w,rect.h,[],color,detail,radius,stroke)
-                    } else { Graphics.box(hwnd,rect.x,rect.y,rect.w,rect.h,color,radius,stroke) }
+                .Box { rect, color, radius, stroke, detail, paint, opacity } => {
+                    let painted = paint != .Native && std.os.target() is .Linux &&
+                        draw_distance_box(mut prior.tiles,hwnd,rect,color,radius,stroke,detail,paint,scale,opacity)
+                    if !painted {
+                        if detail != 0 && std.os.target() is .Windows {
+                            Graphics.premium(hwnd,18,rect.x,rect.y,rect.w,rect.h,[],color,detail,radius,stroke)
+                        } else { Graphics.box(hwnd,rect.x,rect.y,rect.w,rect.h,color,radius,stroke) }
+                    }
                 },
                 .Line { x, y, x2, y2, color, stroke } => Graphics.line(hwnd, x, y, x2, y2, color, stroke),
                 .Text { rect, first, last, size, color, weight, detail } => {
-                    if detail != 0 && weight < 4096 && std.os.target() is .Windows {
+                    if detail == MASK_TEXT && std.os.target() is .Linux && last-first <= 4096 {
+                        // Retain two coverage tables for normal and muted ink.
+                        // Only lend the UTF-8 suffix for the duration of the draw.
+                        let masks = prior.masks.len()
+                        let at = if masks > 0 && prior.masks[0].color == color { 0u64 } else { std.num.min(masks,1u64) }
+                        if at == masks { prior.masks.push(LabelMask {}) }
+                        label_mask(mut prior.masks[at],color)
+                        prior.masks[at].data.push_bytes(s.bytes[first..last])
+                        Graphics.premium(hwnd,21,rect.x,rect.y,rect.w,rect.h,prior.masks[at].data,color,weight,size,0.0)
+                        prior.masks[at].data.truncate(1024)
+                    } else if detail != 0 && weight < 4096 && std.os.target() is .Windows {
                         // Kind 16 packs the weight in bits 8..19. Split the
                         // 50 ink bits across b, opaque alpha, then kind.
                         let kind = 16u32 | (weight << 8) | ((detail >> 40).to_u32() << 20)
@@ -406,6 +465,9 @@ priv fn replay(s: Scene, hwnd: u64, bg: u32, mut prior: Backdrop, reuse: bool) -
                 if s.prefix_clip is .Some(r) { Graphics.clip(hwnd,r.x,r.y,r.w,r.h) }
             }
         }
+        if dragging && std.os.target() is .Linux {
+            Graphics.premium(hwnd,22,0.0,0.0,1.0,1.0,[],0,0,0.0,0.0)
+        }
         let ended = Graphics.end(hwnd)
         if ended == 1 { return true }
         if ended != 2 || attempt == 1 { return false }
@@ -421,5 +483,5 @@ pub fn Scene.present(s: Scene, hwnd: u64, bg: u32) -> bool needs { Graphics } {
 
 priv fn present_frame(mut f: Frame, hwnd: u64) -> bool needs { Graphics } {
     let same = same_background(mut f.backdrop,f.scene,f.background)
-    replay(f.scene,hwnd,f.background,mut f.backdrop,same)
+    replay(f.scene,hwnd,f.background,mut f.backdrop,same,f.scale,slider_dragging(f))
 }

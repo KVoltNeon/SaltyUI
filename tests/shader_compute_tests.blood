@@ -1,0 +1,222 @@
+namespace salty
+
+// Store and read decisions from Rune 4db55851 rune/src/runtime/cx/shader_status_tests.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+test "shader settlement only wakes subscribers and applies all reports in order" {
+    let store = ShaderStatusStore {}
+    let watched = ShaderReads {}
+    assert watched.shader_status(store,0).is_pending()
+    assert !watched.shader_status(store,0).is_ready()
+    assert watched.len() == 1
+    assert !store.sync_shader_statuses(watched,[.{hash:0,status:.Pending},.{hash:7,status:.Ready}])
+    assert store.shader_status(7).is_ready()
+    assert store.sync_shader_statuses(watched,[.{hash:0,status:.Ready},.{hash:9,status:.Failed}])
+    assert store.shader_status(0).is_ready()
+    assert store.shader_status(9).is_failed()
+    assert !store.sync_shader_statuses(watched,[.{hash:0,status:.Ready}])
+    assert store.sync_shader_statuses(watched,[.{hash:0,status:.Failed},.{hash:0,status:.Ready}])
+    assert store.shader_status(0).is_ready()
+    assert store.sync_shader_statuses(watched,[.{hash:0,status:.Pending}])
+    assert store.shader_status(0).is_pending()
+    assert store.shader_status(9).is_failed()
+    assert store.shader_status(7).is_ready()
+}
+
+test "shader memo replay subscribes cached reads only when all remain current" {
+    let store = ShaderStatusStore {}
+    let cached = ShaderReads {}
+    assert cached.shader_status(store,1).is_pending()
+    assert cached.shader_status(store,2).is_pending()
+    let view = ShaderReads {}
+    assert view.replay(store,cached)
+    assert view.replay(store,cached)
+    assert view.len() == 2
+    assert !store.sync_shader_statuses(view,[.{hash:3,status:.Failed}])
+    assert store.sync_shader_statuses(view,[.{hash:2,status:.Failed}])
+    let next = ShaderReads {}
+    assert !next.replay(store,cached)
+    assert next.len() == 0
+    assert !store.sync_shader_statuses(next,[.{hash:1,status:.Ready}])
+    assert next.shader_status(store,2).is_failed()
+    assert store.sync_shader_statuses(next,[.{hash:2,status:.Ready}])
+}
+
+test "shader reset clears all settled statuses but only dirties affected views" {
+    let store = ShaderStatusStore {}
+    let view = ShaderReads {}
+    assert view.shader_status(store,4).is_pending()
+    assert !store.sync_shader_statuses(view,[.{hash:5,status:.Ready}])
+    assert !store.reset_shader_statuses(view)
+    assert store.shader_status(5).is_pending()
+    for status in [ShaderStatus.Ready,ShaderStatus.Failed] {
+        assert store.sync_shader_statuses(view,[.{hash:4,status},.{hash:5,status:.Failed}])
+        assert store.reset_shader_statuses(view)
+        assert store.shader_status(4).is_pending() && store.shader_status(5).is_pending()
+        assert !store.reset_shader_statuses(view)
+    }
+}
+
+// Rune rune-render-core/src/element_shader/tests.rs.
+test "element shader draw bounds sanitize nonfinite values and overflowing offsets" {
+    let inf = std.f32.from_bits(0x7f800000)
+    let nan = std.f32.from_bits(0x7fc00000)
+    let largest = std.f32.from_bits(0x7f7fffff)
+    let header = ShaderUniformHeader.from_draw(.{x:nan,y:inf},Rect.new(10.0,largest,nan,-4.0),
+        Rect.new(inf,-largest,inf,0.25),nan,-inf,89,true)
+    assert header.size.x == 0.0 && header.size.y == 0.0
+    assert header.pixel_size.x == 1.0 && header.pixel_size.y == 1.0
+    assert header.layer_offset.x == 0.0 && header.layer_offset.y == 0.0
+    assert header.layer_size.x == 1.0 && header.layer_size.y == 1.0
+    assert header.scale == 1.0 && header.time == 0.0
+    assert header.param_count == 64 && header.srgb_blend == 1
+    let regular = ShaderUniformHeader.from_draw(.{x:16.0,y:8.0},Rect.new(10.0,20.0,32.0,16.0),
+        Rect.new(8.0,25.0,12.0,10.0),2.0,1.5,3,false)
+    assert regular.layer_offset.x == -2.0 && regular.layer_offset.y == 5.0
+    assert regular.size.x == 16.0 && regular.pixel_size.y == 16.0 && regular.layer_size.x == 12.0
+    assert regular.scale == 2.0 && regular.time == 1.5
+    assert regular.param_count == 3 && regular.srgb_blend == 0
+}
+
+test "shader texture slots preserve valid zero size but clear unbound and malformed inputs" {
+    let slot = ShaderTexUniform { atlas_uv:Rect.new(2.0,4.0,16.0,8.0),
+        place_rect:Rect.new(-3.0,5.0,32.0,16.0),size:.{x:0.0,y:8.0},flags:5 }
+    let good = slot.sanitized(true,true)
+    assert good.flags == 5 && good.place_rect == slot.place_rect
+    assert slot.sanitized(false,true).flags == 0
+    assert slot.sanitized(true,false).size.y == 0.0
+    slot.size.x = -1.0
+    assert slot.sanitized(true,true).flags == 0
+    slot.size.x = 16.0
+    slot.place_rect.w = 0.0
+    assert slot.sanitized(true,true).atlas_uv.w == 0.0
+    slot.place_rect.w = 32.0
+    slot.atlas_uv.w = 0.0
+    assert slot.sanitized(true,true).flags == 0
+    slot.atlas_uv.w = 16.0
+    slot.atlas_uv.y = std.f32.from_bits(0x7fc00000)
+    assert slot.sanitized(true,true).place_rect.w == 0.0
+}
+
+test "uniform encoding matches Rune byte offsets and masks missing texture slots" {
+    let params = ShaderUniforms {}
+    assert params.is_empty()
+    params.push_slice([1.0,-2.0])
+    params.bytes([0x45,0x23,0xc1,0x7f,0xab,0xcd,0xef])
+    params.bytes([0x12])
+    assert params.len() == 5
+    let rect = Rect.new(0.0,0.0,16.0,8.0)
+    let header = ShaderUniformHeader.from_draw(.{x:16.0,y:8.0},rect,rect,1.0,0.5,params.len().to_u32(),true)
+    let slot = ShaderTexUniform { atlas_uv:Rect.new(2.0,4.0,16.0,8.0),
+        place_rect:Rect.new(-3.0,5.0,32.0,16.0),size:.{x:16.0,y:8.0},flags:5 }
+    let data: Vec<u8> = []
+    header.encode(params,[slot,slot],2,mut data)
+    assert data.len() == 496
+    assert std.bytes.load_u32_le(data,32) == 0x3f800000
+    assert std.bytes.load_u32_le(data,36) == 0x3f000000
+    assert std.bytes.load_u32_le(data,40) == 5
+    assert std.bytes.load_u32_le(data,44) == 1
+    assert std.bytes.load_u32_le(data,48) == 0x3f800000
+    assert std.bytes.load_u32_le(data,52) == 0xc0000000
+    assert std.bytes.load_u32_le(data,56) == 0x7fc12345
+    assert std.bytes.load_u32_le(data,60) == 0xefcdab
+    assert std.bytes.load_u32_le(data,64) == 0x12
+    for i in 68..352u64 { assert data[i] == 0 }
+    assert std.bytes.load_u32_le(data,352) == 0x40000000
+    assert std.bytes.load_u32_le(data,368) == 0xc0400000
+    assert std.bytes.load_u32_le(data,384) == 0x41800000
+    assert std.bytes.load_u32_le(data,392) == 5
+    for i in 396..496u64 { assert data[i] == 0 }
+}
+
+test "a partial final uniform vector uses the remaining lane and ignores excess input" {
+    let params = ShaderUniforms {}
+    for _ in 0..63 { params.push_slice([1.0]) }
+    params.push_slice([2.0,3.0])
+    params.bytes([255])
+    assert params.len() == 64
+    let rect = Rect.new(0.0,0.0,1.0,1.0)
+    let header = ShaderUniformHeader.from_draw(.{x:1.0,y:1.0},rect,rect,1.0,0.0,64,false)
+    let data: Vec<u8> = []
+    header.encode(params,[],0,mut data)
+    assert std.bytes.load_u32_le(data,300) == 0x40000000
+    assert data.len() == 496
+}
+
+// rune-gpu/src/indirect_tests.rs and examples/gpu-compute/src/gfx.rs.
+test "indirect compute dispatch respects the twelve byte workgroup record" {
+    let data: Vec<u8> = [0,0,0,0]
+    // The 640 by 400 example dispatches an 8 by 8 kernel.
+    let args = DispatchIndirectArgs { x:80,y:50,z:1 }
+    args.encode(mut data)
+    assert data.len() == 16
+    assert data[4] == 80 && data[8] == 50 && data[12] == 1
+    assert DispatchIndirectArgs.decode(data,392,4) is .Ok(decoded) && decoded == args
+    assert validate_dispatch(256,0,12) is .Ok(0)
+    assert validate_dispatch(392,16,28) is .Ok(16)
+    assert validate_dispatch(256,256,512) is .Ok(256)
+    assert DispatchIndirectArgs.decode(data,256,8) is .Err(short) &&
+        short == "dispatch_workgroups_indirect range 8..20 exceeds buffer size 16"
+}
+
+test "indirect compute validates usage alignment overflow bounds and pointer width in order" {
+    assert validate_dispatch(128,1,0) is .Err(usage) &&
+        usage == "dispatch_workgroups_indirect buffer is missing BufferUsages::INDIRECT"
+    assert validate_dispatch(256,3,0) is .Err(alignment) &&
+        alignment == "dispatch_workgroups_indirect offset 3 must be a multiple of 4 bytes"
+    assert validate_dispatch(256,std.u64.MAX-3,std.u64.MAX) is .Err(overflow) &&
+        overflow.contains("overflows 12-byte DispatchIndirectArgs")
+    assert validate_dispatch(256,4294967292,4294967304,4294967295) is .Err(width) &&
+        width == "dispatch_workgroups_indirect range 4294967292..4294967304 exceeds platform pointer width"
+}
+
+// rune-gpu/src/metal/compute.rs and pass_check.rs.
+test "compute dispatch skips zero axes before checking limits and clears a foreign pipeline" {
+    let pass = ComputePassState { device:7,max_groups:80,supports_indirect:true }
+    assert pass.dispatch_workgroups(80,50,1) is .Ok(false)
+    assert pass.set_pipeline(7,true).is_ok()
+    assert pass.dispatch_workgroups(80,50,1) is .Ok(true)
+    assert pass.dispatch_workgroups(81,0,1) is .Ok(false)
+    assert pass.dispatch_workgroups(1,1,81) is .Err(over) &&
+        over == "ComputePass::dispatch_workgroups: workgroup count (1, 1, 81) exceeds device limit 80"
+    assert pass.set_pipeline(8,true) is .Err(foreign) &&
+        foreign == "ComputePass::set_pipeline: compute pipeline belongs to a different device"
+    assert pass.dispatch_workgroups(1,1,1) is .Ok(false)
+    assert pass.set_pipeline(7,false).is_ok()
+    assert pass.dispatch_workgroups(1,1,1) is .Ok(false)
+}
+
+test "indirect compute checks device support and ownership before reading buffer metadata" {
+    let pass = ComputePassState { device:7,max_groups:80,supports_indirect:false }
+    assert pass.set_pipeline(7,true).is_ok()
+    assert pass.dispatch_workgroups_indirect(8,.None,0,1) is .Err(unsupported) &&
+        unsupported.contains("does not support indirect dispatch")
+    pass.supports_indirect = true
+    assert pass.dispatch_workgroups_indirect(8,.None,0,1) is .Err(wrong) &&
+        wrong.contains("belongs to a different device")
+    assert pass.dispatch_workgroups_indirect(7,.None,0,1) is .Ok(false)
+    assert pass.dispatch_workgroups_indirect(7,.Some(12),256,0) is .Ok(true)
+    assert pass.dispatch_workgroups_indirect(7,.Some(12),256,4) is .Err(bounds) &&
+        bounds.contains("exceeds buffer size")
+    pass.active = false
+    assert pass.dispatch_workgroups_indirect(8,.Some(0),0,1) is .Ok(false)
+    assert pass.dispatch_workgroups(81,1,1) is .Ok(false)
+}
+
+test "compute binding validation visits required groups in index order after dispatch checks" {
+    let pass = ComputePassState { device:1,max_groups:80,supports_indirect:true }
+    let groups = ComputeBindGroups { group_count:3,required:5,bound:4,mismatched:4,invalid:8 }
+    assert pass.dispatch_workgroups(1,1,1,groups) is .Ok(false)
+    assert pass.set_pipeline(1,true).is_ok()
+    assert pass.dispatch_workgroups(0,1,1,groups) is .Ok(false)
+    assert pass.dispatch_workgroups(1,1,1,groups) is .Err(missing) &&
+        missing == "compute pass: bind group at index 0 is missing for active pipeline layout"
+    groups.bound = 5
+    assert pass.dispatch_workgroups_indirect(1,.Some(12),256,0,groups) is .Err(layout) &&
+        layout == "compute pass: bind group at index 2 does not match active pipeline layout"
+    groups.mismatched = 2
+    assert pass.dispatch_workgroups(1,1,1,groups) is .Ok(true)
+    groups.invalid = 2
+    assert pass.dispatch_workgroups(1,1,1,groups) is .Ok(false)
+    assert pass.dispatch_workgroups_indirect(1,.Some(8),256,0,groups) is .Err(bounds) &&
+        bounds.contains("exceeds buffer size")
+}

@@ -1,0 +1,292 @@
+namespace salty
+
+// Rune 4db55851, rune-rand/src/uuid.rs and error.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+/// RFC 9562 identifier in network byte order.
+@derive(Copy, Eq)
+pub struct Uuid {
+    priv bytes: [u8; 16]
+}
+
+/// Errors carry the actual byte length or the first failing byte offset.
+@derive(Copy, Eq)
+pub enum UuidParse {
+    Valid(Uuid)
+    InvalidLength(u64)
+    InvalidHyphen(u64)
+    InvalidHexByte(u64)
+}
+
+pub fn Uuid.nil() -> Uuid { Uuid { bytes: [0u8; 16] } }
+
+pub fn Uuid.is_nil(id: Uuid) -> bool { id == Uuid.nil() }
+
+pub fn Uuid.from_bytes(bytes: [u8; 16]) -> Uuid { Uuid { bytes } }
+
+pub fn Uuid.into_bytes(id: Uuid) -> [u8; 16] { id.bytes }
+
+pub fn Uuid.version_num(id: Uuid) -> u8 { id.bytes[6] >> 4 }
+
+pub fn Uuid.is_rfc9562_variant(id: Uuid) -> bool { (id.bytes[8] & 192) == 128 }
+
+/// Supply 16 bytes of random data. Only the version and variant bits change.
+pub fn Uuid.from_random_bytes_v4(bytes: [u8; 16]) -> Uuid {
+    let id = Uuid.from_bytes(bytes)
+    id.bytes[6] = (id.bytes[6] & 15) | 64
+    id.bytes[8] = (id.bytes[8] & 63) | 128
+    id
+}
+
+priv fn uuid_separator(i: u64) -> bool {
+    i == 4 || i == 6 || i == 8 || i == 10
+}
+
+pub fn Uuid.encode_hyphenated(id: Uuid) -> str {
+    let digits = "0123456789abcdef"
+    let text = ""
+    for i in 0..id.bytes.len() {
+        if uuid_separator(i) { text.push("-") }
+        let hi = (id.bytes[i] >> 4).to_u64()
+        let lo = (id.bytes[i] & 15).to_u64()
+        text.push(digits[hi..hi+1])
+        text.push(digits[lo..lo+1])
+    }
+    move text
+}
+
+priv fn uuid_hex(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b-48) }
+    if b >= 65 && b <= 70 { return .Some(b-55) }
+    if b >= 97 && b <= 102 { return .Some(b-87) }
+    .None
+}
+
+/// Accept only 8-4-4-4-12 ASCII hex. Read raw bytes even across UTF-8 boundaries.
+pub fn Uuid.parse_str(input: str) -> UuidParse {
+    if input.len() != 36 { return .InvalidLength(input.len()) }
+    let id = Uuid.nil()
+    let pos = 0u64
+    for i in 0..id.bytes.len() {
+        if uuid_separator(i) {
+            if input.byte(pos) != 45 { return .InvalidHyphen(pos) }
+            pos += 1
+        }
+        let .Some(hi) = uuid_hex(input.byte(pos)) else { return .InvalidHexByte(pos) }
+        let .Some(lo) = uuid_hex(input.byte(pos+1)) else { return .InvalidHexByte(pos+1) }
+        id.bytes[i] = (hi << 4) | lo
+        pos += 2
+    }
+    .Valid(id)
+}
+
+// Rune 4db55851, rune-rand/src/rng.rs (MIT, see NOTICE.md).
+/// Deterministic simulation and test generator. Unsuitable for secrets or UUIDs.
+@derive(Copy, Eq)
+pub struct SplitMix64 {
+    priv state: u64
+}
+
+pub fn SplitMix64.new(seed: u64) -> SplitMix64 { SplitMix64 { state: seed } }
+
+pub fn SplitMix64.next_u64(mut rng: SplitMix64) -> u64 {
+    rng.state = rng.state.wrapping_add(0x9e3779b97f4a7c15u64)
+    let z = rng.state
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9u64)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111ebu64)
+    z ^ (z >> 31)
+}
+
+pub fn SplitMix64.next_u32(mut rng: SplitMix64) -> u32 { (rng.next_u64() >> 32).to_u32() }
+
+pub fn SplitMix64.gen_bool(mut rng: SplitMix64) -> bool { rng.next_u64() >> 63 != 0 }
+
+pub fn SplitMix64.gen_f32(mut rng: SplitMix64) -> f32 {
+    (rng.next_u64() >> 40).to_f32() / 16777216.0
+}
+
+pub fn SplitMix64.gen_f64(mut rng: SplitMix64) -> f64 {
+    (rng.next_u64() >> 11).to_f64() / 9007199254740992.0
+}
+
+// A partial tail consumes one whole word, least significant byte first.
+priv fn rng_write_word(mut dest: [u8], word: u64) {
+    for i in 0..dest.len() {
+        dest[i] = ((word >> (8*i)) & 255).to_u8()
+    }
+}
+
+pub fn SplitMix64.fill_bytes(mut rng: SplitMix64, mut dest: [u8]) {
+    let pos = 0u64
+    while pos < dest.len() {
+        let end = pos + std.num.min(8u64,dest.len()-pos)
+        rng_write_word(mut dest[pos..end],rng.next_u64())
+        pos = end
+    }
+}
+
+/// Rune's deterministic WyRand generator for shuffling and jitter.
+@derive(Copy, Eq)
+pub struct WyRand {
+    priv state: u64
+}
+
+pub fn WyRand.new(seed: u64) -> WyRand { WyRand { state: seed } }
+
+pub fn WyRand.next_u64(mut rng: WyRand) -> u64 {
+    rng.state = rng.state.wrapping_add(0xa0761d6478bd642fu64)
+    let wide = std.u64.mul_wide(rng.state,rng.state ^ 0xe7037ed1a0b428dbu64)
+    wide.hi ^ wide.lo
+}
+
+pub fn WyRand.next_u32(mut rng: WyRand) -> u32 { (rng.next_u64() >> 32).to_u32() }
+
+/// xoshiro256** uses four consecutive SplitMix64 words as its initial state.
+@derive(Copy, Eq)
+pub struct Xoshiro256StarStar {
+    priv state: [u64; 4]
+}
+
+pub fn Xoshiro256StarStar.new(seed: u64) -> Xoshiro256StarStar {
+    let source = SplitMix64.new(seed)
+    let state = [0u64; 4]
+    for i in 0..state.len() { state[i] = source.next_u64() }
+    Xoshiro256StarStar { state }
+}
+
+pub fn Xoshiro256StarStar.from_state(state: [u64; 4]) -> Xoshiro256StarStar {
+    if (state[0] | state[1] | state[2] | state[3]) == 0 { return Xoshiro256StarStar.new(0) }
+    Xoshiro256StarStar { state }
+}
+
+pub fn Xoshiro256StarStar.next_u64(mut rng: Xoshiro256StarStar) -> u64 {
+    let s = rng.state
+    let result = s[1].wrapping_mul(5).rotate_left(7).wrapping_mul(9)
+    let c = s[2] ^ s[0]
+    let d = s[3] ^ s[1]
+    rng.state = [s[0] ^ d, s[1] ^ c, c ^ (s[1] << 17), d.rotate_left(45)]
+    result
+}
+
+// Rune's Lemire rejection step. Reject the short low-product interval so
+// every high-product bucket has exactly the same number of source words.
+priv fn bounded_word(word: u64, bound: u64) -> Option<u64> {
+    let product = std.u64.mul_wide(word,bound)
+    if product.lo < bound && product.lo < (0u64.wrapping_sub(bound)%bound) { return .None }
+    .Some(product.hi)
+}
+
+pub fn SplitMix64.gen_below_u64(mut rng: SplitMix64, bound: u64) -> u64 requires bound > 0 {
+    loop {
+        if bounded_word(rng.next_u64(),bound) is .Some(value) { return value }
+    }
+}
+
+pub fn WyRand.gen_bool(mut rng: WyRand) -> bool { rng.next_u64() >> 63 != 0 }
+
+pub fn WyRand.gen_f32(mut rng: WyRand) -> f32 {
+    (rng.next_u64() >> 40).to_f32() / 16777216.0
+}
+
+pub fn WyRand.gen_f64(mut rng: WyRand) -> f64 {
+    (rng.next_u64() >> 11).to_f64() / 9007199254740992.0
+}
+
+pub fn WyRand.fill_bytes(mut rng: WyRand, mut dest: [u8]) {
+    let pos = 0u64
+    while pos < dest.len() {
+        let end = pos + std.num.min(8u64,dest.len()-pos)
+        rng_write_word(mut dest[pos..end],rng.next_u64())
+        pos = end
+    }
+}
+
+pub fn WyRand.gen_below_u64(mut rng: WyRand, bound: u64) -> u64 requires bound > 0 {
+    loop {
+        if bounded_word(rng.next_u64(),bound) is .Some(value) { return value }
+    }
+}
+
+pub fn Xoshiro256StarStar.next_u32(mut rng: Xoshiro256StarStar) -> u32 { (rng.next_u64() >> 32).to_u32() }
+
+pub fn Xoshiro256StarStar.gen_bool(mut rng: Xoshiro256StarStar) -> bool { rng.next_u64() >> 63 != 0 }
+
+pub fn Xoshiro256StarStar.gen_f32(mut rng: Xoshiro256StarStar) -> f32 {
+    (rng.next_u64() >> 40).to_f32() / 16777216.0
+}
+
+pub fn Xoshiro256StarStar.gen_f64(mut rng: Xoshiro256StarStar) -> f64 {
+    (rng.next_u64() >> 11).to_f64() / 9007199254740992.0
+}
+
+pub fn Xoshiro256StarStar.fill_bytes(mut rng: Xoshiro256StarStar, mut dest: [u8]) {
+    let pos = 0u64
+    while pos < dest.len() {
+        let end = pos + std.num.min(8u64,dest.len()-pos)
+        rng_write_word(mut dest[pos..end],rng.next_u64())
+        pos = end
+    }
+}
+
+pub fn Xoshiro256StarStar.gen_below_u64(mut rng: Xoshiro256StarStar, bound: u64) -> u64 requires bound > 0 {
+    loop {
+        if bounded_word(rng.next_u64(),bound) is .Some(value) { return value }
+    }
+}
+
+/// Sample start..end, or start..=end when inclusive is set.
+pub fn SplitMix64.gen_range_u64(mut rng: SplitMix64, start: u64, end: u64, inclusive: bool = false) -> u64
+    requires start < end || (inclusive && start == end) {
+    let last = if inclusive { end } else { end-1 }
+    if start == last { return start }
+    let span = last-start
+    if span == std.u64.MAX { return rng.next_u64() }
+    start+rng.gen_below_u64(span+1)
+}
+
+pub fn SplitMix64.shuffle<T>(mut rng: SplitMix64, mut items: [T]) {
+    let count = items.len()
+    while count > 1 {
+        let j = rng.gen_below_u64(count)
+        count -= 1
+        std.slice.swap(mut items,count,j)
+    }
+}
+
+/// Sample start..end, or start..=end when inclusive is set.
+pub fn WyRand.gen_range_u64(mut rng: WyRand, start: u64, end: u64, inclusive: bool = false) -> u64
+    requires start < end || (inclusive && start == end) {
+    let last = if inclusive { end } else { end-1 }
+    if start == last { return start }
+    let span = last-start
+    if span == std.u64.MAX { return rng.next_u64() }
+    start+rng.gen_below_u64(span+1)
+}
+
+pub fn WyRand.shuffle<T>(mut rng: WyRand, mut items: [T]) {
+    let count = items.len()
+    while count > 1 {
+        let j = rng.gen_below_u64(count)
+        count -= 1
+        std.slice.swap(mut items,count,j)
+    }
+}
+
+/// Sample start..end, or start..=end when inclusive is set.
+pub fn Xoshiro256StarStar.gen_range_u64(mut rng: Xoshiro256StarStar, start: u64, end: u64, inclusive: bool = false) -> u64
+    requires start < end || (inclusive && start == end) {
+    let last = if inclusive { end } else { end-1 }
+    if start == last { return start }
+    let span = last-start
+    if span == std.u64.MAX { return rng.next_u64() }
+    start+rng.gen_below_u64(span+1)
+}
+
+pub fn Xoshiro256StarStar.shuffle<T>(mut rng: Xoshiro256StarStar, mut items: [T]) {
+    let count = items.len()
+    while count > 1 {
+        let j = rng.gen_below_u64(count)
+        count -= 1
+        std.slice.swap(mut items,count,j)
+    }
+}

@@ -6,6 +6,8 @@ namespace salty
 /// A zero timeout keeps a message until dismissal. A fixed progress fraction
 /// takes precedence over the optional timer countdown.
 pub struct ToastStyle {
+    /// Wrap the title within the header while preserving its full accessible name.
+    pub wrap_title: bool = false
     pub description: str = ""
     pub timeout_ms: u32 = 4000
     pub close_button: bool = true
@@ -78,7 +80,14 @@ priv fn retime_toasts<T>(mut s: ToastStack<T>, now: u64, mut out: Commands, remo
         s.expanded = false
         s.hovered = false
     }
-    if s.items.is_empty() { s.held = false; s.hovered = false; s.focused_rev = 0; s.expanded = false; s.restore = 0 }
+    // Dismissing the last card cannot release a physical press. A new
+    // card arriving before pointer-up still inherits the pause.
+    if s.items.is_empty() {
+        s.hovered = false
+        s.focused_rev = 0
+        s.expanded = s.held
+        s.restore = 0
+    }
     let pause = !s.visible || s.held || s.expanded
     let due = std.u64.MAX
     for item in mut s.items {
@@ -135,6 +144,17 @@ priv fn withdraw_toast<T>(mut s: ToastStack<T>, at: u64) -> Option<T> {
 pub fn ToastStack.dismiss<T>(mut s: ToastStack<T>, id: u64, now_ns: u64, mut out: Commands) -> bool {
     let .Some(at) = s.items.find_index({ item => item.card.id == id }) else { return false }
     let _ = withdraw_toast(mut s,at)
+    retime_toasts(mut s,now_ns,mut out,true)
+    true
+}
+
+/// Dismiss every live card, including buried entries. Keep only the newest
+/// three visuals for exit animation and drop all pending actions immediately.
+pub fn ToastStack.dismiss_all<T>(mut s: ToastStack<T>, now_ns: u64, mut out: Commands) -> bool {
+    if s.items.is_empty() { return false }
+    let first = s.items.len().saturating_sub(3)
+    while s.items.len() > first { let _ = withdraw_toast(mut s,first) }
+    s.items.clear()
     retime_toasts(mut s,now_ns,mut out,true)
     true
 }
@@ -203,7 +223,17 @@ priv fn restore_toast_focus<T>(mut s: ToastStack<T>, f: Frame, mut out: Commands
 pub fn ToastStack.handle<T: std.Storable>(mut s: ToastStack<T>, e: Event, f: Frame, mut out: Commands) -> ToastReply<T> {
     let key = e.data.key
     let now = e.time_ns
-    if !s.visible || s.items.is_empty() || reserved_chord(e) { return .Ignored }
+    if !s.visible || reserved_chord(e) { return .Ignored }
+    if s.items.is_empty() {
+        if s.held && (e.kind is .Cancel | .Blur || e.kind == .Up && key == 1) {
+            s.held = false
+            retime_toasts(mut s,now,mut out)
+        }
+        return .Ignored
+    }
+    // A stale wake can arrive between clearing the region and painting a
+    // replacement. An absent landmark alone cannot release a held press.
+    if e.kind == .Timeout && s.held && f.popup.is_none() { return .Ignored }
     if e.kind == .Timeout && key == s.timer && !s.paused { return toast_tick(mut s,now,mut out) }
     let .Some(landmark) = f.access.entry(s.timer) else {
         if s.held || s.expanded || s.hovered || s.focused_rev != 0 {
@@ -318,14 +348,24 @@ pub fn ToastStack.handle<T: std.Storable>(mut s: ToastStack<T>, e: Event, f: Fra
         e.kind is .Blur | .Cancel { .Ignored } else { .Changed }
 }
 
+priv fn toast_title(theme: WidgetTheme, wrap: bool) -> TextStyle {
+    let style = TextStyle { size:theme.size,weight:500,line_height:20.0,color:theme.text }
+    if wrap { style.overflow = .Wrap; style.vertical = .Start }
+    style
+}
+
 priv fn toast_detail(theme: WidgetTheme) -> TextStyle {
     TextStyle { size:theme.size,color:theme.muted,line_height:20.0,overflow:.Wrap,vertical:.Start }
 }
 
 priv fn toast_height(mut f: Frame, card: Toast, width: f32, theme: WidgetTheme) -> f32 {
     let h = if card.action.is_empty() { 44.0f32 } else { 80.0f32 }
-    if card.style.description.is_empty() { return h }
     let text = width-24.0-if card.style.close_button { 32.0 } else { 0.0 }
+    if card.style.wrap_title {
+        let title = f.fit_text(Rect.new(0.0,0.0,text,std.num.max(20.0,f.bounds.h-h)),card.title,toast_title(theme,true))
+        h += positive_size(title.bounds.h-20.0)
+    }
+    if card.style.description.is_empty() { return h }
     let room = Rect.new(0.0,0.0,text,std.num.max(0.0,f.bounds.h-h-20.0))
     let detail = f.fit_text(room,card.style.description,toast_detail(theme))
     if detail.lines == 0 { h } else { h+4.0+detail.bounds.h }
@@ -354,10 +394,11 @@ priv fn toast_content(mut f: Frame, key: u64, card: Toast, box: Rect, paused: bo
     let inner = inset(box,12.0)
     let w = inner.w-if card.style.close_button { 32.0 } else { 0.0 }
     let h = inner.h-if card.action.is_empty() { 0.0 } else { 36.0 }
-    let _ = f.label(Rect.new(inner.x,inner.y,w,20.0),card.title,
-        .{ size:theme.size,weight:500,line_height:20.0,color:theme.text })
-    if h > 24.0 {
-        let detail = Rect.new(inner.x,inner.y+24.0,w,h-24.0)
+    let room = if card.style.wrap_title { std.num.max(20.0,h) } else { 20.0f32 }
+    let title = f.label(Rect.new(inner.x,inner.y,w,room),card.title,toast_title(theme,card.style.wrap_title))
+    let offset = if card.style.wrap_title { std.num.max(20.0,title.bounds.h)+4.0 } else { 24.0f32 }
+    if h > offset && !card.style.description.is_empty() {
+        let detail = Rect.new(inner.x,inner.y+offset,w,h-offset)
         let _ = f.label(detail,card.style.description,toast_detail(theme))
     }
     if card.style.close_button {
@@ -428,10 +469,18 @@ priv fn draw_toast(mut f: Frame, key: u64, card: Toast, target: Rect, theme: Wid
     true
 }
 
+/// The landmark name applies to both presentations. Only the vertical
+/// region uses a custom gap. The expanding stack has its own fixed spacing.
+pub struct ToastRegion {
+    pub label: str = "Notifications"
+    pub gap: f32 = 12.0
+}
+
 /// Paint after the page, once per frame including during dismissal. The
 /// three newest cards stack from the lower right and expand on hover or Alt+T.
 /// Set stacked to false for a vertical region showing every card that fits.
-pub fn Frame.toasts<T>(mut f: Frame, s: ToastStack<T>, theme: WidgetTheme = .{}, stacked: bool = true) -> bool {
+pub fn Frame.toasts<T>(mut f: Frame, s: ToastStack<T>, theme: WidgetTheme = .{}, stacked: bool = true,
+    options: ToastRegion = .{}) -> bool {
     if f.failure.is_some() { return false }
     if !s.visible || f.popup.is_some() || f.paint_only { return true }
     f.mounted = true
@@ -448,6 +497,7 @@ pub fn Frame.toasts<T>(mut f: Frame, s: ToastStack<T>, theme: WidgetTheme = .{},
     let x = std.num.max(f.bounds.x+8.0,f.bounds.right()-32.0-w)
     let first = if stacked { n.saturating_sub(3) } else { 0 }
     let expanded = !stacked || s.expanded
+    let gap = if stacked || !options.gap.is_finite() { 12.0f32 } else { positive_size(options.gap) }
     let front = if n == 0 { 0.0f32 } else { toast_height(mut f,s.items[n-1].card,w,theme) }
     let bottom = std.num.max(f.bounds.y+8.0+front,f.bounds.bottom()-48.0)
     let boxes: Vec<Rect> = []
@@ -456,7 +506,7 @@ pub fn Frame.toasts<T>(mut f: Frame, s: ToastStack<T>, theme: WidgetTheme = .{},
         let card = s.items[n-1-i].card
         let h = if i == 0 || !expanded { front } else { toast_height(mut f,card,w,theme) }
         let shrink = if expanded { 0.0f32 } else { i.to_f32()*0.05 }
-        top = if i == 0 { bottom-front } else if expanded { top-12.0-h } else { top-12.0 }
+        top = if i == 0 { bottom-front } else if expanded { top-gap-h } else { top-12.0 }
         boxes.push(Rect.new(x+w*shrink*0.5,top,w*(1.0-shrink),h*(1.0-shrink)))
     }
     let area = Rect.new(x,top,w,bottom-top)
@@ -473,7 +523,10 @@ pub fn Frame.toasts<T>(mut f: Frame, s: ToastStack<T>, theme: WidgetTheme = .{},
     }
     if n == 0 { return true }
     area = f.bounds.intersect(area)
-    if !f.access.add(s.timer,.Region,"Notifications","",area) {
+    let named = if has_name(options.label) && !options.label.contains("\u{0}") {
+        f.access.add(s.timer,.Region,options.label,"",area)
+    } else { f.access.add(s.timer,.Region,"Notifications","",area) }
+    if !named {
         f.failure = bad_view("Notifications","toast","Reserve a unique key for the stack")
         return false
     }

@@ -186,6 +186,73 @@ test "square drag restores the exact value on Escape, capture loss, blur and dis
     }
 }
 
+test "hue and alpha cancellation preserve off-grid plane values and all editor bytes" {
+    for name in ["hue","alpha"] {
+        let app = color_case()
+        app.model.set(0x80402080)
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+        f.focused = true
+        paint_color(app,mut f)
+        let prior = app.model.value()
+        let key = f.path(["accent",name])
+        if f.access.entry(key) is .Some(track) {
+            let x = track.x+track.width*0.75
+            let y = track.y+track.height*0.5
+            assert send_color(mut app,mut f,.{kind:.Down,data:.{key:1,x,y}}) == .Live
+            assert app.model.value() != prior
+            assert send_color(mut app,mut f,.{kind:.Cancel,data:.{}}) == .Cancel
+            assert app.model.value() == prior
+            assert app.model.editors[0].document.text() == "#804020"
+            assert app.model.editors[1].document.text() == "128"
+            assert app.model.editors[2].document.text() == "64"
+            assert app.model.editors[3].document.text() == "32"
+        } else { assert false }
+    }
+}
+
+test "plane cancellation restores both packed channels and keeps hue and alpha" {
+    let app = color_case()
+    app.model.set(0x80402099)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    paint_color(app,mut f)
+    let before = app.model.value()
+    assert send_color(mut app,mut f,.{kind:.Down,data:.{key:1,x:88.0,y:52.0}}) == .Live
+    assert color_event_key(mut app,mut f,27) == .Cancel
+    let after = app.model.value()
+    assert after.h == before.h && after.a == before.a
+    assert after.s == 3071.0f32/4095.0 && after.v == 2056.0f32/4095.0
+    assert after.rgba() == before.rgba()
+}
+
+test "custom color steps preserve fractional deltas and sanitize invalid increments" {
+    let app = color_case()
+    app.model.plane_steps = (0.005,0.125)
+    app.model.hue_steps = (0.25,15.5)
+    app.model.alpha_steps = (std.f32.NAN,2.0)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    paint_color(app,mut f)
+    assert f.request_focus(f.path(["accent","square"]))
+    let original = app.model.value()
+    assert color_event_key(mut app,mut f,36,1) == .Ignored
+    assert color_event_key(mut app,mut f,35,1) == .Ignored
+    assert app.model.value() == original
+    assert color_event_key(mut app,mut f,39) == .Commit
+    assert (app.model.value().s-0.805).abs() < 0.0001
+    assert color_event_key(mut app,mut f,34) == .Commit
+    assert (app.model.value().v-0.875).abs() < 0.0001
+    assert f.request_focus(f.path(["accent","hue"]))
+    assert color_event_key(mut app,mut f,39) == .Commit
+    assert color_event_key(mut app,mut f,37,1) == .Commit
+    assert (app.model.value().h-209.75).abs() < 0.0001
+    assert f.request_focus(f.path(["accent","alpha"]))
+    assert color_event_key(mut app,mut f,39) == .Commit
+    assert (app.model.value().a-0.61).abs() < 0.0001
+    assert color_event_key(mut app,mut f,34) == .Commit
+    assert app.model.value().a == 0.0
+}
+
 test "keyboard adjusts hue, brightness and alpha with modifier and endpoint behavior" {
     let app = color_case()
     let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
@@ -215,6 +282,22 @@ test "keyboard adjusts hue, brightness and alpha with modifier and endpoint beha
     assert app.model.value().a == 1.0
 }
 
+test "submitting unchanged hex settles fractional hue without an extra blur commit" {
+    let app = color_case()
+    app.model.hue_steps = (0.001,10.0)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    paint_color(app,mut f)
+    assert f.request_focus(f.path(["accent","hue"]))
+    let start = app.model.value()
+    assert color_event_key(mut app,mut f,39) == .Commit
+    assert app.model.value().h > start.h && app.model.value().rgba() == start.rgba()
+    assert f.request_focus(41)
+    assert color_event_key(mut app,mut f,13) == .Commit
+    assert app.model.value() == start
+    assert send_color(mut app,mut f,.{kind:.Blur,data:.{}}) == .Ignored
+}
+
 test "Hex commits once on blur, restores invalid drafts and respects IME composition" {
     let app = color_case()
     let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
@@ -227,6 +310,10 @@ test "Hex commits once on blur, restores invalid drafts and respects IME composi
     assert app.model.value().rgba() == 0x3366ff99
     assert send_color(mut app,mut f,.{ kind:.Text,data:.{},text:"#abc" }) == .Live
     assert app.model.value().rgba() == 0xaabbcc99
+    assert app.model.editors[0].document.text() == "#abc"
+    assert app.model.editors[1].document.text() == "170"
+    assert app.model.editors[2].document.text() == "187"
+    assert app.model.editors[3].document.text() == "204"
     assert color_event_key(mut app,mut f,9) == .Commit
     assert app.model.editors[0].document.text() == "#aabbcc"
     assert f.request_focus(41)
@@ -290,6 +377,18 @@ test "RGB fields step and clamp invalid input without accepting preedit" {
     assert send_color(mut app,mut f,.{ kind:.Blur,data:.{} }) == .Consumed
     assert app.model.editors[1].document.text() == "255"
     assert app.model.editors[0].document.text() == "#ff66ff"
+}
+
+test "live RGB edits synchronize hex without normalizing the active draft" {
+    let app = color_case(true)
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,348.0))
+    f.focused = true
+    paint_color(app,mut f)
+    assert f.request_focus(42)
+    assert color_event_key(mut app,mut f,65,2) == .Consumed
+    assert send_color(mut app,mut f,.{ kind:.Text,data:.{},text:"007" }) == .Live
+    assert app.model.editors[0].document.text() == "#0766ff"
+    assert app.model.editors[1].document.text() == "007"
 }
 
 priv fn square_center(f: Frame) -> Point {

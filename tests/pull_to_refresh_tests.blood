@@ -2,6 +2,21 @@ namespace salty
 
 // Pinned Rune 4db55851 pull_to_refresh_tests.rs (MIT, 2026 Anomaly)
 // plus mixed source sequences and busy-state interruptions.
+test "initial disable blocks direct and accessible requests before the first scroll" {
+    let pull = PullToRefresh.new(std.f32.NAN,true)
+    assert pull.threshold() == DEFAULT_PULL_THRESHOLD && pull.disabled()
+    assert !pull.trigger() && !pull.armed()
+    assert pull.step(.Scroll { offset_y:-100.0,source:.Direct }).effect == .None
+    assert !pull.armed() && pull.progress() == 0.0
+    pull.set_disabled(false)
+    assert pull.step(.Scroll { offset_y:-64.0,source:.Direct }).effect == .ArmedHaptic
+    assert pull.armed()
+    assert pull.trigger() && !pull.armed() && pull.refreshing()
+    assert pull.step(.Release).effect == .None
+    pull.finish()
+    assert pull.phase() == .AwaitingReset
+}
+
 test "momentum, elastic return and programmatic jumps cannot arm a refresh" {
     let pull = PullToRefresh.new()
     for source in [PullSource.None,.Momentum,.EdgeReturn,.Programmatic] {
@@ -64,6 +79,43 @@ test "programmatic changes disarm while takeover waits for an edge reset" {
     assert pull.phase() == .Idle
     let _ = pull.step(.Scroll { offset_y: -20.0, source: .Direct })
     assert pull.step(.Cancel).effect == .None && pull.phase() == .Idle
+}
+
+test "external work taking over an armed pull emits neither disarm nor a duplicate request" {
+    let pull = PullToRefresh.new()
+    let _ = pull.step(.Scroll { offset_y:-64.0,source:.Direct })
+    let takeover = pull.step(.SetRefreshing(true))
+    assert takeover.effect == .None && takeover.progress.is_none()
+    assert pull.refreshing() && pull.distance() == 0.0 && pull.raw_progress() == 1.0
+    assert pull.step(.Cancel).effect == .None && pull.step(.Release).effect == .None
+    assert pull.step(.Trigger).effect == .None
+    let _ = pull.step(.Scroll { offset_y:-2.0,source:.EdgeReturn })
+    let done = pull.step(.SetRefreshing(false))
+    assert done.progress == .Some(0.0) && pull.phase() == .AwaitingReset
+    assert pull.step(.Scroll { offset_y:-80.0,source:.Direct }).effect == .None
+    let _ = pull.step(.Scroll { offset_y:0.0,source:.EdgeReturn })
+    assert pull.step(.Scroll { offset_y:-64.0,source:.Direct }).effect == .ArmedHaptic
+}
+
+test "disabling an armed pull differs from cancellation while overscrolled" {
+    for cancel in [true,false] {
+        let pull = PullToRefresh.new(40.0)
+        let _ = pull.step(.Scroll { offset_y:-48.0,source:.Direct })
+        let stopped = if cancel { pull.step(.Cancel) } else { pull.step(.SetDisabled(true)) }
+        assert stopped.effect == .Disarmed && stopped.progress == .Some(0.0)
+        assert pull.step(.Release).effect == .None
+        if cancel { pull.set_disabled(true) }
+        assert !pull.trigger() && pull.step(.Cancel).effect == .None
+        pull.set_disabled(false)
+        let next = pull.step(.Scroll { offset_y:-50.0,source:.Direct })
+        if cancel {
+            assert next.effect == .None && pull.phase() == .AwaitingReset
+            let _ = pull.step(.Scroll { offset_y:0.0,source:.EdgeReturn })
+            assert pull.phase() == .Idle
+        } else {
+            assert next.effect == .ArmedHaptic && pull.armed()
+        }
+    }
 }
 
 test "accessible trigger shares the busy guard and disabled preserves existing work" {

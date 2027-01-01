@@ -59,7 +59,10 @@ input method checks remain manual.
 ## Manual checks
 
 1. Exercise tab, shift-tab, space, return, pointer down, cancellation, click and
-   Command-W. Confirm idle waits and wake-up after timers.
+   Command-W. Log Down, Move and Up during middle, back and forward drags.
+   Expect matching Down and Up keys 3, 8 and 9 respectively, with no primary
+   activation. Repeat Control-click and release Control before the mouse button.
+   Both packets should use key 2. Confirm idle waits and wake-up after timers.
 2. Move between 1x and 2x displays. Resize while scrolling and inspect glyph and
    stroke placement. Compare rendering at matched sizes and scales.
 3. Enter Japanese with marked text. Compare caret location and committed text.

@@ -6,14 +6,24 @@ namespace salty
 // Rune's search-list ranking gives priority to contiguous runs and word
 // starts. Walk scalars so each skipped character costs one even in UTF-8.
 priv fn choice_score(query: str, label: str) -> Option<i64> {
+    // Dotted I expands to two scalars. Capital sigma depends on its context.
+    // Keep ordinary labels on the allocation-free scalar path.
+    if label.contains("İ") || label.contains("Σ") {
+        return choice_scalar_score(query,tree_lower(label))
+    }
+    choice_scalar_score(query,label)
+}
+
+priv fn choice_scalar_score(query: str, label: str) -> Option<i64> {
     let needle = std.text.chars(query)
     let target = needle.next()
     let chars = std.text.chars(label)
     let adjacent = false
     let boundary = true
     let score: i64 = 0
-    while chars.next() is .Some(c) {
-        if target is .Some(want) && std.text.lower_char(want) == std.text.lower_char(c) {
+    while chars.next() is .Some(raw) {
+        let c = std.text.lower_char(raw)
+        if target is .Some(want) && want == c {
             score += 10
             if adjacent { score += 12 }
             if boundary { score += 8 }
@@ -30,8 +40,13 @@ priv fn choice_score(query: str, label: str) -> Option<i64> {
 
 priv fn rank_choices(choices: [Choice], query: str) -> Vec<u64> {
     let ranked: Vec<(i64,u64)> = []
+    let folded = tree_lower(query)
     for i in 0..choices.len() {
-        if choice_score(query,choices[i].label) is .Some(score) { ranked.push((-score,i)) }
+        let best = choice_score(folded,choices[i].label)
+        if !choices[i].detail.is_empty() && choice_score(folded,choices[i].detail) is .Some(detail) {
+            best = .Some(std.num.max(detail,best ?? detail))
+        }
+        if best is .Some(score) { ranked.push((-score,i)) }
     }
     ranked.sort_by_key { pair => pair.0 }
     [pair.1 for pair in ranked]
@@ -90,14 +105,26 @@ priv fn mount_chips(mut f: Frame, p: Picker, targets: [ChipTarget], disabled: bo
         let index = p.positions.lookup(chip.id) ?? 0
         let label = p.choices[index].label
         let hit = if p.open { empty } else { chip.close }
+        let remove = if p.chip_remove_pattern == "Remove {label}" { "Remove $label" }
+            else { p.chip_remove_pattern.replace("{label}",label) }
         if !register_control(mut f,chip.key,chip.pill,.ListItem,label,"",.{ disabled },.Some(empty)) ||
-            !register_control(mut f,chip.button,chip.close,.Button,"Remove $label","",.{ disabled },.Some(hit)) {
+            !register_control(mut f,chip.button,chip.close,.Button,remove,"",.{ disabled },.Some(hit)) {
             return false
         }
         f.skip_tab(chip.key)
         f.skip_tab(chip.button)
     }
     if f.access.len() > first { f.access.lists.push(ListSpan { trigger: p.trigger,first,end: f.access.len() }) }
+    // One polite message per committed frame. Distinct keys let native live
+    // regions announce identical text on consecutive deliveries.
+    let at = f.revision.saturating_sub(p.chip_notice_revision)
+    if !disabled && f.revision >= p.chip_notice_revision && at < p.chip_notices.len() {
+        let .Some(key) = f.key(p.trigger,"chip-removed-${f.revision}") else { return false }
+        if !f.access.add(key,.Status,p.chip_notices[at],"",empty) { return false }
+        if at+1 < p.chip_notices.len() && f.time_ns.checked_add(f.animation.interval) is .Some(due) {
+            f.animation.waiting = .Some(std.num.min(due,f.animation.waiting ?? due))
+        }
+    }
     true
 }
 
@@ -190,6 +217,24 @@ priv fn focus_chip(p: Picker, f: Frame, index: u64, mut out: Commands) {
     out.send(.Focus(next))
 }
 
+priv fn remove_chip(mut p: Picker, id: u64, f: Frame) -> PickerReply {
+    let .Some(index) = p.positions.lookup(id) else { return .Ignored }
+    let message = p.chip_removed_pattern.replace("{label}",p.choices[index].label)
+    if !message.trim().is_empty() && !message.contains("\u{0}") {
+        // Rune runtime/a11y/announcement.rs retains the active message and
+        // up to eight pending messages, dropping the oldest pending on overflow.
+        let delivered = f.revision.saturating_sub(p.chip_notice_revision)
+        if delivered >= p.chip_notices.len() { p.chip_notices.clear() }
+        else {
+            for _ in 0..delivered { let _ = p.chip_notices.try_remove(0) }
+        }
+        if p.chip_notices.len() == 9 { let _ = p.chip_notices.try_remove(1) }
+        p.chip_notices.push(move message)
+        p.chip_notice_revision = f.revision
+    }
+    toggle_choice(mut p,id)
+}
+
 priv fn chip_input(mut p: Picker, e: Event, f: Frame, mut out: Commands) -> PickerReply {
     let key = e.data.key
     let count = p.picked.len()
@@ -203,7 +248,7 @@ priv fn chip_input(mut p: Picker, e: Event, f: Frame, mut out: Commands) -> Pick
             let id = p.picked[i]
             if f.find_key(p.trigger,"remove-$id") == .Some(key) {
                 focus_chip(p,f,count,mut out)
-                return toggle_choice(mut p,id)
+                return remove_chip(mut p,id,f)
             }
         }
     }
@@ -215,14 +260,17 @@ priv fn chip_input(mut p: Picker, e: Event, f: Frame, mut out: Commands) -> Pick
             out.send(.Copy(chip_value(p)))
             return .Consumed
         }
-        if key == 37 && (!p.open || p.field.document.last() == 0) {
+        let backspace = p.open && key == 8 && p.backspace_focuses_chip
+        let arrow = key == (if p.chip_rtl { 39 } else { 37 })
+        if (arrow || backspace) && (!p.open || p.field.document.last() == 0) {
+            if backspace && e.key_repeat() { return .Consumed }
             focus_chip(p,f,count-1,mut out)
             return .Changed
         }
         if p.open && key == 8 && p.query().is_empty() && field_hit(f,p.field.key).is_some() {
             if e.key_repeat() { return .Consumed }
             let last = p.picked[count-1]
-            return toggle_choice(mut p,last)
+            return remove_chip(mut p,last,f)
         }
         return .Ignored
     }
@@ -235,14 +283,17 @@ priv fn chip_input(mut p: Picker, e: Event, f: Frame, mut out: Commands) -> Pick
         return .Consumed
     }
     let next = match key {
-        37 => i.saturating_sub(1)
-        39 => i+1
+        37 | 39 => {
+            if (key == 37) == p.chip_rtl { i+1 }
+            else if i == 0 { return .Consumed }
+            else { i-1 }
+        }
         36 => 0
         35 => count-1
         8 | 46 => {
             if e.key_repeat() { return .Consumed }
             focus_chip(p,f,if i == 0 { 1 } else { i-1 },mut out)
-            return toggle_choice(mut p,id)
+            return remove_chip(mut p,id,f)
         }
         13 | 32 => {
             if e.key_repeat() { return .Consumed }

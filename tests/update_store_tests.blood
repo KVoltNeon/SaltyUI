@@ -1,0 +1,196 @@
+namespace salty
+
+// Policy vectors from Rune durability_hooks_torture.rs, store_data_failed_apply_json_compat_and_policy.
+test "update installer strikes and crash quarantine track a single build" {
+    let s = UpdateStoreData {}
+    assert !s.is_mechanism_blocked("2.0.0")
+    s.record_apply_failure("2.0.0",.Some("aaa"),.MechanismBlocked)
+    assert !s.is_mechanism_blocked("2.0.0")
+    s.record_apply_failure("2.0.0",.Some("AAA"),.MechanismBlocked)
+    assert s.is_mechanism_blocked("2.0.0")
+    assert !s.is_mechanism_blocked("2.0.1")
+    s.record_apply_failure("2.0.0",.Some("bbb"),.MechanismBlocked)
+    assert !s.is_mechanism_blocked("2.0.0")
+    s.record_apply_failure("2.0.0",.Some("ccc"),.ReplacementCrashed)
+    assert s.is_quarantined("2.0.0",.Some("ccc"))
+    assert s.is_quarantined("2.0.0",.Some(" CCC "))
+    assert !s.is_quarantined("2.0.0",.Some("ddd"))
+    assert !s.is_quarantined("2.0.1",.Some("ccc"))
+    for kind in [ApplyFailureKind.VerificationFailed,ApplyFailureKind.RollbackFailed] {
+        s.record_apply_failure("2.0.0",.Some("ccc"),kind)
+        s.record_apply_failure("2.0.0",.Some("ccc"),kind)
+        assert !s.is_quarantined("2.0.0",.Some("ccc"))
+        assert !s.is_mechanism_blocked("2.0.0")
+    }
+    assert !s.clear_failed_apply_if_succeeded("1.0.0")
+    assert !s.clear_failed_apply_if_succeeded("2.0.0")
+    s.installed_release = .Some(InstalledRelease { version:"2.0.0",sha256:"ccc" })
+    assert s.clear_failed_apply_if_succeeded("2.0.0")
+    assert s.failed_apply is .None
+}
+
+test "update legacy digest promotion saturates and same version rebuilds stay quarantined" {
+    let s = UpdateStoreData {}
+    s.record_apply_failure("v",.Some("  "),.ReplacementCrashed)
+    assert s.is_quarantined("v",.Some("abc"))
+    for i in 0..260 { s.record_apply_failure("v",.Some(" abc "),.ReplacementCrashed) }
+    if s.failed_apply is .Some(f) { assert f.count == 255 } else { assert false }
+    assert s.is_quarantined("v",.None)
+    assert !s.is_quarantined("v",.Some("def"))
+    s.installed_release = .Some(InstalledRelease { version:"v",sha256:"def" })
+    assert !s.clear_failed_apply_if_succeeded("v")
+    s.installed_release = .Some(InstalledRelease { version:"old",sha256:"abc" })
+    assert !s.clear_failed_apply_if_succeeded("v")
+    s.installed_release = .Some(InstalledRelease { version:"v",sha256:" ABC " })
+    assert s.clear_failed_apply_if_succeeded("v")
+    assert !s.clear_failed_apply_on_install()
+    s.record_apply_failure("v",.None,.ReplacementCrashed)
+    assert s.clear_failed_apply_if_succeeded("v")
+}
+
+test "update sequence migration retains the original channel on first switch" {
+    let old = SequenceState { last_sequence:8,last_digest:"ABC" }
+    let s = UpdateStoreData { last_sequence:.Some(old.clone()) }
+    assert s.sequence_for_channel("stable","stable") == .Some(old.clone())
+    assert s.sequence_for_channel("beta","stable") is .None
+    assert !s.seed_legacy_sequence("  ")
+    let .Ok(beta) = check_monotonic_sequence(.None,1,"DEF") else { assert false; return }
+    assert beta.last_digest == "def"
+    assert s.record_channel_sequence("beta"," stable ",beta)
+    assert !s.record_channel_sequence("beta","stable",beta)
+    assert s.last_sequence == .Some(old.clone())
+    assert s.sequence_for_channel("beta","stable") == .Some(beta.clone())
+    assert s.sequence_for_channel("edge","edge") is .None
+    let prior = s.sequence_for_channel("stable","stable")
+    assert check_monotonic_sequence(prior,7,"abc") is .Err(.Downgrade)
+    assert check_monotonic_sequence(prior,8,"abc ") is .Err(.Equivocation)
+    assert check_monotonic_sequence(prior,8,"abc") is .Ok(same) && same.last_digest == "abc"
+    let .Ok(next) = check_monotonic_sequence(prior,9,"DEF") else { assert false; return }
+    assert s.record_channel_sequence("stable","stable",next)
+    assert s.last_sequence == .Some(next.clone())
+    assert !s.record_channel_sequence("stable","stable",next)
+}
+
+// rune-update/src/tests/schedule_torture.rs, exact deadline and focus cases.
+test "automatic update refresh re-arms at the boundary and defers only due checks" {
+    let s = AutoCheckState.new()
+    let dev = ready_refresh_interval(.Dev)
+    assert dev == 21600000000000
+    for channel in [BuildChannel.Stable,BuildChannel.Beta,BuildChannel.Local,BuildChannel.Other] {
+        assert ready_refresh_interval(channel) == 3600000000000
+    }
+    assert s.step(.EnteredReady {now:100}) == .None
+    assert s.step(.Tick {now:dev+99,ready_refresh:dev}) == .None
+    assert s.step(.Tick {now:dev+100,ready_refresh:dev}) == .CheckNow
+    assert s.step(.Tick {now:2*dev+99,ready_refresh:dev}) == .None
+    assert s.step(.LeftReady) == .None
+    assert !s.needs_focus_update(true) && s.needs_focus_update(false)
+    assert s.step(.FocusChanged {focused:false,now:2*dev+100}) == .None
+    assert s.step(.FocusChanged {focused:false,now:2*dev+101}) == .None
+    let due = 2*dev+100+1800000000000
+    assert s.step(.Tick {now:due-1,ready_refresh:dev}) == .CheckNow
+    assert s.step(.Tick {now:due,ready_refresh:dev}) == .None
+    assert s.step(.Tick {now:due+1,ready_refresh:dev}) == .None
+    assert s.needs_focus_update(true) && !s.needs_focus_update(false)
+    assert s.step(.FocusChanged {focused:true,now:due+2}) == .CheckNow
+    assert s.step(.FocusChanged {focused:true,now:due+3}) == .None
+}
+
+test "automatic staging backs off per version and stops after three failures" {
+    let b = StageBackoff.new()
+    assert b.blocks("v",0) is .None && b.failed_version() is .None
+    b.record_failure("v","disk",100)
+    assert b.retry_at() == .Some(3600000000100)
+    assert b.blocks("v",3600000000099) == .Some("disk")
+    assert b.blocks("v",3600000000100) is .None
+    assert b.blocks("new",200) is .None
+    b.record_failure("v","verify",4000000000000)
+    assert b.blocks("v",18399999999999) == .Some("verify")
+    assert b.blocks("v",18400000000000) is .None
+    b.record_failure("v","perm",20000000000000)
+    assert b.failures() == 3 && b.retry_at() is .None
+    assert b.blocks("v",std.u64.MAX) == .Some("perm")
+    b.record_failure("new","net",30000000000000)
+    assert b.failures() == 1 && b.failed_version() == .Some("new")
+    b.reset()
+    assert b.failures() == 0 && b.blocks("new",30000000000001) is .None
+}
+
+test "apply receipts keep same-version crashes quarantined until the exact install runs" {
+    let s = UpdateStoreData {ready_version:.Some("v"),installed_release:.Some(InstalledRelease {version:"v",sha256:"good"})}
+    let crash = LastApplyFailure {version:"v",digest:.Some(" BAD "),kind:.ReplacementCrashed}
+    assert s.reconcile_apply_failure("v",.Some(crash.clone()),true)
+    assert s.ready_version is .None && s.is_quarantined("v",.Some("bad"))
+    assert !s.reconcile_apply_failure("v",.None,true)
+    s.installed_release = .Some(InstalledRelease {version:"v",sha256:"bad"})
+    assert s.reconcile_apply_failure("v",.Some(crash.clone()),true)
+    assert s.failed_apply is .None
+    assert crash.unpersisted("v") is .Some(mem) && mem.is_quarantined("v",.Some("bad"))
+    let legacy = LastApplyFailure {version:"v",kind:.ReplacementCrashed}
+    assert legacy.unpersisted("v") is .None
+    assert legacy.unpersisted("old") is .Some(other) && other.count == 1
+}
+
+test "restart fallback requires two persisted mechanism strikes and an intact installation" {
+    let s = UpdateStoreData {ready_version:.Some("v")}
+    let blocked = LastApplyFailure {version:"v",kind:.MechanismBlocked}
+    let url: Option<str> = .Some(" https://example.com/app ")
+    assert s.reconcile_apply_failure("old",.Some(blocked.clone()),false)
+    assert blocked.restart_failure(true,s.failed_apply,true,true,url) == .Failed
+    assert s.reconcile_apply_failure("old",.Some(blocked.clone()),false)
+    assert s.ready_version == .Some("v")
+    assert blocked.restart_failure(true,s.failed_apply,true,false,url) == .Fallback("https://example.com/app")
+    assert blocked.restart_failure(false,s.failed_apply,true,false,url) == .Invalidated
+    assert blocked.restart_failure(true,s.failed_apply,false,true,url) == .Failed
+    assert blocked.restart_failure(true,s.failed_apply,true,false,.Some(" ")) == .Invalidated
+    let rollback = LastApplyFailure {version:"v",kind:.RollbackFailed}
+    assert rollback.restart_failure(true,s.failed_apply,true,false,url) == .Invalidated
+    assert s.reconcile_apply_failure("old",.Some(rollback.clone()),false)
+    assert !s.is_mechanism_blocked("v") && s.ready_version == .Some("v")
+}
+
+test "bundle verification failure keeps rollback available but forbids commit" {
+    assert step_tx(.Idle,.LockAcquired) == .Some(.Locked)
+    assert step_tx(.Locked,.SwapSucceeded) == .Some(.Swapped)
+    assert step_tx(.Locked,.SwapFailed) == .Some(.Failed)
+    assert step_tx(.Swapped,.VerifyFailed) == .Some(.Swapped)
+    assert step_tx(.Swapped,.VerifySucceeded) == .Some(.Verified)
+    assert step_tx(.Verified,.CommitSucceeded) == .Some(.Committed)
+    let allowed = 0u64
+    for state in [TxState.Idle,TxState.Locked,TxState.Swapped,TxState.Verified,TxState.Committed,TxState.RolledBack,TxState.Failed] {
+        if state == .Swapped || state == .Verified {
+            assert step_tx(state,.RollbackSucceeded) == .Some(.RolledBack)
+            assert step_tx(state,.RollbackFailed) == .Some(.Failed)
+        }
+        for event in [TxEvent.LockAcquired,TxEvent.SwapSucceeded,TxEvent.SwapFailed,TxEvent.VerifySucceeded,
+            TxEvent.VerifyFailed,TxEvent.CommitSucceeded,TxEvent.RollbackSucceeded,TxEvent.RollbackFailed] {
+            if step_tx(state,event).is_some() { allowed += 1 }
+        }
+    }
+    assert allowed == 10
+}
+
+test "scheduled checks quarantine before backoff and restage a different same-version build" {
+    let s = UpdateStoreData {}
+    s.record_apply_failure("2",.Some("digest-B"),.ReplacementCrashed)
+    let b = StageBackoff.new()
+    b.record_failure("2","disk",0)
+    assert s.restart_check("2",.Some("digest-b"),.Some("2"),.Some("digest-A"),true,b,1) == .NoUpdate
+    assert s.restart_check("2",.Some("digest-A"),.Some("2"),.Some("digest-B"),true,b,1) == .Failed("disk")
+    assert s.restart_check("2",.Some("digest-A"),.Some("2"),.Some("digest-B"),false,b,1) == .Rebuild
+    assert s.restart_check("2",.Some("digest-A"),.Some("2"),.Some("digest-B"),true,b,3600000000000) == .Rebuild
+    assert s.restart_check("2",.Some("digest-A"),.Some("2"),.Some("digest-a"),false,b,1) == .Restart
+    assert s.restart_check("2",.Some("digest-A"),.Some("1"),.Some("digest-B"),false,b,1) == .Restart
+    assert s.restart_check("2",.Some("digest-A"),.Some("2"),.None,false,b,1) == .Restart
+}
+
+test "restart settlement only clears a persisted stage on invalidation or fallback" {
+    let s = UpdateStoreData {ready_version:.Some("v")}
+    assert !s.settle_restart_failure(.Failed)
+    assert s.ready_version == .Some("v")
+    assert s.settle_restart_failure(.Invalidated) && s.ready_version is .None
+    assert !s.settle_restart_failure(.Invalidated)
+    s.ready_version = .Some("v")
+    assert s.settle_restart_failure(.Fallback("https://example.com/app"))
+    assert s.ready_version is .None
+}

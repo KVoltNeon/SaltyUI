@@ -50,9 +50,15 @@ The four custom gradient methods take a slice of 1 to 32 `GradientStop` values w
 
 All points and distances use DIPs. `radius` rounds the corners of the destination. `radii` is a `Point` of nonnegative lengths along x and y. For nondegenerate ellipses `focal` must be strictly inside the ellipse and defaults to its center. `stroke` must be nonnegative. A positive width extends half its distance outside the destination on each edge. The graphics backend interpolates colors and alpha, so pixels can vary between platforms.
 
+For a reusable ramp, [Gradient](../src/gradient.blood) accepts linear endpoints, a CSS angle in radians, or a radial center and positive radii. It drops nonfinite offsets, clamps and stably sorts the rest, and retains the first 64. A single stop expands to both endpoints. Use `sample(t)` for a premultiplied linear-light sample, `with_alpha(factor)` to scale opacity, or `rotated(radians, pivot)` to move the geometry. Use `transformed(matrix)` for reflections, skew or nonuniform scale. A transform that collapses a gradient direction or a radial axis yields an empty ramp. Pass `stops()` to the Frame methods only when the normalized count fits their 32-stop limit.
+
 ### Gradient paths
 
 Draw custom curves with [VectorPath](../src/path.blood). Positive stroke widths draw round caps and joins. Zero fills the interior with the even-odd rule, so a second nested contour cuts a hole. The transform applies to the path. The gradient stays in window coordinates and the stroke width stays in DIPs. Apply the same transform to the gradient points with `Transform2D.map` when the colors should move with the geometry.
+
+Use `Transform2D.forward_bounds` for the upright rectangle covering all four transformed corners. Map a window clip back with `inverse_bounds` and a pointer with `unmap`. Both reject unstable inverses. For distant paths, `unmap` subtracts the origin before rounding so small pointer movements survive large translations.
+
+For a quad already expanded to include its paint effects, `Transform2D.pixel_bounds(quad, clip, width, height)` returns half-open integer edges in left, top, right, bottom order. Supply a transform into device pixels, a device-space clip and the integer target dimensions. The quad uses pixel centers while the antialiased clip can reach another half pixel. Empty coverage returns four zeros.
 
 ~~~blood
 let wave = salty.VectorPath.new()
@@ -62,11 +68,23 @@ let ink = [salty.GradientStop.new(0.0, 0x2244ddff), salty.GradientStop.new(1.0, 
 let _ = f.linear_path(wave, .{ x: 20.0, y: 60.0 }, .{ x: 220.0, y: 60.0 }, ink, 4.0)
 ~~~
 
+### Testing path containment
+
+Build an [Area](../src/area.blood) once from a path and call `contains(point)` in the same coordinates. Open contours close implicitly. Use `.EvenOdd` for nested holes regardless of winding, or `.NonZero` for holes wound in the opposite direction. Inverse rules include points outside the contour bounds. Apply `transformed(matrix)` to test points in the destination coordinate space.
+
+`Area.from_rounded_rect(rect, radii, rule)` takes four radii clockwise from the top left. When adjacent corners overlap, all four shrink in proportion. `rounded_rect()` returns the original rectangle and sanitized radii before that adjustment. A nonidentity transform discards this metadata and keeps the mapped contour. These queries compute geometry only. Painting, event routing and accessibility clipping still use the element tree.
+
 ## Path syntax
 
-Pass the contents of an SVG path's `d` attribute. The parser accepts absolute and relative M, L, H, V, C, S, Q, T, A and Z commands, repeated operands, decimals, compact signed numbers and exponents. Quadratics become cubic curves. Elliptical arcs follow [SVG endpoint-to-center conversion](https://www.w3.org/TR/SVG2/implnote.html#ArcImplementationNotes) and are approximated by cubic sections of about 90 degrees or less. Commas and whitespace act as separators. The parser accepts repeated separators.
+Pass the contents of an SVG path's `d` attribute. The parser accepts absolute and relative M, L, H, V, C, S, Q, T, A and Z commands, repeated operands, decimals, compact signed numbers and exponents. Quadratics become cubic curves. Elliptical arcs follow [SVG endpoint-to-center conversion](https://www.w3.org/TR/SVG2/implnote.html#ArcImplementationNotes) and are approximated by cubic sections of about 90 degrees or less. Commas and whitespace act as separators. `Frame.vector` accepts repeated separators. Icons and `VectorPath.from_svg` follow Rune shape syntax, allowing one comma between operands and whitespace after a command letter.
 
-The parser rejects paths longer than 65,536 UTF-8 bytes, numeric tokens longer than 64 bytes, unsupported command letters, invalid arc flags, incomplete operands and non-finite mapped coordinates. A rejected path appends no command or path bytes. XML documents, CSS, external references, animation and SVG transforms have no interpretation here.
+`Frame.vector` and `Frame.icon` reject paths longer than 65,536 UTF-8 bytes. Parsing stops on numeric tokens longer than 64 bytes, unsupported command letters, invalid arc flags, incomplete operands and non-finite mapped coordinates. `Frame.vector` keeps complete drawing segments before the error. `Frame.icon` discards the entire invalid path. These path methods do not load XML documents, CSS, external references or animation.
+
+For a reusable shape, `VectorPath.from_svg(d)` keeps complete commands up to the first syntax error. Parse the SVG `viewBox` attribute separately using `parse_view_box`. It returns a rectangle for four finite numbers with positive width and height. Pass the result to `view_box_transform(box, viewport, preserve)` and use that transform with `Frame.draw_path`. The optional `preserve` string takes the SVG `preserveAspectRatio` attribute and defaults to `xMidYMid meet`. Apply a viewport clip separately for `slice`. Invalid transform geometry yields the identity.
+
+When the destination size comes from an SVG root, `resolve_root_viewport(width, height, parse_view_box(view_box))` accepts the raw width and height strings. Pass an empty string for a missing side. With a viewBox, a single absolute dimension determines the other by aspect ratio. Explicit percentages use the corresponding viewBox dimension, falling back to 100 CSS pixels without a viewBox. Nonpositive dimensions return `.None`.
+
+Use `Transform2D.from_svg` for a separate SVG transform attribute. It supports matrix, translation, scaling, rotation around an optional pivot and both skew axes. For a path within a viewport, pass `local.then(view_box_transform(box, viewport))` to `Frame.draw_path`. A malformed numeric argument or non-finite composition resets the transform to identity. An unterminated operation preserves preceding operations.
 
 ## Images and ownership
 

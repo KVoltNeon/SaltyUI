@@ -1,0 +1,423 @@
+namespace salty
+
+// Rune Headless 4db55851 table.rs and table/{machine,edit,tsv}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+/// Zero-based row and column in an editable grid.
+@derive(Copy, Eq)
+pub struct CellCoord { pub row: u64, pub col: u64 }
+
+/// Traversal direction after a successful cell commit.
+@derive(Copy, Eq)
+pub enum GridMove { Stay, NextCell, PrevCell, NextRow, PrevRow }
+
+/// Find the next cell, wrapping horizontal traversal across rows.
+pub fn step_cell_coord(coord: CellCoord, direction: GridMove, rows: u64, cols: u64) -> Option<CellCoord> {
+    if rows == 0 || cols == 0 { return .None }
+    let row = std.num.min(coord.row,rows-1)
+    let col = std.num.min(coord.col,cols-1)
+    match direction {
+        .Stay => return .Some(.{ row,col })
+        .NextCell => {
+            if col+1 < cols { return .Some(.{ row,col:col+1 }) }
+            if row+1 < rows { return .Some(.{ row:row+1,col:0 }) }
+        }
+        .PrevCell => {
+            if col > 0 { return .Some(.{ row,col:col-1 }) }
+            if row > 0 { return .Some(.{ row:row-1,col:cols-1 }) }
+        }
+        .NextRow => { if row+1 < rows { return .Some(.{ row:row+1,col }) } }
+        .PrevRow => { if row > 0 { return .Some(.{ row:row-1,col }) } }
+    }
+    .None
+}
+
+/// A changed cell with its previous and replacement text.
+pub struct GridCellEdit { pub coord: CellCoord, pub previous: str, pub value: str }
+/// The optional change and destination after a successful commit.
+pub struct GridCommitOutcome { pub edit: Option<GridCellEdit>, pub moved_to: CellCoord }
+
+/// The host owns the editor buffer and applies only successful, changed edits.
+pub struct GridEditState {
+    priv active: Option<CellCoord> = .None
+    priv anchor: Option<CellCoord> = .None
+    priv cell: Option<CellCoord> = .None
+    priv initial: str = ""
+    priv invalid: Option<str> = .None
+}
+
+/// Select a cell and save its original value for comparison on commit.
+pub fn GridEditState.begin_edit(mut g: GridEditState, cell: CellCoord, initial: str) {
+    g.select_cell(cell)
+    g.cell = .Some(cell)
+    g.initial = initial.clone()
+    g.invalid = .None
+}
+
+/// Return the cell currently being edited.
+pub fn GridEditState.editing_cell(g: GridEditState) -> Option<CellCoord> { g.cell }
+
+/// Set or clear the error that blocks the active draft from committing.
+pub fn GridEditState.set_validation(mut g: GridEditState, move error: Option<str>) {
+    if g.cell is .Some(_) { g.invalid = move error }
+}
+
+/// Return the current validation message, if any.
+pub fn GridEditState.validation_error(g: GridEditState) -> Option<str> { g.invalid.clone() }
+
+/// Discard the draft and return its cell without moving the selection.
+pub fn GridEditState.cancel_edit(mut g: GridEditState) -> Option<CellCoord> {
+    let old = g.cell
+    g.cell = .None
+    g.initial = ""
+    g.invalid = .None
+    old
+}
+
+/// Commit a valid draft and move selection in the requested direction.
+pub fn GridEditState.commit_edit(mut g: GridEditState, value: str, after: GridMove,
+    rows: u64, cols: u64) -> Option<GridCommitOutcome> {
+    let .Some(coord) = g.cell else { return .None }
+    if g.invalid is .Some(_) { return .None }
+    let edit: Option<GridCellEdit> = .None
+    if value != g.initial {
+        edit = .Some(GridCellEdit { coord,previous:g.initial.clone(),value:value.clone() })
+    }
+    let _ = g.cancel_edit()
+    let target = coord
+    if step_cell_coord(coord,after,rows,cols) is .Some(next) { target = next }
+    g.select_cell(target)
+    .Some(GridCommitOutcome { edit:move edit,moved_to:target })
+}
+
+/// How to route a previewed editor key and any resulting commit.
+pub enum GridEditorKeyOutcome {
+    PassToEditor
+    Consumed
+    Committed(GridCommitOutcome)
+}
+
+/// Preview keys before dispatch to the host editor. Use the current draft and
+/// validation result. Pass the mounted cell to reject stale editor callbacks.
+/// Restore grid focus when the session ends.
+pub fn GridEditState.handle_editor_key_preview(mut g: GridEditState, e: Event, value: str,
+    rows: u64, cols: u64, composing: bool, mounted: Option<CellCoord> = .None) -> GridEditorKeyOutcome {
+    if mounted.is_some() && g.cell != mounted { return .PassToEditor }
+    if g.cell.is_none() || composing || e.kind != .KeyDown || e.alt() || e.control() || reserved_chord(e) {
+        return .PassToEditor
+    }
+    if e.data.key == 27 && !e.shift() {
+        let _ = g.cancel_edit()
+        return .Consumed
+    }
+    let after: GridMove = match e.data.key {
+        13 => if e.shift() { .PrevRow } else { .NextRow }
+        9 => if e.shift() { .PrevCell } else { .NextCell }
+        _ => return .PassToEditor
+    }
+    let .Some(result) = g.commit_edit(value,after,rows,cols) else { return .Consumed }
+    .Committed(move result)
+}
+
+/// Inclusive rectangle between two grid cells, in either direction.
+@derive(Copy, Eq)
+pub struct CellRange { pub start: CellCoord, pub end: CellCoord }
+
+/// Return the current navigation target.
+pub fn GridEditState.active_cell(g: GridEditState) -> Option<CellCoord> { g.active }
+
+/// Moving away from an editor discards its draft. Selecting it again keeps validation.
+pub fn GridEditState.select_cell(mut g: GridEditState, coord: CellCoord) {
+    if g.cell is .Some(old) && old != coord { let _ = g.cancel_edit() }
+    g.active = .Some(coord)
+    g.anchor = .Some(coord)
+}
+
+/// Return the ordered rectangle between the anchor and active cell.
+pub fn GridEditState.selection_range(g: GridEditState) -> Option<CellRange> {
+    let .Some(b) = g.active else { return .None }
+    let a = g.anchor ?? b
+    .Some(CellRange {
+        start:.{ row:std.num.min(a.row,b.row),col:std.num.min(a.col,b.col) },
+        end:.{ row:std.num.max(a.row,b.row),col:std.num.max(a.col,b.col) }
+    })
+}
+
+/// Intersect the selection with the current grid bounds.
+pub fn GridEditState.clamped_selection_range(g: GridEditState, rows: u64, cols: u64) -> Option<CellRange> {
+    let .Some(area) = g.selection_range() else { return .None }
+    area.clipped(rows,cols)
+}
+
+/// Handle 2D navigation while the grid owns focus. The host reveals the returned cell.
+pub fn GridEditState.handle_cell_key(mut g: GridEditState, e: Event, rows: u64, cols: u64,
+    page_rows: u64, rtl: bool = false) -> Option<CellCoord> {
+    if g.cell.is_some() || e.kind != .KeyDown || rows == 0 || cols == 0 || e.alt() { return .None }
+    let jump = e.control() || reserved_chord(e)
+    let key = e.data.key
+    if jump && key != 35 && key != 36 { return .None }
+    let current = g.active ?? CellCoord { row:0,col:0 }
+    let row = std.num.min(current.row,rows-1)
+    let col = std.num.min(current.col,cols-1)
+    let page = std.num.max(page_rows,1)
+    match key {
+        38 => row = row.saturating_sub(1)
+        40 => row = std.num.min(row+1,rows-1)
+        37 | 39 => {
+            if (key == 37) == rtl { col = std.num.min(col+1,cols-1) }
+            else { col = col.saturating_sub(1) }
+        }
+        36 => { col = 0; if jump { row = 0 } }
+        35 => { col = cols-1; if jump { row = rows-1 } }
+        33 => row = row.saturating_sub(page)
+        34 => row = std.num.min(row.saturating_add(page),rows-1)
+        _ => return .None
+    }
+    let next = CellCoord { row,col }
+    if e.shift() && g.anchor.is_some() { g.active = .Some(next) }
+    else { g.select_cell(next) }
+    .Some(next)
+}
+
+priv fn CellRange.clipped(r: CellRange, rows: u64, cols: u64) -> Option<CellRange> {
+    let row = std.num.min(r.start.row,r.end.row)
+    let col = std.num.min(r.start.col,r.end.col)
+    if row >= rows || col >= cols { return .None }
+    .Some(CellRange { start:.{ row,col },end:.{
+        row:std.num.min(rows-1,std.num.max(r.start.row,r.end.row)),
+        col:std.num.min(cols-1,std.num.max(r.start.col,r.end.col)) } })
+}
+
+/// Serialize the in-bounds cells with TSV quoting.
+pub fn CellRange.format_tsv_range(r: CellRange, rows: u64, cols: u64, read: CellCoord -> str) -> str {
+    let .Some(area) = r.clipped(rows,cols) else { return "" }
+    let out: str = ""
+    for row in area.start.row..(area.end.row+1) {
+        if row != area.start.row { out.push("\n") }
+        for col in area.start.col..(area.end.col+1) {
+            if col != area.start.col { out.push("\t") }
+            let s = read(CellCoord { row,col })
+            if (s.len() == 0 && area.start.col == area.end.col) ||
+                s.contains("\t") || s.contains("\n") || s.contains("\r") || s.contains("\"") {
+                out.push("\"")
+                out.push(s.replace("\"","\"\""))
+                out.push("\"")
+            } else { out.push(s) }
+        }
+    }
+    move out
+}
+
+priv fn grid_field_end(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && s.byte(i) != 9 && s.byte(i) != 10 && s.byte(i) != 13 { i += 1 }
+    i
+}
+
+// Keep the encoded body and any suffix separate until the cell is known to be in bounds.
+@derive(Copy)
+priv struct GridField { priv first: u64, priv stop: u64, priv tail: u64, priv end: u64 }
+
+priv fn grid_scan(s: str, start: u64) -> GridField {
+    let i = start
+    if i < s.len() && s.byte(i) == 34 {
+        i += 1
+        while i < s.len() {
+            if s.byte(i) != 34 { i += 1; continue }
+            if i+1 == s.len() || s.byte(i+1) != 34 {
+                return GridField { first:start+1,stop:i,tail:i+1,end:grid_field_end(s,i+1) }
+            }
+            i += 2
+        }
+        return GridField { first:start+1,stop:i,tail:i,end:i }
+    }
+    i = grid_field_end(s,start)
+    GridField { first:start,stop:i,tail:i,end:i }
+}
+
+priv fn GridField.decode(f: GridField, s: str, start: u64) -> str {
+    if f.first == start { return s[start..f.end].clone() }
+    let value = s[f.first..f.stop].clone().replace("\"\"","\"")
+    value.push(s[f.tail..f.end])
+    move value
+}
+
+priv fn grid_change(mut edits: Vec<GridCellEdit>, coord: CellCoord, value: str, read: CellCoord -> str) {
+    let old = read(coord)
+    if old != value { edits.push(GridCellEdit { coord,previous:move old,value:value.clone() }) }
+}
+
+priv fn grid_fill(area: CellRange, value: str, editable: CellCoord -> bool, read: CellCoord -> str) -> Vec<GridCellEdit> {
+    let edits: Vec<GridCellEdit> = []
+    for row in area.start.row..(area.end.row+1) {
+        for col in area.start.col..(area.end.col+1) {
+            let coord = CellCoord { row,col }
+            if editable(coord) { grid_change(mut edits,coord,value,read) }
+        }
+    }
+    move edits
+}
+
+/// Collect editable nonempty cells to clear within the grid.
+pub fn CellRange.plan_clear_edits(r: CellRange, rows: u64, cols: u64,
+    editable: CellCoord -> bool, read: CellCoord -> str) -> Vec<GridCellEdit> {
+    let .Some(area) = r.clipped(rows,cols) else { return [] }
+    grid_fill(area,"",editable,read)
+}
+
+/// Capture the range when requesting the clipboard. Recheck dimensions when it arrives.
+pub fn CellRange.plan_paste_edits(r: CellRange, rows: u64, cols: u64, s: str,
+    editable: CellCoord -> bool, read: CellCoord -> str) -> Vec<GridCellEdit> {
+    let .Some(area) = r.clipped(rows,cols) else { return [] }
+    if s.len() == 0 { return [] }
+    let edits: Vec<GridCellEdit> = []
+    let row = area.start.row
+    let col = area.start.col
+    let pos: u64 = 0
+    while row < rows {
+        let field = grid_scan(s,pos)
+        let next = field.end
+        let tab = next < s.len() && s.byte(next) == 9
+        if next < s.len() {
+            next += 1
+            if s.byte(field.end) == 13 && next < s.len() && s.byte(next) == 10 { next += 1 }
+        }
+        let last = !tab && next == s.len()
+        if pos == 0 && last && area.start != area.end {
+            let width = area.end.col-area.start.col+1
+            let height = area.end.row-area.start.row+1
+            if height > 1048576 / width { return [] }
+            let value = field.decode(s,pos)
+            if value.len() > 33554432 / (width*height) { return [] }
+            return grid_fill(area,value,editable,read)
+        }
+        let coord = CellCoord { row,col }
+        if col < cols && editable(coord) { grid_change(mut edits,coord,field.decode(s,pos),read) }
+        if last || (row == rows-1 && col >= cols-1) { break }
+        if tab {
+            if col < cols { col += 1 }
+        } else {
+            row += 1
+            col = area.start.col
+        }
+        pos = next
+    }
+    move edits
+}
+
+/// Host action requested by a key while the grid has focus.
+@derive(Copy,Eq)
+pub enum GridEditKeyAction {
+    Ignored
+    Moved(CellCoord)
+    StartedEdit(CellCoord)
+    CopyRange(CellRange)
+    CutRange(CellRange)
+    PasteAt(CellRange)
+    ClearRange(CellRange)
+}
+
+priv fn grid_printable(text: str) -> bool {
+    let chars = std.text.chars(text)
+    while chars.next() is .Some(c) {
+        if c >= 32 && (c < 127 || c > 159) { return true }
+    }
+    false
+}
+
+/// Route focused-grid input before the host's shortcuts. Mount the supplied
+/// field on StartedEdit. Retain the PasteAt rectangle until the clipboard reply.
+pub fn GridEditState.handle_navigation_key(mut g: GridEditState, e: Event, rows: u64, cols: u64,
+    page_rows: u64, editable: CellCoord -> bool, read: CellCoord -> str, mut editor: Field,
+    rtl: bool = false) -> GridEditKeyAction {
+    if rows == 0 || cols == 0 || g.cell.is_some() { return .Ignored }
+    if g.handle_cell_key(e,rows,cols,page_rows,rtl) is .Some(next) { return .Moved(next) }
+    if e.kind != .KeyDown && e.kind != .Text { return .Ignored }
+    if e.alt() || (e.data.modifiers & 16) != 0 { return .Ignored }
+    let active = g.active ?? CellCoord { row:0,col:0 }
+    let cur = CellCoord { row:std.num.min(active.row,rows-1),col:std.num.min(active.col,cols-1) }
+    let key = e.data.key
+    if !e.control() {
+        let step = GridMove.Stay
+        if e.kind == .KeyDown && key == 9 {
+            if g.active.is_none() { g.select_cell(cur); return .Moved(cur) }
+            step = if e.shift() { .PrevCell } else { .NextCell }
+        } else if e.kind == .KeyDown && key == 13 && e.shift() {
+            step = .PrevRow
+        } else if (e.kind == .KeyDown && !e.shift() && (key == 13 || key == 113)) ||
+            (e.kind == .Text && grid_printable(e.text)) {
+            if editable(cur) {
+                let initial = read(cur)
+                g.begin_edit(cur,initial)
+                let id = editor.key
+                if e.kind == .Text { editor = Field.new(id,e.text) }
+                else {
+                    editor = Field.new(id,initial)
+                    editor.document.select(0,false)
+                    let end = editor.document.text().len()
+                    editor.document.select(end,true)
+                }
+                return .StartedEdit(cur)
+            }
+            if e.kind != .KeyDown || key != 13 { return .Ignored }
+            step = .NextRow
+        }
+        if step != .Stay {
+            let .Some(next) = step_cell_coord(cur,step,rows,cols) else { return .Ignored }
+            g.select_cell(next)
+            return .Moved(next)
+        }
+    }
+    if e.kind != .KeyDown { return .Ignored }
+    let area = CellRange { start:cur,end:cur }
+    if g.active.is_some() {
+        let .Some(selection) = g.clamped_selection_range(rows,cols) else { return .Ignored }
+        area = selection
+    }
+    match edit_command(e) {
+        67 => return .CopyRange(area)
+        88 => return .CutRange(area)
+        86 => return .PasteAt(area)
+        _ => {}
+    }
+    if !e.control() {
+        if key == 45 && e.shift() { return .PasteAt(area) }
+        if key == 46 || key == 8 { return .ClearRange(area) }
+    }
+    .Ignored
+}
+
+/// Commit on focus loss only if the mounted editor still belongs to this cell.
+pub fn GridEditState.commit_on_editor_leave(mut g: GridEditState, coord: CellCoord,
+    editor: Field, rows: u64, cols: u64) -> Option<GridCommitOutcome> {
+    if g.cell != .Some(coord) { return .None }
+    let value = editor.document.text().to_owned()
+    g.commit_edit(value,.Stay,rows,cols)
+}
+
+/// Route the mounted field before grid shortcuts. Apply a returned commit once.
+/// Invalid drafts retain editor focus. Leaving by pointer keeps the new target.
+pub fn GridEditState.handle_editor(mut g: GridEditState, mounted: CellCoord, mut editor: Field,
+    e: Event, f: Frame, mut out: Commands, grid: u64, rows: u64, cols: u64) -> GridEditorKeyOutcome {
+    if g.cell != .Some(mounted) || !f.order.contains(editor.key) { return .PassToEditor }
+    let focused = f.has_focus(editor.key)
+    if e.kind == .Blur || (!focused && e.kind is .Down | .Focus) {
+        let .Some(done) = g.commit_on_editor_leave(mounted,editor,rows,cols) else {
+            editor.invalid = g.invalid.is_some()
+            if e.kind == .Down { out.send(.Focus(editor.key)) }
+            return .Consumed
+        }
+        return .Committed(move done)
+    }
+    if !focused { return .PassToEditor }
+    if e.kind == .KeyDown && !editor.composing() && (e.data.key == 9 || e.data.key == 13 || e.data.key == 27) {
+        let value = editor.document.text().to_owned()
+        let reply = g.handle_editor_key_preview(e,value,rows,cols,false,.Some(mounted))
+        if !(reply is .PassToEditor) {
+            editor.invalid = g.invalid.is_some()
+            if g.cell.is_none() { out.send(.Focus(grid)) }
+            return move reply
+        }
+    }
+    if editor.handle(e,f,mut out) { .Consumed } else { .PassToEditor }
+}

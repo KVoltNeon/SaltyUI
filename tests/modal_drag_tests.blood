@@ -1,0 +1,308 @@
+namespace salty
+
+test "dialog drag and rollback keep center offsets when the viewport grows" {
+    for (sizing,alert) in [(false,false),(false,true),(true,false),(true,true)] {
+        let app = PanelStudy { modal:true,geometry:.Some(DialogStyle { width:224.0,height:132.0,
+            resizable:true,offset:.Some(Point { x:0.0,y:0.0 }),alert }) }
+        let f = panel_frame()
+        let out = Commands.new()
+        let compact = Packet { width:360.0,height:260.0 }
+        let wide = Packet { width:780.0,height:420.0 }
+        let x = if sizing { 284.0f32 } else { 126.0f32 }
+        let y = if sizing { 188.0f32 } else { 86.0f32 }
+        draw_at(app,mut f,compact,0)
+        let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,x,y),mut out)
+        draw_at(app,mut f,wide,75000000)
+        let _ = dispatch(mut app,mut f,preview_event(.Move,100,0,x+24.0,y+16.0),mut out)
+        draw_at(app,mut f,wide,100000000)
+        let moved = if sizing { Rect.new(278.0,144.0,248.0,148.0) } else { Rect.new(302.0,160.0,224.0,132.0) }
+        assert f.popup is .Some(p) && p.bounds == moved
+        assert f.access.entries.any({ e => e.role == semantic_role(if alert { .AlertDialog } else { .Dialog }) })
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,150,27),mut out)
+        draw_at(app,mut f,wide,150000000)
+        assert app.open && f.popup is .Some(p) && p.bounds == Rect.new(278.0,144.0,224.0,132.0)
+    }
+}
+
+test "stationary edge moves do not bridge a pause before drawer release" {
+    for right in [false,true] {
+        let app = PanelStudy { modal:true,open:false,placement:if right { .Right } else { .Left } }
+        let f = panel_frame()
+        draw_at(app,mut f,panel_packet(),0)
+        let x = if right { 197.0f32 } else { 63.0f32 }
+        drawer_event(mut app,mut f,.Down,if right { 256.0 } else { 4.0 },100)
+        drawer_event(mut app,mut f,.Move,if right { 244.0 } else { 16.0 },116)
+        drawer_event(mut app,mut f,.Move,x,132)
+        drawer_event(mut app,mut f,.Move,x,157)
+        assert f.drawer_grab.active && f.drawer_grab.samples.len() == 3
+        drawer_event(mut app,mut f,.Up,x,182)
+        assert !app.open && f.popup_trigger() == 0
+    }
+}
+
+test "scrim dismissal overrides preserve the dialog role and Escape" {
+    for alert in [true,false] {
+        let style = DialogStyle { width:224.0,height:132.0,alert,outside_dismiss:.Some(alert) }
+        let app = PanelStudy { modal:true,geometry:.Some(style) }
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,panel_packet(),0)
+        assert f.access.entries.any({ e => e.role == semantic_role(if alert { .AlertDialog } else { .Dialog }) })
+        let _ = dispatch(mut app,mut f,preview_event(.Down,50,1,245.0,160.0),mut out)
+        assert app.open != alert
+        if app.open {
+            let _ = dispatch(mut app,mut f,preview_event(.Up,100,1,245.0,160.0),mut out)
+            let _ = dispatch(mut app,mut f,preview_event(.KeyDown,150,27),mut out)
+            assert !app.open
+        }
+    }
+}
+
+test "disabled dismissal keeps dialog actions live and omits the drawer close control" {
+    for placement in [DialogPlacement.Center,.Left,.Right] {
+        let style = DialogStyle { placement,width:200.0,height:132.0,close_button:.Some(true),
+            close_disabled:true,edge_drag:true }
+        let app = PanelStudy { modal:true,geometry:.Some(style) }
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,panel_packet(),0)
+        let close = f.path(["open","header","close"])
+        let apply = f.path(["open","apply"])
+        assert (close != 0) == (placement == .Center)
+        assert f.focus == apply && !f.access.actionable(close) && f.drawers.is_empty()
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,50,27),mut out)
+        let x = if placement == .Right { 2.0f32 } else { 258.0f32 }
+        let _ = dispatch(mut app,mut f,preview_event(.Down,100,1,x,170.0),mut out)
+        let _ = dispatch(mut app,mut f,preview_event(.Up,150,1,x,170.0),mut out)
+        assert app.open
+        let _ = dispatch(mut app,mut f,preview_event(.Activate,200,apply),mut out)
+        assert app.open && app.presses == 3
+    }
+}
+
+test "drawer width cap and edge strip use independent viewport and pointer coordinates" {
+    for right in [false,true] {
+        let style = DialogStyle { placement:if right { .Right } else { .Left },width:300.0,
+            max_fraction:0.75,edge_width:12.0,edge_drag:true }
+        let app = PanelStudy { modal:true,geometry:.Some(style) }
+        let f = panel_frame()
+        draw_at(app,mut f,panel_packet(),0)
+        assert f.popup is .Some(p) && p.bounds.w == 195.0
+        draw_at(app,mut f,Packet { width:780.0,height:420.0 },100000000)
+        assert f.popup is .Some(p) && p.bounds.w == 300.0
+        app.open = false
+        let closed = panel_frame()
+        draw_at(app,mut closed,panel_packet(),0)
+        for inset in [13.0f32,12.0] {
+            let x = if right { 260.0-inset } else { inset }
+            let ms = if inset == 13.0 { 50u64 } else { 150u64 }
+            drawer_event(mut app,mut closed,.Down,x,ms)
+            assert (closed.drawer_grab.key != 0) == (inset == 12.0)
+            drawer_event(mut app,mut closed,.Up,x,ms+25)
+        }
+    }
+}
+
+test "unlocking a dialog preserves focus and ignores the held Escape repeat" {
+    for alert in [true,false] {
+        let style = DialogStyle { width:224.0,height:132.0,alert,close_disabled:true }
+        let app = PanelStudy { modal:true,geometry:.Some(style) }
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,panel_packet(),0)
+        let apply = f.path(["open","apply"])
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,50,27),mut out)
+        assert app.open && f.focus == apply
+        style.close_disabled = false
+        app.geometry = .Some(style)
+        draw_at(app,mut f,panel_packet(),100000000)
+        assert f.focus == apply && f.access.actionable(f.path(["open","header","close"]))
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27,delta:1.0 },time_ns:150000000 },mut out)
+        assert app.open
+        let _ = dispatch(mut app,mut f,preview_event(.KeyUp,200,27),mut out)
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,250,27),mut out)
+        assert !app.open
+    }
+}
+
+test "dialogs can keep their focus trap and scrim dismissal without claiming Escape" {
+    for alert in [false,true] {
+        let style = DialogStyle { width:224.0,height:132.0,alert,outside_dismiss:.Some(true),
+            close_on_escape:false,close_button:.Some(false) }
+        let app = PanelStudy { modal:true,geometry:.Some(style) }
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,panel_packet(),0)
+        let apply = f.path(["open","apply"])
+        assert f.focus == apply
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,50,9),mut out)
+        assert f.focus == f.path(["open","done"])
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,100,9),mut out)
+        assert f.focus == apply
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,150,27),mut out)
+        assert app.open && f.focus == apply
+        let _ = dispatch(mut app,mut f,preview_event(.Down,200,1,245.0,160.0),mut out)
+        assert !app.open
+    }
+}
+
+test "a drawer can require strict travel on both fast opening and fast dismissal" {
+    for open in [true,false] {
+        for distance in [100.0f32,101.0] {
+            let style = DialogStyle { placement:.Left,width:200.0,edge_drag:true,
+                fling:.{ velocity_threshold:0.0,fraction:0.5 } }
+            let app = PanelStudy { open,modal:true,geometry:.Some(style) }
+            let f = panel_frame()
+            draw_at(app,mut f,panel_packet(),0)
+            let start = if open { 154.0f32 } else { 4.0f32 }
+            let end = if open { start-distance } else { start+8.0+distance }
+            drawer_event(mut app,mut f,.Down,start,100)
+            drawer_event(mut app,mut f,.Move,end,116)
+            drawer_event(mut app,mut f,.Up,end,132)
+            assert app.open == (open != (distance > 100.0))
+        }
+    }
+}
+
+test "modal focus returns to a chosen background key only while it stays enabled" {
+    for (placement,alert) in [(DialogPlacement.Center,false),(.Center,true),(.Left,false),(.Right,false)] {
+        for disable in [false,true] {
+            let app = PanelStudy { modal:true,open:false,placement,alert }
+            let f = panel_frame()
+            let out = Commands.new()
+            draw_at(app,mut f,panel_packet(),0)
+            let target = if disable { f.path(["open"]) } else { f.path(["other"]) }
+            app.geometry = .Some(DialogStyle { placement,alert,width:200.0,height:132.0,focus_return:target })
+            app.open = true
+            draw_at(app,mut f,panel_packet(),50000000)
+            draw_at(app,mut f,panel_packet(),750000000)
+            assert f.popup is .Some(layer) && layer.restore == target
+            let _ = dispatch(mut app,mut f,preview_event(.KeyDown,800,27),mut out)
+            assert !app.open
+            app.disabled = disable
+            draw_at(app,mut f,panel_packet(),850000000)
+            assert f.focus == (if disable { 0u64 } else { target })
+            assert f.pointer_focus == 0 && app.presses == 0
+        }
+    }
+}
+
+test "locking a reduced motion drawer during a pull clears displacement before release" {
+    let style = DialogStyle { placement:.Left,width:200.0,edge_drag:true }
+    let app = PanelStudy { modal:true,geometry:.Some(style) }
+    let f = panel_frame()
+    f.set_reduced_motion(true)
+    draw_at(app,mut f,panel_packet(),0)
+    drawer_event(mut app,mut f,.Down,154.0,100)
+    drawer_event(mut app,mut f,.Move,54.0,150)
+    assert f.drawer_grab.active && f.popup is .Some(p) && p.bounds.w == 100.0
+    style.close_disabled = true
+    app.geometry = .Some(style)
+    draw_at(app,mut f,panel_packet(),200000000)
+    assert !f.drawer_grab.active && f.popup is .Some(p) && p.bounds.w == 200.0
+    drawer_event(mut app,mut f,.Up,54.0,250)
+    assert app.open && app.presses == 0 && f.pressed == 0
+}
+
+test "keyboard and desktop transitions consume the interrupted sheet release once" {
+    for keyboard in [false,true] {
+        let app = SheetStudy { panel:Sheet.new(true) }
+        let f = panel_frame()
+        f.set_reduced_motion(true)
+        draw_at(app,mut f,sheet_packet(),0)
+        let _ = app.panel.handle(preview_event(.Down,10,1,180.0,222.0),f,["inspect"])
+        assert app.panel.handle(preview_event(.Move,30,0,180.0,312.0),f,["inspect"])
+        if keyboard { app.panel.keyboard_inset = 420.0 }
+        let width = if keyboard { 360.0f32 } else { 780.0f32 }
+        draw_at(app,mut f,sheet_packet(width),40000000)
+        let release = preview_event(.Up,50,1,180.0,312.0)
+        assert app.panel.handle(release,f,["inspect"])
+        assert app.panel.open && !app.panel.large && app.panel.drag.is_none() && !app.panel.swallow
+        assert !app.panel.handle(release,f,["inspect"])
+        app.panel.keyboard_inset = 0.0
+        draw_at(app,mut f,sheet_packet(),60000000)
+        assert f.popup is .Some(layer) && layer.bounds.y == 210.0
+    }
+}
+
+test "a sheet detent change cancels the old pull when keyboard clearance makes both heights equal" {
+    let app = SheetStudy { panel:Sheet.new(true) }
+    let f = panel_frame()
+    f.set_reduced_motion(true)
+    app.panel.keyboard_inset = 220.0
+    draw_at(app,mut f,sheet_packet(),0)
+    assert f.popup is .Some(layer) && layer.bounds.y == 12.0 && layer.bounds.h == 188.0
+    let _ = app.panel.handle(preview_event(.Down,10,1,180.0,24.0),f,["inspect"])
+    assert app.panel.handle(preview_event(.Move,30,0,180.0,124.0),f,["inspect"])
+    app.panel.large = true
+    draw_at(app,mut f,sheet_packet(),40000000)
+    assert f.popup is .Some(layer) && layer.bounds.y == 12.0
+    assert app.panel.handle(preview_event(.Up,50,1,180.0,124.0),f,["inspect"])
+    assert app.panel.open && app.panel.large && app.panel.drag.is_none()
+    app.panel.keyboard_inset = 0.0
+    draw_at(app,mut f,sheet_packet(),60000000)
+    assert f.popup is .Some(layer) && (layer.bounds.h-386.4).abs() < 0.01
+}
+
+test "a duplicate Down cannot restart an armed or active drawer edge swipe" {
+    for active in [false,true] {
+        let app = PanelStudy { modal:true,open:false,placement:.Left }
+        let f = panel_frame()
+        draw_at(app,mut f,panel_packet(),0)
+        drawer_event(mut app,mut f,.Down,4.0,100)
+        if active { drawer_event(mut app,mut f,.Move,64.0,125) }
+        drawer_event(mut app,mut f,.Down,100.0,150)
+        drawer_event(mut app,mut f,.Move,112.0,200)
+        assert f.drawer_grab.active && f.drawer_grab.distance == 100.0
+        drawer_event(mut app,mut f,.Up,112.0,250)
+        assert app.open && app.presses == 0 && !f.drawer_grab.active
+    }
+}
+
+test "a closed dialog or drawer never redirects focus to a vanished return key" {
+    for placement in [DialogPlacement.Center,.Left,.Right] {
+        let app = PanelStudy { modal:true,open:false,placement }
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,panel_packet(),0)
+        let target = f.path(["other"])
+        app.geometry = .Some(DialogStyle { placement,width:200.0,height:132.0,focus_return:target })
+        app.open = true
+        draw_at(app,mut f,panel_packet(),50000000)
+        draw_at(app,mut f,panel_packet(),750000000)
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,800,27),mut out)
+        assert !app.open
+        f.begin_at(panel_packet(),850000000)
+        assert f.show_actions<u64>(button("open","Open",1u64).size(80.0,28.0))
+        f.commit()
+        assert f.popup_trigger() == 0 && !f.access.contains(target)
+        assert f.focus == 0 && !f.access.focused && f.pointer_focus == 0
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,900,13),mut out)
+        assert !app.open && app.presses == 0
+    }
+}
+
+test "a named modal focus return follows a rebound action without reviving its previous key" {
+    for placement in [DialogPlacement.Center,.Left,.Right] {
+        let app = PanelStudy { modal:true,open:false,placement }
+        let f = panel_frame()
+        let out = Commands.new()
+        draw_at(app,mut f,panel_packet(),0)
+        let target = f.path(["other"])
+        app.geometry = .Some(DialogStyle { placement,width:200.0,height:132.0,focus_return:target })
+        app.open = true
+        draw_at(app,mut f,panel_packet(),50000000)
+        draw_at(app,mut f,panel_packet(),750000000)
+        let _ = dispatch(mut app,mut f,preview_event(.KeyDown,800,27),mut out)
+        assert !app.open
+        f.begin_at(panel_packet(),850000000)
+        assert f.show_actions<u64>(row().child(button("open","Open",1u64).size(80.0,28.0))
+            .child(button("other","Other",8u64).size(80.0,28.0)))
+        f.commit()
+        let current = f.path(["other"])
+        assert current != target && current != 0 && f.focus == current
+        assert f.access.find(current,.Button,.{ focused:true }).is_some()
+        let _ = dispatch(mut app,mut f,preview_event(.Activate,900,target),mut out)
+        assert app.presses == 0 && !app.open
+    }
+}

@@ -35,6 +35,18 @@ priv enum ControlMode { Default, Capture, Pad, FocusablePad, PadDigit, PadUtilit
 priv enum Packing { Wrap(RowJustify), Grid(f32), WindowToolbar }
 
 @derive(Copy)
+priv enum ElInset { Auto, Fixed(f32), Fraction(f32) }
+
+@derive(Copy)
+priv struct ElInsets {
+    priv left: ElInset = .Auto
+    priv top: ElInset = .Auto
+    priv right: ElInset = .Auto
+    priv bottom: ElInset = .Auto
+    priv content_origin: bool = false
+}
+
+@derive(Copy)
 priv struct RowFraction {
     priv part: f32
     priv minimum: f32
@@ -58,6 +70,16 @@ pub struct Presence {
     pub restore: str = ""
     /// Return focus to an identified control outside the local scope.
     pub restore_id: str = ""
+}
+
+// Share the inline storage of mutually exclusive custom paint layers.
+priv enum ElDrawing {
+    None
+    Loading(LoadingPaint)
+    Chart(Vec<ChartMark>)
+    ChartContainer
+    ChartAxis
+    ChartBand(u64)
 }
 
 /// A measured paint layer. Any layer can receive a key, styling and input.
@@ -90,9 +112,8 @@ pub struct El {
     priv value: str = ""
     priv skip_tab: bool = false
     priv inset_focus: bool = false
-    priv grip_travel: Option<f32> = .None
     priv accordion_part: AccordionPart = .None
-    priv loading: Option<LoadingPaint> = .None
+    priv drawing: ElDrawing = .None
     priv group_state: AccessibleState = .{}
     priv decorative_label: bool = false
     priv name: str = ""
@@ -104,6 +125,7 @@ pub struct El {
     priv width: f32 = -1.0
     priv fraction: Option<RowFraction> = .None
     priv height: f32 = -1.0
+    priv height_cap: f32 = 0.0
     priv aspect: Option<f32> = .None
     priv font_floor: Option<f32> = .None
     priv natural_w: f32 = 0.0
@@ -112,7 +134,7 @@ pub struct El {
     priv spacing: f32 = 0.0
     priv px: f32 = 0.0
     priv py: f32 = 0.0
-    priv pin: Option<Point> = .None
+    priv anchors: Option<ElInsets> = .None
     priv horizontal: Alignment = .Start
     priv vertical: Alignment = .Center
     priv stretch: bool = true
@@ -149,7 +171,15 @@ pub struct El {
     priv guard_input: bool = false
     priv presence: Option<Presence> = .None
     priv viewport: Option<Scroll> = .None
-    priv sticky_inset: Option<f32> = .None
+    priv key_steps: KeyScroll = .{}
+    priv exclude_anchor: bool = false
+    priv snap_type: ScrollSnapType = .None
+    priv snap_align: ScrollSnapAlign = .None
+    priv snap_stop: ScrollSnapStop = .Normal
+    priv stuck_shadows: Vec<BoxShadow> = []
+    priv stuck_span: f32 = 0.0
+    priv sticky_child: Option<u64> = .None
+    priv sticky_inset: Option<StickyY> = .None
     priv row_layout: RowLayout = .Natural
     priv open: bool = true
     priv entering: bool = false
@@ -161,6 +191,9 @@ pub struct El {
     priv revision: Option<u64> = .None
     priv cancel_held: bool = false
     priv caption: str = ""
+    priv link_underline: LinkUnderline = .Hover
+    priv link_variant: LinkVariant = .Accent
+    priv return_activates: Option<bool> = .None
     priv selects: Option<bool> = .None
     priv keeps_selection: bool = false
     priv marks: Vec<TextMark> = []
@@ -265,7 +298,69 @@ pub fn El.pad(move e: El, all: f32) -> El { e.px = all; e.py = all; move e }
 /// Inset content by x DIPs on both horizontal sides and y DIPs on both vertical sides.
 pub fn El.padding(move e: El, x: f32, y: f32) -> El { e.px = x; e.py = y; move e }
 /// Pin the child relative to the padded parent origin in DIPs. Exclude it from flow and parent measurement.
-pub fn El.absolute(move e: El, x: f32, y: f32) -> El { e.pin = .Some(Point { x,y }); move e }
+pub fn El.absolute(move e: El, x: f32, y: f32) -> El {
+    e.anchors = .Some(ElInsets { left: .Fixed(x),top: .Fixed(y),content_origin: true })
+    move e
+}
+
+priv fn el_inset(value: Option<f32>, fraction: bool) -> ElInset {
+    if value is .Some(v) {
+        if !fraction { return .Fixed(v) }
+        return .Fraction(if v.is_finite() && v != 0.0 { v } else { 0.0 })
+    }
+    .Auto
+}
+
+/// Pin edges to the parent's padding box in DIPs. Opposite edges stretch an auto size.
+pub fn El.pin(move e: El, left: Option<f32>, top: Option<f32>, right: Option<f32>, bottom: Option<f32>) -> El {
+    e.anchors = .Some(ElInsets { left: el_inset(left,false),top: el_inset(top,false),
+        right: el_inset(right,false),bottom: el_inset(bottom,false) })
+    move e
+}
+
+/// Fractional edge pins allow negative overhang. Non-finite fractions become zero.
+pub fn El.pin_frac(move e: El, left: Option<f32>, top: Option<f32>, right: Option<f32>, bottom: Option<f32>) -> El {
+    e.anchors = .Some(ElInsets { left: el_inset(left,true),top: el_inset(top,true),
+        right: el_inset(right,true),bottom: el_inset(bottom,true) })
+    move e
+}
+
+/// Position out of flow at fractions of the parent's padding box.
+pub fn El.absolute_frac(move e: El, left: f32, top: f32) -> El {
+    e.pin_frac(.Some(left),.Some(top),.None,.None)
+}
+/// Set the fractional left inset while preserving the other three edges.
+pub fn El.left_frac(move e: El, part: f32) -> El {
+    let pins = e.anchors ?? ElInsets {}
+    pins.content_origin = false
+    pins.left = el_inset(.Some(part),true)
+    e.anchors = .Some(pins)
+    move e
+}
+/// Set the fractional top inset while preserving the other three edges.
+pub fn El.top_frac(move e: El, part: f32) -> El {
+    let pins = e.anchors ?? ElInsets {}
+    pins.content_origin = false
+    pins.top = el_inset(.Some(part),true)
+    e.anchors = .Some(pins)
+    move e
+}
+/// Set the fractional right inset while preserving the other three edges.
+pub fn El.right_frac(move e: El, part: f32) -> El {
+    let pins = e.anchors ?? ElInsets {}
+    pins.content_origin = false
+    pins.right = el_inset(.Some(part),true)
+    e.anchors = .Some(pins)
+    move e
+}
+/// Set the fractional bottom inset while preserving the other three edges.
+pub fn El.bottom_frac(move e: El, part: f32) -> El {
+    let pins = e.anchors ?? ElInsets {}
+    pins.content_origin = false
+    pins.bottom = el_inset(.Some(part),true)
+    e.anchors = .Some(pins)
+    move e
+}
 /// Center children and caption on both axes. Turn off automatic child stretching.
 pub fn El.center(move e: El) -> El { e.horizontal = .Center; e.vertical = .Center; e.stretch = false; move e }
 /// Align children and caption horizontally and vertically. Turn off automatic child stretching.
@@ -352,7 +447,18 @@ pub fn El.long_press<T: std.Json>(move e: El, message: T, delay_ms: u32 = 500) -
     move e
 }
 /// Expose an on_press layer as a checkbox with this state. Update the value and artwork from app state on activation.
-pub fn El.checked(move e: El, on: bool) -> El { e.check = .Some(on); move e }
+/// Mixed takes precedence over the binary state on a checkbox. Switches remain binary.
+pub fn El.checked(move e: El, on: bool, mixed: bool = false) -> El {
+    e.check = .Some(on)
+    e.group_state.mixed = mixed
+    move e
+}
+/// Allow Enter in addition to Space on a checkbox, or turn Enter off on a switch.
+pub fn El.press_on_return(move e: El, enabled: bool = true) -> El {
+    if e.intrinsic { restyle(mut e) { mut s => s.press_on_return = .Some(enabled) } }
+    else { e.return_activates = .Some(enabled) }
+    move e
+}
 /// Expose selection on a button. Style its selected appearance from app state.
 pub fn El.selected(move e: El, on: bool) -> El {
     if e.intrinsic { restyle(mut e) { mut s => s.selected = on } }

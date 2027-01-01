@@ -8,6 +8,18 @@ namespace salty
 pub struct HoverCard {
     pub open: bool = false
     pub style: PopoverStyle = .{ padding:4.0,pass_through:true }
+    /// Describe the trigger with the label of the mounted preview.
+    pub described_by: bool = true
+    /// Content width limits in DIPs. A positive style.width overrides both.
+    pub min_width: f32 = 200.0
+    pub max_width: f32 = 320.0
+    /// Reenter within this many milliseconds of a natural close to skip the open delay.
+    pub skip_ms: u32 = 0
+    /// Keep the card open while the pointer is over its surface.
+    pub interactive: bool = true
+    /// Dismiss on trigger activation without consuming its action.
+    pub dismiss_on_press: bool = false
+    priv last_closed: Option<u64> = .None
     priv timed: bool = false
     priv timer: u64
     priv open_ms: u32
@@ -30,12 +42,14 @@ pub fn HoverCard.new(timer: u64, open_ms: u32 = 300, close_ms: u32 = 200, on_foc
 /// Its children share the trigger's path and the ordinary page Tab order.
 pub fn Frame.hover_card_actions<T: std.Json>(mut f: Frame, trigger: [str], card: HoverCard,
     label: str, move body: El, theme: WidgetTheme = .{}) -> bool {
-    present_popover<T>(mut f,trigger,card.open,label,move body,theme,card.style,true,card.timed)
+    present_popover<T>(mut f,trigger,card.open,label,move body,theme,card.style,true,card.timed,
+        card.min_width,card.max_width,card.described_by)
 }
 
 /// Close from an action in the card. A pointer still on the trigger must
 /// leave and reenter before it can start another delay.
 pub fn HoverCard.dismiss(mut card: HoverCard) {
+    card.last_closed = .None
     card.open = false
     card.timed = false
     card.over_body = false
@@ -70,7 +84,13 @@ pub fn HoverCard.handle(mut card: HoverCard, e: Event, f: Frame, trigger: [str],
     card.trigger = key
     // Another event may arrive between logical dismissal and the next paint.
     if !card.open && e.kind == .Activate && hover_body(f,key,e.data.key) { return true }
-    if popup_key(f,e,27) && (card.open || card.due.is_some()) {
+    if card.dismiss_on_press && e.kind == .Activate && e.data.key == key {
+        card.dismiss()
+        return false
+    }
+    if card.style.close_on_escape && popup_key(f,e,27) {
+        card.last_closed = .None
+        if !card.open && card.due.is_none() { return false }
         card.dismiss()
         return true
     }
@@ -90,7 +110,8 @@ pub fn HoverCard.handle(mut card: HoverCard, e: Event, f: Frame, trigger: [str],
     let focus = card.on_focus && f.focus == key
     let entered = focus && !card.focus_trigger
     card.focus_trigger = focus
-    let active = card.over_trigger || card.over_body || focus || card.on_focus && card.open && hover_body(f,key,f.focus)
+    let active = card.over_trigger || card.interactive && card.over_body || focus ||
+        card.on_focus && card.open && hover_body(f,key,f.focus)
     if entered {
         card.open = true
         card.timed = false
@@ -99,7 +120,10 @@ pub fn HoverCard.handle(mut card: HoverCard, e: Event, f: Frame, trigger: [str],
         card.due = .None
     } else if card.due.is_some() || card.open || !before && card.over_trigger {
         let delay = if card.open { card.close_ms } else { card.open_ms }
-        if delay == 0 {
+        let warm = !card.open && !before && card.over_trigger && card.skip_ms > 0 &&
+            card.last_closed is .Some(at) && e.time_ns >= at && e.time_ns-at <= card.skip_ms.to_u64()*1000000
+        if delay == 0 || warm {
+            card.due = .None
             card.open = !card.open
             card.timed = false
         } else if card.due.is_none() {
@@ -116,5 +140,6 @@ pub fn HoverCard.handle(mut card: HoverCard, e: Event, f: Frame, trigger: [str],
             }
         }
     }
+    if was_open && !card.open { card.last_closed = .Some(e.time_ns) }
     card.open != was_open && e.kind != .Up
 }

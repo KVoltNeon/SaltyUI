@@ -94,6 +94,10 @@ test "reorder a dedicated handle past two row midpoints and stop scrolling at re
     assert p.sort.auto_scroll(f.bounds,0.0,0.0,300.0,0.016).is_none()
     assert p.sort.auto_scroll(f.bounds,210.0,50.0,300.0,1.0) == .Some(80.0)
     assert p.sort.auto_scroll(f.bounds,210.0,295.0,300.0,0.05) == .Some(300.0)
+    assert p.sort.auto_scroll(f.bounds,0.0,340.0,300.0,0.05) == .Some(270.0)
+    assert p.sort.auto_scroll(f.bounds,210.0,340.0,300.0,0.05).is_none()
+    assert p.sort.auto_scroll(f.bounds,210.0,-10.0,300.0,0.05) == .Some(30.0)
+    assert p.sort.auto_scroll(f.bounds,210.0,0.0,std.f32.EPSILON,0.05).is_none()
     sort_event(mut p,mut f,.Up,1,110.0)
     assert p.ids[2] == 1 && p.ids[0] == 2 && p.ids[3] == 4
     assert p.sort.auto_scroll(f.bounds,210.0,50.0,300.0,0.016).is_none()
@@ -108,6 +112,39 @@ test "space and enter lift and drop, escape restores order and focus follows sta
     assert f.has_focus(f.identified("handle-2"))
     for k in [13u64,36,27] { sort_event(mut p,mut f,.KeyDown,k) }
     assert p.ids[3] == 2 && p.sort.indicator(sort_groups(p,f)).is_none()
+}
+
+test "keyboard announcements retain the lifted label and count the receiving group" {
+    let p = SortCase {}
+    let f = sort_frame(p)
+    let groups = sort_groups(p,f)
+    groups[0].label = " Inbox "
+    groups.push(.{ id:2,bounds:Rect.new(0.0,160.0,200.0,40.0),rows:[],label:"Later",collapsed_count:.Some(7) })
+    f.focus = f.identified("handle-4")
+    let lift = Event { kind:.KeyDown,data:.{ key:32 } }
+    let next = Event { kind:.KeyDown,data:.{ key:40 } }
+    assert p.sort.last_announcement().is_none()
+    assert p.sort.handle(lift,f,groups,"Report") == .Changed
+    assert p.sort.last_announcement() == .Some("Picked up Report in Inbox, position 4 of 4. Use arrow keys to move, Space or Enter to drop, Escape to cancel.")
+    assert p.sort.handle(next,f,groups) == .Changed
+    assert p.sort.last_announcement() == .Some("Moved Report to position 8 of 8 in Later.")
+    assert p.sort.cancel() == .Changed
+    assert p.sort.last_announcement() == .Some("Reorder cancelled. Report restored to position 4 of 4 in 1.")
+    for escape in [true,false] {
+        groups[0].label = "Inbox"
+        assert p.sort.handle(lift,f,groups,"Report") == .Changed
+        assert p.sort.handle(next,f,groups) == .Changed
+        groups[0].label = "Renamed"
+        groups[1].locked = !escape
+        let key = if escape { 27u64 } else { 13u64 }
+        assert p.sort.handle(.{ kind:.KeyDown,data:.{ key } },f,groups) == .Changed
+        assert p.sort.last_announcement() == .Some("Reorder cancelled. Report restored to position 4 of 4 in Renamed.")
+        groups[1].locked = false
+    }
+    assert p.sort.handle(lift,f,groups,"Report") == .Changed
+    assert p.sort.handle(next,f,groups) == .Changed
+    assert p.sort.handle(lift,f,groups) is .Move(_)
+    assert p.sort.last_announcement() == .Some("Dropped Report at position 8 of 8 in Later.")
 }
 
 test "locking the origin during a drag prevents the pending release" {
@@ -145,6 +182,32 @@ test "moving into an empty list skips locked groups and rejects a late lock" {
     assert p.sort.handle(drop,f,groups) == .Move(.{ handle:id,group:3,index:0 })
 }
 
+test "a collapsed header has one append slot for keyboard and pointer moves" {
+    let p = SortCase {}
+    let f = sort_frame(p)
+    let groups = sort_groups(p,f)
+    groups.push(.{ id:2,bounds:Rect.new(0.0,160.0,200.0,20.0),rows:[],collapsed_count:.Some(7) })
+    groups.push(.{ id:3,bounds:Rect.new(0.0,180.0,200.0,20.0),rows:[] })
+    let id = f.identified("handle-4")
+    f.focus = id
+    let line = Rect.new(0.0,159.0,200.0,2.0)
+    for key in [32u64,40] { assert p.sort.handle(.{ kind:.KeyDown,data:.{ key } },f,groups) == .Changed }
+    assert p.sort.indicator(groups) == .Some(line)
+    assert p.sort.handle(.{ kind:.KeyDown,data:.{ key:38 } },f,groups) == .Changed
+    assert p.sort.indicator(groups).is_none()
+    for key in [35u64,38] { assert p.sort.handle(.{ kind:.KeyDown,data:.{ key } },f,groups) == .Changed }
+    assert p.sort.indicator(groups) == .Some(line)
+    assert p.sort.handle(.{ kind:.KeyDown,data:.{ key:13 } },f,groups) == .Move(.{ handle:id,group:2,index:7 })
+    f.pressed = id
+    assert p.sort.handle(.{ kind:.Down,data:.{ key:1,x:10.0,y:135.0 } },f,groups) == .Changed
+    // The shared edge belongs to both the expanded body and the header.
+    assert p.sort.handle(.{ kind:.Move,data:.{ x:10.0,y:160.0 } },f,groups) == .Changed
+    assert p.sort.indicator(groups) == .Some(line)
+    f.pressed = 0
+    f.releasing = id
+    assert p.sort.handle(.{ kind:.Up,data:.{ key:1,x:10.0,y:160.0 } },f,groups) == .Move(.{ handle:id,group:2,index:7 })
+}
+
 test "tab away cancels a lift and alt down moves the newly focused row" {
     let p = SortCase {}
     let f = sort_frame(p)
@@ -165,6 +228,23 @@ test "invalid release and interruption cancel without moving or retaining the in
         sort_event(mut p,mut f,kind,if kind == .KeyDown { 27 } else { 1 },std.f32.NAN)
         sort_event(mut p,mut f,.Up,1,145.0)
         assert p.ids[0] == 1 && p.sort.indicator(sort_groups(p,f)).is_none()
+    }
+}
+
+test "cross axis drift hides the target and reentry at the boundary restores it" {
+    for reenter in [false,true] {
+        let p = SortCase { sort:Sortable.new().cancel_outside_cross(30.0) }
+        let f = sort_frame(p)
+        sort_event(mut p,mut f,.Down,1)
+        sort_event(mut p,mut f,.Move,0,145.0,41.0)
+        assert p.sort.indicator(sort_groups(p,f)).is_none()
+        assert p.sort.auto_scroll(f.bounds,195.0,0.0,300.0,0.05).is_none()
+        if reenter {
+            sort_event(mut p,mut f,.Move,0,145.0,40.0)
+            assert p.sort.indicator(sort_groups(p,f)).is_some()
+        }
+        sort_event(mut p,mut f,.Up,1,145.0,if reenter { 40.0 } else { 41.0 })
+        if reenter { assert p.ids[3] == 1 } else { assert p.ids[0] == 1 }
     }
 }
 
@@ -558,6 +638,23 @@ test "pointer capture on a sortable button consumes Enter and Space without acti
     sort_button_event(mut p,mut f,.KeyDown,32)
     sort_button_event(mut p,mut f,.Up,1,70.0)
     assert p.fallback == 0 && p.moves == 1 && p.ordinary == 0
+}
+
+test "explicit cancellation swallows the captured click and permits a fresh keyboard lift" {
+    let p = SortButtons {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,100.0,120.0))
+    f.focused = true
+    draw_at(p,mut f,.{ width:100.0,height:120.0 },1)
+    sort_button_event(mut p,mut f,.Down,1)
+    sort_button_event(mut p,mut f,.Move,0,70.0)
+    assert p.sort.cancel() == .Changed
+    assert p.sort.cancel() == .Ignored
+    sort_button_event(mut p,mut f,.Up,1)
+    assert p.moves == 0 && p.fallback == 0
+    for key in [32u64,40] { sort_button_event(mut p,mut f,.KeyDown,key) }
+    assert p.sort.cancel() == .Changed
+    for key in [32u64,40,13] { sort_button_event(mut p,mut f,.KeyDown,key) }
+    assert p.moves == 1 && p.fallback == 0
 }
 
 test "press on another sortable button cancels a keyboard lift without leaking a click" {

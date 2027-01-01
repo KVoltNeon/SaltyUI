@@ -47,7 +47,7 @@ priv fn measure_key(f: Frame, parent: Option<u64>, v: View) -> Option<u64> {
     let .Some(id) = parent else { return .None }
     if !(v.kind is .Reveal { .. } | .Stack | .Column | .Row | .Grid { .. }) { return .None }
     let slot = if v.explicit_id { "@${v.logical}" } else { "#$id/${v.name}" }
-    .Some(f.ids.keys.get(identity_token(slot,view_role(v),v.message)) ?? 0)
+    .Some(prior_identity(f,identity_token(slot,view_role(v),v.message)))
 }
 
 priv fn track_progress(mut f: Frame, parent: Option<u64>, child: View, widget: WidgetStyle) -> f32 {
@@ -91,7 +91,7 @@ priv fn flex_tracks(mut f: Frame, v: View, key: Option<u64>, bounds: Rect, widge
         let track = if progress <= 0.0 {
             FlexItem.fixed(0.0)
         } else if s.length >= 0.0 {
-            FlexItem.fixed(s.length * progress)
+            FlexItem.fixed(resolved_length(s) * progress)
         } else if !row && child.kind is .Segments | .RadioGroup(_) | .Toolbar | .Stack | .Grid { .. } | .Actions | .Reveal { .. } {
             let size = child_height(mut f, child, bounds.w, widget, weight, measure_key(f,key,child))
             FlexItem.fixed(size * progress)
@@ -101,13 +101,10 @@ priv fn flex_tracks(mut f: Frame, v: View, key: Option<u64>, bounds: Rect, widge
         offsets.push(spacing)
         tracks.push(track)
     }
-    let extent = if row { bounds.w } else { bounds.h }
-    if spacing > extent && spacing > 0.0 {
-        for offset in mut offsets { offset *= extent / spacing }
-        spacing = extent
-    }
+    // A gap is fixed even when it overflows. Only tracks can shrink.
     let available = bounds
-    if row { available.w -= spacing } else { available.h -= spacing }
+    if row { available.w = std.num.max(0.0,bounds.w-spacing) }
+    else { available.h = std.num.max(0.0,bounds.h-spacing) }
     let boxes = if row { flex_row(available,0.0,tracks) } else { flex_column(available,0.0,tracks) }
     for i in 0..boxes.len() {
         if row { boxes[i].x += offsets[i] } else { boxes[i].y += offsets[i] }
@@ -139,7 +136,7 @@ priv fn content_rows(mut f: Frame, v: View, area: Rect, widget: WidgetStyle, wei
             let child = v.children[i]
             let t = if v.kind is .Stack { track_progress(mut f,key,child,widget) } else { 1.0 }
             if t <= 0.0 { continue }
-            let size = if child.style.length >= 0.0 { child.style.length }
+            let size = if child.style.length >= 0.0 { resolved_length(child.style) }
                 else if v.kind is .Grid { .. } && child.kind is .Reveal(false) { 0.0 }
                 else { child_height(mut f, child, cell_width, widget, weight, measure_key(f,key,child)) }
             h = std.num.max(h, size * t)
@@ -158,15 +155,24 @@ priv fn content_rows(mut f: Frame, v: View, area: Rect, widget: WidgetStyle, wei
 
 priv fn control_height(v: View, t: WidgetTheme) -> f32 {
     if v.kind is .Badge { return badge_font(v,t).line_height }
+    if v.kind is .Slider { options, .. } { return options.size.height() }
+    if v.kind is .RangeSlider(_) { return range_options(v).size.height() }
     let height = t.height
-    if height <= 28.0 && (v.kind is .Button | .Icon | .Checkbox(_) | .Slider { .. } | .RangeSlider(_) || command_menu(v)) {
+    if height <= 28.0 && (v.kind is .Button | .Icon | .Checkbox(_) || command_menu(v)) {
         height = std.num.min(height,24.0)
     }
     std.num.max(height,t.size*1.5)
 }
 
-priv fn child_height(mut f: Frame, v: View, width: f32, inherited: WidgetStyle, weight: u32, key: Option<u64> = .None) -> f32 {
+priv fn child_height(mut f: Frame, v: View, width: f32, inherited: WidgetStyle, weight: u32,
+    key: Option<u64> = .None, in_row: bool = false) -> f32 {
     let s = v.style
+    // Row tracks already applied these main-axis limits to the width.
+    // Measure the cross axis independently, including wrapped text and padding.
+    if in_row {
+        s.min_size = Style {}.min_size
+        s.max_size = Style {}.max_size
+    }
     let widget = s.resolve(inherited)
     let t = widget.theme
     let font = if s.weight > 0 { s.weight } else { weight }
@@ -192,8 +198,8 @@ priv fn child_height(mut f: Frame, v: View, width: f32, inherited: WidgetStyle, 
             let child = v.children[i]
             let fixed = child.style.length >= 0.0 && child.kind is .Reveal { .. }
             if fixed && boxes[i].w <= 0.0 { continue }
-            let width = if fixed { child.style.length } else { boxes[i].w }
-            let size = child_height(mut f,child,width,widget,font,measure_key(f,key,child))
+            let width = if fixed { resolved_length(child.style) } else { boxes[i].w }
+            let size = child_height(mut f,child,width,widget,font,measure_key(f,key,child),true)
             h = std.num.max(h,size)
         }
     } else if v.kind is .Column {
@@ -202,7 +208,7 @@ priv fn child_height(mut f: Frame, v: View, width: f32, inherited: WidgetStyle, 
         for child in v.children {
             let progress = track_progress(mut f,key,child,widget)
             if progress <= 0.0 { continue }
-            let size = if child.style.length >= 0.0 { child.style.length }
+            let size = if child.style.length >= 0.0 { resolved_length(child.style) }
                 else { child_height(mut f,child,area.w,widget,font,measure_key(f,key,child)) }
             if size <= 0.0 { continue }
             h += track_spacing(mut occupied,progress,s.gap)
@@ -225,7 +231,7 @@ priv fn child_height(mut f: Frame, v: View, width: f32, inherited: WidgetStyle, 
         let child = v.children[0]
         let progress = track_progress(mut f,key,child,widget)
         if progress <= 0.0 { return 0.0 }
-        let size = if child.style.length >= 0.0 { child.style.length }
+        let size = if child.style.length >= 0.0 { resolved_length(child.style) }
             else { child_height(mut f, child, area.w, widget, font,measure_key(f,key,child)) }
         h = size * progress
     }
@@ -305,7 +311,7 @@ priv fn valid_actions(v: View) -> bool {
     let pending = 0u64
     for child in v.children {
         if !(child.kind is .Button | .VisualButton | .Icon) { return false }
-        if child.style.intent == .Primary { count += 1 }
+        if child.style.intent is .Primary | .Submit { count += 1 }
         if child.style.intent == .Loading { pending += 1 }
     }
     count == 1 || count == 0 && pending == 1
@@ -316,7 +322,7 @@ priv fn control_size(mut f: Frame, child: View, style: WidgetStyle, weight: u32)
     let resolved = s.resolve(style)
     let t = resolved.theme
     let h = control_height(child,t)
-    let w = s.length
+    let w = resolved_length(s)
     if child.field_data is .Some(field) && field.rows > 0 {
         if w < 0.0 { w = 280.0 }
         h = area_height(mut f,field,w,t.size)
@@ -333,7 +339,7 @@ priv fn control_size(mut f: Frame, child: View, style: WidgetStyle, weight: u32)
     } else if w < 0.0 {
         let bold = if s.weight > 0 { s.weight } else { weight }
         w = match child.kind {
-            .Button => f.label_width(child.caption, t.size, t.button_weight) + t.padding * 2.0 +
+            .Button => f.label_width(child.caption, t.size, button_caption_weight(resolved)) + t.padding * 2.0 +
                 (if !child.icon.present() { 0.0 } else { child.icon.diameter(t) + t.gap })
             .Icon => h
             .Text => {
@@ -349,9 +355,12 @@ priv fn control_size(mut f: Frame, child: View, style: WidgetStyle, weight: u32)
             .VisualButton | .Field | .Picker => if command_menu(child) {
                 f.label_width(child.caption,t.size,t.button_weight)+t.padding*2.0
             } else { f.label_width(child.caption,t.size,600).ceil() + t.padding * 2.0 + 30.0 }
-            .Checkbox(_) => if s.hide_label { h } else { f.label_width(child.caption, t.size, 400) + t.size + 15.0 }
-            .Switch(_) => if s.hide_label { switch_width(t) } else { f.label_width(child.caption,t.caption,400)+switch_width(t)+8.0 }
-            .Slider { .. } => 140.0
+            .Checkbox(_) => if s.hide_label { h } else { f.label_width(child.caption, t.size, 400) + t.size + 3.0 + checkbox_gap(resolved) }
+            .Switch(_) => {
+                let track = switch_width(t,s.web_switch)
+                if s.hide_label { track } else { f.label_width(child.caption,t.caption,400)+track+8.0 }
+            }
+            .Slider { .. } => 180.0
             .RangeSlider(_) => 180.0
             _ => t.gap
         }
@@ -386,9 +395,11 @@ pub fn View.picker(name: str, picker: Picker, label: str, search: str = "", styl
     picker_view(name,picker,label,search,style,picker.multiple)
 }
 
-priv fn picker_view(name: str, picker: Picker, label: str, search: str, style: Style, compact: bool) -> View {
+priv fn picker_view(name: str, picker: Picker, label: str, search: str, style: Style, compact: bool,
+    current_label: Option<str> = .None) -> View {
     let model = picker.clone()
     model.compact = compact
+    if !model.multiple { model.current_label = current_label.clone() }
     View { name: name.clone(), kind: .Picker, picker_data: .Some(move model),
         caption: label.clone(), placeholder: search.clone(), style }
 }

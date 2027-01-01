@@ -1,0 +1,317 @@
+namespace salty
+
+// Rune 4db55851 rune-gpu/backend and rune-staging/ring.
+// Copyright 2026 Anomaly, MIT, see NOTICE.md.
+@derive(Copy, Eq)
+pub enum GpuTarget { Windows, Linux, Android, Other }
+
+// The startup policy produces either all backends or a singleton.
+@derive(Copy, Eq)
+pub enum GpuBackendSet { All, Vulkan, Gl, Dx12, Metal, BrowserWebGpu, Noop }
+
+priv fn gpu_gl_override(value: str) -> bool {
+    let name = std.text.lower(value.trim())
+    name == "gl" || name == "gles"
+}
+
+pub fn gpu_active_backends(target: GpuTarget, value: str, gles: bool, test_gpu_noop: bool) -> GpuBackendSet {
+    // Direct builds bypass the legacy GL override, even on Android.
+    if !test_gpu_noop && (target == .Linux || target == .Android) { return .Vulkan }
+    if (target == .Android || (target == .Linux && gles)) && gpu_gl_override(value) { return .Gl }
+    if target == .Linux { return .Vulkan }
+    if target == .Windows { return .Dx12 }
+    .All
+}
+
+pub fn gpu_linux_lazy_gl_enabled_for(linux: bool, value: str) -> bool {
+    linux && !gpu_gl_override(value)
+}
+
+pub fn GpuBackendSet.single_backend_matches(expected: GpuBackendSet, adapter: GpuBackendSet) -> bool {
+    expected != .All && expected == adapter
+}
+
+@derive(Copy, Eq)
+pub enum StagingEffect { None, TrimToSmallActive, InvalidateAboveIdle }
+
+/// Normal staging ring policy. Zero means Burst, 600 means SmallActive.
+pub struct StagingRing {
+    priv quiet: u32 = 0
+}
+
+pub fn StagingRing.prefer_smallest(r: StagingRing) -> bool { r.quiet == 600 }
+
+pub fn StagingRing.keep_bytes(r: StagingRing) -> u64 {
+    if r.prefer_smallest() { 1572864 } else { 2097152 }
+}
+
+pub fn StagingRing.keep_chunk_max(r: StagingRing) -> u64 {
+    if r.prefer_smallest() { 524288 } else { 2097152 }
+}
+
+pub fn StagingRing.large_write(mut r: StagingRing) { r.quiet = 0 }
+
+/// Use the sum of payload bytes, excluding alignment padding.
+pub fn StagingRing.flush(mut r: StagingRing, uploaded_bytes: u64) -> StagingEffect {
+    if uploaded_bytes > 524288 {
+        r.large_write()
+    } else if !r.prefer_smallest() {
+        r.quiet += 1
+        if r.prefer_smallest() { return .TrimToSmallActive }
+    }
+    .None
+}
+
+/// Soft and full trims both invalidate pending returns above 128 KiB.
+pub fn StagingRing.trim(mut r: StagingRing) -> StagingEffect {
+    r.quiet = 600
+    .InvalidateAboveIdle
+}
+
+@derive(Copy, Eq)
+pub enum GpuBackend { Wgpu, Metal }
+
+/// Pass the compiled default when the application made no explicit choice.
+/// An unknown OS version leaves Metal eligible unless initialization failed.
+pub fn gpu_current_backend(value: str, chosen_or_default: GpuBackend, ios: bool,
+    os_major: Option<u32>, unavailable: bool) -> GpuBackend {
+    if unavailable || gpu_gl_override(value) || value == "wgpu" { return .Wgpu }
+    let floor: u32 = if ios { 16 } else { 13 }
+    if (os_major ?? floor) < floor { return .Wgpu }
+    if value == "metal" { return .Metal }
+    chosen_or_default
+}
+
+// Rune rune-staging/src/oversized.rs. Track separately from the normal ring.
+@derive(Copy, Eq)
+pub enum OversizedDisposition { OneShot, Recycle }
+
+pub struct OversizedPool {
+    priv seen: bool = false
+    priv pooled: bool = false
+    priv idle: u32 = 0
+}
+
+pub fn OversizedPool.accepts_returns(pool: OversizedPool) -> bool { pool.pooled }
+
+/// Call for each write above 2 MiB. Aligning to 64 KiB cannot cross
+/// the 20 MiB limit unless the payload already exceeds it.
+pub fn OversizedPool.write(mut pool: OversizedPool, bytes: u64) -> OversizedDisposition {
+    if bytes > 20971520 { return .OneShot }
+    pool.idle = 0
+    if !pool.seen {
+        pool.seen = true
+        return .OneShot
+    }
+    pool.pooled = true
+    .Recycle
+}
+
+/// True means evict the free list. A lone write expires without eviction.
+pub fn OversizedPool.flush(mut pool: OversizedPool, had_poolable_write: bool) -> bool {
+    if !pool.seen { return false }
+    if had_poolable_write {
+        pool.idle = 0
+        return false
+    }
+    pool.idle += 1
+    if pool.idle < 12 { return false }
+    let evict = pool.pooled
+    let _ = pool.trim()
+    evict
+}
+
+pub fn OversizedPool.trim(mut pool: OversizedPool) -> bool {
+    let active = pool.seen
+    pool.seen = false
+    pool.pooled = false
+    pool.idle = 0
+    active
+}
+
+/// Subtract after checking capacity to avoid overflow in twice the write size.
+pub fn oversized_fits_reusable(capacity: u64, bytes: u64) -> bool {
+    capacity >= bytes && capacity - bytes <= bytes
+}
+
+// Rune rune-staging/src/lib.rs stage and receive. The graphics owner retains
+// handles and passes free buffer capacities in oldest-to-newest order.
+pub fn OversizedPool.reuse_index(pool: OversizedPool, free: [u64], bytes: u64) -> Option<u64> {
+    if !pool.pooled || bytes <= 2097152 || bytes > 20971520 { return .None }
+    // rune_gpu::COPY_BUFFER_ALIGNMENT is four, including for the slack test.
+    let aligned = ((bytes+3)/4)*4
+    let best = std.u64.MAX
+    let index: Option<u64> = .None
+    for i in 0..free.len() {
+        if free[i] < best && oversized_fits_reusable(free[i],aligned) {
+            best = free[i]
+            index = .Some(i)
+        }
+    }
+    index
+}
+
+/// None rejects the incoming chunk. Otherwise retire this many oldest
+/// chunks before appending it to the two-entry, 20 MiB free list.
+pub fn OversizedPool.return_evictions(pool: OversizedPool, free: [u64], capacity: u64) -> Option<u64> {
+    if !pool.pooled || capacity <= 2097152 || capacity > 20971520 { return .None }
+    if free.len() > 0 && free[free.len()-1] <= 20971520-capacity {
+        return .Some(free.len()-1)
+    }
+    .Some(free.len())
+}
+
+/// Round the requested allocation to a 64 KiB boundary, rejecting overflow.
+pub fn oversized_alloc_size(bytes: u64) -> Option<u64> {
+    if bytes > std.u64.MAX-65535 { return .None }
+    .Some(((bytes+65535)/65536)*65536)
+}
+
+// Native ranking from rune-gpu/src/{fallback,pick,present_policy}.rs.
+@derive(Copy, Eq)
+pub enum GpuDeviceType { Integrated, Discrete, Virtual, Other, Cpu }
+
+@derive(Copy, Eq)
+pub enum GpuPowerPreference { None, LowPower, HighPerformance }
+
+pub struct GpuAdapterCandidate {
+    pub backend: GpuBackendSet
+    pub device_type: GpuDeviceType
+    pub usable: bool = true
+    pub name: str = ""
+    pub driver: str = ""
+    pub driver_info: str = ""
+    pub vendor: u32 = 0
+    pub device: u32 = 0
+}
+
+priv fn gpu_software_driver(value: str) -> bool {
+    if value.is_empty() { return false }
+    let text = std.text.lower(value)
+    for token in ["llvmpipe","lavapipe","softpipe","swrast","swiftshader",
+        "microsoft basic render driver","mesa offscreen","software rasterizer"] {
+        if text.contains(token) { return true }
+    }
+    false
+}
+
+pub fn GpuAdapterCandidate.is_software(info: GpuAdapterCandidate) -> bool {
+    info.device_type == .Cpu ||
+        (info.backend == .Dx12 && info.vendor == 0x1414 && info.device == 0x008c) ||
+        gpu_software_driver(info.name) || gpu_software_driver(info.driver)
+}
+
+priv fn gpu_nvk_word(value: str) -> bool {
+    let start = 0u64
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { continue }
+        if i-start == 3 && std.text.lower(value[start..i]) == "nvk" { return true }
+        start = i+1
+    }
+    value.len()-start == 3 && std.text.lower(value[start..]) == "nvk"
+}
+
+priv fn gpu_kepler_nvk(info: GpuAdapterCandidate) -> bool {
+    if info.backend != .Vulkan || info.vendor != 0x10de { return false }
+    let id = info.device
+    let kepler = (id >= 0x0fc0 && id <= 0x103f) || (id >= 0x1180 && id <= 0x11ff) ||
+        (id >= 0x1280 && id <= 0x12bf)
+    kepler && (std.text.lower(info.driver) == "nvk" || gpu_nvk_word(info.name) || gpu_nvk_word(info.driver_info))
+}
+
+priv fn gpu_device_rank(device: GpuDeviceType, power: GpuPowerPreference) -> u32 {
+    if power == .None { return 0 }
+    if device == .Cpu { return 4 }
+    if device == .Other { return 3 }
+    if device == .Virtual { return 2 }
+    if (power == .LowPower) == (device == .Integrated) { 0 } else { 1 }
+}
+
+/// Stable minimum of (hardware tier, backend, power rank, enumeration index).
+pub fn gpu_pick_best_adapter(power: GpuPowerPreference, adapters: [GpuAdapterCandidate]) -> Option<u64> {
+    let selected: Option<u64> = .None
+    let best = std.u32.MAX
+    for i in 0..adapters.len() {
+        let info = adapters[i]
+        if !info.usable || info.backend == .All { continue }
+        let tier: u32 = if info.is_software() { 2 } else if gpu_kepler_nvk(info) { 1 } else { 0 }
+        let backend: u32 = if info.backend == .Gl { 1 } else if info.backend == .Noop { 2 } else { 0 }
+        let rank = (tier*3+backend)*5+gpu_device_rank(info.device_type,power)
+        if rank < best {
+            best = rank
+            selected = .Some(i)
+        }
+    }
+    selected
+}
+
+// rune-staging/src/lib.rs and batch.rs. Track mapped uploads separately
+// from copies still waiting to be recorded into the caller's encoder.
+pub struct StagingBatch {
+    priv pending: u64 = 0
+    priv staged: u64 = 0
+    priv recorded: bool = false
+    priv copy_pending: bool = false
+    priv poolable: bool = false
+    priv normal: StagingRing = .{}
+    priv oversized: OversizedPool = .{}
+}
+
+@derive(Copy, Eq)
+pub struct StagingFlush {
+    pub uploaded_bytes: u64
+    pub normal_effect: StagingEffect
+    pub evict_oversized: bool
+}
+
+/// A queued texture-to-texture copy consumes no mapped upload bytes.
+/// Call only after the graphics owner has validated and queued the copy.
+pub fn StagingBatch.queue_texture_copy(mut batch: StagingBatch) {
+    batch.copy_pending = true
+}
+
+pub fn StagingBatch.busy(batch: StagingBatch) -> bool {
+    batch.copy_pending || batch.staged != 0
+}
+
+/// Ask before staging. A single write above the budget is allowed when the
+/// queue is empty. After submitting, recheck in case a callback staged data.
+pub fn StagingBatch.needs_auto_submit(batch: StagingBatch, bytes: u64) -> bool {
+    if batch.recorded || (batch.pending == 0 && !batch.copy_pending) { return false }
+    // The pending count and the budget are both four-byte aligned.
+    batch.pending.saturating_add(bytes) > 16777216
+}
+
+/// Account for a successful mapped write. None denotes a normal-ring write.
+pub fn StagingBatch.stage(mut batch: StagingBatch, bytes: u64) -> Option<OversizedDisposition> {
+    let aligned = (bytes.saturating_add(3)/4)*4
+    batch.pending = batch.pending.saturating_add(aligned)
+    batch.staged = batch.staged.saturating_add(aligned)
+    if aligned > 524288 { batch.normal.large_write() }
+    if aligned <= 2097152 { return .None }
+    if aligned <= 20971520 { batch.poolable = true }
+    .Some(batch.oversized.write(aligned))
+}
+
+/// Copies drain now, but the active chunks stay mapped through the next flush.
+pub fn StagingBatch.record(mut batch: StagingBatch) -> bool {
+    if batch.pending == 0 && !batch.copy_pending { return false }
+    batch.recorded = batch.staged != 0
+    batch.copy_pending = false
+    batch.pending = 0
+    true
+}
+
+pub fn StagingBatch.flush(mut batch: StagingBatch) -> StagingFlush {
+    let uploaded = batch.staged
+    let normal: StagingEffect = if uploaded == 0 && !batch.copy_pending { .None } else { batch.normal.flush(uploaded) }
+    let had_poolable = batch.poolable
+    let evict = batch.oversized.flush(had_poolable)
+    batch.recorded = false
+    batch.copy_pending = false
+    batch.pending = 0
+    batch.staged = 0
+    batch.poolable = false
+    StagingFlush { uploaded_bytes:uploaded,normal_effect:normal,evict_oversized:evict }
+}

@@ -27,23 +27,34 @@ priv fn padded_rows(first: u64, end: u64, count: u64, overscan: u64, offset: f64
 }
 
 /// Constant work independent of item count. Blank viewports materialize no rows.
-pub fn visible_rows(count: u64, row_height: f32, offset: f32, viewport: f32, overscan: u64) -> RowRange {
-    visible_rows_at(count, row_height, offset.to_f64(), viewport, overscan)
+pub fn visible_rows(count: u64, row_height: f32, offset: f32, viewport: f32, overscan: u64, gap: f32 = 0.0) -> RowRange {
+    visible_rows_at(count, row_height, offset.to_f64(), viewport, overscan, gap)
 }
 
 /// Preserve subpixel scroll offsets beyond the exact integer range of f32.
 /// Subtract the origin in f64 before projecting a row to the local viewport.
-pub fn visible_rows_at(count: u64, row_height: f32, offset: f64, viewport: f32, overscan: u64) -> RowRange {
+pub fn visible_rows_at(count: u64, row_height: f32, offset: f64, viewport: f32, overscan: u64, gap: f32 = 0.0) -> RowRange {
     let height = positive_size(row_height).to_f64()
     let extent = positive_size(viewport).to_f64()
     if count == 0 || height == 0.0 || extent == 0.0 {
         return RowRange { first: 0, end: 0, offset: 0.0, origin: 0.0 }
     }
-    let limit = std.num.max(0.0, count.to_f64() * height - extent)
+    // Rune virtual_list/window.rs uses row ends for the leading edge and
+    // row starts for the trailing edge. There is no gap after the final row.
+    let spacing = positive_size(gap).to_f64()
+    let stride = height + spacing
+    let limit = std.num.max(0.0, count.to_f64() * height + (count-1).to_f64()*spacing - extent)
     let top = if offset.is_finite() { std.num.clamp(offset, 0.0, limit) } else { 0.0 }
-    let first = row_index(std.f64.floor(top / height), count)
-    let end = row_index(std.f64.ceil((top + extent) / height), count)
-    padded_rows(first, end, count, overscan, top)
+    // Keep the viewport length and gap test local to the leading row.
+    // Adding a single DIP to a large document offset can round it away.
+    let slot = row_index(std.f64.floor(top / stride), count - 1)
+    if slot > 0 && slot.to_f64()*stride > top { slot -= 1 }
+    let local = std.num.max(0.0,top-slot.to_f64()*stride)
+    let end = slot + row_index(std.f64.ceil((local + extent) / stride), count-slot)
+    let first = if spacing > 0.0 && slot+1 < count && local >= height {
+        slot+1
+    } else { slot }
+    padded_rows(first, std.num.max(slot + 1, end), count, overscan, top)
 }
 
 /// Keep the inset box inside the parent even if padding consumes all space.
@@ -91,60 +102,86 @@ pub fn FlexItem.fixed(length: f32) -> FlexItem {
     FlexItem.new(length, 0.0, length, length)
 }
 
-priv fn flex_weight(item: FlexItem, size: f32, growing: bool) -> f64 {
-    if growing {
-        if size >= positive_size(item.max_size) { return 0.0 }
-        return positive_size(item.grow).to_f64()
-    }
-    if size <= positive_size(item.min_size) { return 0.0 }
-    positive_size(item.shrink).to_f64() * positive_size(item.basis).to_f64()
+@derive(Copy)
+priv struct FlexTarget {
+    priv size: f32
+    priv frozen: bool = false
+    priv violation: f64 = 0.0
 }
 
 priv fn flex_line(bounds: Rect, gap: f32, items: Vec<FlexItem>, vertical: bool) -> Vec<Rect> {
     let extent = positive_size(if vertical { bounds.h } else { bounds.w })
-    let spacing = track_gap(extent, items.len(), gap)
-    let sizes: Vec<f32> = []
-    let remaining = extent.to_f64()
+    let spacing = positive_size(gap)
+    let targets: Vec<FlexTarget> = []
+    let room = extent.to_f64()
+    let hypothetical: f64 = 0.0
     for i in 0..items.len() {
         let item = items[i]
         let lower = positive_size(item.min_size)
         let upper = std.num.max(lower, positive_size(item.max_size))
-        let value = std.num.clamp(positive_size(item.basis), lower, upper)
-        sizes.push(value)
-        remaining -= value.to_f64()
-        if i > 0 { remaining -= spacing.to_f64() }
+        let size = std.num.clamp(positive_size(item.basis), lower, upper)
+        targets.push(FlexTarget { size })
+        hypothetical += size.to_f64()
+        if i > 0 { room -= spacing.to_f64() }
     }
-    // Each constrained pass freezes at least one more item. Unconstrained
-    // allocations can leave a tiny rounding residual, so stop after such a pass.
-    let growing = remaining > 0.0
+    // Rune flexible.rs, CSS Flexbox 9.7. Hypothetical sizes select the
+    // direction. Unfrozen shares are always computed from the original bases.
+    let growing = room > hypothetical
+    let initial: f64 = 0.0
     for pass in 0..items.len() {
-        if remaining == 0.0 || (remaining > 0.0) != growing { break }
+        if room == hypothetical { break }
+        let remaining = room
+        let factors: f64 = 0.0
         let weights: f64 = 0.0
         for i in 0..items.len() {
-            weights += flex_weight(items[i], sizes[i], growing)
-        }
-        if weights == 0.0 { break }
-        let available = remaining
-        let frozen = false
-        for i in 0..items.len() {
             let item = items[i]
-            let old = sizes[i]
-            let weight = flex_weight(item, old, growing)
-            if weight > 0.0 {
-                let desired = old.to_f64() + available * (weight / weights)
-                let lower = positive_size(item.min_size)
-                let upper = std.num.max(lower, positive_size(item.max_size))
-                let value = std.num.clamp(desired, lower.to_f64(), upper.to_f64()).to_f32()
-                if value == lower || value == upper { frozen = true }
-                sizes[i] = value
-                remaining -= value.to_f64() - old.to_f64()
+            let basis = positive_size(item.basis)
+            let factor = positive_size(if growing { item.grow } else { item.shrink }).to_f64()
+            if pass == 0 {
+                let size = targets[i].size
+                targets[i].frozen = factor == 0.0 || (growing && basis > size) || (!growing && basis < size)
+            }
+            if targets[i].frozen {
+                remaining -= targets[i].size.to_f64()
+            } else {
+                remaining -= basis.to_f64()
+                factors += factor
+                weights += if growing { factor } else { factor * basis.to_f64() }
             }
         }
-        if !frozen { break }
+        if weights == 0.0 { break }
+        if pass == 0 { initial = remaining }
+        if factors < 1.0 {
+            let partial = initial * factors
+            remaining = if growing { std.num.min(partial,remaining) } else { std.num.max(partial,remaining) }
+        }
+        let total: f64 = 0.0
+        for i in 0..items.len() {
+            if targets[i].frozen { continue }
+            let item = items[i]
+            let basis = positive_size(item.basis).to_f64()
+            let weight = if growing { positive_size(item.grow).to_f64() }
+                else { positive_size(item.shrink).to_f64() * basis }
+            let desired = basis + remaining * (weight / weights)
+            let lower = positive_size(item.min_size).to_f64()
+            let upper = std.num.max(lower, positive_size(item.max_size).to_f64())
+            let value = std.num.clamp(desired, lower, upper)
+            targets[i].size = value.to_f32()
+            targets[i].violation = value - desired
+            total += value - desired
+        }
+        if total == 0.0 { break }
+        // Freeze only the violations on the side that needs redistribution.
+        for target in mut targets {
+            if (total > 0.0 && target.violation > 0.0) || (total < 0.0 && target.violation < 0.0) {
+                target.frozen = true
+            }
+        }
     }
     let rects: Vec<Rect> = []
     let cursor: f32 = 0.0
-    for size in sizes {
+    for target in targets {
+        let size = target.size
         if vertical {
             rects.push(Rect.new(bounds.x, bounds.y + cursor, positive_size(bounds.w), size))
         } else {

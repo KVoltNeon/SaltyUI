@@ -6,6 +6,7 @@ priv struct HintStudy {
     priv modal: bool = false
     priv activations: u64 = 0
     priv buttons: bool = false
+    priv held: bool = false
 }
 
 impl Application for HintStudy {
@@ -21,7 +22,8 @@ impl Application for HintStudy {
             let left = (key == 11) != app.shifted
             let rect = Rect.new(if left { 0.0 } else { 120.0 },0.0,40.0,38.0)
             let _ = f.icon_button(key,rect,"Pin","M1 4 L23 4")
-            f.tooltip(key,rect,"Pin preset")
+            if app.held && key == 11 { f.tooltip(key,rect,"Pin preset",.{},500,true) }
+            else { f.tooltip(key,rect,"Pin preset") }
             if f.hover == key { f.scene.fill(rect,0xdeadbeff,0.0) }
         }
         f.scene.fill(Rect.new(0.0,40.0,160.0,12.0),0x008800ff,0.0)
@@ -171,6 +173,8 @@ test "El tooltip preserves button names and updates icon and press hints without
             f.commit()
             let key = f.path(["pin"])
             assert key != 0 && f.access.len() == 1 && f.access.strings.len() == 5
+            if label.is_empty() { assert f.access.description(key).is_none() }
+            else { assert f.access.description(key) == .Some(label.clone()) }
             assert f.hit(4.0,4.0) == key
             if label == "Save now" {
                 f.keyboard = true
@@ -332,4 +336,115 @@ test "replacing an unrelated popup keeps one live layer and its initial focus" {
     draw(app,mut f,hint_packet())
     assert f.popup_trigger() == 11 && f.focus == 41 && f.has_focus(41)
     assert f.access.len() == 1 && f.access.entry(41) is .Some(action) && action.state & 1 != 0
+}
+
+test "Escape after a natural tooltip close clears the neighbor's warm window" {
+    let app = HintStudy {}
+    let f = hint_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,hint_packet(),0)
+    let _ = dispatch(mut app,mut f,.{ kind:.Move,data:.{ x:20.0,y:20.0 } },mut out)
+    draw_at(app,mut f,hint_packet(),100000000)
+    draw_at(app,mut f,hint_packet(),600000000)
+    assert f.hint.visible
+    let _ = dispatch(mut app,mut f,.{ kind:.Leave,data:.{} },mut out)
+    draw_at(app,mut f,hint_packet(),610000000)
+    assert !f.hint.visible && f.hint.warm_until == 910000000
+    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:27 } },mut out)
+    let _ = dispatch(mut app,mut f,.{ kind:.Move,data:.{ x:130.0,y:20.0 } },mut out)
+    draw_at(app,mut f,hint_packet(),620000000)
+    assert !f.hint.visible && f.animation_deadline() == .Some(1120000000)
+}
+
+test "hover card warm reentry includes the deadline and Escape clears it while closed" {
+    let app = HintStudy { buttons:true }
+    let f = hint_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,hint_packet(),0)
+    let card = HoverCard.new(71,300,0)
+    card.skip_ms = 200
+    let enter = Event { kind:.Move,time_ns:100000000,data:.{ x:35.0,y:26.0 } }
+    assert !card.handle(enter,f,["pin"],mut out)
+    assert card.handle(.{ kind:.Timeout,time_ns:400000000,data:.{ key:71 } },f,["pin"],mut out)
+    assert card.handle(.{ kind:.Leave,time_ns:500000000,data:.{} },f,["pin"],mut out)
+    enter.time_ns = 700000000
+    assert card.handle(enter,f,["pin"],mut out) && card.open && out.items.len() == 1
+    assert card.handle(.{ kind:.Leave,time_ns:800000000,data:.{} },f,["pin"],mut out)
+    assert !card.handle(.{ kind:.KeyDown,time_ns:810000000,data:.{ key:27 } },f,["pin"],mut out)
+    enter.time_ns = 820000000
+    assert !card.handle(enter,f,["pin"],mut out) && !card.open && card.due == .Some(1120000000)
+}
+
+test "wheel drops open and already fading hints before the next row paint" {
+    for fading in [false,true] {
+        let app = HintStudy { buttons:true }
+        let f = hint_frame()
+        f.set_reduced_motion(false)
+        let out = Commands.new()
+        draw_at(app,mut f,hint_packet(),0)
+        let point = Packet { x:35.0,y:26.0,delta:-1.0 }
+        let _ = dispatch(mut app,mut f,.{ kind:.Move,data:point },mut out)
+        for ms in [100u64,700,900] { draw_at(app,mut f,hint_packet(),ms*1000000) }
+        assert f.hint.visible
+        if fading {
+            let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,time_ns:910000000,data:.{ key:27 } },mut out)
+            draw_at(app,mut f,hint_packet(),920000000)
+            assert f.hint.leaving == f.path(["pin"])
+        }
+        let _ = dispatch(mut app,mut f,.{ kind:.Wheel,time_ns:930000000,data:point },mut out)
+        draw_at(app,mut f,hint_packet(),940000000)
+        assert !f.hint.visible && f.hint.leaving == 0 && f.hint.key == 0
+        assert f.hint.warm_until == 0 && f.hover == f.path(["pin"])
+    }
+}
+
+test "tooltip wait accepts Rune's one microsecond frame tolerance without a stale wake" {
+    let f = hint_frame()
+    let anchor = Rect.new(100.0,110.0,40.0,28.0)
+    for now in [100000000u64,699998999,699999000] {
+        f.begin_at(hint_packet(),now)
+        assert f.button(11,anchor,"A")
+        f.hover = 11
+        f.tooltip(11,anchor,"Help",WidgetTheme.light(),600)
+        f.commit()
+        if now < 699999000 {
+            assert !f.hint.visible && f.animation_deadline() == .Some(700000000)
+        } else {
+            assert f.hint.visible && f.animation_deadline().is_none()
+        }
+    }
+}
+
+test "a held tooltip opens without hover and preserves a pressed neighbor's suppression" {
+    let app = HintStudy { held:true }
+    let f = hint_frame()
+    let out = Commands.new()
+    draw_at(app,mut f,hint_packet(),0)
+    assert f.hint.visible && f.hint.key == 11 && f.animation_deadline().is_none()
+    let point = Packet { key:1,x:130.0,y:20.0 }
+    let _ = dispatch(mut app,mut f,.{ kind:.Down,data:point },mut out)
+    draw_at(app,mut f,hint_packet(),10000000)
+    assert f.hint.visible && f.hint.key == 11 && f.hint.blocked == 12
+    let _ = dispatch(mut app,mut f,.{ kind:.Up,data:point },mut out)
+    app.held = false
+    draw_at(app,mut f,hint_packet(),20000000)
+    draw_at(app,mut f,hint_packet(),900000000)
+    assert !f.hint.visible && f.hint.blocked == 12 && app.activations == 1
+}
+
+test "button help describes its trigger before hover unless it repeats the accessible name" {
+    let f = hint_frame()
+    for hint in ["Moves it to the Trash","Delete","Delete permanently",""] {
+        f.begin(hint_packet())
+        let item = button("trash","Delete",1u64).tooltip(hint).h(28.0)
+        assert f.show_actions<u64>(col().child(move item))
+        f.commit()
+        let key = f.path(["trash"])
+        assert !f.hint.visible && key != 0 && f.access.len() == 1
+        if hint == "Moves it to the Trash" {
+            assert f.access.description(key) == .Some("Moves it to the Trash")
+        } else {
+            assert f.access.description(key).is_none()
+        }
+    }
 }

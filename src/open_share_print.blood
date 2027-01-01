@@ -1,0 +1,506 @@
+namespace salty
+
+// Port of Rune 4db55851, crates/rune-shell/src/print.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+@derive(Copy, Eq)
+pub enum PageOrientation { Portrait, Landscape }
+@derive(Copy, Eq)
+pub enum PaperSize { Letter, A4, Legal, Custom { width_pt: f32, height_pt: f32 } }
+
+priv fn paper_dimension(pt: f32, fallback: f32) -> f32 {
+    if pt.is_finite() && pt > 0.0 { std.num.clamp(pt,72.0,14400.0) } else { fallback }
+}
+
+pub fn PaperSize.portrait_points(paper: PaperSize) -> (f32,f32) {
+    match paper {
+        .Letter => (612.0,792.0)
+        .A4 => (595.28,841.89)
+        .Legal => (612.0,1008.0)
+        .Custom { width_pt,height_pt } => {
+            let w = paper_dimension(width_pt,612.0)
+            let h = paper_dimension(height_pt,792.0)
+            if w <= h { (w,h) } else { (h,w) }
+        }
+    }
+}
+
+pub fn PaperSize.points(paper: PaperSize, orientation: PageOrientation) -> (f32,f32) {
+    let (short,long) = paper.portrait_points()
+    if orientation == .Landscape { (long,short) } else { (short,long) }
+}
+
+@derive(Copy, Eq)
+pub struct PrintMargins {
+    priv top: f32
+    priv right: f32
+    priv bottom: f32
+    priv left: f32
+}
+
+priv fn margin_dimension(pt: f32) -> f32 {
+    if pt.is_finite() && pt > 0.0 { std.num.min(pt,14400.0) } else { 0.0 }
+}
+
+pub fn PrintMargins.new(top_pt: f32, right_pt: f32, bottom_pt: f32, left_pt: f32) -> PrintMargins {
+    .{ top:margin_dimension(top_pt),right:margin_dimension(right_pt),
+       bottom:margin_dimension(bottom_pt),left:margin_dimension(left_pt) }
+}
+
+pub fn PrintMargins.uniform(pt: f32) -> PrintMargins {
+    let v = margin_dimension(pt)
+    .{ top:v,right:v,bottom:v,left:v }
+}
+
+pub fn PrintMargins.none() -> PrintMargins { PrintMargins.uniform(0.0) }
+pub fn PrintMargins.top_pt(m: PrintMargins) -> f32 { m.top }
+pub fn PrintMargins.right_pt(m: PrintMargins) -> f32 { m.right }
+pub fn PrintMargins.bottom_pt(m: PrintMargins) -> f32 { m.bottom }
+pub fn PrintMargins.left_pt(m: PrintMargins) -> f32 { m.left }
+
+// Keep opposing margins in proportion while reserving a point for content.
+priv fn margin_scale(span: f32, total: f32) -> f32 {
+    let limit = if span > 1.0 { span-1.0 } else { 0.0f32 }
+    if total > limit { limit/total } else { 1.0 }
+}
+
+pub fn PrintMargins.clamped(m: PrintMargins, page_w: f32, page_h: f32) -> PrintMargins {
+    let x = margin_scale(page_w,m.left+m.right)
+    let y = margin_scale(page_h,m.top+m.bottom)
+    .{ top:m.top*y,right:m.right*x,bottom:m.bottom*y,left:m.left*x }
+}
+
+pub struct PrintOptions {
+    priv title: str = "Document"
+    priv direction: PageOrientation = .Portrait
+    priv paper: PaperSize = .Letter
+    priv inset: PrintMargins
+    priv count: u32 = 1
+    priv dialog: bool = true
+}
+
+pub fn PrintOptions.new() -> PrintOptions { PrintOptions { inset:PrintMargins.uniform(36.0) } }
+
+pub fn PrintOptions.job_name(move opts: PrintOptions, name: str) -> PrintOptions {
+    let cleaned = ""
+    for c in name.chars() {
+        if c >= 32 && !(c >= 127 && c <= 159) { std.text.push_char(mut cleaned,c) }
+    }
+    let (start,end) = shell_trim_bounds(cleaned)
+    let trimmed = cleaned[start..end]
+    opts.title = if trimmed.is_empty() { "Document" } else { trimmed.clone() }
+    move opts
+}
+
+pub fn PrintOptions.orientation(move opts: PrintOptions, orientation: PageOrientation) -> PrintOptions {
+    opts.direction = orientation
+    move opts
+}
+
+pub fn PrintOptions.paper_size(move opts: PrintOptions, paper: PaperSize) -> PrintOptions {
+    opts.paper = paper
+    move opts
+}
+
+pub fn PrintOptions.margins(move opts: PrintOptions, margins: PrintMargins) -> PrintOptions {
+    opts.inset = margins
+    move opts
+}
+
+pub fn PrintOptions.copies(move opts: PrintOptions, copies: u32) -> PrintOptions {
+    opts.count = std.num.clamp(copies,1,999)
+    move opts
+}
+
+pub fn PrintOptions.show_dialog(move opts: PrintOptions, show: bool) -> PrintOptions {
+    opts.dialog = show
+    move opts
+}
+
+pub fn PrintOptions.job_name_str(opts: PrintOptions) -> str { opts.title.clone() }
+pub fn PrintOptions.page_orientation(opts: PrintOptions) -> PageOrientation { opts.direction }
+pub fn PrintOptions.page_paper_size(opts: PrintOptions) -> PaperSize { opts.paper }
+pub fn PrintOptions.page_margins(opts: PrintOptions) -> PrintMargins { opts.inset }
+pub fn PrintOptions.copy_count(opts: PrintOptions) -> u32 { opts.count }
+pub fn PrintOptions.shows_dialog(opts: PrintOptions) -> bool { opts.dialog }
+
+pub fn PrintOptions.effective_page_points(opts: PrintOptions) -> (f32,f32) {
+    opts.paper.points(opts.direction)
+}
+
+/// PDF points measured from the bottom left of the oriented page.
+pub fn PrintOptions.printable_rect_points(opts: PrintOptions) -> Rect {
+    let (w,h) = opts.effective_page_points()
+    let m = opts.inset.clamped(w,h)
+    Rect.new(m.left,m.bottom,std.num.max(w-m.left-m.right,1.0),std.num.max(h-m.top-m.bottom,1.0))
+}
+
+// Rune 4db55851, crates/rune-el/src/share.rs. Paths use BLOOD strings.
+@derive(Eq)
+pub struct Share {
+    pub title: Option<str> = .None
+    pub text: Option<str> = .None
+    pub url: Option<str> = .None
+    pub files: Vec<str> = []
+}
+
+pub fn Share.new() -> Share { .{} }
+
+pub fn Share.title(move s: Share, title: str) -> Share {
+    s.title = .Some(title.clone())
+    move s
+}
+
+pub fn Share.text(move s: Share, text: str) -> Share {
+    s.text = .Some(text.clone())
+    move s
+}
+
+pub fn Share.url(move s: Share, url: str) -> Share {
+    s.url = .Some(url.clone())
+    move s
+}
+
+pub fn Share.file(move s: Share, path: str) -> Share {
+    s.files.push(path.clone())
+    move s
+}
+
+pub fn Share.is_empty(s: Share) -> bool {
+    if s.text is .Some(text) && !text.is_empty() { return false }
+    if s.url is .Some(url) && !url.is_empty() { return false }
+    s.files.is_empty()
+}
+
+@derive(Eq)
+pub enum ShareError { Empty, Busy, Unsupported(str), Failed(str) }
+
+pub fn ShareError.message(e: ShareError) -> str {
+    match e {
+        .Empty => "nothing to share"
+        .Busy => "a share sheet is already open"
+        .Unsupported(why) => "sharing is unsupported: $why"
+        .Failed(why) => "couldn't share: $why"
+    }
+}
+
+// Rune 4db55851, rune-el/src/popup_menu/mod.rs and runtime_pods/share.rs.
+pub enum PopupAnchor { Key(str), Point(f32,f32) }
+
+pub struct PendingShare {
+    pub id: u64
+    pub share: Share
+    pub anchor: PopupAnchor
+}
+
+pub struct ShareAnswer {
+    pub id: u64
+    pub result: Result<Option<str>,ShareError>
+}
+
+/// A single pending request. The host marks it shown before answering.
+pub struct ShareState {
+    pub pending: Option<PendingShare> = .None
+    pub showing: bool = false
+}
+
+pub fn ShareState.asked(mut s: ShareState, move request: PendingShare) -> Option<ShareAnswer> {
+    if s.pending.is_some() { return .Some(ShareAnswer { id:request.id,result:.Err(.Busy) }) }
+    if request.share.is_empty() { return .Some(ShareAnswer { id:request.id,result:.Err(.Empty) }) }
+    s.pending = .Some(move request)
+    .None
+}
+
+pub fn ShareState.shown(mut s: ShareState) {
+    s.showing = s.pending.is_some()
+}
+
+pub fn ShareState.refused(mut s: ShareState, why: str) -> Option<ShareAnswer> {
+    let .Some(p) = s.pending else { return .None }
+    let id = p.id
+    s.pending = .None
+    s.showing = false
+    .Some(ShareAnswer { id,result:.Err(.Unsupported(why.clone())) })
+}
+
+pub fn ShareState.answered(mut s: ShareState, move answer: ShareAnswer) -> Option<ShareAnswer> {
+    if !s.showing || !(s.pending is .Some(p) && p.id == answer.id) { return .None }
+    s.pending = .None
+    s.showing = false
+    .Some(move answer)
+}
+
+// Host-facing coordinator from rune-el/src/runtime_pods/share.rs.
+// The frame consumer dispatches completed answers by their request IDs.
+pub struct ShownShare {
+    pub id: u64
+    pub share: Share
+    pub anchor: Option<Rect>
+}
+
+pub struct Sharing {
+    priv state: ShareState = .{}
+    priv next_id: u64 = 0
+    priv replies: Vec<ShareAnswer> = []
+    priv completed: Vec<ShareAnswer> = []
+}
+
+pub fn Sharing.new() -> Sharing { .{} }
+
+pub fn Sharing.request(mut s: Sharing, move share: Share, move anchor: PopupAnchor,
+    native_overlay: bool = false) -> u64 {
+    s.next_id += 1
+    let id = s.next_id
+    let request = PendingShare { id,share:move share,anchor:move anchor }
+    if s.state.asked(move request) is .Some(answer) { s.completed.push(move answer) }
+    if native_overlay { s.refuse("overlays cannot show a share sheet") }
+    id
+}
+
+pub fn Sharing.is_requested(s: Sharing) -> bool { !s.state.showing && s.state.pending.is_some() }
+
+pub fn Sharing.take(mut s: Sharing, frame: Frame) -> Option<ShownShare> {
+    if s.state.showing { return .None }
+    let .Some(p) = s.state.pending else { return .None }
+    let anchor: Option<Rect> = match p.anchor {
+        .Point(x,y) => .Some(Rect.new(x,y,0.0,0.0))
+        .Key(key) => {
+            let target = frame.identified(key)
+            if target == 0 { .None } else { frame.target_bounds(target) }
+        }
+    }
+    let shown = ShownShare { id:p.id,share:p.share.clone(),anchor }
+    s.state.shown()
+    .Some(move shown)
+}
+
+pub fn Sharing.refuse(mut s: Sharing, why: str) {
+    if s.state.refused(why) is .Some(answer) { s.completed.push(move answer) }
+}
+
+pub fn Sharing.resolve(mut s: Sharing, move result: Result<Option<str>,ShareError>) -> Result<(),ShareError> {
+    let .Some(p) = s.state.pending else { return .Err(.Failed("no share sheet is open")) }
+    let id = p.id
+    s.state.shown()
+    if s.state.answered(ShareAnswer { id,result:move result }) is .Some(answer) {
+        s.completed.push(move answer)
+    }
+    .Ok(())
+}
+
+pub fn Sharing.dismiss(mut s: Sharing) {
+    if s.state.pending.is_some() { let _ = s.resolve(.Ok(.None)) }
+}
+
+pub fn Sharing.drop_all(mut s: Sharing) {
+    s.state = ShareState {}
+}
+
+pub fn Sharing.send(mut s: Sharing, move reply: ShareAnswer) { s.replies.push(move reply) }
+pub fn Sharing.has_answers(s: Sharing) -> bool { !s.replies.is_empty() }
+
+pub fn Sharing.take_answers(mut s: Sharing) -> Vec<ShareAnswer> {
+    let replies: Vec<ShareAnswer> = []
+    std.mem.swap(mut replies,mut s.replies)
+    for reply in move replies {
+        if s.state.answered(move reply) is .Some(answer) { s.completed.push(move answer) }
+    }
+    let completed: Vec<ShareAnswer> = []
+    std.mem.swap(mut completed,mut s.completed)
+    move completed
+}
+
+// Rune 4db55851, rune-shell/src/print.rs and print/linux.rs.
+@derive(Copy, Eq)
+pub enum PrintOutcome { Submitted, Cancelled, Unsupported }
+
+pub fn PrintOutcome.is_submitted(o: PrintOutcome) -> bool { o == .Submitted }
+pub fn PrintOutcome.is_cancelled(o: PrintOutcome) -> bool { o == .Cancelled }
+pub fn PrintOutcome.is_unsupported(o: PrintOutcome) -> bool { o == .Unsupported }
+
+@derive(Eq)
+pub enum PrintError { Invalid(str), Unsupported, Failed(str) }
+
+pub fn PrintError.message(e: PrintError) -> str {
+    match e {
+        .Invalid(why) => "invalid print input: $why"
+        .Unsupported => "printing is unsupported for this source or platform"
+        .Failed(why) => "print failed: $why"
+    }
+}
+
+pub fn has_display_env(display: Option<str>, wayland_display: Option<str>) -> bool {
+    if display is .Some(x) && !x.is_empty() { return true }
+    wayland_display is .Some(w) && !w.is_empty()
+}
+
+pub fn paper_ppd_name(paper: PaperSize) -> str {
+    match paper {
+        .Letter => "Letter"
+        .Legal => "Legal"
+        .A4 => "A4"
+        .Custom { .. } => {
+            let (w,h) = paper.portrait_points()
+            "Custom.${w.round().to_u32()}x${h.round().to_u32()}pt"
+        }
+    }
+}
+
+priv fn print_orientation(options: PrintOptions) -> str {
+    if options.page_orientation() == .Portrait { "portrait" } else { "landscape" }
+}
+
+pub fn portal_print_settings(options: PrintOptions) -> Vec<(str,str)> {
+    [("orientation",print_orientation(options)),("n-copies","${options.copy_count()}")]
+}
+
+pub struct PortalPageSetup {
+    pub ppd_name: str
+    pub orientation: str
+    pub width_mm: f64
+    pub height_mm: f64
+    pub margin_top_mm: f64
+    pub margin_bottom_mm: f64
+    pub margin_left_mm: f64
+    pub margin_right_mm: f64
+}
+
+pub fn PortalPageSetup.from_options(options: PrintOptions) -> PortalPageSetup {
+    let paper = options.page_paper_size()
+    let (short,long) = paper.portrait_points()
+    let (w,h) = options.effective_page_points()
+    let m = options.page_margins().clamped(w,h)
+    let mm: f64 = 25.4/72.0
+    .{ ppd_name:paper_ppd_name(paper),orientation:print_orientation(options),
+       width_mm:short.to_f64()*mm,height_mm:long.to_f64()*mm,
+       margin_top_mm:m.top_pt().to_f64()*mm,margin_bottom_mm:m.bottom_pt().to_f64()*mm,
+       margin_left_mm:m.left_pt().to_f64()*mm,margin_right_mm:m.right_pt().to_f64()*mm }
+}
+
+pub fn classify_portal_response(code: u32) -> Result<PrintOutcome,PrintError> {
+    if code == 0 { return .Ok(.Submitted) }
+    if code == 1 { return .Ok(.Cancelled) }
+    .Err(.Failed("XDG Print portal failed with status $code"))
+}
+
+priv fn print_cli_args(options: PrintOptions, pdf_path: str, lpr: bool) -> Vec<str> {
+    let args: Vec<str> = []
+    args.push(if lpr { "-T" } else { "-t" })
+    args.push(options.job_name_str())
+    args.push(if lpr { "-#" } else { "-n" })
+    args.push("${options.copy_count()}")
+    if !lpr {
+        args.push("-o")
+        args.push("media=${paper_ppd_name(options.page_paper_size())}")
+    }
+    if options.page_orientation() == .Landscape {
+        args.push("-o")
+        args.push("landscape")
+    }
+    args.push("--")
+    args.push(pdf_path.clone())
+    move args
+}
+
+pub fn build_lp_args(options: PrintOptions, pdf_path: str) -> Vec<str> {
+    print_cli_args(options,pdf_path,false)
+}
+
+pub fn build_lpr_args(options: PrintOptions, pdf_path: str) -> Vec<str> {
+    print_cli_args(options,pdf_path,true)
+}
+
+/// Top-down straight-alpha sRGB bytes, validated before the page can be used.
+@derive(Eq)
+pub struct PrintPage {
+    priv width: u32
+    priv height: u32
+    priv rgba: Vec<u8>
+}
+
+pub fn PrintPage.from_rgba(width: u32, height: u32, move rgba: Vec<u8>) -> Result<PrintPage,PrintError> {
+    if width == 0 || height == 0 { return .Err(.Invalid("print page dimensions must be non-zero")) }
+    let pixels = width.to_u64()*height.to_u64()
+    if pixels > std.u64.MAX/4 { return .Err(.Invalid("print page dimensions overflow")) }
+    let expected = pixels*4
+    if rgba.len() != expected {
+        return .Err(.Invalid("print page RGBA length ${rgba.len()} does not match ${width}x${height}x4 ($expected)"))
+    }
+    .Ok(PrintPage { width,height,rgba:move rgba })
+}
+
+pub fn PrintPage.width(page: PrintPage) -> u32 { page.width }
+pub fn PrintPage.height(page: PrintPage) -> u32 { page.height }
+pub fn PrintPage.rgba(page: PrintPage) -> [u8] { page.rgba.view_of() }
+
+// Rune 4db55851, rune-shell/src/print/web.rs.
+priv fn print_pt(value: f32) -> str {
+    let digits = std.text.fmt_f32_fixed_ties_even(value,2)
+    "${digits}pt"
+}
+
+pub fn build_page_css(options: PrintOptions) -> str {
+    let (w,h) = options.effective_page_points()
+    let m = options.page_margins().clamped(w,h)
+    let css = "@page { size: ${print_pt(w)} ${print_pt(h)}; margin: ${print_pt(m.top_pt())} ${print_pt(m.right_pt())} ${print_pt(m.bottom_pt())} ${print_pt(m.left_pt())}; }"
+    css.push("\nhtml, body { margin: 0; padding: 0; background: #fff; }")
+    css.push("\n.rune-print-page { width: 100%; height: 100vh; display: flex; align-items: center; justify-content: center; page-break-after: always; break-after: page; }")
+    css.push("\n.rune-print-page:last-child { page-break-after: auto; break-after: auto; }")
+    css.push("\n.rune-print-page img { max-width: 100%; max-height: 100%; object-fit: contain; display: block; }")
+    move css
+}
+
+pub fn escape_html(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        match c {
+            38 => out.push("&amp;")
+            60 => out.push("&lt;")
+            62 => out.push("&gt;")
+            34 => out.push("&quot;")
+            39 => out.push("&#39;")
+            _ => std.text.push_char(mut out,c)
+        }
+    }
+    move out
+}
+
+// Both tags are ASCII. A matched byte sequence always ends at a UTF-8 boundary.
+priv fn print_find_tag(html: str, tag: str) -> Option<u64> {
+    let pos = 0u64
+    while pos+tag.len() <= html.len() {
+        let at = std.text.find_byte_in(html,pos,html.len(),60)
+        if at+tag.len() > html.len() { return .None }
+        let i = 1u64
+        while i < tag.len() {
+            let b = html.byte(at+i)
+            if (if b >= 65 && b <= 90 { b+32 } else { b }) != tag.byte(i) { break }
+            i += 1
+        }
+        if i == tag.len() { return .Some(at) }
+        pos = at+1
+    }
+    .None
+}
+
+pub fn build_html_document(html: str, options: PrintOptions) -> str {
+    let style = "<style data-rune-print>${build_page_css(options)}</style>"
+    if print_find_tag(html,"</head>") is .Some(at) {
+        return "${html[..at]}$style${html[at..]}"
+    }
+    if print_find_tag(html,"<html").is_some() { return "$style$html" }
+    let title = escape_html(options.job_name_str())
+    "<!doctype html><html><head><meta charset=\"utf-8\"><title>$title</title>$style</head><body>$html</body></html>"
+}
+
+// Rune 4db55851, rune-runtime/src/runtime/input/share.rs.
+// Drain callbacks while the owning window is alive, including requests they make.
+pub fn Sharing.cancel_shares(mut s: Sharing, deliver: (mut Sharing,ShareAnswer) -> ()) {
+    for _ in 0..64 {
+        s.dismiss()
+        let .Some(answer) = s.completed.try_remove(0) else { return }
+        deliver(mut s,answer)
+    }
+    s.drop_all()
+    s.completed.clear()
+}

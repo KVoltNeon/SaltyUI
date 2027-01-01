@@ -294,6 +294,8 @@ test "a label context menu keeps its selected bytes through Escape and activatio
         }
         draw(app,mut f,size)
         assert f.has_focus(81) && !f.access.contains(owner) && f.selected_text() == .Some("café")
+        let .Some(sel) = f.text_selection() else { assert false; return }
+        assert sel.texts.len() == 1 && sel.texts[0].path == owner && sel.texts[0].text == "café"
         assert f.scene.commands.any({ cmd => cmd is .Mark {transient:true,..} })
         if key == 121 {
             app.source = "one tea three"
@@ -333,12 +335,36 @@ test "word and paragraph gestures preserve the anchor across reversed and shifte
     assert reading_copy(mut f) == "café"
     reading_hit(mut f,6,55.0,6.0,false,false,1300)
     reading_up(mut f,55.0,6.0)
-    assert reading_copy(mut f) == "one café three"
+    assert reading_copy(mut f) == "one café three\n"
     reading_hit(mut f,9,76.0,6.0)
     reading_up(mut f,76.0,6.0)
     reading_hit(mut f,4,40.0,6.0,false,true)
     reading_up(mut f,40.0,6.0)
     assert reading_copy(mut f) == "café"
+}
+
+test "triple click includes an authored line break and stops at the end of the last paragraph" {
+    for (body,expected) in [("first line\nsecond","first line\n"),
+        ("first line\r\nsecond","first line\r\n"),("first line","first line")] {
+        let f = reading_frame(paragraph("line",body).selectable())
+        for i in 0..3 {
+            reading_hit(mut f,10,48.0,6.0,false,false,1000+i*120)
+            reading_up(mut f,48.0,6.0)
+            if i == 1 { assert reading_copy(mut f) == "line" }
+        }
+        assert reading_copy(mut f) == expected
+    }
+}
+
+test "triple click excludes the separators between selectable siblings" {
+    let f = reading_frame(col().selectable()
+        .child(row().h(28.0).child(text("A").w(40.0)).child(label("other","B").w(40.0)))
+        .child(text("C").h(28.0)))
+    for i in 0..3 {
+        reading_hit(mut f,0,1.0,14.0,false,false,1000+i*120)
+        reading_up(mut f,1.0,14.0)
+    }
+    assert reading_copy(mut f) == "A"
 }
 
 test "a selectable container joins visible labels in tree order and preserves source line endings" {
@@ -542,4 +568,118 @@ test "copy across labels preserves omitted children, opted in descendants and gr
     reading_hit(mut f,0,1.0,110.0)
     let _ = reading_key(mut f,65)
     assert reading_copy(mut f) == "delta"
+}
+
+test "backward selection exposes joined text and per-label ranges in tree order" {
+    let f = reading_frame(col().selectable()
+        .child(label("one","abc").h(28.0))
+        .child(label("two","éfg").h(28.0)))
+    reading_hit(mut f,8,17.0,42.0)
+    reading_hit(mut f,1,8.0,14.0,true)
+    reading_up(mut f,8.0,14.0)
+    let .Some(sel) = f.text_selection() else { assert false; return }
+    assert sel.backward && sel.text == "bc\néfg" && sel.texts.len() == 2
+    assert sel.texts[0].first == 1 && sel.texts[0].last == 3 && sel.texts[0].text == "bc"
+    assert !sel.texts[0].is_whole() && sel.texts[1].is_whole()
+    assert sel.texts[1].first == 0 && sel.texts[1].last == 4 && sel.texts[1].text == "éfg"
+}
+
+test "saved selections paint only on the original path with the same bytes in range" {
+    let f = reading_frame(label("quote","aéx").selectable())
+    reading_hit(mut f,1,8.0,6.0)
+    reading_hit(mut f,3,16.0,6.0,true)
+    reading_up(mut f,16.0,6.0)
+    let .Some(sel) = f.text_selection() else { assert false; return }
+    assert sel.texts.len() == 1 && sel.texts[0].text == "é"
+    let _ = reading_key(mut f,9,0)
+    for (name,body,visible) in [("quote","béy",true),("quote","aøx",false),
+        ("quote","éx",false),("quote","a",false),("quote","aéx",true),("other","aéx",false)] {
+        f.begin(.{width:340.0,height:260.0})
+        assert f.show(label(name,body).selectable().mark_texts(sel.texts))
+        f.commit()
+        let painted = false
+        for command in f.scene.commands {
+            if command is .Mark {first,last,color,transient,..} && !transient && color != 0 {
+                assert first == 1 && last == 3 && color == f.labels[0].color
+                painted = true
+            }
+        }
+        assert painted == visible
+    }
+}
+
+test "a replaced selection endpoint with identical bytes cannot inherit the original selection" {
+    let f = reading_frame(col().selectable()
+        .child(text("Keep").key(46).h(32.0))
+        .child(text("Same").key(47).h(32.0)))
+    reading_hit(mut f,0,3.0,10.0)
+    reading_hit(mut f,9,32.0,42.0,true)
+    reading_up(mut f,32.0,42.0)
+    assert f.selected_text() == .Some("Keep\nSame")
+    f.begin(.{width:340.0,height:260.0})
+    assert f.show(col().selectable()
+        .child(text("Keep").key(46).h(32.0))
+        .child(text("Same").key(48).h(32.0)))
+    f.commit()
+    assert f.text_selection().is_none() && f.selected_text().is_none()
+    assert !f.scene.commands.any({ c => c is .Mark {transient:true,..} })
+}
+
+// Rune tests/integration/selection_api.rs, mounted paths.
+test "programmatic selection clamps scalar boundaries and preserves the prior range on a missing path" {
+    let f = reading_frame(col().child(label("lone","lone text here").h(26.0).selectable())
+        .child(label("cafe","café").h(26.0).selectable()))
+    let lone = f.labels[0].path
+    let cafe = f.labels[1].path
+    assert f.select_text(lone,5,9) && reading_copy(mut f) == "text"
+    assert f.select_text(lone,10,999) && f.selected_text() == .Some("here")
+    assert f.select_text(cafe,0,4) && f.selected_text() == .Some("caf")
+    assert !f.select_text(0,0,2) && !f.select_text_span(cafe,0,lone,2)
+    assert f.selected_text() == .Some("caf")
+    assert f.clear_text_selection() && f.selected_text().is_none()
+}
+
+test "mounted span requests keep direction and distinguish group from member" {
+    let f = reading_frame(col().key(90).selectable()
+        .child(text("first").key(91).h(26.0)).child(text("second").key(92).h(26.0)))
+    assert f.select_text_span(92,3,91,2)
+    let .Some(sel) = f.text_selection() else { assert false; return }
+    assert sel.backward && sel.text == "rst\nsec"
+    assert f.select_all_text(91) && f.selected_text() == .Some("first")
+    assert f.select_all_text(90) && f.selected_text() == .Some("first\nsecond")
+}
+
+test "an already focused field retains focus and copy while code selects a static quote" {
+    let editor = Field.new(40,"private")
+    let f = reading_frame(col().child(field("draft",editor,"Draft").h(32.0))
+        .child(text("lone text here").key(91).h(28.0).selectable()))
+    assert f.request_focus(40)
+    assert f.select_text(91,0,4) && f.focus == 40
+    assert reading_key(mut f,67).items.is_empty()
+    f.begin(.{width:340.0,height:260.0})
+    assert f.show(col().child(field("draft",editor,"Draft").h(32.0))
+        .child(text("lone text here").key(91).h(28.0).selectable()))
+    f.commit()
+    assert f.focus == 40 && f.selected_text() == .Some("lone")
+}
+
+test "a saved multiline quote validates all bytes before painting either line" {
+    let f = reading_frame(paragraph("quote","ab\ncd").selectable())
+    let path = f.path(["quote"])
+    assert f.select_text(path,1,4)
+    let .Some(sel) = f.text_selection() else { assert false; return }
+    assert sel.text == "b\nc" && f.clear_text_selection()
+    for (body,expected) in [("ab\nxd",0u64),("ab\ncd",2u64),("ab\nce",2u64)] {
+        f.begin(.{width:340.0,height:260.0})
+        assert f.show(paragraph("quote",body).selectable().mark_texts(sel.texts))
+        f.commit()
+        let count = 0u64
+        for c in f.scene.commands {
+            if c is .Mark {first,last,transient:false,color,..} && color != 0 {
+                assert last-first == 1
+                count += 1
+            }
+        }
+        assert count == expected
+    }
 }

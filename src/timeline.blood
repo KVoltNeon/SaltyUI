@@ -109,6 +109,8 @@ priv fn cubic_parameter(x: f64, x1: f64, x2: f64) -> f64 {
 }
 
 priv fn TimingFunction.apply(timing: TimingFunction, x: f32) -> f32 {
+    // A step at the start of an interval takes effect on the boundary itself.
+    if x == 0.0 && timing is .Preset { easing } { return easing.eval(x) }
     if !(x > 0.0) { return 0.0 }
     if x >= 1.0 { return 1.0 }
     match timing {
@@ -135,12 +137,13 @@ priv struct AnimationKey<T> {
     priv at: f32
     priv value: T
     priv timing: TimingFunction = .Preset(.Linear)
+    priv spline: bool = false
 }
 
 /// Return the last key at or before the playhead and the eased fraction
 /// toward the next key. The samples own no copy of the key list.
 priv fn segment<T>(keys: Vec<AnimationKey<T>>, progress: f32) -> (u64, f32) {
-    if !(progress > 0.0) { return (0, 0.0) }
+    if !(progress >= 0.0) { return (0, 0.0) }
     let low: u64 = 0
     let high = keys.len() - 1
     if progress >= keys[high].at { return (high, 0.0) }
@@ -174,17 +177,73 @@ pub fn Keyframes.key_with(mut track: Keyframes, at: f32, value: f32, timing: Tim
     true
 }
 
+/// Append a Catmull-Rom segment. Consecutive cubic keys share a tangent
+/// weighted by their actual normalized durations, even on uneven intervals.
+pub fn Keyframes.cubic(mut track: Keyframes, at: f32, value: f32) -> bool {
+    if !track.key(at,value) { return false }
+    let last = track.keys.len()-1
+    track.keys[last].spline = true
+    true
+}
+
+/// Expand complete passes over one normalized timeline. The last authored
+/// key ends a pass. Its value carries into the next pass, so consecutive
+/// cubic keys share a tangent across every interior join. Rune caps the
+/// scheduled segments at 4096, including the first pass.
+pub fn Keyframes.repeat(track: Keyframes, times: u32) -> Keyframes {
+    let result = Keyframes.new(track.keys[0].value)
+    let count = std.num.min(4096u64,track.keys.len()-1)
+    if count == 0 { return move result }
+    let passes = std.num.clamp(times.to_u64(),1u64,4096u64/count)
+    let span = track.keys[count].at.to_f64()
+    for pass in 0..passes {
+        for i in 1..=count {
+            let key = track.keys[i]
+            key.at = ((pass.to_f64()+key.at.to_f64()/span)/passes.to_f64()).to_f32()
+            // Keep the last arrival when very short adjacent slots round
+            // to the same normalized f32 time.
+            let last = result.keys.len()-1
+            if key.at == result.keys[last].at { result.keys[last] = key }
+            else { result.keys.push(key) }
+        }
+    }
+    move result
+}
+
+// Rune 4db55851, rune-motion/src/keyframes.rs and layer.rs (Hermite).
+priv fn key_tangent(keys: Vec<AnimationKey<f32>>, i: u64) -> f64 {
+    if i == 0 || i+1 >= keys.len() || !keys[i+1].spline { return 0.0 }
+    let left = keys[i-1]
+    let right = keys[i+1]
+    if keys[i].spline {
+        return (right.value.to_f64()-left.value.to_f64()) / std.num.max(right.at-left.at,0.000001).to_f64()
+    }
+    if keys[i].timing is .Preset { easing } {
+        let slope = easing.eval_with_slope(1.0).1
+        return (keys[i].value.to_f64()-left.value.to_f64())*slope.to_f64()/(keys[i].at-left.at).to_f64()
+    }
+    0.0
+}
+
 pub fn Keyframes.sample(track: Keyframes, progress: f32) -> f32 {
     let (i, t) = segment(track.keys, progress)
     let a = track.keys[i].value
     if t == 0.0 { return a }
     let b = track.keys[i + 1].value
     if t == 1.0 { return b }
-    let x = a.to_f64() + (b.to_f64() - a.to_f64()) * t.to_f64()
+    let u = t.to_f64()
+    let x = a.to_f64() + (b.to_f64() - a.to_f64()) * u
+    if track.keys[i+1].spline {
+        let duration = (track.keys[i+1].at-track.keys[i].at).to_f64()
+        let start = key_tangent(track.keys,i)*duration
+        let end = key_tangent(track.keys,i+1)*duration
+        let span = b.to_f64()-a.to_f64()
+        x = a.to_f64()+u*(start+u*(3.0*span-2.0*start-end+u*(start+end-2.0*span)))
+    }
     std.num.clamp(x, -std.f32.MAX.to_f64(), std.f32.MAX.to_f64()).to_f32()
 }
 
-// Store linear-light RGB premultiplied by alpha in byte units. Interpolating
+// Store linear RGB or cube-root LMS premultiplied by alpha in byte units. Interpolating
 // an invisible stop this way prevents its hue bleeding into a visible edge.
 @derive(Copy)
 priv struct LinearColor {
@@ -274,6 +333,12 @@ priv fn root_lms(rgba: u32) -> (f32,f32,f32) {
     let r = decode_srgb(rgba >> 24)
     let g = decode_srgb((rgba >> 16) & 255)
     let b = decode_srgb((rgba >> 8) & 255)
+    // Prevent coefficient rounding from introducing chroma before
+    // interpolation. Equal roots remain on the neutral axis after a fade.
+    if r == g && g == b {
+        let gray = r.pow(1.0/3.0)
+        return (gray,gray,gray)
+    }
     ((0.412221471*r+0.536332536*g+0.051445993*b).pow(1.0/3.0),
      (0.211903498*r+0.680699545*g+0.107396957*b).pow(1.0/3.0),
      (0.088302462*r+0.281718838*g+0.629978701*b).pow(1.0/3.0))
@@ -295,12 +360,26 @@ priv fn control_color(a: u32, b: u32, progress: f32) -> u32 {
 }
 
 priv fn lms_rgb(x: f32, y: f32, z: f32) -> (f32,f32,f32) {
+    // Rune 4db55851 value.rs keeps neutrals exactly achromatic and
+    // retries overflow in f64 so opposite matrix terms cannot yield NaN.
     let l = x*x*x
+    if x == y && y == z {
+        let gray = if l == 0.0 { 0.0f32 } else { std.num.clamp(l,-std.f32.MAX,std.f32.MAX) }
+        return (gray,gray,gray)
+    }
     let m = y*y*y
     let s = z*z*z
-    (4.076741662*l-3.307711591*m+0.230969929*s,
-     -1.268438005*l+2.609757401*m-0.341319397*s,
-     -0.004196086*l-0.703418615*m+1.707614701*s)
+    let r = 4.076741662*l-3.307711591*m+0.230969929*s
+    let g = -1.268438005*l+2.609757401*m-0.341319397*s
+    let b = -0.004196086*l-0.703418615*m+1.707614701*s
+    if r.is_finite() && g.is_finite() && b.is_finite() { return (r,g,b) }
+    let ll = x.to_f64()*x.to_f64()*x.to_f64()
+    let mm = y.to_f64()*y.to_f64()*y.to_f64()
+    let ss = z.to_f64()*z.to_f64()*z.to_f64()
+    let cap = std.f32.MAX.to_f64()
+    (std.num.clamp(4.076741662*ll-3.307711591*mm+0.230969929*ss,-cap,cap).to_f32(),
+     std.num.clamp(-1.268438005*ll+2.609757401*mm-0.341319397*ss,-cap,cap).to_f32(),
+     std.num.clamp(-0.004196086*ll-0.703418615*mm+1.707614701*ss,-cap,cap).to_f32())
 }
 
 priv fn encode_lms(x: f32, y: f32, z: f32, alpha: u32) -> u32 {
@@ -311,13 +390,19 @@ priv fn encode_lms(x: f32, y: f32, z: f32, alpha: u32) -> u32 {
     (red << 24) | (green << 16) | (blue << 8) | alpha
 }
 
+priv fn perceptual_color(rgba: u32) -> LinearColor {
+    let a = (rgba & 255).to_f32()
+    let (l,m,s) = root_lms(rgba)
+    LinearColor { rgba,a,r:l*a,g:m*a,b:s*a }
+}
+
 /// A palette or animated color track. Decode each sRGB stop once on insertion.
 pub struct ColorTrack {
     priv keys: Vec<AnimationKey<LinearColor>>
 }
 
 pub fn ColorTrack.new(rgba: u32) -> ColorTrack {
-    ColorTrack { keys: [AnimationKey<LinearColor> { at: 0.0, value: linear_color(rgba) }] }
+    ColorTrack { keys: [AnimationKey<LinearColor> { at: 0.0, value: perceptual_color(rgba) }] }
 }
 
 pub fn ColorTrack.key(mut track: ColorTrack, at: f32, rgba: u32, easing: Easing = .Linear) -> bool {
@@ -326,12 +411,26 @@ pub fn ColorTrack.key(mut track: ColorTrack, at: f32, rgba: u32, easing: Easing 
 
 pub fn ColorTrack.key_with(mut track: ColorTrack, at: f32, rgba: u32, timing: TimingFunction) -> bool {
     if !timing.valid() || !(at > track.keys[track.keys.len() - 1].at && at <= 1.0) { return false }
-    track.keys.push(AnimationKey<LinearColor> { at, value: linear_color(rgba), timing })
+    track.keys.push(AnimationKey<LinearColor> { at, value: perceptual_color(rgba), timing })
     true
 }
 
 pub fn ColorTrack.sample(track: ColorTrack, progress: f32) -> u32 {
     let (i, t) = segment(track.keys, progress)
-    if t <= 0.0 { return track.keys[i].value.rgba }
-    interpolate_color(track.keys[i].value, track.keys[i + 1].value, t)
+    let a = track.keys[i].value
+    if t == 0.0 { return a.rgba }
+    let b = track.keys[i+1].value
+    if t == 1.0 || a.rgba == b.rgba { return b.rgba }
+    perceptual_rgba(a.r+(b.r-a.r)*t,a.g+(b.g-a.g)*t,a.b+(b.b-a.b)*t,a.a+(b.a-a.a)*t)
+}
+
+// Rune 4db55851 value.rs unpremul_oklab_lanes. A byte below 0.5 rounds
+// to transparent. Divide by raw alpha before clamping the output coverage.
+priv fn perceptual_rgba(l: f32, m: f32, s: f32, alpha: f32) -> u32 {
+    if !alpha.is_finite() || alpha < 0.5 { return 0 }
+    let x = l/alpha
+    let y = m/alpha
+    let z = s/alpha
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) { return 0 }
+    encode_lms(x,y,z,std.num.min(255.0,alpha).round().to_u32())
 }

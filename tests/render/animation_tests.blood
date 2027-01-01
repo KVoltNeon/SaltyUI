@@ -52,6 +52,138 @@ test "measured action labels keep their advance when layout shrinks or reverses"
     assert !f.animating()
 }
 
+test "refresh deadlines accept slow displays and distinguish fallback from measured 60 Hz" {
+    for hz in [0u32,14u32,15u32,20u32,60u32,1000u32,1001u32] {
+        let f = animation_frame()
+        f.set_refresh_rate(hz)
+        f.begin_at(.{ width:320.0,height:200.0 },100)
+        f.request_animation_frame()
+        f.commit()
+        let period = match hz {
+            15 => 66666667u64
+            20 => 50000000u64
+            60 => 16666667u64
+            1000 => 1000000u64
+            _ => 16666666u64
+        }
+        assert f.animation_deadline() == .Some(100+period)
+        assert !f.take_animation_wake(99+period) && f.take_animation_wake(100+period)
+    }
+}
+
+priv fn continuous_paint(mut f: Frame, now: u64, hz: u32) {
+    f.set_refresh_rate(hz)
+    f.begin_at(Packet {},now)
+    f.request_animation_frame()
+    f.commit()
+}
+
+test "a late refresh keeps phase until the next tick is also missed" {
+    let f = animation_frame()
+    continuous_paint(mut f,0,100)
+    assert f.take_animation_wake(18000000)
+    continuous_paint(mut f,18000000,100)
+    assert f.animation_deadline() == .Some(20000000)
+    assert f.take_animation_wake(30000000)
+    continuous_paint(mut f,30000000,100)
+    assert f.animation_deadline() == .Some(40000000)
+    assert f.take_animation_wake(55000000)
+    continuous_paint(mut f,55000000,100)
+    assert f.animation_deadline() == .Some(65000000)
+}
+
+test "a rejected refresh preserves a later timeline edge and the retry phase" {
+    for delayed in [false,true] {
+        let f = animation_frame()
+        f.set_refresh_rate(100)
+        let packet = Packet { width:320.0,height:200.0 }
+        f.begin_at(packet,0)
+        f.request_animation_frame()
+        if delayed {
+            assert f.play(22,10,0,Timeline { duration_ns:30000000,delay_ns:12000000 }).waiting
+        }
+        f.commit()
+        assert f.take_animation_wake(10000000)
+        f.begin_at(packet,10000000)
+        assert !f.show(spinner(""))
+        f.commit()
+        assert f.issue().is_some()
+        let retry = if delayed { 12000000u64 } else { 20000000u64 }
+        assert f.animation_deadline() == .Some(retry)
+        assert f.take_animation_wake(retry)
+        continuous_paint(mut f,retry+2000000,100)
+        let next = if delayed { 20000000u64 } else { 30000000u64 }
+        assert f.animation_deadline() == .Some(next)
+    }
+}
+
+test "a rejected timeline wake retries at the pending refresh and stops on a second failure" {
+    let f = animation_frame()
+    f.set_refresh_rate(100)
+    let packet = Packet { width:320.0,height:200.0 }
+    f.begin_at(packet,0)
+    f.request_animation_frame()
+    assert f.play(22,10,0,Timeline { duration_ns:30000000,delay_ns:3000000 }).waiting
+    f.commit()
+    for due in [3000000u64,10000000u64] {
+        assert f.animation_deadline() == .Some(due) && f.take_animation_wake(due)
+        f.begin_at(packet,due)
+        assert !f.show(spinner(""))
+        f.commit()
+        assert f.issue().is_some()
+    }
+    assert !f.animating() && f.animation_deadline().is_none()
+    continuous_paint(mut f,11000000,100)
+    assert f.animation_deadline() == .Some(21000000)
+}
+
+test "a delayed timeline paint crossing a refresh preserves the following tick" {
+    let f = animation_frame()
+    f.set_refresh_rate(100)
+    f.begin_at(Packet {},0)
+    f.request_animation_frame()
+    assert f.play(22,10,0,Timeline { duration_ns:30000000,delay_ns:3000000 }).waiting
+    f.commit()
+    assert f.take_animation_wake(3000000)
+    continuous_paint(mut f,19999999,100)
+    assert f.animation_deadline() == .Some(20000000)
+    assert !f.take_animation_wake(19999999) && f.take_animation_wake(20000000)
+    continuous_paint(mut f,30000000,100)
+    assert f.animation_deadline() == .Some(40000000)
+}
+
+test "the last representable refresh is consumed once without a wrapping wake" {
+    let f = animation_frame()
+    continuous_paint(mut f,std.u64.MAX-1000000,1000)
+    assert f.animation_deadline() == .Some(std.u64.MAX)
+    assert f.take_animation_wake(std.u64.MAX)
+    continuous_paint(mut f,std.u64.MAX,1000)
+    assert f.animation_deadline().is_none() && !f.take_animation_wake(std.u64.MAX)
+}
+
+test "a display change resets both pending and consumed refresh phases" {
+    let f = animation_frame()
+    continuous_paint(mut f,0,100)
+    continuous_paint(mut f,5000000,50)
+    assert f.animation_deadline() == .Some(25000000)
+    assert f.take_animation_wake(26000000)
+    continuous_paint(mut f,26000000,100)
+    assert f.animation_deadline() == .Some(36000000)
+}
+
+test "a shorter timeline wake leaves the display cadence intact" {
+    let f = animation_frame()
+    f.set_refresh_rate(100)
+    f.begin_at(Packet {},0)
+    f.request_animation_frame()
+    assert f.play(22,10,0,Timeline { duration_ns:30000000,delay_ns:3000000 }).waiting
+    f.commit()
+    assert f.animation_deadline() == .Some(3000000)
+    assert f.take_animation_wake(3000000)
+    continuous_paint(mut f,3000000,100)
+    assert f.animation_deadline() == .Some(10000000)
+}
+
 test "custom frame requests share refresh deadlines and stop on omission or reduction" {
     let f = animation_frame()
     let p = Packet { width: 320.0,height: 200.0 }
@@ -559,4 +691,147 @@ test "a spring retarget between paints matches a clock that painted exactly at t
     let x = sampled_at(mut a,78000000,60000000,5.0,curve)
     assert sampled_at(mut b,78000000,0,5.0,curve) == x
     assert a.animated_velocity(11,30) == b.animated_velocity(11,30)
+}
+
+test "scalar completion tokens survive reorder and only publish on commit" {
+    let f = animation_frame()
+    let p = Packet { width: 320.0, height: 200.0 }
+    let curve = Curve.Tween { seconds: 1.0, easing: .Linear }
+    f.begin_at(p,1)
+    let _ = f.animate(1,7,0.0,curve,10)
+    let _ = f.animate(2,7,0.0,curve,20)
+    f.commit()
+    f.begin_at(p,2)
+    let _ = f.animate(1,7,1.0,curve,10)
+    let _ = f.animate(2,7,1.0,curve,20)
+    f.commit()
+    f.begin_at(p,100000000)
+    let _ = f.animate(1,7,3.0,curve,30)
+    f.begin_at(p,100000000)
+    let _ = f.animate(2,7,1.0,curve)
+    let _ = f.animate(1,7,1.0,curve)
+    f.commit()
+    assert f.take_motion_events().is_empty()
+    f.begin_at(p,200000000)
+    let _ = f.animate(1,7,2.0,curve,10)
+    assert f.take_motion_events().is_empty()
+    f.commit()
+    let interrupted = f.take_motion_events()
+    assert interrupted.len() == 2
+    assert interrupted[0].token == 10 && !interrupted[0].finished
+    assert interrupted[1].token == 20 && !interrupted[1].finished
+    f.begin_at(p,1200000000)
+    let _ = f.animate(1,7,2.0,curve,10)
+    f.commit()
+    let done = f.take_motion_events()
+    assert done.len() == 1 && done[0].token == 10 && done[0].finished
+    assert done[0].key == 1 && done[0].property == 7
+    assert !f.animating() && f.take_motion_events().is_empty()
+}
+
+test "reduced scalar motion completes once without waking or reporting zero tokens" {
+    let f = animation_frame()
+    let curve = Curve.Tween { seconds: 1.0, easing: .Linear }
+    f.set_reduced_motion(true)
+    for value in [0.0f32,1.0,1.0] {
+        f.begin(Packet { width: 320.0, height: 200.0 })
+        let _ = f.animate(4,5,value,curve,42)
+        let _ = f.animate(4,6,value,curve)
+        f.commit()
+    }
+    let events = f.take_motion_events()
+    assert events.len() == 1 && events[0].token == 42 && events[0].finished
+    assert f.animation_deadline().is_none()
+}
+
+test "completion history retains the newest 1024 through compaction and drain" {
+    let f = animation_frame()
+    let curve = Curve.Tween { seconds: 0.0, easing: .Linear }
+    let p = Packet { width: 320.0, height: 200.0 }
+    for batch in 0..4u64 {
+        f.begin_at(p,batch)
+        for i in 0..700u64 {
+            let _ = f.animate(i+1,2,batch.to_f32(),curve,batch*700+i)
+        }
+        f.commit()
+    }
+    assert f.motion_events().len() == 1024
+    assert f.motion_events()[0].token == 1724
+    let events = f.take_motion_events()
+    assert events.len() == 1024 && f.motion_events().is_empty()
+    for i in 0..1024u64 {
+        // Each 700-track tick settles the first slot, then the tail in reverse.
+        let index = 1776+i
+        let slot = index%700
+        let token = index-slot + (700-slot)%700
+        assert events[i].token == token && events[i].finished
+    }
+}
+
+test "same target takeover cancels an active token only on commit" {
+    let f = animation_frame()
+    let curve = Curve.Tween { seconds: 1.0, easing: .Linear }
+    let p = Packet { width: 320.0, height: 200.0 }
+    for i in 0..2u64 {
+        f.begin_at(p,i)
+        let _ = f.animate(1,7,i.to_f32(),curve,10)
+        let _ = f.animate(2,7,i.to_f32(),curve,20)
+        f.commit()
+    }
+    f.begin_at(p,10000000)
+    let _ = f.scroll_offset(2,7,1.0,10000000,true)
+    f.begin_at(p,10000000)
+    let _ = f.scroll_offset(1,7,1.0,10000000,true)
+    let _ = f.animate(2,7,1.0,curve)
+    assert f.motion_events().is_empty()
+    f.commit()
+    let cancelled = f.take_motion_events()
+    assert cancelled.len() == 1 && cancelled[0].token == 10 && !cancelled[0].finished
+    f.begin_at(p,1000000001)
+    let _ = f.animate(2,7,1.0,curve)
+    f.commit()
+    let settled = f.take_motion_events()
+    assert settled.len() == 1 && settled[0].token == 20 && settled[0].finished
+}
+
+test "a dropped token cancels before the remaining tracks settle in active slot order" {
+    let f = animation_frame()
+    let curve = Curve.Tween { seconds: 1.0, easing: .Linear }
+    for t in 0..2u64 {
+        f.begin_at(Packet {},t)
+        for key in 1..5u64 { let _ = f.animate(key,7,t.to_f32(),curve,key) }
+        f.commit()
+    }
+    f.begin_at(Packet {},1000000001)
+    for key in 1..4u64 { let _ = f.animate(key,7,1.0,curve) }
+    f.commit()
+    let events = f.take_motion_events()
+    assert events.len() == 4
+    assert events[0].token == 4 && !events[0].finished
+    assert events[1].token == 1 && events[1].finished
+    assert events[2].token == 3 && events[2].finished
+    assert events[3].token == 2 && events[3].finished
+}
+
+test "retargeting the first active scalar preserves its settlement slot across reorder" {
+    let f = animation_frame()
+    let curve = Curve.Tween { seconds: 1.0, easing: .Linear }
+    for t in 0..2u64 {
+        f.begin_at(Packet {},t)
+        for key in 1..4u64 { let _ = f.animate(key,7,t.to_f32(),curve,key) }
+        f.commit()
+    }
+    for t in [100000001u64,1100000001] {
+        f.begin_at(Packet {},t)
+        let _ = f.animate(3,7,1.0,curve)
+        let _ = f.animate(2,7,1.0,curve)
+        let _ = f.animate(1,7,-1.0,curve,4)
+        f.commit()
+    }
+    let events = f.take_motion_events()
+    assert events.len() == 4
+    assert events[0].token == 1 && !events[0].finished
+    assert events[1].token == 4 && events[1].finished
+    assert events[2].token == 3 && events[2].finished
+    assert events[3].token == 2 && events[3].finished
 }

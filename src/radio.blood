@@ -1,22 +1,48 @@
 namespace salty
 
+/// Rune Kit radio metrics. Missing colors inherit the local palette.
+@derive(Copy)
+pub struct RadioLook {
+    pub size: f32 = 16.0
+    pub dot_size: f32 = 6.0
+    pub sheen: bool = true
+    pub dot_depth: bool = true
+    pub border_width: f32 = 0.5
+    pub unchecked_fill: Option<u32> = .None
+    pub unchecked_border: Option<u32> = .None
+    pub checked_fill: Option<u32> = .None
+    pub checked_border: Option<u32> = .None
+    pub dot_fill: Option<u32> = .None
+}
+
+pub fn RadioLook.flat() -> RadioLook {
+    RadioLook { sheen:false, dot_depth:false }
+}
+
+priv fn radio_line(item: View, t: WidgetTheme) -> f32 {
+    if item.style.hide_label { 20.0 } else { std.num.max(20.0,t.size*1.5) }
+}
+
+priv fn radio_detail(item: View) -> bool {
+    !item.style.hide_description && !item.hint.is_empty()
+}
+
 priv fn radio_span(mut f: Frame, item: View, t: WidgetTheme) -> f32 {
-    if item.style.hide_label && item.hint.is_empty() { return 20.0 }
+    if item.style.hide_label && !radio_detail(item) { return std.num.max(20.0,positive_size(t.radio_look.size)) }
     let label = if item.style.hide_label { 0.0 } else { f.label_width(item.caption,t.size,400) }
-    let detail = if item.hint.is_empty() { 0.0 } else { f.label_width(item.hint,t.caption,400) }
-    24.0 + std.num.max(label,detail)
+    let detail = if !radio_detail(item) { 0.0 } else { f.label_width(item.hint,t.caption,400) }
+    positive_size(t.radio_look.size)+8.0+std.num.max(label,detail)
 }
 
 priv fn radio_height(mut f: Frame, item: View, w: f32, t: WidgetTheme) -> f32 {
-    if item.style.hide_label && item.hint.is_empty() { return 20.0 }
-    let h = if item.style.hide_label { 20.0 } else { std.num.max(20.0,t.size*1.5) }
-    if !item.hint.is_empty() {
-        let fit = f.fit_text(Rect.new(0.0,0.0,std.num.max(0.0,w-24.0),10000000.0),item.hint,
+    let h = radio_line(item,t)
+    if radio_detail(item) {
+        let fit = f.fit_text(Rect.new(0.0,0.0,std.num.max(0.0,w-positive_size(t.radio_look.size)-8.0),10000000.0),item.hint,
             .{ size: t.caption, overflow: .Wrap })
         let detail = if fit.lines > 1 { fit.bounds.h } else { t.caption }
         h = if item.style.hide_label { std.num.max(h,std.num.max(detail,fit.bounds.h)) } else { h+6.0+detail }
     }
-    h
+    std.num.max(h,positive_size(t.radio_look.size))
 }
 
 priv fn radio_width(mut f: Frame, v: View, t: WidgetTheme, horizontal: bool) -> f32 {
@@ -26,22 +52,51 @@ priv fn radio_width(mut f: Frame, v: View, t: WidgetTheme, horizontal: bool) -> 
         if horizontal { width += span + if width == 0.0 { 0.0 } else { v.style.gap } }
         else { width = std.num.max(width,span) }
     }
+    if radio_detail(v) { width = std.num.max(width,f.label_width(v.hint,t.caption,400)) }
     if v.style.hide_label { width } else { std.num.max(width,f.label_width(v.caption,t.caption,400)) }
 }
 
-priv fn radio_rows(mut f: Frame, v: View, area: Rect, t: WidgetTheme, horizontal: bool) -> WrappedRows {
+priv fn radio_rows(mut f: Frame, v: View, area: Rect, t: WidgetTheme, horizontal: bool, paint: bool = false) -> WrappedRows {
     let items: Vec<WrapItem> = []
     let head = if v.style.hide_label { 0.0 } else { t.caption+8.0 }
+    if radio_detail(v) {
+        let detail = Rect.new(area.x,area.y+head,area.w,10000000.0)
+        let font = font_style(.{ size: t.caption, line_height: t.caption*1.2, color: mix_color(0,t.muted,0.8),
+            overflow: .Wrap, vertical: .Start, align: if v.style.segment_rtl { .End } else { .Start } },t)
+        // Keep row positions identical to measurement and scroll navigation under clipping.
+        if paint { f.scene.clip(area) }
+        let fit = layout_label(mut f,detail,v.hint,font,paint)
+        if paint { f.scene.unclip() }
+        head += fit.bounds.h+8.0
+    }
     for item in v.children {
         let w = if horizontal { std.num.min(area.w,radio_span(mut f,item,t)) } else { area.w }
         items.push(WrapItem.new(w,radio_height(mut f,item,w,t)))
     }
     let rows = wrap_rows(Rect.new(area.x,area.y+head,area.w,area.h),items,v.style.gap,v.style.gap)
+    // Reflect each wrapped row without changing logical order or the tab stop.
+    if horizontal && v.style.segment_rtl {
+        for cell in mut rows.items { cell.x = area.x+(area.right()-cell.right()) }
+    }
     rows.height += head
     move rows
 }
 
-priv fn radio_content(mut f: Frame, item: View, key: u64, cell: Rect, style: WidgetStyle, swatch: bool = false) -> TextFit {
+priv fn radio_caption(mut f: Frame, bounds: Rect, value: str, size: f32, color: u32, rtl: bool) {
+    let rect = bounds
+    if rtl {
+        rect.w = std.num.min(bounds.w,f.label_width(value,size,400))
+        rect.x = bounds.right()-rect.w
+    }
+    f.scene.text(rect,value,size,color,400)
+}
+
+priv fn radio_content(mut f: Frame, item: View, key: u64, cell: Rect, style: WidgetStyle, rtl: bool,
+    swatch: bool = false) -> TextFit {
+    // Registration added a keyboard target only for live enabled controls.
+    if !style.disabled && !f.paint_only && item.style.press_on_return == .Some(false) {
+        f.boxes[f.boxes.len()-1].space_only = true
+    }
     let t = style.theme
     if swatch {
         let first = f.scene.len()
@@ -55,10 +110,14 @@ priv fn radio_content(mut f: Frame, item: View, key: u64, cell: Rect, style: Wid
         if key != f.pointer_focus { paint_focus(mut f,key,cell,style) }
         return TextFit { bounds: cell }
     }
-    let line = std.num.min(cell.h,if item.style.hide_label { 20.0 } else { std.num.max(20.0,t.size*1.5) })
-    let side = std.num.min(16.0,std.num.min(line,cell.w))
-    let x = if item.style.hide_label && item.hint.is_empty() { cell.x+(std.num.min(cell.w,20.0)-side)*0.5 } else { cell.x }
-    let box = Rect.new(x,cell.y+(line-side)*0.5,side,side)
+    let look = t.radio_look
+    let size = positive_size(look.size)
+    let line = std.num.min(cell.h,radio_line(item,t))
+    let stack = std.num.min(cell.h,std.num.max(20.0,size))
+    let side = std.num.min(size,std.num.min(stack,cell.w))
+    let offset = if item.style.hide_label && !radio_detail(item) { (std.num.min(cell.w,std.num.max(size,20.0))-side)*0.5 } else { 0.0 }
+    let x = if rtl { cell.right()-side-offset } else { cell.x+offset }
+    let box = Rect.new(x,cell.y+(stack-side)*0.5,side,side)
     if f.scale > 0.0 {
         box.x = (box.x*f.scale).round()/f.scale
         box.y = (box.y*f.scale).round()/f.scale
@@ -69,19 +128,28 @@ priv fn radio_content(mut f: Frame, item: View, key: u64, cell: Rect, style: Wid
     let amount = f.animate_since(key,317,value,Tempo.Snap.curve(),start)
     let opacity = f.animate_since(key,318,value,Tempo.Settle.curve(),start)
     let first = f.scene.len()
-    f.scene.fill(box,control_color(t.surface,t.focus,amount),r)
-    f.gradient(box,control_color(0,t.highlight,amount),t.highlight & 0xffffff00,r,true)
+    f.scene.fill(box,control_color(look.unchecked_fill ?? t.surface,look.checked_fill ?? t.focus,amount),r)
+    if look.sheen { f.gradient(box,control_color(0,t.highlight,amount),t.highlight & 0xffffff00,r,true) }
     if !style.disabled && f.hover == key {
         f.scene.fill(box,control_color(0,if style.selected { t.on_accent } else { t.text },0.05),r)
     }
-    f.scene.stroke(inset(box,0.25),control_color(0,t.track,0.6),std.num.max(0.0,r-0.25),0.5)
-    if opacity > 0.0 {
-        let dot = inset(box,side*0.3125)
+    let border = std.num.min(r,positive_size(look.border_width))
+    if border > 0.0 {
+        let edge = control_color(0,t.track,0.6)
+        let ink = control_color(look.unchecked_border ?? edge,look.checked_border ?? edge,amount)
+        f.scene.stroke(inset(box,border*0.5),ink,r-border*0.5,border)
+    }
+    let diameter = std.num.min(side,positive_size(look.dot_size))
+    if opacity > 0.0 && diameter > 0.0 {
+        let dot = inset(box,(side-diameter)*0.5)
         let radius = dot.w*0.5
         let mark = f.scene.len()
-        f.shadow(dot,t.shadow,radius,0.5,0.5)
-        f.gradient(dot,0xffffffff,t.knob,radius,true)
-        f.scene.stroke(inset(dot,0.25),t.on_accent,std.num.max(0.0,radius-0.25),0.5)
+        let fill = look.dot_fill ?? t.knob
+        if look.dot_depth {
+            f.shadow(dot,t.shadow,radius,0.5,0.5)
+            f.gradient(dot,0xffffffff,fill,radius,true)
+            f.scene.stroke(inset(dot,0.25),t.on_accent,std.num.max(0.0,radius-0.25),0.5)
+        } else { f.scene.fill(dot,fill,radius) }
         f.scene.fade_from(mark,opacity)
     }
     if style.disabled { f.scene.fade_from(first,0.5) }
@@ -91,13 +159,16 @@ priv fn radio_content(mut f: Frame, item: View, key: u64, cell: Rect, style: Wid
         paint_focus(mut f,key,box,ring)
     }
     let color = if style.disabled { t.muted } else { t.text }
-    let text = Rect.new(cell.x+24.0,cell.y,std.num.max(0.0,cell.w-24.0),line)
-    let fit = if item.style.hide_label { TextFit { bounds: box } } else { f.label(text,item.caption,.{ size: t.size,color }) }
+    let align = if rtl { Alignment.End } else { Alignment.Start }
+    let gap = size+8.0
+    let text = Rect.new(if rtl { cell.x } else { cell.x+gap },cell.y,std.num.max(0.0,cell.w-gap),line)
+    let fit = if item.style.hide_label { TextFit { bounds: box } } else { f.label(text,item.caption,.{ size: t.size,color,align }) }
     let top = if item.style.hide_label { 0.0 } else { line+6.0 }
-    if !item.hint.is_empty() && cell.h > top {
+    if radio_detail(item) && cell.h > top {
         let detail = Rect.new(text.x,text.y+top,text.w,cell.h-top)
-        if detail.h <= t.caption { f.scene.text(detail,item.hint,t.caption,t.muted,400) }
-        else { let _ = f.label(detail,item.hint,.{ size: t.caption, color: t.muted, vertical: .Start, overflow: .Wrap }) }
+        let ink = if style.disabled { mix_color(0,t.muted,0.8) } else { t.muted }
+        if detail.h <= t.caption { radio_caption(mut f,detail,item.hint,t.caption,ink,rtl) }
+        else { let _ = f.label(detail,item.hint,.{ size: t.caption, color: ink, align, vertical: .Start, overflow: .Wrap }) }
     }
     if fit.shortened && !style.disabled { f.tooltip(key,cell,item.caption,t,TOOLTIP_DELAY_MS) }
     fit

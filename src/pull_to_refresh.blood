@@ -27,10 +27,12 @@ pub struct PullChange {
     pub progress: Option<f32>
 }
 
+pub const DEFAULT_PULL_THRESHOLD: f32 = 64.0
+
 /// One operation per viewport. The app owns the refresh work and indicator.
 @derive(Copy)
 pub struct PullToRefresh {
-    priv threshold: f32 = 64.0
+    priv threshold: f32 = DEFAULT_PULL_THRESHOLD
     priv disabled: bool = false
     priv phase: PullPhase = .Idle
     priv distance: f32 = 0.0
@@ -40,10 +42,12 @@ pub struct PullToRefresh {
     priv y: f32 = 0.0
 }
 
-pub fn PullToRefresh.new(threshold: f32 = 64.0) -> PullToRefresh {
-    PullToRefresh { threshold: if threshold.is_finite() && threshold > 0.0 { threshold } else { 64.0 } }
+pub fn PullToRefresh.new(threshold: f32 = DEFAULT_PULL_THRESHOLD, disabled: bool = false) -> PullToRefresh {
+    PullToRefresh { threshold: if threshold.is_finite() && threshold > 0.0 { threshold } else { DEFAULT_PULL_THRESHOLD },disabled }
 }
 
+pub fn PullToRefresh.threshold(p: PullToRefresh) -> f32 { p.threshold }
+pub fn PullToRefresh.armed(p: PullToRefresh) -> bool { p.phase == .Armed }
 pub fn PullToRefresh.phase(p: PullToRefresh) -> PullPhase { p.phase }
 pub fn PullToRefresh.distance(p: PullToRefresh) -> f32 { p.distance }
 pub fn PullToRefresh.refreshing(p: PullToRefresh) -> bool { p.phase == .Refreshing }
@@ -106,6 +110,10 @@ pub fn PullToRefresh.step(mut p: PullToRefresh, event: PullEvent) -> PullChange 
     }
     if start { p.key = 0; p.phase = .Refreshing }
     if !(p.phase is .Pulling | .Armed) { p.distance = 0.0 }
+    pull_change(p,old,before,start)
+}
+
+priv fn pull_change(p: PullToRefresh, old: PullPhase, before: f32, start: bool) -> PullChange {
     let change = PullChange { effect: .None, progress: .None }
     if start { change.effect = .Refresh }
     else if old != .Armed && p.phase == .Armed { change.effect = .ArmedHaptic }
@@ -124,6 +132,15 @@ pub fn PullToRefresh.trigger(mut p: PullToRefresh) -> bool { p.step(.Trigger).ef
 
 pub fn PullToRefresh.finish(mut p: PullToRefresh) { let _ = p.step(.SetRefreshing(false)) }
 
+/// Desktop input with the same edge feedback as signed overscroll. A single
+/// packet can take several steps, so report the net change once per packet.
+pub fn PullToRefresh.handle_with_effects(mut p: PullToRefresh, e: Event, f: Frame, key: u64) -> (PullReply,PullChange) {
+    let old = p.phase
+    let before = p.progress()
+    let reply = p.handle(e,f,key)
+    (reply,pull_change(p,old,before,reply == .Refresh))
+}
+
 priv fn pull_ready(f: Frame, key: u64) -> bool {
     key != 0 && f.has_focus(key) && f.pending_focus.is_none() && captured_press(f,key) &&
         f.scrolls.any({ pane => pane.active && pane.key == key && pane.cursor.is_none() &&
@@ -134,6 +151,7 @@ priv fn pull_ready(f: Frame, key: u64) -> bool {
 /// drag on the viewport itself can arm. Buttons and the thumb keep capture.
 pub fn PullToRefresh.handle(mut p: PullToRefresh, e: Event, f: Frame, key: u64) -> PullReply {
     if p.refreshing() || p.disabled { return .Ignored }
+    let phase = p.phase
     let before = p.progress()
     if e.kind == .Down {
         let _ = p.step(.Cancel)
@@ -148,9 +166,12 @@ pub fn PullToRefresh.handle(mut p: PullToRefresh, e: Event, f: Frame, key: u64) 
     if p.key == 0 { return .Ignored }
     let up = e.kind == .Up && e.data.key == 1
     if p.key != key || !pull_ready(f,key) || e.kind is .Wheel | .Blur | .Cancel | .Close | .KeyDown | .Activate {
+        // A queued reveal can take over between the last move and our
+        // release. Clear the indicator even without a subsequent move.
+        let own_release = up && (f.releasing == p.key || f.releasing == 0 && p.key == key)
         let _ = p.step(.Cancel)
         // Leave ordinary wheel and key navigation to the existing dispatcher.
-        return if before > 0.0 && (e.kind is .Move | .Cancel | .Blur || e.kind == .KeyDown && e.data.key == 27) {
+        return if before > 0.0 && (own_release || e.kind is .Move | .Cancel | .Blur || e.kind == .KeyDown && e.data.key == 27) {
             .Changed
         } else { .Ignored }
     }
@@ -163,5 +184,7 @@ pub fn PullToRefresh.handle(mut p: PullToRefresh, e: Event, f: Frame, key: u64) 
         if dy < p.threshold { let _ = p.step(.Scroll { offset_y: -dy, source: .Direct }) }
         if p.step(.Release).effect == .Refresh { return .Refresh }
     } else { let _ = p.step(.Scroll { offset_y: -dy, source: .Direct }) }
-    if p.progress() != before { .Changed } else { .Ignored }
+    // Rune's attachment commits on phase changes even if the progress
+    // difference is below epsilon. Suppress same-phase rounding noise.
+    if p.phase != phase || (p.progress()-before).abs() > std.f32.EPSILON { .Changed } else { .Ignored }
 }

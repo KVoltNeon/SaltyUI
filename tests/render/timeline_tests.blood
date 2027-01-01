@@ -122,10 +122,11 @@ test "color tracks animate palettes with easing and hold exact stops" {
     assert color.key(0.75, 0xff9977ff, .QuadIn)
     assert !color.key(0.5, 0) && !color.key(std.f32.NAN, 0)
     assert color.sample(0.25) == 0x777777ff
-    assert color.sample(0.50) == mix_color(0x777777ff, 0xff9977ff, 0.25)
+    assert color.sample(0.50) == control_color(0x777777ff, 0xff9977ff, 0.25)
     assert color.sample(0.75) == 0xff9977ff && color.sample(1.0) == 0xff9977ff
     assert color.key(1.0, 0x12345600, .Overshoot)
-    assert color.sample(0.9375) == 0x12345600
+    // Negative alpha during overshoot decodes to transparent. The exact stop retains its input bytes.
+    assert color.sample(0.9375) == 0
     assert color.sample(1.0) == 0x12345600
 }
 
@@ -189,4 +190,47 @@ test "sampling a prepared timeline and tracks allocates no BLOOD heap memory" {
     let after = std.perf.heap_allocs()
     assert sum > 0.0 && channels > 17 * 256
     assert after == before
+}
+
+test "color keyframes retain hue through alpha overshoot and allow perceptual brightness overshoot" {
+    let gray = ColorTrack.new(0x000000ff)
+    assert gray.key(0.5,0xffffffff)
+    assert gray.sample(0.25) == 0x636363ff
+    let fade = ColorTrack.new(0x12345600)
+    assert fade.key(1.0,0xf25940ff,.Overshoot)
+    assert fade.sample(0.75) == 0xf25940ff
+    let lift = ColorTrack.new(0x000000ff)
+    assert lift.key(1.0,0x777777ff,.Overshoot)
+    assert lift.sample(0.75) > 0x777777ff
+    assert lift.sample(1.0) == 0x777777ff
+}
+
+test "overshoot rejects nonfinite lanes and negative alpha while retaining exact transparent stops" {
+    assert perceptual_rgba(1.0,1.0,1.0,-1.0) == 0
+    assert perceptual_rgba(std.f32.NAN,1.0,1.0,255.0) == 0
+    assert perceptual_rgba(1.0,1.0,1.0,std.f32.NAN) == 0
+    assert perceptual_rgba(std.f32.MAX,0.0,0.0,0.5) == 0
+    let fade = ColorTrack.new(0xff0000ff)
+    assert fade.key(1.0,0x0000ff00,.Overshoot)
+    assert fade.sample(0.75) == 0
+    assert fade.sample(1.0) == 0x0000ff00
+}
+
+test "neutral color lanes stay equal and finite overshoot survives cube overflow" {
+    for level in [0.0f32,-0.0,0.25,0.5,0.75,1.0,1.5,-0.5] {
+        let (r,g,b) = lms_rgb(level,level,level)
+        assert r == level*level*level && r == g && g == b
+    }
+    let (r,g,b) = lms_rgb(std.f32.MAX,std.f32.MAX,0.0)
+    assert r == std.f32.MAX && g == std.f32.MAX && b == -std.f32.MAX
+    assert perceptual_rgba(std.f32.MAX,std.f32.MAX,0.0,1.0) == 0xffff0001
+}
+
+test "neutral sRGB stops stay on the neutral axis at every byte level" {
+    for i in 0..256u64 {
+        let gray = i.to_u32()*0x01010100 | 255
+        let lanes = perceptual_color(gray)
+        assert lanes.r == lanes.g && lanes.g == lanes.b
+        assert perceptual_rgba(lanes.r,lanes.g,lanes.b,lanes.a) == gray
+    }
 }

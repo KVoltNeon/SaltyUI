@@ -43,9 +43,13 @@ priv fn el_label(mut f: Frame, e: El, rect: Rect, theme: WidgetTheme, parent: u6
                 ink | if direct && ink != 0 { 1u64 << 48 } else { 0u64 })
         } else { fit = f.label(line,e.caption,font) }
     }
-    if e.role is .Some(.Link) && shown && !f.paint_only {
-        if fit.shortened && e.hint.is_empty() { f.tooltip(key,rect,e.caption,theme,TOOLTIP_DELAY_MS) }
-        let opacity = if f.has_focus(key) && f.pointer_focus != key { 1.0 } else { over }
+    if e.role is .Some(.Link) && shown {
+        if !f.paint_only && fit.shortened && e.hint.is_empty() { f.tooltip(key,rect,e.caption,theme,TOOLTIP_DELAY_MS) }
+        let opacity: f32 = match e.link_underline {
+            .Always => 1.0
+            .None => 0.0
+            .Hover => if f.paint_only { 0.0 } else if f.has_focus(key) && f.pointer_focus != key { 1.0 } else { over }
+        }
         if opacity > 0.0 && fit.bounds.h >= 1.0 {
             let gap = std.num.max(0.0,(fit.font.line_height-fit.font.size)*0.5-1.0)
             let y = std.num.max(fit.bounds.y,fit.bounds.bottom()-1.0-gap)
@@ -262,7 +266,7 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     let snap = e.timing == .Still
     let moving = key != 0 && (!snap || e.stock_motion.is_some())
     let start = if e.stock_motion.is_some() { control_start(f) } else { 0 }
-    let perceptual = e.stock_motion is .Some(.Oklab)
+    let perceptual = e.stock_motion.is_none() || e.stock_motion is .Some(.Oklab)
     let curve = e.timing.curve()
     let box = target
     let data = e.role is .Some(.TreeItem) || e.role is .Some(.TableRow)
@@ -270,7 +274,12 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     let ink = e.ink
     if ink == 0 && e.role is .Some(.Link) {
         // The neutral palettes use the focus color for the blue accent.
-        ink = if inherited.accent == inherited.text { inherited.focus } else { inherited.accent }
+        ink = match e.link_variant {
+            .Accent => if inherited.accent == inherited.text { inherited.focus } else { inherited.accent }
+            .Neutral => inherited.text
+            .Danger => inherited.danger
+            .Muted => inherited.muted
+        }
     }
     let radius = e.rounding
     let alpha = e.alpha
@@ -280,7 +289,7 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
         if e.window_motion {
             let carried = snap_layout && e.presence.is_some()
             let window = if carried { Rect.new(target.x+offset.x,target.y+offset.y,target.w,target.h) } else { target }
-            box = sample_rect(mut f,key,648,window,curve,start,carried || snap)
+            box = sample_layout(mut f,key,648,window,LayoutAnim.new(curve).screen(),start,carried || snap)
         } else {
             let local = Rect.new(target.x-origin.x,target.y-origin.y,target.w,target.h)
             box = sample_rect(mut f,key,640,local,curve,start,snap_layout || snap)
@@ -307,7 +316,7 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     }
     let style = WidgetStyle { theme, disabled: e.inactive, selected: e.chosen, hover_scale: e.over, press_scale: e.down_scale }
     style.theme.radius = radius
-    let visible = el_visible(f.bounds.intersect(box),masks,e.loading.is_some())
+    let visible = el_visible(f.bounds.intersect(box),masks,e.drawing is .Loading(_))
     // A clipped overscan row keeps no selected ink. Reduced motion retains
     // only a transparent starting point for a fresh keyboard selection.
     let detail = 0u32
@@ -358,9 +367,9 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     let over = 0.0f32
     let pressure = 0.0f32
     if e.skip_tab && !f.paint_only && !e.inactive { f.skip_tab(key) }
-    // Data cells describe a pressable row but never add nested input targets.
+    // Cells and options describe their parent without adding nested pointer targets.
     if live && !interactive && e.viewport.is_none() && e.role is .Some(role) &&
-        (!decorative || role is .TableCell) {
+        (!decorative || role is .TableCell | .ListItem) {
         let state = e.group_state
         if role is .ColumnHeader { state.read_only = true }
         state.disabled = state.disabled || e.inactive
@@ -372,18 +381,25 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     if active {
         let role: AccessibleRole = e.role ?? (if e.check.is_some() { .CheckBox } else { .Button })
         if !register_widget(mut f,key,box,e.name,style,role,e.value,e.check ?? false,e.expanded_state,
-            false,(role is .Slider | .Tab) && e.split is .None,e.group_state.read_only) {
+            e.group_state.mixed && role is .CheckBox,(role is .Slider | .Tab) && !(e.split is .Grip(_)),e.group_state.read_only) {
             f.failure = bad_view(e.name,"key","Check the control name and duplicate targets")
             return
         }
         if !e.inactive && !f.paint_only {
+            if e.split is .TableDivider(g) {
+                f.access.ranges.push(.{ key,current:g.current,min:g.min,max:g.max,step:TABLE_RESIZE_STEP })
+            }
             f.boxes[first_target].capture_keys = e.keyboard == .Capture
+            if e.return_activates is .Some(enabled) && (role is .CheckBox | .Switch) {
+                f.boxes[first_target].space_only = !enabled
+            }
             if header != 0 { f.boxes[first_target].accordion = header }
             if !e.message.is_empty() {
                 let route = Route { key,message: e.message.clone(),boolean: e.check.is_some() }
                 if e.split is .Grip(t) {
                     route.range = .Some(t.preferred)
-                    f.sliders.push(.{ key,rect:box,min:t.low,max:t.high,step:0.02,value:t.ratio,scrub:false,split:.Some(t) })
+                    f.access.ranges.push(.{ key,current:t.ratio,min:t.low,max:t.high,step:t.fine })
+                    f.sliders.push(.{ key,rect:box,min:t.low,max:t.high,step:t.fine,value:t.ratio,scrub:false,split:.Some(t) })
                 }
                 f.routes.push(move route)
                 if e.hold is .Some(h) {
@@ -417,6 +433,9 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
                 over = f.hover_progress(key)
                 pressure = f.press_progress(key)
                 if role is .Link {
+                    if e.ink == 0 && e.link_variant == .Muted {
+                        theme.text = mix_color(theme.text,inherited.text,over)
+                    }
                     theme.text = mix_color(theme.text,theme.text & 255,0.15*pressure)
                 }
             }
@@ -448,7 +467,7 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
     if interactive || hover_group { f.group_hover = over }
     // The divider line and its keyboard ring share a paint correction.
     // Input, accessibility and inspection above keep the fractional layout.
-    if e.grip_travel is .Some(delta) { box.x = grip_paint_x(mut f,key,e.children[0].id,box.x,delta) }
+    if e.split is .TableDivider(g) { box.x = grip_paint_x(mut f,key,e.children[0].id,box.x,g.travel) }
     let first = f.scene.len()
     let previous = f.bounds
     let row_clip = f.scroll_clip
@@ -491,10 +510,19 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
         f.linear_gradient(box,.{ x: box.x,y: box.y },end,e.scrim_stops,radius)
     }
     let area = el_content(e,box)
-    if visible && e.accordion_part is .Header { phase,.. } { accordion_arrow(mut f,area,phase,theme.muted) }
-    if e.loading is .Some(load) {
+    if visible && e.accordion_part is .Header { phase,outer,.. } && !outer {
+        accordion_arrow(mut f,area,phase,theme.muted)
+    }
+    if visible && e.accordion_part is .Band && e.children[0].accordion_part is .Header { phase,outer,.. } && outer {
+        accordion_arrow(mut f,area,phase,theme.muted)
+    }
+    if e.drawing is .Loading(load) {
         let draw = visible && el_visible(f.bounds.intersect(area),masks,true)
         paint_loading(mut f,load,key,area,theme,live && !e.inactive,radius,draw)
+    } else if visible && e.drawing is .Chart(marks) {
+        paint_chart(mut f,area,marks)
+    } else if live && !e.inactive && e.drawing is .ChartBand(index) {
+        f.ids.live.insert("?chart/${e.scope}/$key",index)
     }
     if f.recording && !e.local_name.is_empty() && (interactive || e.role.is_some() || e.caption.is_empty()) {
         f.details.push(ControlInfo { key,parent: e.scope,name: if e.logical.is_empty() { e.local_name.clone() } else { e.logical.clone() },role: el_role(e),
@@ -594,7 +622,10 @@ priv fn paint_el(mut f: Frame, e: El, target: Rect, parent: u64, inherited: Widg
         end_page_focus(mut f,key,first_target)
     }
     // Date segments draw one group ring and a filled active segment.
-    if active && e.keyboard != .DateSegment { end_button(mut f,key,box,style,e.hint,e.inset_focus) }
+    if active && e.keyboard != .DateSegment {
+        if !e.hint.is_empty() { describe_hint(mut f.access,key,e.name,e.hint) }
+        end_button(mut f,key,box,style,e.hint,e.inset_focus)
+    }
 }
 
 /// Place a composed root in an exact viewport. The frame owns measurement,

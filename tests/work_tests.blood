@@ -7,7 +7,7 @@ priv fn check_result() -> bool needs { std.tasks.Tasks } {
         if stop.is_cancelled() { "" } else { move text }
     }, { work =>
         let result = work.wait(2000000000)
-        result is .Ready(value) && value == "the worker produced this owned string" && work.poll() is .Finished
+        result is .Ready(value) && value == "the worker produced this owned string" && !work.is_pending() && work.poll() is .Finished
     })
 }
 
@@ -41,14 +41,89 @@ test "worker observes cancellation and joins before the parent leaves" {
             99
         }, { work =>
             let ready = started.recv_timeout(2000000000)
-            let pending = work.poll() is .Pending
+            let pending = work.is_pending() && work.poll() is .Pending && work.is_pending()
             work.cancel()
-            ready is .Ok(_) && pending && work.poll() is .Cancelled
+            ready is .Ok(_) && pending && !work.is_pending() && work.poll() is .Cancelled
         })
         let exit = exited.try_recv()
         std.sync.Channel.release(move exited)
         std.sync.Channel.release(move started)
         assert was_pending
         assert exit is .Ok(code) && code == 1
+    }
+}
+
+test "deterministic task still runs when the consumer immediately returns" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let started = std.sync.Channel.new<u64>(2)
+        let returned = with_work<u64, bool>({ _stop =>
+            let _ = started.try_send(1)
+            99
+        }, { _work => true })
+        let first = started.try_recv()
+        let second = started.try_recv()
+        std.sync.Channel.release(move started)
+        assert returned
+        assert first is .Ok(code) && code == 1
+        assert !(second is .Ok(_))
+    }
+}
+
+test "queued task reply is no longer pending before the producer closes" {
+    let work = Work<u64> { stop: std.tasks.CancelSource.new(), output: std.sync.Channel.new<u64>(1) }
+    assert work.is_pending()
+    let _ = work.output.try_send(42)
+    assert !work.is_pending()
+    let result = work.poll()
+    assert result is .Ready(value) && value == 42
+    assert !work.is_pending()
+    assert work.poll() is .Finished
+    let Work { stop, output } = move work
+    std.sync.Channel.release(move output)
+    std.tasks.CancelSource.close(move stop)
+}
+
+test "cancellation immediately discards an unread owned reply" {
+    let work = Work<str> { stop: std.tasks.CancelSource.new(), output: std.sync.Channel.new<str>(1) }
+    let reply = "queued"
+    reply.push(" result")
+    let _ = work.output.try_send(move reply)
+    work.output.close()
+    assert work.output.len() == 1
+    work.cancel()
+    assert work.output.len() == 0
+    assert !work.is_pending() && work.poll() is .Cancelled
+    work.cancel()
+    let Work { stop, output } = move work
+    std.sync.Channel.release(move output)
+    std.tasks.CancelSource.close(move stop)
+}
+
+test "a late task reply cannot reopen a cancelled mailbox" {
+    let work = Work<u64> { stop: std.tasks.CancelSource.new(), output: std.sync.Channel.new<u64>(1) }
+    assert work.poll() is .Pending && work.is_pending()
+    work.cancel()
+    let late = work.output.try_send(42)
+    assert late is .Err(_)
+    assert !work.is_pending() && work.output.len() == 0
+    assert work.wait(0) is .Cancelled && work.poll() is .Cancelled
+    let Work { stop, output } = move work
+    std.sync.Channel.release(move output)
+    std.tasks.CancelSource.close(move stop)
+}
+
+test "deterministic task cancellation cannot reclaim a delivered reply" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let owned = with_work<str, WorkState<str>>({ _stop =>
+            let text = "taken"
+            text.push(" once")
+            move text
+        }, { work =>
+            let result = work.wait(2000000000)
+            work.cancel()
+            assert !work.is_pending() && work.poll() is .Cancelled
+            move result
+        })
+        assert owned is .Ready(value) && value == "taken once"
     }
 }

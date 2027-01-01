@@ -11,10 +11,108 @@ pub fn button<T: std.Json>(name: str, label: str, message: T, style: Style = .{}
     measured(View.button(name,label,style).on(message))
 }
 
+@derive(Copy)
+pub enum CopyButtonPhase { Idle, Copied { attempt: u32, due: f64 } }
+
+@derive(Copy)
+pub enum CopyButtonEvent {
+    Copied { now: f64, duration: f64 }
+    Tick { now: f64 }
+    Timeout { attempt: u32 }
+    Reset
+}
+
+@derive(Copy)
+pub enum CopyButtonEffect { WakeAt { attempt: u32, due: f64 } }
+
+/// Confirmation state for a successful copy. Times are app-clock seconds.
+pub struct CopyButtonState {
+    priv sequence: u32 = 0
+    priv deadline: Option<f64> = .None
+}
+
+pub fn CopyButtonState.phase(c: CopyButtonState) -> CopyButtonPhase {
+    if c.deadline is .Some(at) { return .Copied { attempt:c.sequence,due:at } }
+    .Idle
+}
+
+/// Apply one app-clock event. Only a valid copy starts a new wake.
+pub fn CopyButtonState.step(mut c: CopyButtonState, event: CopyButtonEvent) -> Option<CopyButtonEffect> {
+    match event {
+        .Copied { now,duration } => {
+            if c.trigger(now,duration) is .Some((attempt,due)) {
+                return .Some(.WakeAt { attempt,due })
+            }
+        }
+        .Tick { now } => { let _ = c.poll(now) }
+        .Timeout { attempt } => { let _ = c.timeout(attempt) }
+        .Reset => { let _ = c.reset() }
+    }
+    .None
+}
+
+pub fn CopyButtonState.is_copied(c: CopyButtonState) -> bool { c.deadline.is_some() }
+
+/// Returns the attempt and absolute wake time, if a confirmation is active.
+pub fn CopyButtonState.due(c: CopyButtonState) -> Option<(u32,f64)> {
+    if c.deadline is .Some(at) { return .Some((c.sequence,at)) }
+    .None
+}
+
+/// Restart confirmation after a successful write. Schedule the returned wake.
+pub fn CopyButtonState.trigger(mut c: CopyButtonState, now: f64, duration: f64 = 2.0) -> Option<(u32,f64)> {
+    let at = now + duration
+    if !now.is_finite() || !duration.is_finite() || duration <= 0.0 || !at.is_finite() {
+        c.deadline = .None
+        return .None
+    }
+    c.sequence = if c.sequence == 0xffffffff { 0 } else { c.sequence+1 }
+    c.deadline = .Some(at)
+    c.due()
+}
+
+/// Queue an eager payload or the result of a lazy provider. None declines
+/// without replacing a prior deadline. This command has no success receipt.
+pub fn CopyButtonState.request(mut c: CopyButtonState, payload: Option<str>, now: f64,
+    mut out: Commands, duration: f64 = 2.0) -> bool {
+    let .Some(value) = payload else { return false }
+    out.send(.Copy(value.clone()))
+    let _ = c.trigger(now,duration)
+    true
+}
+
+pub fn CopyButtonState.reset(mut c: CopyButtonState) -> bool {
+    let changed = c.is_copied()
+    c.deadline = .None
+    changed
+}
+
+pub fn CopyButtonState.poll(mut c: CopyButtonState, now: f64) -> bool {
+    if now.is_finite() && c.deadline is .Some(at) && now >= at { return c.reset() }
+    false
+}
+
+pub fn CopyButtonState.timeout(mut c: CopyButtonState, attempt: u32) -> bool {
+    if attempt == c.sequence { return c.reset() }
+    false
+}
+
+@derive(Copy)
+pub enum LinkVariant { Accent, Neutral, Muted, Danger }
+
+@derive(Copy)
+pub enum LinkUnderline { Hover, Always, None }
+
 /// A navigation action. The app chooses the destination and tracks visits.
-pub fn link<T: std.Json>(name: str, label: str, message: T) -> El {
-    let item = text(label).named(name).press(label,message).line_height(20.0).radius(2.0).hover(0).press_scale(1.0)
+/// Muted links brighten on hover. An explicit .color overrides every variant.
+/// The optional accessible name replaces the caption in the single link target.
+pub fn link<T: std.Json>(name: str, label: str, message: T, underline: LinkUnderline = .Hover,
+    a11y_label: Option<str> = .None, variant: LinkVariant = .Accent) -> El {
+    let accessible = if a11y_label is .Some(custom) { custom.clone() } else { label.clone() }
+    let item = text(label).named(name).press(accessible,message).line_height(20.0).radius(2.0).hover(0).press_scale(1.0)
     item.role = .Some(.Link)
+    item.link_underline = underline
+    item.link_variant = variant
     move item
 }
 
@@ -26,6 +124,41 @@ pub fn icon_button<T: std.Json>(name: str, label: str, glyph: Icon, message: T, 
 /// A button that retains its icon when there is no room for the caption.
 pub fn icon_label<T: std.Json>(name: str, label: str, glyph: Icon, message: T, style: Style = .{}, hint: str = "") -> El {
     measured(View.icon_label(name,label,glyph,style,hint).on(message))
+}
+
+/// Presentation for a deferred copy action. The app owns clipboard access.
+pub struct CopyButtonOptions {
+    pub show_label: bool = false
+    pub label: str = "Copy"
+    pub copied_label: str = "Copied"
+    pub help: str = ""
+    pub copied_help: Option<str> = .None
+    pub copied_color: Option<u32> = .None
+    pub icon: Icon = .{}
+    pub copied_icon: Icon = .{}
+    pub icon_variant: ButtonIntent = .GhostMuted
+    pub variant: ButtonIntent = .Secondary
+    pub disabled: bool = false
+}
+
+/// Dispatch the same message in either phase. Trigger confirmation after the write.
+pub fn copy_button<T: std.Json>(name: str, copied: bool, message: T, theme: WidgetTheme,
+    options: CopyButtonOptions = .{}) -> El {
+    let label = if copied { options.copied_label.clone() } else { options.label.clone() }
+    let hint = if copied && options.copied_help is .Some(help) { help.clone() } else { options.help.clone() }
+    // Rune Kit CHECK, tokens/glyphs.rs at 4db55851 (MIT, see NOTICE.md).
+    // Regular buttons scale the 12-unit check to 16 DIP, including its stroke.
+    let glyph = if copied && options.copied_icon.present() { options.copied_icon.clone() }
+    else if !copied && options.icon.present() { options.icon.clone() }
+    else if copied {
+        Icon.new("M3 7.17905L5.02703 8.85135L9 3.5",
+            .{ view_box:Rect.new(0.0,0.0,12.0,12.0),size:16.0,stroke:2.0 })
+    } else { Icon.copy_glyph() }
+    if copied { glyph.style.color = .Custom(options.copied_color ?? theme.success) }
+    if options.show_label {
+        return icon_label(name,label,glyph,message,.{ intent:options.variant,disabled:options.disabled },hint).keep_selection()
+    }
+    icon_button(name,label,glyph,message,.{ intent:options.icon_variant,disabled:options.disabled },hint).keep_selection()
 }
 
 /// Show a selected icon or its alternative. The application owns the selection.
@@ -45,10 +178,17 @@ pub fn checkbox<T: std.Json>(name: str, label: str, on: bool, message: T, style:
 }
 
 /// A controlled range. Use Frame.change_from with the last accepted value during a drag.
+/// Set snap to quantize pointer and keyboard proposals to steps from min.
 /// Set scrub for an immediate playhead synchronized with a live timeline.
 pub fn slider<T: std.Json>(name: str, label: str, value: f32, message: T,
-    min: f32 = 0.0, max: f32 = 1.0, step: f32 = 0.01, style: Style = .{}, scrub: bool = false) -> El {
-    measured(slider_view(name,label,value,style,min,max,step,scrub).on(message))
+    min: f32 = 0.0, max: f32 = 1.0, step: f32 = 0.0, style: Style = .{}, scrub: bool = false,
+    snap: bool = false, options: SliderOptions = .{}, value_text: str = "") -> El {
+    let discrete = step > 0.0 && step.is_finite()
+    let increment = if discrete { step } else { ((max.to_f64()-min.to_f64())/20.0).to_f32() }
+    let resolved = options
+    resolved.default_step = !discrete
+    measured(slider_view(name,label,value,style,min,max,increment,scrub,snap && discrete,resolved,value_text)
+        .on(message)).w(180.0)
 }
 
 /// Mount Field.new or Field.multiline. Route events to the app-owned Field.handle before actions.
@@ -60,10 +200,12 @@ pub fn field(name: str, model: Field, label: str, style: Style = .{}, search: bo
 }
 
 /// A menu or searchable picker. Route events to the app-owned Picker.handle first.
-pub fn picker(name: str, model: Picker, label: str, search: str = "", style: Style = .{}) -> El {
+/// For single selection, current_label overrides option lookup for this render only.
+pub fn picker(name: str, model: Picker, label: str, search: str = "", style: Style = .{},
+    current_label: Option<str> = .None) -> El {
     let s = style
     if model.multiple { s.animate_layout = true }
-    measured(picker_view(name,model,label,search,s,true))
+    measured(picker_view(name,model,label,search,s,true,current_label))
 }
 
 /// Label a field, picker or slider, including its required state, wrapping help and error.
@@ -102,8 +244,9 @@ pub fn caption(name: str, value: str, style: Style = .{}) -> El {
 }
 
 /// A compact pill of text in the current theme.
-pub fn badge(name: str, value: str, style: Style = .{}) -> El {
-    measured(View.badge(name,value,style))
+/// Supply an accessible label for shorthand. Set live to announce changes as status.
+pub fn badge(name: str, value: str, style: Style = .{}, a11y_label: str = "", live: bool = false) -> El {
+    measured(View.badge(name,value,style,a11y_label,live))
 }
 
 /// A stable option in a segmented control or radio group.
@@ -115,6 +258,15 @@ pub struct Segment<T> {
     pub disabled: bool = false
     /// Secondary text below a radio label or a tooltip on a segment.
     pub description: str = ""
+    /// Keep the radio description in the accessibility tree without rendering it.
+    pub hide_description: bool = false
+    pub hide_label: bool = false
+    /// An individual radio may suppress Enter even when the group permits it.
+    pub press_on_return: bool = true
+    /// Segmented indicator and label overrides. Zero uses the theme.
+    pub active_fill: u32 = 0
+    pub active_ink: u32 = 0
+    pub active_border: u32 = 0
 }
 
 priv fn radio_item<T: std.Json>(name: str, label: str, message: T, style: Style, description: str) -> View {
@@ -124,22 +276,30 @@ priv fn radio_item<T: std.Json>(name: str, label: str, message: T, style: Style,
     move child
 }
 
-priv fn choice_items<T: std.Json>(items: [Segment<T>]) -> Vec<View> {
+priv fn choice_items<T: std.Json>(items: [Segment<T>], segments: bool = false, group_return: bool = true) -> Vec<View> {
     let children: Vec<View> = []
     for item in items {
-        children.push(radio_item(item.name,item.label,item.message,
-            .{ selected: item.selected, disabled: item.disabled },item.description))
+        let style = Style { selected: item.selected, disabled: item.disabled,
+            hide_label: !segments && item.hide_label, hide_description: item.hide_description,
+            press_on_return: if segments { .None } else { .Some(group_return && item.press_on_return) } }
+        if segments {
+            style.fill = item.active_fill
+            style.color = item.active_ink
+            style.border = item.active_border
+        }
+        children.push(radio_item(item.name,item.label,item.message,style,item.description))
     }
     move children
 }
 
 /// Equal-width choices with one selected marker, one tab stop and arrow navigation.
 pub fn segmented<T: std.Json>(name: str, items: [Segment<T>], style: Style = .{}) -> El {
-    measured(View.segmented(name,choice_items(items),style))
+    measured(View.segmented(name,choice_items(items,true),style))
 }
 
 /// One independently focusable radio. Handle its press to select it, even when already checked.
 /// Use radio_group for a single tab stop with arrow navigation.
+/// Set style.press_on_return to .Some(false) for Space without Enter.
 pub fn radio<T: std.Json>(name: str, label: str, checked: bool, message: T,
     style: Style = .{}, description: str = "") -> El {
     let s = style
@@ -148,10 +308,11 @@ pub fn radio<T: std.Json>(name: str, label: str, checked: bool, message: T,
 }
 
 /// Named single-choice group. Zero or one radio may be checked. Arrow keys skip disabled choices.
+/// Set style.segment_manual to move focus without selecting and style.press_on_return to .Some(false) to ignore Enter.
 pub fn radio_group<T: std.Json>(name: str, label: str, items: [Segment<T>], horizontal: bool = false,
-    style: Style = .{ gap: 12.0 }) -> El {
-    measured(View { name: name.clone(), kind: .RadioGroup(horizontal), caption: label.clone(),
-        children: choice_items(items), style })
+    style: Style = .{ gap: 12.0 }, description: str = "") -> El {
+    measured(View { name: name.clone(), kind: .RadioGroup(horizontal), caption: label.clone(), hint: description.clone(),
+        children: choice_items(items,false,style.press_on_return ?? true), style })
 }
 
 /// Compose custom button content with the theme's hover, selection and focus feedback.

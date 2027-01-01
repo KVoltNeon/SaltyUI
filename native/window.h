@@ -6,6 +6,7 @@ typedef struct SuiEvent {
     uint64_t window, key;
     // On secondary POINTER_DOWN, modifier bit 3 requests Windows menu repost.
     // On KEY_DOWN and KEY_UP, bit 4 denotes Super on GTK and Win32.
+    // On POINTER_DOWN, bit 5 marks a touchscreen source.
     uint32_t kind, modifiers;
     // WHEEL uses key = 1 for a precise device, otherwise 0.
     // COMPOSING uses 1 + the UTF-8 cursor offset, or 0 for the end.
@@ -61,7 +62,7 @@ enum SuiRole {
     SUI_NOTE, SUI_DESCRIPTION_LIST, SUI_TERM, SUI_DEFINITION
 };
 
-enum { SUI_OFFSCREEN = 1024, SUI_INDETERMINATE = 2048, SUI_MASKED = 4096 };
+enum { SUI_OFFSCREEN = 1024, SUI_INDETERMINATE = 2048, SUI_MASKED = 4096, SUI_BUSY = 8192 };
 
 // Masked inputs publish only their label, never a value or even its length.
 static inline int sui_valid_value(const SemanticEntry *item, size_t length) {
@@ -94,7 +95,15 @@ enum SuiKind {
     COMPOSING, CANCEL_POINTER, POINTER_LEAVE, IDLE,
     // SELECT_TEXT uses the editor key and a UTF-8 JSON array of three unsigned
     // integers, the published revision and the anchor and caret byte offsets.
-    SELECT_TEXT
+    SELECT_TEXT,
+    // Slider key, delta +1/-1 for a logical step or 0 for an absolute value in x.
+    ADJUST_RANGE,
+    // Plain external text with drop coordinates. Never an IME commit.
+    DROP_TEXT,
+    // Node key and UTF-8 JSON containing the frame revision and signed action id.
+    CUSTOM_ACTION,
+    // GTK logical frame and client origins, client size, monitor and work rectangles, state.
+    WINDOW_PLACEMENT
 };
 
 #ifdef _WIN32

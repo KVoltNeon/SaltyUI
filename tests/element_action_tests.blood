@@ -25,6 +25,10 @@ impl Application for Shelf {
         let _ = f.show_actions<ShelfAction>(move tree)
     }
     fn event(mut a: Shelf, e: Event, f: Frame, mut _out: Commands) -> Update {
+        if e.kind == .Paste && f.change<ShelfAction>(e) is .Some(edit) && edit.action is .Read(id) {
+            a.last = id
+            return .Redraw
+        }
         if f.action<ShelfAction>(e) is .Some(.Pin(id)) {
             a.clicks += 1
             a.last = id
@@ -86,6 +90,37 @@ test "local names address moving rows and nested Views through one committed act
     f.set_reduced_motion(true)
     draw_at(a,mut f,packet,100000000)
     assert f.hit(10.0,10.0) == key && f.hit(200.0,10.0) == open && !f.animating()
+}
+
+test "an identified menu moves with capture but a matching button cannot inherit its trigger" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,80.0))
+    let a = Shelf {}
+    let out = Commands.new()
+    let data = Packet { key:1,x:20.0,y:20.0 }
+    let packet = Packet { width:240.0,height:80.0 }
+    let items = Menu.new<ShelfAction>(80)
+    assert items.add(81,"Read",ShelfAction.Read(1))
+    for parent in ["left","right"] {
+        f.begin(packet)
+        assert f.mount_actions<ShelfAction>(View.column(parent,[
+            View.picker("options",items.rows,"Options").identified("tools").on(ShelfAction.Pin(1))
+        ]))
+        f.commit()
+        assert f.path([parent,"options"]) == 80 && f.identified("tools") == 80
+        if parent == "left" { let _ = dispatch(mut a,mut f,.{ kind:.Down,data },mut out) }
+        assert f.pressed == 80 && f.focus == 80
+    }
+    f.begin(packet)
+    assert f.mount_actions<ShelfAction>(View.button("options","Options").identified("tools").on(ShelfAction.Pin(1)))
+    f.commit()
+    let button = f.identified("tools")
+    assert button >= 0x8000000000000000 && f.path(["options"]) == button && f.hit(data.x,data.y) == button
+    assert f.pressed == 0 && f.focus == 0
+    let _ = dispatch(mut a,mut f,.{ kind:.Up,data },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind:.Activate,data:.{ key:80 } },mut out)
+    assert a.clicks == 0
+    let _ = dispatch(mut a,mut f,.{ kind:.Activate,data:.{ key:button } },mut out)
+    assert a.clicks == 1 && a.last == 1
 }
 
 test "typed replacement cancels an active press while a relabel keeps identity" {
@@ -152,6 +187,31 @@ test "strict composed mounts check hidden payloads and reject conflicting or mis
     invalid_shelf(row().named("a\u{0}b"),"name")
 }
 
+test "typed activation and deferred changes stay in the window that owns the key" {
+    let bounds = Rect.new(0.0,0.0,240.0,80.0)
+    let first = Frame.new(0,11,bounds)
+    let second = Frame.new(1,22,bounds)
+    assert first.show_actions<ShelfAction>(shelf_item(1,"One"))
+    assert second.show_actions<ShelfAction>(shelf_item(2,"Two",true))
+    first.commit()
+    second.commit()
+    let key = first.path(["item-1","pin"])
+    assert key != 0 && key == second.path(["item-2","pin"])
+    let press = Event { kind: .Activate,data: .{ window: 11,key } }
+    assert first.action<ShelfAction>(press) is .Some(.Pin(1))
+    assert first.change<ShelfAction>(press) is .Some(one) && one.change is .Checked(true)
+    assert second.action<ShelfAction>(press).is_none()
+    assert second.change<ShelfAction>(press).is_none()
+    assert second.change_from<ShelfAction>(press,ShelfAction.Pin(2),.Checked(false)).is_none()
+    for window in [0u64,22u64] {
+        let local = Event { kind: .Activate,data: .{ window,key } }
+        assert second.action<ShelfAction>(local) is .Some(.Pin(2))
+        assert second.change<ShelfAction>(local) is .Some(two) && two.change is .Checked(false)
+        assert second.change_from<ShelfAction>(local,ShelfAction.Pin(2),.Checked(false)) is .Some(edit) &&
+            edit.change is .Checked(true)
+    }
+}
+
 test "composed checkbox handles current state before repaint and drops disabled and passive routes" {
     let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,80.0))
     assert f.show(shelf_item(42,"Item"))
@@ -196,6 +256,123 @@ test "a failed hover retry keeps scoped names, action and decoration without an 
     f.commit()
     assert f.snapshot().json() == before.json() && f.path(["pin"]) == key
     assert f.action<ShelfAction>(Event { kind: .Activate,data: .{ key } }) is .Some(.Pin(1))
+}
+
+test "snapshot actions cannot reenter a candidate paint and resume after rollback" {
+    let a = Shelf {}
+    let out = Commands.new()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,80.0))
+    f.enable_inspection(true)
+    assert f.show_actions<ShelfAction>(shelf_item(1,"One"))
+    f.commit()
+    let before = f.snapshot()
+    f.begin(.{ width:480.0,height:80.0 })
+    assert f.show_actions<ShelfAction>(shelf_item(1,"Pending",true))
+    for operation in [Interaction.Focus,.Click,.Activate] {
+        assert interact(mut a,mut f,mut out,before,"pin",operation,"item-1") == .Stale
+    }
+    assert a.clicks == 0 && f.focus == 0 && f.pressed == 0
+    assert !f.show_actions<ShelfAction>(row().named("bad").press("Bad",99u64))
+    f.commit()
+    assert f.revision() == before.revision
+    assert interact(mut a,mut f,mut out,before,"pin",.Activate,"item-1") is .Delivered(.Redraw)
+    assert a.clicks == 1 && a.last == 1
+}
+
+test "only a committed editor replacement cancels capture and a pending paste" {
+    for replaced in [false,true] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,48.0))
+        let original = View.field("query",Field.new(21),"Search").on(ShelfAction.Read(1))
+        let draft = View.field("query",Field.new(21),"Filter").on(ShelfAction.Read(2))
+        assert f.mount_actions<ShelfAction>(original)
+        f.commit()
+        let .Some(bounds) = f.target_bounds(21) else { assert false; return }
+        f.pointer = .Some(bounds.center())
+        f.focus = 21
+        f.pressed = 21
+        f.clipboard_request = .Some(ClipboardRequest { focus:21,trigger:0,depth:0,key:86,reply:.Paste })
+        f.begin(.{ width:240.0,height:48.0 })
+        assert f.mount_actions<ShelfAction>(draft)
+        assert f.pressed == 0 && f.clipboard_request is .Some(provisional) && provisional.retired
+        assert f.recheck_hover() && f.hover == 21
+        if replaced { assert f.mount_actions<ShelfAction>(draft) }
+        else { assert f.mount_actions<ShelfAction>(original) }
+        f.commit()
+        assert f.path(["query"]) == 21 && f.focus == 21
+        assert (f.pressed == 0) == replaced
+        assert f.clipboard_request is .Some(owner) && owner.retired == replaced
+        let a = Shelf {}
+        let out = Commands.new()
+        let reply = Event { kind:.Paste,data:.{ key:86 },text:"old" }
+        let result = dispatch(mut a,mut f,reply,mut out)
+        if replaced { assert result == .Quiet && a.last == 0 }
+        else { assert result == .Redraw && a.last == 1 }
+        a.last = 0
+        assert dispatch(mut a,mut f,reply,mut out) == .Quiet && a.last == 0
+        let text = Event { kind:.Text,data:.{},text:"x" }
+        let .Some(edit) = f.change<ShelfAction>(text) else { assert false; return }
+        if replaced { assert edit.action is .Read(2) }
+        else { assert edit.action is .Read(1) }
+    }
+}
+
+test "hover correction remeasures an open keyed panel at its committed height" {
+    let app = Shelf {}
+    let out = Commands.new()
+    for width in [240.0f32,720.0f32] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,160.0))
+        let packet = Packet { width,height: 160.0 }
+        let panel = View.column("list",[
+            View.reveal("details",true,View.button("pin","Pin",.{ length: 40.0 }).on(ShelfAction.Pin(1))),
+            View.button("read","Read",.{ length: 40.0 }).on(ShelfAction.Read(2))
+        ])
+        assert f.mount_actions<ShelfAction>(panel)
+        f.commit()
+        let pin = f.path(["list","details","pin"])
+        let read = f.path(["list","read"])
+        let .Some(before) = f.target_bounds(read) else { assert false; return }
+        assert pin != 0 && before.y > 0.0
+        let _ = dispatch(mut app,mut f,.{ kind: .Move,data: .{ x: 12.0,y: 15.0 } },mut out)
+        f.begin(packet)
+        assert f.mount_actions<ShelfAction>(View.button("draft","Draft").on(ShelfAction.Read(3)))
+        assert f.recheck_hover()
+        assert f.mount_actions<ShelfAction>(panel)
+        f.commit()
+        let .Some(after) = f.target_bounds(read) else { assert false; return }
+        assert after.y == before.y && after.h == before.h
+        assert f.path(["list","details","pin"]) == pin && f.access.actionable(pin)
+        assert f.action<ShelfAction>(Event { kind: .Activate,data: .{ key: pin } }) is .Some(.Pin(1))
+    }
+}
+
+test "a provisional hover binding cannot replace a held action in the committed tree" {
+    for final_id in [1u64,3u64] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,80.0))
+        let app = Shelf {}
+        let out = Commands.new()
+        let data = Packet { key: 1,x: 10.0,y: 20.0 }
+        assert f.show_actions<ShelfAction>(row().named("pin").press("Pin",ShelfAction.Pin(1)))
+        f.commit()
+        let old = f.path(["pin"])
+        let _ = dispatch(mut app,mut f,.{ kind: .Move,data },mut out)
+        let _ = dispatch(mut app,mut f,.{ kind: .Down,data },mut out)
+        assert old != 0 && f.pressed == old
+        f.begin(.{ width: 240.0,height: 80.0 })
+        assert f.show_actions<ShelfAction>(row().named("pin").press("Draft",ShelfAction.Pin(2)))
+        assert f.recheck_hover()
+        let draft = f.hover
+        assert draft != 0 && draft != old
+        assert f.show_actions<ShelfAction>(row().named("pin").press("Keep",ShelfAction.Pin(final_id)))
+        f.commit()
+        let key = f.path(["pin"])
+        assert key != draft && f.access.actionable(key) && f.hit(data.x,data.y) == key
+        assert f.action<ShelfAction>(Event { kind: .Activate,data: .{ key: draft } }).is_none()
+        if final_id == 1 { assert key == old && f.pressed == old && f.focus == old }
+        else { assert key != old && f.pressed == 0 && f.focus == 0 }
+        let _ = dispatch(mut app,mut f,.{ kind: .Up,data },mut out)
+        if final_id == 1 { assert app.clicks == 1 && app.last == 1 }
+        else { assert app.clicks == 0 }
+    }
 }
 
 test "named paths distinguish punctuation and anonymous labels from real names" {
@@ -623,4 +800,42 @@ test "long press activation keys keep pointer focus until keyboard navigation" {
     assert a.taps == 3 && a.holds == 0
     let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key:9 } },mut out)
     assert f.pointer_focus == 0 && f.focus == key
+}
+
+test "in-slop movement beyond the button edge fires once and consumes release after reentry" {
+    let a = HoldShelf {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,120.0,80.0))
+    let out = Commands.new()
+    f.focused = true
+    draw_at(a,mut f,.{ width:120.0,height:80.0 },0)
+    let key = f.path(["book"])
+    let .Some(box) = f.target_bounds(key) else { assert false; return }
+    let x = box.center().x
+    let y = box.bottom()-1.0
+    let _ = dispatch(mut a,mut f,.{ kind:.Down,data:.{ key:1,x,y } },mut out)
+    assert f.hold.key == key && f.hit(x,y+3.0) != key
+    let _ = dispatch(mut a,mut f,.{ kind:.Move,data:.{ x,y:y+3.0 } },mut out)
+    let .Some(event) = poll_hold(mut f,500000000) else { assert false; return }
+    assert event.data.y == y+3.0 && f.pressed == 0
+    let _ = dispatch(mut a,mut f,event,mut out)
+    let _ = dispatch(mut a,mut f,.{ kind:.Move,data:.{ x,y },time_ns:500000001 },mut out)
+    let _ = dispatch(mut a,mut f,.{ kind:.Up,data:.{ key:1,x,y },time_ns:500000002 },mut out)
+    assert a.holds == 1 && a.taps == 0 && f.hold.key == 0
+}
+
+test "touchscreen holds retain the down source through unmarked movement and use radial slop" {
+    for touch in [false,true] {
+        for diagonal in [false,true] {
+            let a = HoldShelf {}
+            let f = Frame.new(0,0,Rect.new(0.0,0.0,120.0,80.0))
+            let out = Commands.new()
+            f.focused = true
+            draw_at(a,mut f,.{ width:120.0,height:80.0 },0)
+            let _ = dispatch(mut a,mut f,.{ kind:.Down,data:.{ key:1,x:20.0,y:20.0,
+                modifiers:if touch { 32 } else { 0 } } },mut out)
+            let _ = dispatch(mut a,mut f,.{ kind:.Move,data:.{ x:if diagonal { 26.0 } else { 28.0 },
+                y:if diagonal { 26.0 } else { 20.0 } } },mut out)
+            assert poll_hold(mut f,500000000).is_some() == (touch && !diagonal)
+        }
+    }
 }

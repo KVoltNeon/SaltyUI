@@ -1,0 +1,256 @@
+namespace salty
+
+// Rune 4db55851 rune-register/src/tests.rs and rune-knobs/src/tests.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+test "registration collects by module then declaration order" {
+    let parts: Vec<Part<str>> = [
+        .{ module:"app::b",items:["b1","b2"] },
+        .{ module:"app::a",items:["a1"] },
+        .{ module:"app::b",items:["b3"] }
+    ]
+    assert collect_parts(parts) == ["a1","b1","b2","b3"]
+    assert collect_parts<str>([]).is_empty()
+}
+
+priv fn part_key(item: (str,u32)) -> str { item.0.clone() }
+priv fn part_sum(a: (str,u32), b: (str,u32)) -> (str,u32) { (a.0.clone(),a.1+b.1) }
+
+test "registration joins the first match and keeps a matching footer last" {
+    let own: Vec<(str,u32)> = [("one",1),("footer",9)]
+    let more: Vec<(str,u32)> = [("footer",10),("new",5),("footer",20)]
+    let out = merge_parts(own,more,part_key,part_sum)
+    assert out == [("one",1),("new",5),("footer",39)]
+    let dup: Vec<(str,u32)> = [("footer",1),("mid",2),("footer",9)]
+    let incoming: Vec<(str,u32)> = [("footer",10),("new",3)]
+    assert merge_parts(dup,incoming,part_key,part_sum) == [("footer",11),("mid",2),("new",3),("footer",9)]
+    assert merge_parts([],more,part_key,part_sum) == [("footer",30),("new",5)]
+}
+
+test "live knobs clamp invalid bounds and avoid precision loss on wide ranges" {
+    let a = Knob.new("A",0.0,10.0,5.0)
+    let b = Knob.new("B",-1.0,1.0,0.0).step(0.5)
+    let k = Knobs.new()
+    k.set(a,-5.0)
+    assert k.get(a) == 0.0
+    k.set(a,42.0)
+    assert k.get(a) == 10.0
+    k.set(b,0.3)
+    assert k.get(b) == 0.5
+    assert b.clamp(-0.75) == -0.5
+    assert b.clamp(std.f32.NAN) == -1.0
+    assert k.get(Knob.new("Inv",10.0,2.0,5.0)) == 10.0
+    assert k.get(Knob.new("Invalid",std.f32.NAN,std.f32.NAN,7.0)) == 7.0
+    assert Knob.new("Wide",-std.f32.MAX,std.f32.MAX,0.0).step(0.5).clamp(6.0) == 6.0
+}
+
+test "live changes undo redo and branch independently per window" {
+    let a = Knob.new("A",0.0,10.0,5.0)
+    let b = Knob.new("B",-1.0,1.0,0.0).step(0.5)
+    let c = Knob.choice("C",["x","y","z"],0)
+    let k = Knobs.new()
+    let other = Knobs.new()
+    k.change(a,7.0)
+    k.change(a,7.0)
+    k.change(c,2.0)
+    assert k.undo()
+    assert k.get(a) == 7.0 && k.get(c) == 0.0
+    assert k.redo()
+    assert k.get(c) == 2.0
+    assert k.undo() && k.undo()
+    assert k.values.is_empty() && !k.undo()
+    assert k.redo()
+    k.change(b,0.5)
+    assert !k.can_redo()
+    assert other.get(a) == 5.0 && !other.can_undo()
+    k.reset_knob(a)
+    assert k.get(a) == 5.0 && k.get(b) == 0.5
+    assert k.undo()
+    assert k.get(a) == 7.0
+}
+
+test "live keep and selective revert preserve sparse defaults" {
+    let a = Knob.new("A",0.0,10.0,5.0)
+    let c = Knob.choice("C",["x","y","z"],0)
+    let group: Vec<Knob> = [a.clone(),c.clone()]
+    let k = Knobs.new()
+    k.set(a,8.0)
+    assert k.differs(a)
+    k.keep()
+    assert !k.differs(a)
+    k.change(a,1.0)
+    k.change(c,1.0)
+    k.revert([a.clone()])
+    assert k.get(a) == 8.0 && k.get(c) == 1.0
+    k.revert(group)
+    assert k.get(c) == 0.0 && k.values.lookup("C").is_none()
+    assert k.undo()
+    k.keep_some([c.clone()])
+    k.change(a,3.0)
+    k.revert(group)
+    assert k.get(a) == 8.0 && k.get(c) == 1.0
+}
+
+test "live checkpoints retain only the last hundred distinct snapshots" {
+    let k = Knobs.new()
+    let a = Knob.new("A",0.0,200.0,0.0)
+    for i in 1..102 {
+        k.checkpoint()
+        k.checkpoint()
+        k.set(a,i.to_f32())
+    }
+    for i in 0..100 { assert k.undo() }
+    assert k.get(a) == 1.0 && !k.undo()
+}
+
+test "knob steps use range explicit increment and single choice with undo at limits" {
+    let k = Knobs.new()
+    let a = Knob.new("range",0.0,200.0,100.0)
+    let b = Knob.new("steps",0.0,10.0,1.0).step(0.5)
+    let c = Knob.choice("choice",["x","y","z"],0)
+    k.step(a,false,true)
+    k.step(b,true,true)
+    k.step(c,true,true)
+    assert k.get(a) == 80.0 && k.get(b) == 6.0 && k.get(c) == 1.0
+    k.step(c,true,false)
+    k.step(c,true,false)
+    assert k.undo() && k.get(c) == 1.0
+    k.step(c,false,false)
+    assert !k.can_redo() && k.get(c) == 0.0
+    let sparse = Knobs.new()
+    sparse.step(c,false,false)
+    assert sparse.values.lookup("choice") == .Some(0.0)
+    assert sparse.undo() && sparse.values.is_empty()
+}
+
+test "section fold overrides are per window and independent of value history" {
+    let k = Knobs.new()
+    let other = Knobs.new()
+    assert k.is_folded("main",true) && !k.is_folded("main",false)
+    k.set_folded("main",false)
+    assert !k.is_folded("main",true) && other.is_folded("main",true)
+    k.set_folded("main",true)
+    assert k.is_folded("main",false) && !k.can_undo()
+}
+
+// rune-knobs/src/tree_tests.rs reopening_folds_all_but_the_group_last_left_open.
+test "reopening retains only the last explicitly open group" {
+    let k = Knobs.new()
+    k.show()
+    k.set_folded("Sidebar",false)
+    k.pick("Tables")
+    k.show()
+    assert !k.is_folded("Sidebar",true)
+    k.toggle()
+    assert !k.open
+    k.toggle()
+    assert k.open && k.is_folded("Sidebar",true) && !k.is_folded("Tables",true)
+    k.set_folded("Tables",true)
+    k.close()
+    k.show()
+    assert k.is_folded("Tables",true) && !k.is_folded("Tables",false)
+}
+
+test "knob group selection suspends while picking and falls back in declaration order" {
+    let groups: Vec<KnobGroup> = [
+        KnobGroup.new("Header","top",[]),
+        KnobGroup.new("Tables","grid",[]).under("Item page"),
+        KnobGroup.new("Tables","duplicate",[])
+    ]
+    let k = Knobs.new()
+    assert k.current([]).is_none()
+    assert k.current(groups) is .Some(first) && first.page() == "Header"
+    k.pick_region()
+    assert k.current(groups).is_none()
+    k.pick("Tables")
+    assert k.current(groups) is .Some(g) && g.region_key == "grid" && g.page() == "Item page"
+    k.pick("removed")
+    assert k.current(groups) is .Some(fallback) && fallback.region_key == "top"
+    k.pick_region()
+    k.close()
+    assert !k.picking && !k.open
+}
+
+// rune-knobs/src/tests.rs presets_reset_and_undo.
+test "reset restores a drifted preset then defaults and undo restores the values" {
+    let a = Knob.new("A",0.0,10.0,5.0)
+    let b = Knob.new("B",-1.0,1.0,0.0).step(0.5)
+    let c = Knob.choice("C",["x","y","z"],0)
+    let g = KnobGroup.new("G","g",[a.clone(),b.clone(),c.clone()]).presets([
+        KnobPreset { name:"Wide",values:[("A",9.0)] }
+    ])
+    let k = Knobs.new()
+    k.apply(g,"missing")
+    assert !k.can_undo() && !k.can_reset(g)
+    k.apply(g,"Wide")
+    assert k.get(a) == 9.0 && k.active(g) == "Wide" && k.can_reset(g)
+    k.set(a,2.0)
+    assert k.drifted(g,"Wide")
+    k.reset(g)
+    assert k.get(a) == 9.0 && !k.drifted(g,"Wide")
+    k.reset(g)
+    assert k.values.is_empty() && k.active(g) == "Default"
+    assert k.undo() && k.get(a) == 9.0
+    k.set(a,3.0)
+    let name = k.save(g)
+    k.apply(g,"Default")
+    k.apply(g,name)
+    assert k.get(a) == 3.0 && k.values.len() == 1
+    assert k.code(g) == "A = 3\nB = 0\nC = 0 (x)"
+}
+
+test "saved preset names are local and declared pairs use their last value" {
+    let k = Knobs.new()
+    let a = Knob.new("A",0.0,10.0,5.0)
+    let g = KnobGroup.new("G","g",[a.clone()]).presets([
+        KnobPreset { name:"Edge",values:[("A",3.0),("A",12.0)] }
+    ])
+    let h = KnobGroup.new("H","h",[])
+    k.apply(g,"Edge")
+    assert k.get(a) == 10.0 && !k.drifted(g,"Edge")
+    assert k.save(g) == "Saved 1" && k.save(g) == "Saved 2"
+    assert k.save(h) == "Saved 1"
+    k.delete(g,"Saved 1")
+    assert k.active(g) == "Saved 2" && k.save(g) == "Saved 1"
+    k.delete(g,"Saved 1")
+    assert k.active(g) == "Default" && k.active(h) == "Saved 1"
+    assert k.preset(g,"Saved 1").is_none()
+}
+
+test "knob export offsets choice labels by the minimum and trims rounded negative zero" {
+    let neg = Knob.choice("Neg",["low","mid","high"],0)
+    neg.min = -2.0
+    neg.max = 0.0
+    neg.default = -1.0
+    let pos = Knob.choice("Pos",["alpha","beta","gamma"],0)
+    pos.min = 5.0
+    pos.max = 7.0
+    pos.default = 6.0
+    let g = KnobGroup.new("Offset","offset",[neg.clone(),pos.clone()])
+    let k = Knobs.new()
+    assert k.code(g) == "Neg = -1 (mid)\nPos = 6 (beta)"
+    k.set(neg,-2.0)
+    k.set(pos,7.0)
+    assert k.code(g) == "Neg = -2 (low)\nPos = 7 (gamma)"
+    let small = KnobGroup.new("Small","small",[Knob.new("x",-1.0,1.0,-0.0001)])
+    assert k.code(small) == "x = 0"
+}
+
+// rune-knobs/src/tests.rs random_stays_in_range_and_on_steps.
+test "knob randomization snaps choices and steps and is a single undoable action" {
+    let a = Knob.new("A",0.0,10.0,5.0)
+    let b = Knob.new("B",-1.0,1.0,0.0).step(0.5)
+    let c = Knob.choice("C",["x","y","z"],0)
+    let g = KnobGroup.new("G","g",[a.clone(),b.clone(),c.clone()])
+    let k = Knobs.new()
+    k.seed = 1
+    for i in 0..200 {
+        randomize_knobs(mut k,g)
+        assert k.get(a) >= 0.0 && k.get(a) <= 10.0
+        assert (k.get(b)*2.0).round() == k.get(b)*2.0
+        assert k.get(c).round() == k.get(c) && k.get(c) <= 2.0
+    }
+    let before = k.get(a)
+    randomize_knobs(mut k,g)
+    assert k.get(a) != before && k.undo() && k.get(a) == before
+}

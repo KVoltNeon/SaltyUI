@@ -14,6 +14,8 @@ pub struct WindowSpec {
     pub dark_caption: bool = false
     /// Opt in to foreground Windows media transport commands as key events.
     pub media_keys: bool = false
+    /// Request settled native placement events on X11.
+    pub watch_placement: bool = false
     /// Minimum client size in logical units. Zero keeps the platform minimum.
     pub min_width: i32 = 0
     pub min_height: i32 = 0
@@ -82,8 +84,9 @@ pub struct Frame {
     priv strips: Vec<TabLane> = []
     priv slider_grab: SliderGrab = .{}
     priv slider_direct: u64 = 0
+    priv cancelled_thumb: u64 = 0
     priv segments: Vec<SegmentGroup> = []
-    priv ready: bool = false
+    priv ready_deadline: Option<u64> = .None
     // Some(0) keeps ownership of a held button key between text echoes.
     priv space_echoes: Option<u64> = .None
     // Keep activation feedback through measurement and rejected paints.
@@ -104,6 +107,7 @@ pub struct Frame {
     priv releasing: u64 = 0
     priv pressed_list: u64 = 0
     priv pointer: Option<Point> = .None
+    priv left_capture: Option<Point> = .None
     priv keyboard: bool = false
     // A pointer can focus a large surface without requesting a keyboard halo.
     priv pointer_focus: u64 = 0
@@ -173,16 +177,14 @@ pub fn Frame.end_passive(mut f: Frame, mut layer: Frame) {
 /// Automatic keys use the upper half of u64. Reserve smaller positive
 /// integers for manually assigned keys, and zero for the root or no target.
 pub fn Frame.key(mut f: Frame, parent: u64, name: str) -> Option<u64> {
-    let .Some(id) = f.ids.claim(parent, name) else { return .None }
-    .Some(id | 0x8000000000000000)
+    // Direct targets share paths with mounted controls, but replacing one
+    // kind with the other must not transfer capture or an editor's app key.
+    claim_identity(mut f,parent,name,"direct","")
 }
 
 /// Lookup reads the committed tree used by the input dispatcher.
 pub fn Frame.find_key(f: Frame, parent: u64, name: str) -> Option<u64> {
-    let .Some(id) = f.ids.lookup(parent, name) else { return .None }
-    if id >= 0x8000000000000000 { return .Some(id) }
-    if f.ids.keys.contains("#editor/$parent/$name") { return .Some(id) }
-    .Some(id | 0x8000000000000000)
+    f.ids.lookup(parent,name)
 }
 
 /// Register an enabled, focusable region. A later hit target sits above earlier ones.
@@ -198,6 +200,7 @@ priv struct HitBox {
     priv moving: bool = false
     priv opens_search: bool = false
     priv capture_keys: bool = false
+    priv space_only: bool = false
     priv keep_selection: bool = false
     priv accordion: u64 = 0
 }
@@ -235,7 +238,12 @@ priv fn register_control(mut f: Frame, key: u64, bounds: Rect, role: AccessibleR
     state.focused = !flags.disabled && (f.has_focus(key) ||
         flags.focused && f.focus == key && f.focus_scope == 0)
     if f.order.contains(key) || !f.access.add(key,role,label,value,bounds,state) { return false }
-    if !flags.disabled { push_target(mut f,key,hit ?? bounds) }
+    // The native two-string bridge reads tab descriptions from the value slot.
+    if role is .Tab && !value.is_empty() { f.access.descriptions.push((key,value.clone())) }
+    if !flags.disabled {
+        push_target(mut f,key,hit ?? bounds)
+        if role is .CheckBox { f.boxes[f.boxes.len()-1].space_only = true }
+    }
     true
 }
 
@@ -301,11 +309,14 @@ pub fn Frame.hit(f: Frame, x: f32, y: f32) -> u64 {
 }
 
 priv fn raw_surface(f: Frame, x: f32, y: f32) -> u64 {
-    let i = f.barriers.len()
+    // As in pointer_hit, padding alone cannot claim empty space. A real
+    // shield with no owner still hides any surface painted beneath it.
+    let i = f.last_blocker
     while i > 0 {
         i -= 1
         let b = f.barriers[i]
-        if b.raw_owner != 0 && b.bounds.contains(x,y) { return b.raw_owner }
+        if b.face.is_none() && b.bounds.contains(x,y) &&
+            within_masks(f.barrier_clips[b.clip_start..b.clip_end],x,y) { return b.raw_owner }
     }
     0
 }
@@ -475,6 +486,9 @@ pub fn Frame.commit(mut f: Frame) {
         if f.pressed != f.slider_grab.key { f.slider_grab = .{} }
     }
     commit_hold(mut f)
+    // Returning to direct single-buffer drawing leaves no later swap to
+    // release the previous publication. Finish popup and input commits first.
+    if staged && !f.mounted && f.scene.prefix == 0 { f.saved.clear() }
     if f.inspect { f.draw_inspector() }
 }
 
@@ -498,6 +512,7 @@ pub trait Application {
 /// Apply one input and its new frame commands in order. The outbox keeps
 /// the complete command log for inspection and recorded host replies.
 pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Commands) -> Update {
+    if e.kind == .CustomAction && f.custom_action_id(e).is_none() { return .Quiet }
     if pending_repost(f,e) {
         draw_at(app,mut f,.{ width:f.bounds.w,height:f.bounds.h,scale:f.scale },e.time_ns)
     }
@@ -514,10 +529,10 @@ pub fn dispatch<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Com
 
 priv fn route_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Commands) -> Update {
     let first = out.items.len()
-    // A second primary press can follow a lost release. Restore a live
-    // split before the new target or scrollbar replaces that capture.
+    // End a lost primary press before a new target or scrollbar takes capture.
+    // A split can still need rollback after its target leaves the layout.
     let prior = Update.Quiet
-    if e.kind == .Down && e.data.key == 1 && f.slider_grab.split.is_some() {
+    if e.kind == .Down && e.data.key == 1 && (f.pressed != 0 || f.slider_grab.split.is_some()) {
         prior = route_event(mut app,mut f,.{kind:.Cancel,data:.{},time_ns:e.time_ns},mut out)
         if prior == .Close { return prior }
     }
@@ -571,7 +586,24 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
         if e.kind is .Text | .Composition || e.kind == .KeyDown && !media { return .Quiet }
     }
     if reserved_chord(e) { return app.event(e,f,mut out) }
+    // A host may release at the last point it saw before Leave. Rune's
+    // release_capture keeps hover outside, even when Up reports a new point.
+    if e.kind == .Leave && f.pressed != 0 && f.pointer.is_some() { f.left_capture = f.pointer }
+    let left: Option<Point> = if e.kind == .Up && e.data.key == 1 && f.pressed != 0 { f.left_capture } else { .None }
+    if e.kind is .Cancel | .Blur || (e.kind is .Down | .Up) && e.data.key == 1 {
+        f.left_capture = .None
+    }
     let hint_changed = track_pointer(mut f,e)
+    if e.kind == .Move && f.left_capture.is_some() {
+        // Captured motion can still arrive outside the window after Leave.
+        f.left_capture = if f.bounds.contains(e.data.x,e.data.y) { .None } else { f.pointer }
+    }
+    if left.is_some() || e.kind == .Up && (e.data.key == 1 || f.pressed == 0) &&
+        !f.bounds.contains(e.data.x,e.data.y) {
+        // Do not resurrect an outside release as hover after a resize.
+        f.pointer = .None
+        f.hint.blocked = 0
+    }
     if f.popup is .Some(panel) && panel.grip.is_some() &&
         (e.kind != .Down || pointer_hit(f,e.data.x,e.data.y) == .Some(0)) &&
         dialog_input(mut app,mut f,e,mut out) is .Some(update) {
@@ -628,6 +660,10 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
                 f.popup = .Some(released)
                 return update
             }
+            if e.data.key != 1 && f.pressed != 0 {
+                let hit = hover_at(f,e.data.x,e.data.y)
+                if hit != f.hover { f.hover = hit; return .Redraw }
+            }
             return if scroll_thumb(mut f,e) { .Redraw } else { .Quiet }
         }
     }
@@ -655,6 +691,11 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
             }
             f.swallowed.push(e.data.key)
             if e.data.key != 1 && f.slider_grab.split.is_some() { return .Quiet }
+            if e.data.key != 1 && hit.is_none() && f.pressed != 0 {
+                // A shield consumes this button without dropping primary capture.
+                f.hover = hover_at(f,e.data.x,e.data.y)
+                return .Redraw
+            }
             f.pressed = 0
             f.hover = 0
             if hit.is_some() && modal != 0 && e.data.key == 1 { f.pointer_focus = modal }
@@ -707,6 +748,7 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
     if (cancel_drag || hint_escape) && !e.key_repeat() { f.escape_dismissed = true }
     if e.kind == .KeyDown && !keep_escape && !keep_row_pointer_focus(f,e) ||
         e.kind == .Focus && e.data.key != 0 { f.pointer_focus = 0 }
+    if e.kind is .Move | .Down | .Up | .Leave | .Blur { f.cancelled_thumb = 0 }
     let old_hover = f.hover
     let old_press = f.pressed
     let activate: u64 = 0
@@ -720,10 +762,7 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
             }
         }
         .Blur => { f.focused = false; f.blurred = true; f.pressed = 0; f.hover = 0 }
-        .Cancel => {
-            if f.slider_grab.split.is_some() { f.hover = 0 }
-            f.pressed = 0
-        }
+        .Cancel => { f.pressed = 0; f.hover = 0 }
         .Leave => f.hover = 0
         .Down => {
             f.hover = down_hit
@@ -742,14 +781,16 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
         }
         .Move => f.hover = hover_at(f,e.data.x,e.data.y)
         .Up => {
-            f.hover = f.hit(e.data.x, e.data.y)
             if e.data.key == 1 {
+                let hit = f.hit(e.data.x,e.data.y)
+                f.hover = if left.is_some() { 0 } else { hit }
                 f.releasing = f.pressed
-                if f.pressed != 0 && f.pressed == f.hover && pointer_hit(f,e.data.x,e.data.y) == .Some(f.pressed) {
+                let stale = left is .Some(p) && p.x == e.data.x && p.y == e.data.y
+                if f.pressed != 0 && !stale && f.pressed == hit && pointer_hit(f,e.data.x,e.data.y) == .Some(f.pressed) {
                     activate = f.pressed
                 }
                 f.pressed = 0
-            }
+            } else { f.hover = hover_at(f,e.data.x,e.data.y) }
         }
         .KeyUp => activate = release_key_hold(mut f,e)
         .KeyDown => {
@@ -767,7 +808,10 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
                     }
                 }
                 if !e.shift() {
-                    if e.data.key == 13 || e.data.key == 32 {
+                    // Rune checkboxes use Space. Switches also accept Enter.
+                    let space_only = e.data.key == 13 && f.order.find_index({ id => id == f.focus }) is .Some(at) &&
+                        f.boxes[at].space_only
+                    if e.data.key == 13 && !space_only || e.data.key == 32 {
                         held_key = arm_key_hold(mut f,e)
                         if held_key {
                             if old_pointer_focus == f.focus { f.pointer_focus = old_pointer_focus }
@@ -826,6 +870,13 @@ priv fn route_event<A: Application>(mut app: A, mut f: Frame, e: Event, mut out:
     if f.pressed == 0 { f.slider_grab = .{} }
     if e.kind == .Close && update != .Veto { return .Close }
     let synthesize = activate != 0 && update == .Quiet && f.scroll_info(activate).is_none()
+    // Rune no_focus_follows leaves the checked item and activation feedback
+    // unchanged. Let the app consume the raw navigation key first.
+    if synthesize && e.kind == .KeyDown && e.data.key >= 35 && e.data.key <= 40 && pad.is_none() &&
+        f.segments.any({ group => group.manual && group.enabled.contains(activate) }) {
+        let _ = focus_input(mut f,activate)
+        return .Redraw
+    }
     let action = if synthesize { activate } else if e.kind == .Activate { e.data.key } else { 0 }
     if action != 0 && f.access.is_button(action) {
         f.feedback_key = action
@@ -867,14 +918,24 @@ priv struct WindowSet {
     priv next: u64 = 0
 }
 
-priv fn WindowSet.attach(mut windows: WindowSet, h: u64, spec: WindowSpec) -> u64 {
+priv fn attach_window(mut windows: WindowSet, h: u64, spec: WindowSpec, now: u64) -> u64 {
     let id = windows.next
     windows.next += 1
     let f = Frame.new(id, h, Rect.new(0.0, 0.0, spec.width.to_f32(), spec.height.to_f32()))
+    f.ready_deadline = .Some(now.saturating_add(1000000000))
     f.background = spec.background
     f.force_reduced = spec.reduced_motion
     windows.frames.push(move f)
     id
+}
+
+// Rune FirstFrame.take_ready runs once even when a covered window never paints.
+priv fn take_ready(mut f: Frame, now: u64, painted: bool) -> bool {
+    let .Some(due) = f.ready_deadline else { return false }
+    if painted && f.failure.is_some() { return false }
+    if !painted && now < due { return false }
+    f.ready_deadline = .None
+    true
 }
 
 priv fn spawn_window(mut windows: WindowSet, spec: WindowSpec) -> Option<u64> needs { Desktop } {
@@ -884,9 +945,10 @@ priv fn spawn_window(mut windows: WindowSet, spec: WindowSpec) -> Option<u64> ne
     if spec.adaptive { flags |= 2 }
     if spec.dark_caption { flags |= 4 }
     if spec.media_keys { flags |= 8 }
+    if spec.watch_placement { flags |= 16 }
     let h = Desktop.open_config(spec.title, spec.width, spec.height, flags)
     if h == 0 { return .None }
-    let id = windows.attach(h, spec)
+    let id = attach_window(mut windows,h,spec,std.perf.now_ns())
     let bar = spec.caption
     if bar.height > 0.0 && bar.left >= 0.0 && bar.right >= 0.0 &&
         bar.height.is_finite() && bar.left.is_finite() && bar.right.is_finite() {
@@ -899,7 +961,7 @@ priv fn spawn_window(mut windows: WindowSet, spec: WindowSpec) -> Option<u64> ne
     .Some(id)
 }
 
-priv fn WindowSet.detach(mut windows: WindowSet, position: u64) {
+priv fn detach_window(mut windows: WindowSet, position: u64) {
     let last = windows.frames.len() - 1
     if position != last { windows.frames.swap(position, last) }
     let _ = windows.frames.try_pop()
@@ -959,19 +1021,19 @@ pub fn run<A: Application>(mut app: A, specs: [WindowSpec]) -> u8
                 if e.data.width <= 0.0 || e.data.height <= 0.0 { break }
                 draw_native(app, mut windows.frames[i], e.data, e.time_ns)
                 if !present_frame(mut windows.frames[i],h) { return 3 }
+                windows.frames[i].presented(std.perf.now_ns())
                 if windows.frames[i].focused && windows.frames[i].scene.ime_bounds() is .Some(caret) {
                     Desktop.ime(h, caret.x, caret.bottom())
                 }
                 let _ = publish_access(windows.frames[i].access,h,windows.frames[i].revision)
-                if windows.frames[i].ready { break }
-                windows.frames[i].ready = true
+                if !take_ready(mut windows.frames[i],e.time_ns,true) { break }
                 e.kind = .Ready
                 e.data.key = windows.frames[i].index
             }
             match handle(mut app, mut windows, i, e, mut timers) {
                 .Quiet => {}
                 .Veto => Desktop.redraw(h)
-                .Close => { timers.cancel(h); Desktop.close(h); windows.detach(i) }
+                .Close => { timers.cancel(h); Desktop.close(h); detach_window(mut windows,i) }
                 .Redraw => Desktop.redraw(h)
                 .All => {
                     for item in windows.frames {

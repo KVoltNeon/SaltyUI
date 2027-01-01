@@ -5,7 +5,7 @@ namespace salty
 @derive(Copy)
 priv struct DragSample {
     priv time_ns: u64 = 0
-    priv at: Point = .{ x: 0.0, y: 0.0 }
+    priv values: [f32; 4] = [0.0f32; 4]
 }
 
 /// Recent positions for one pointer. Record down, move and up in event order.
@@ -13,6 +13,7 @@ pub struct VelocityTracker {
     priv samples: [DragSample; 20]
     priv next: u64
     priv count: u64
+    priv lanes: u64 = 0
 }
 
 pub fn VelocityTracker.new() -> VelocityTracker {
@@ -25,8 +26,21 @@ pub fn VelocityTracker.reset(mut tracker: VelocityTracker) {
 }
 
 pub fn VelocityTracker.add(mut tracker: VelocityTracker, time_ns: u64, at: Point) {
-    if !at.x.is_finite() || !at.y.is_finite() { return }
-    tracker.samples[tracker.next] = DragSample { time_ns, at }
+    tracker.add_lanes(time_ns,[at.x,at.y])
+}
+
+/// Record one to four coordinates sharing a timestamp. The first valid sample
+/// fixes the width until reset. Ignore a malformed sample as a whole.
+pub fn VelocityTracker.add_lanes(mut tracker: VelocityTracker, time_ns: u64, values: [f32]) {
+    let width = values.len()
+    if width == 0 || width > 4 || (tracker.count != 0 && tracker.lanes != width) { return }
+    let sample = DragSample { time_ns }
+    for i in 0..width {
+        if !values[i].is_finite() { return }
+        sample.values[i] = values[i]
+    }
+    tracker.lanes = width
+    tracker.samples[tracker.next] = sample
     tracker.next = (tracker.next + 1) % tracker.samples.len()
     if tracker.count < tracker.samples.len() { tracker.count += 1 }
 }
@@ -34,7 +48,13 @@ pub fn VelocityTracker.add(mut tracker: VelocityTracker, time_ns: u64, at: Point
 // Fit a line on each axis, sharing the time variance. Subtract event times
 // before converting to seconds so a long-running clock keeps its precision.
 pub fn VelocityTracker.velocity(tracker: VelocityTracker) -> Point {
-    let stopped = Point { x: 0.0, y: 0.0 }
+    let v = tracker.velocity_lanes()
+    Point { x: v[0], y: v[1] }
+}
+
+/// Independent least-squares slopes in units per second. Unused lanes return zero.
+pub fn VelocityTracker.velocity_lanes(tracker: VelocityTracker) -> [f32; 4] {
+    let stopped = [0.0f32; 4]
     if tracker.count < 2 { return stopped }
     let size = tracker.samples.len()
     let newest = tracker.next + size - 1
@@ -42,36 +62,34 @@ pub fn VelocityTracker.velocity(tracker: VelocityTracker) -> Point {
     let later = end
     let n = 0u64
     let t = 0.0f64
-    let x = 0.0f64
-    let y = 0.0f64
+    let mean = [0.0f64; 4]
     for k in 0..tracker.count {
         let sample = tracker.samples[(newest-k) % size]
         let stamp = sample.time_ns
         if stamp > later || later-stamp > 40000000 || end-stamp > 100000000 { break }
         t -= (end-stamp).to_f64() / 1000000000.0
-        x += sample.at.x.to_f64()
-        y += sample.at.y.to_f64()
+        for i in 0..tracker.lanes { mean[i] += sample.values[i].to_f64() }
         later = stamp
         n += 1
     }
     if n < 2 { return stopped }
     t /= n.to_f64()
-    x /= n.to_f64()
-    y /= n.to_f64()
+    for i in 0..tracker.lanes { mean[i] /= n.to_f64() }
     let variance = 0.0f64
-    let dx = 0.0f64
-    let dy = 0.0f64
+    let covariance = [0.0f64; 4]
     for k in 0..n {
         let sample = tracker.samples[(newest-k) % size]
         let dt = -(end-sample.time_ns).to_f64() / 1000000000.0 - t
         variance += dt*dt
-        dx += dt*(sample.at.x.to_f64() - x)
-        dy += dt*(sample.at.y.to_f64() - y)
+        for i in 0..tracker.lanes { covariance[i] += dt*(sample.values[i].to_f64() - mean[i]) }
     }
     if variance <= 0.000000000001 { return stopped }
-    let vx = (dx/variance).to_f32()
-    let vy = (dy/variance).to_f32()
-    Point { x: if vx.is_finite() { vx } else { 0.0 }, y: if vy.is_finite() { vy } else { 0.0 } }
+    let result = stopped
+    for i in 0..tracker.lanes {
+        let v = (covariance[i]/variance).to_f32()
+        if v.is_finite() { result[i] = v }
+    }
+    result
 }
 
 /// Positive travel and velocity point toward the action, such as closing a drawer.
@@ -148,14 +166,15 @@ pub fn Decay.per_ms(multiplier: f32) -> Option<Decay> {
     .Some(Decay { rate: -1000.0*multiplier.ln() })
 }
 
-priv fn decay_rate(decay: Decay) -> f64 {
+/// Effective inverse seconds, with a minimum of 0.001 and normal decay for nonfinite rates.
+pub fn Decay.sanitized_rate(decay: Decay) -> f64 {
     let rate = if decay.rate.is_finite() { decay.rate } else { Decay {}.rate }
     std.num.max(0.001f32,rate).to_f64()
 }
 
 /// Position and velocity at elapsed seconds, sampled from the same release each frame.
 pub fn Decay.sample(decay: Decay, origin: f64, velocity: f64, seconds: f64) -> (f64,f64) {
-    let k = decay_rate(decay)
+    let k = decay.sanitized_rate()
     let factor = if seconds > 0.0 { (-k*seconds).exp() } else { 1.0 }
     (origin + velocity/k*(1.0-factor), velocity*factor)
 }
@@ -164,6 +183,56 @@ pub fn Decay.sample(decay: Decay, origin: f64, velocity: f64, seconds: f64) -> (
 pub fn Decay.settling_duration(decay: Decay, velocity: f64, speed: f64, limit: f64) -> f64 {
     if !velocity.is_finite() || !speed.is_finite() || speed <= 0.0 ||
         velocity.abs() <= speed || !(limit > 0.0) { return 0.0 }
-    let duration = (velocity.abs()/speed).ln()/decay_rate(decay)
+    let duration = (velocity.abs()/speed).ln()/decay.sanitized_rate()
     if duration.is_finite() { std.num.min(duration,limit) } else { 0.0 }
+}
+
+// Rune 4db55851 rune-motion/src/{layer,math,props}.rs, MIT, 2026 Anomaly.
+// Store lanes use f32 offsets from the rounded destination. The analytic
+// f64 helper above has no snap threshold and remains useful for projection.
+@derive(Copy)
+pub struct DecayTrack {
+    pub target: f32
+    pub duration: f64 = 0.0
+    priv offset: f32 = 0.0
+    priv rate: f32 = 0.0
+}
+
+/// Release one gesture coordinate at the supplied scale in pixels per point.
+/// The lane sleeps when both offset and velocity are below the gesture thresholds.
+pub fn Decay.release(decay: Decay, origin: f32, velocity: f32, pixel_scale: f32 = 1.0) -> DecayTrack {
+    let rate = decay.sanitized_rate().to_f32()
+    let offset = -velocity/rate
+    let target = origin-offset
+    if velocity == 0.0 || !offset.is_finite() || !target.is_finite() {
+        return DecayTrack { target: if origin.is_finite() { origin } else { 0.0 } }
+    }
+    let scale = if pixel_scale.is_nan() { 1.0f32 } else { std.num.clamp(pixel_scale,1.0,1000000.0) }
+    let pos = 1.0f32/(128.0*scale)
+    let speed = pos*10.0
+    let tx = (offset.abs().to_f64()/pos.to_f64()).ln()
+    let tv = (velocity.abs().to_f64()/speed.to_f64()).ln()
+    let duration = std.num.clamp(std.num.max(tx,tv)/rate.to_f64(),0.0,120.0)
+    DecayTrack { target, duration, offset, rate }
+}
+
+// Non-fused path of Rune math::exp for nonpositive arguments.
+priv fn decay_exp(x: f32) -> f32 {
+    if x < -87.0 { return 0.0 }
+    let k = (x*1.442695f32).round()
+    let r = (x-k*0.69314575f32)-k*0.0000014286068f32
+    let r2 = r*r
+    let b = r*(1.0f32/6.0)+0.5
+    let c = r*(1.0f32/120.0)+1.0f32/24.0
+    let p = r2*(r2*(r2*(1.0f32/720.0)+c)+b)+(1.0+r)
+    p*std.f32.from_bits((k+127.0).to_u32() << 23)
+}
+
+/// Position and velocity at elapsed seconds. Sample from the release each time.
+pub fn DecayTrack.sample(track: DecayTrack, seconds: f64) -> (f32,f32) {
+    if seconds >= track.duration || track.duration == 0.0 { return (track.target,0.0) }
+    let time = if seconds > 0.0 { seconds.to_f32() } else { 0.0f32 }
+    let e = decay_exp(-track.rate*time)
+    if e == 0.0 { return (track.target,0.0) }
+    (track.target + track.offset*e,-track.rate*track.offset*e)
 }

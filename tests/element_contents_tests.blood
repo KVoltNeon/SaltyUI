@@ -27,6 +27,85 @@ test "contents wraps individual children beside peers and reports only their uni
     }
 }
 
+test "promoted chips leave the growing peer only the last line remainder" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,220.0,96.0))
+    f.enable_inspection(true)
+    f.set_reduced_motion(true)
+    for width in [220.0f32,440.0f32,220.0f32] {
+        f.begin(.{ width,height:96.0 })
+        let chips = el().named("chips").contents().child(contents_chip(1))
+            .child(contents_chip(2)).child(contents_chip(3))
+        let input = el().h(24.0).grow().on_press(4,"Add tag")
+        assert f.show(toolbar().padding(10.0,6.0).gap(8.0).child(move chips).child(move input))
+        f.commit()
+        let field = if width == 220.0 { Rect.new(98.0,38.0,112.0,24.0) }
+            else { Rect.new(274.0,6.0,156.0,24.0) }
+        assert f.target_bounds(4) == .Some(field)
+        assert f.hit(field.right()-1.0,field.y+1.0) == 4
+        assert f.hit(field.x-4.0,field.y+1.0) == 0
+        assert f.tab_order() == [1u64,2,3,4]
+    }
+}
+
+test "wrapped growth measures aspect height at the allocated width and excludes hidden shares" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,216.0,160.0))
+    f.begin(.{ width:216.0,height:160.0 })
+    let group = el().contents().child(contents_chip(1))
+        .child(el().grow().aspect_ratio(1.0).on_press(2,"Square"))
+        .child(el().grow(9.0).hidden(true).h(200.0))
+    assert f.show(toolbar().gap(8.0).child(move group).child(contents_chip(3).grow(3.0)))
+    f.commit()
+    assert f.target_bounds(2) == .Some(Rect.new(88.0,0.0,30.0,30.0))
+    assert f.target_bounds(3) == .Some(Rect.new(126.0,3.0,90.0,24.0))
+}
+
+test "hidden nested contents leave no gap, focus stops or bounds and reveal immediately" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,60.0))
+    f.enable_inspection(true)
+    for hidden in [false,true,false] {
+        f.begin(.{ width:200.0,height:60.0 })
+        let nested = el().named("inner").contents()
+            .child(contents_chip(2).w(30.0)).child(contents_chip(3).w(40.0))
+        nested.set_hidden(hidden)
+        let outer = el().named("outer").contents().child(move nested)
+            .child(contents_chip(9).hidden(true)).child(contents_chip(4).w(25.0))
+        assert f.show(row().align(.Start,.Start).gap(10.0).child(contents_chip(1).w(20.0))
+            .child(move outer).child(contents_chip(5).w(15.0)))
+        f.commit()
+        let box = Rect.new(30.0,0.0,if hidden { 25.0 } else { 115.0 },24.0)
+        assert f.snapshot().nodes.any({ n => n.name == "outer" && n.bounds == box })
+        assert f.snapshot().nodes.any({ n => n.name == "inner" }) == !hidden
+        assert !f.access.contains(9) && f.access.contains(2) == !hidden
+        assert f.hit(31.0,4.0) == (if hidden { 4 } else { 2 })
+        if hidden { assert f.tab_order() == [1u64,4,5] }
+        else { assert f.tab_order() == [1u64,2,3,4,5] }
+    }
+}
+
+// Rune 4db55851, rune/src/runtime/tests/hidden.rs.
+test "hidden contents retain the mounted viewport offset without a live scroll target" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,200.0))
+    f.set_reduced_motion(true)
+    let key = 0u64
+    for step in 0..5u64 {
+        f.begin(.{ width:200.0,height:200.0 })
+        let hidden = step > 0 && step < 4
+        let reveal = if step == 0 { "row-10" } else { "" }
+        let list = col().named("vp").h(200.0).scroll(.{ reveal })
+        for index in 0..30u64 {
+            list.push(el().named("row-$index").h(40.0))
+        }
+        let panel = el().named("panel").contents().hidden(hidden).child(move list)
+        assert f.show(col().child(move panel))
+        f.commit()
+        if step == 0 { key = f.path(["panel","vp"]) }
+        assert key != 0 && f.path(["panel","vp"]) == key
+        assert f.scroll_info(key) is .Some(info) && info.offset == 240.0
+        if hidden { assert f.hit(10.0,10.0) == 0 && !f.animating() }
+        else { assert f.hit(10.0,10.0) == key }
+    }
+}
+
 test "contents never captures gaps or covers a sibling under the union" {
     let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,80.0))
     f.begin(.{ width:200.0,height:80.0 })
@@ -129,8 +208,9 @@ priv struct ContentsApp {
 
 impl Application for ContentsApp {
     fn view(a: ContentsApp, mut f: Frame) {
-        let group = col().named("group").contents(a.flat).pad(4.0)
+        let group = col().named("group").contents().pad(4.0)
             .child(el().named("apply").h(24.0).press("Apply",a.value))
+        group.set_contents(a.flat)
         let _ = f.show_actions<u64>(col().child(move group))
     }
     fn event(mut a: ContentsApp, e: Event, f: Frame, mut _out: Commands) -> Update {
@@ -164,6 +244,69 @@ test "changing the box keeps scoped keys and replacing a promoted action cancels
     let _ = dispatch(mut a,mut f,.{ kind:.Down,data },mut out)
     let _ = dispatch(mut a,mut f,.{ kind:.Up,data },mut out)
     assert a.sum == 2
+}
+
+test "contents layout reads track mount, target movement and removal independently of drawing" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,80.0))
+    f.enable_inspection(true)
+    f.begin(.{ width:200.0,height:80.0 })
+    assert f.show(row())
+    f.commit()
+    let absent = f.snapshot()
+    f.begin(.{ width:200.0,height:80.0 })
+    let group = col().named("items").pad(10.0).child(contents_chip(1))
+    group.set_contents(true)
+    assert f.show(row().child(move group))
+    f.commit()
+    let key = f.path(["items"])
+    let base = f.snapshot()
+    assert base.layout_moved(absent,key) && absent.layout_moved(base,key)
+    assert !absent.layout_moved(absent,key)
+    let changed = f.snapshot()
+    for node in mut changed.nodes {
+        if node.key != key { continue }
+        node.bounds.x += 20.0
+        node.target.w += 0.5
+    }
+    assert !changed.layout_moved(base,key)
+    for node in mut changed.nodes {
+        if node.key == key { node.target.w += 0.01 }
+    }
+    assert changed.layout_moved(base,key)
+    f.begin(.{ width:200.0,height:80.0 })
+    assert f.show(row())
+    f.commit()
+    assert f.snapshot().layout_moved(base,key)
+}
+
+test "committed layout reports accumulate movement and reset on scale, cancellation and remount" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,80.0))
+    f.enable_inspection(true)
+    f.set_reduced_motion(true)
+    let watch = LayoutWatch {}
+    let packet = Packet { width:200.0,height:80.0,scale:1.0 }
+    for width in [80.0f32,80.25f32,80.5f32,80.75f32,80.75f32] {
+        f.begin(packet)
+        let group = el().named("items").contents().child(contents_chip(1).w(width))
+        assert f.show(row().child(move group))
+        f.commit()
+        let key = f.path(["items"])
+        let report = watch.observe(f,key)
+        assert report.is_some() == (width == 80.0 || width == 80.75)
+        if report is .Some(rect) { assert rect.w == width }
+        assert watch.observe(f,key).is_none()
+        if width == 80.75 { packet.scale = 2.0 }
+    }
+    let key = f.path(["items"])
+    watch.cancel()
+    assert watch.observe(f,key).is_some()
+    for open in [false,true] {
+        f.begin(packet)
+        let group = el().named("items").contents().shown(open).child(contents_chip(1).w(80.75))
+        assert f.show(row().child(move group))
+        f.commit()
+        assert watch.observe(f,f.path(["items"])).is_some() == open
+    }
 }
 
 test "invalid contents declarations roll back without changing prior input" {

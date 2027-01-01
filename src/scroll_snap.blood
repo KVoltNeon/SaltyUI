@@ -1,0 +1,187 @@
+namespace salty
+
+// Rune 4db55851 rune-el/src/el/scroll/snap.rs and rune-runtime/src/runtime/
+// scroll/snap.rs and snap/geometry.rs (MIT, 2026 Anomaly). Vertical El rows.
+@derive(Copy, Eq)
+pub enum ScrollSnapType { None, Mandatory, Proximity }
+
+@derive(Copy, Eq)
+pub enum ScrollSnapAlign { None, Start, Center, End }
+
+@derive(Copy, Eq)
+pub enum ScrollSnapStop { Normal, Always }
+
+@derive(Copy)
+priv struct SnapArea {
+    priv key: u64 = 0
+    priv top: f64
+    priv bottom: f64
+    priv align: ScrollSnapAlign
+    priv stop: ScrollSnapStop = .Normal
+}
+
+priv const SNAP_TIE: f64 = 0.001
+
+// An oversized item is freely scrollable while it covers the viewport.
+// Crossing an Always item stops at its near boundary, even if the intended
+// offset is inside the item or beyond the proximity capture distance.
+priv fn row_snap_candidate(area: SnapArea, extent: f64, limit: f64,
+    start: f64, intended: f64, mandatory: bool, forward: bool) -> (f64,f64,bool) {
+    let lo = std.num.clamp(area.top,0.0,limit)
+    let hi = std.num.clamp(area.bottom-extent,0.0,limit)
+    let aligned = match area.align {
+        .Start => lo
+        .End => hi
+        .Center => std.num.clamp((area.top+area.bottom-extent)*0.5,0.0,limit)
+        .None => intended
+    }
+    if extent > SNAP_TIE && hi > lo+SNAP_TIE {
+        let inside = intended >= lo-SNAP_TIE && intended <= hi+SNAP_TIE
+        let target = if mandatory || inside { std.num.clamp(intended,lo,hi) } else { aligned }
+        let room = if forward { intended >= start && hi > start+0.25 }
+            else { intended <= start && lo < start-0.25 }
+        return (target,if forward { lo } else { hi },inside && room)
+    }
+    (aligned,aligned,false)
+}
+
+priv fn row_snap_target(kind: ScrollSnapType, areas: Vec<SnapArea>, extent: f64, limit: f64,
+    start: f64, intended: f64, direction: f64) -> f64 {
+    if kind == .None || areas.is_empty() { return intended }
+    let mandatory = kind == .Mandatory
+    let threshold = if mandatory { std.f64.INFINITY } else { std.num.min(extent/3.0,200.0) }
+    let forward = direction > 0.0
+    let nearest: Option<f64> = .None
+    let directed: Option<f64> = .None
+    let stop: Option<f64> = .None
+    for area in areas {
+        if area.align == .None { continue }
+        let (offset,entry,covered) = row_snap_candidate(area,extent,limit,start,intended,mandatory,forward)
+        let dist = (offset-intended).abs()
+        if dist <= threshold+SNAP_TIE {
+            if nearest.is_none() || dist+SNAP_TIE < ((nearest ?? intended)-intended).abs() {
+                nearest = .Some(offset)
+            }
+            let ahead = if forward { offset > start+0.25 } else { offset < start-0.25 }
+            if (covered || ahead) && (directed.is_none() || dist+SNAP_TIE < ((directed ?? intended)-intended).abs()) {
+                directed = .Some(offset)
+            }
+        }
+        if area.stop == .Always {
+            let crosses = if forward { entry > start+0.25 } else { entry < start-0.25 }
+            if crosses && (stop.is_none() || (entry-start).abs()+SNAP_TIE < ((stop ?? start)-start).abs()) {
+                stop = .Some(entry)
+            }
+        }
+    }
+    if direction == 0.0 { return nearest ?? intended }
+    if directed.is_none() && mandatory { directed = nearest }
+    let goal = directed ?? intended
+    if stop is .Some(boundary) {
+        let gap = if forward { goal-boundary } else { boundary-goal }
+        if directed.is_some() && gap > SNAP_TIE || directed.is_none() && gap >= -SNAP_TIE { return boundary }
+    }
+    goal
+}
+
+/// Enable vertical snap targets for the direct rows of an ordinary El.scroll
+/// column. Discrete wheel and keyboard steps use the direction of travel.
+pub fn El.scroll_snap_type(move e: El, kind: ScrollSnapType) -> El {
+    e.snap_type = kind
+    move e
+}
+
+/// Choose which edge or midpoint of this direct row aligns with the viewport.
+pub fn El.scroll_snap_align(move e: El, align: ScrollSnapAlign) -> El {
+    e.snap_align = align
+    move e
+}
+
+/// Use Always to prevent a wheel or page step from skipping this snap target.
+pub fn El.scroll_snap_stop(move e: El, stop: ScrollSnapStop) -> El {
+    e.snap_stop = stop
+    move e
+}
+
+priv fn collect_row_snaps(mut p: ScrollPane, e: El) {
+    p.snap_type = e.snap_type
+    for i in 0..e.children.len() {
+        let child = e.children[i]
+        if child.snap_align == .None || !child.open { continue }
+        let slot = row_slot(i)
+        let top = p.rows.top(slot)
+        let bottom = p.rows.top(slot+1)
+        if bottom > top {
+            p.snap_areas.push(.{ key: child.id,top,bottom,align: child.snap_align,stop: child.snap_stop })
+        }
+    }
+}
+
+// Rune runtime/scroll/snap/state.rs and scroll/x/lock.rs. Wheel packets carry
+// ticks in Packet.delta. One tick always maps to 80 DIPs on this input path.
+@derive(Copy)
+priv struct SnapDetents {
+    priv ticks: f64 = 0.0
+    priv at: u64 = 0
+}
+
+priv fn snap_detent_delta(mut pending: SnapDetents, step: f64, delta: f64, now: u64) -> f64 {
+    if step.abs()+0.0001 >= 1.0 {
+        pending.ticks = 0.0
+        return delta
+    }
+    if now < pending.at || now-pending.at > 500000000 || step*pending.ticks < 0.0 {
+        pending.ticks = 0.0
+    }
+    pending.at = now
+    pending.ticks += step
+    let amount = pending.ticks.abs()
+    if amount+0.0001 < 1.0 { return 0.0 }
+    let whole = (amount+0.0001).floor()
+    let rem = std.num.max(0.0,amount-whole)
+    let ratio = if rem <= 0.0001 { 0.0f64 } else { rem/amount }
+    let total = delta*(pending.ticks/step)
+    pending.ticks *= ratio
+    total-total*ratio
+}
+
+// Rune snap/settle.rs keeps the target node, not its stale pixel position,
+// when a layout commit changes an in-flight snap's destination.
+priv fn retarget_row_snap(mut pane: ScrollPane, old: ScrollPane) {
+    if !pane.input.glide || pane.input.follow_glide || pane.input.intent != .Auto ||
+        pane.snap_type == .None || old.snap_type == .None { return }
+    let prior = old.input.goal
+    let old_limit = pane_limit(old)
+    let old_extent = old.info.viewport.h.to_f64()
+    let extent = pane.info.viewport.h.to_f64()
+    let limit = pane_limit(pane)
+    for area in old.snap_areas {
+        if area.key == 0 { continue }
+        let (was,_,_) = row_snap_candidate(area,old_extent,old_limit,old.origin,prior,old.snap_type == .Mandatory,true)
+        if (was-prior).abs() > SNAP_TIE { continue }
+        let .Some(i) = pane.snap_areas.find_index({ item => item.key == area.key }) else { continue }
+        let (next,_,_) = row_snap_candidate(pane.snap_areas[i],extent,limit,old.origin,prior,pane.snap_type == .Mandatory,true)
+        if (next-prior).abs() > SNAP_TIE {
+            pane.input = ScrollInput { goal: next,intent: .Manual,glide: true,direct: false }
+        }
+        return
+    }
+}
+
+// A nearest snap that would hide the revealed child gets a second attempt
+// from the far end of its visible range. Rune snap.rs resolve_snap_reveal_hit.
+priv fn row_snap_reveal(p: ScrollPane, raw: f64, low: f64, high: f64) -> f64 {
+    if p.snap_type == .None || p.snap_areas.is_empty() { return raw }
+    let extent = p.info.viewport.h.to_f64()
+    let limit = pane_limit(p)
+    let goal = std.num.clamp(raw,0.0,limit)
+    let first = row_snap_target(p.snap_type,p.snap_areas,extent,limit,goal,goal,0.0)
+    if low > high { return first }
+    let lo = std.num.clamp(low,0.0,limit)
+    let hi = std.num.clamp(high,0.0,limit)
+    let opposite = if first < lo-0.5 && hi > goal+0.5 { hi }
+        else if first > hi+0.5 && lo < goal-0.5 { lo }
+        else { return first }
+    let second = row_snap_target(p.snap_type,p.snap_areas,extent,limit,goal,opposite,0.0)
+    if second >= lo-0.5 && second <= hi+0.5 { second } else { first }
+}

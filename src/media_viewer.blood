@@ -1,0 +1,661 @@
+namespace salty
+
+// Rune Kit Core 4db55851 media_viewer/{types,math,annotation}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+@derive(Copy, Eq)
+pub struct AspectRatio {
+    pub width: f32 = 16.0
+    pub height: f32 = 9.0
+}
+
+pub fn AspectRatio.new(width: f32, height: f32) -> AspectRatio {
+    if width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite() {
+        let ratio = width/height
+        if ratio.is_finite() && ratio > 0.0 { return AspectRatio { width,height } }
+    }
+    AspectRatio {}
+}
+
+pub fn AspectRatio.from_dimensions(width: u32, height: u32) -> AspectRatio {
+    AspectRatio.new(width.to_f32(),height.to_f32())
+}
+
+pub fn AspectRatio.ratio(a: AspectRatio) -> f32 {
+    let valid = AspectRatio.new(a.width,a.height)
+    valid.width/valid.height
+}
+
+priv fn media_finite(v: f32, fallback: f32 = 0.0) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+priv fn media_unit(v: f32, fallback: f32) -> f32 {
+    std.num.clamp(media_finite(v,fallback),0.0,1.0)
+}
+
+priv fn media_rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    Rect.new(media_finite(x),media_finite(y),std.num.max(media_finite(w),0.0),std.num.max(media_finite(h),0.0))
+}
+
+priv fn media_empty(r: Rect) -> bool {
+    r.is_empty() || !r.x.is_finite() || !r.y.is_finite() || !r.w.is_finite() || !r.h.is_finite()
+}
+
+/// Centre the largest frame of this aspect in a logical viewport.
+pub fn fit_aspect_rect(container: Rect, aspect: AspectRatio) -> Rect {
+    if media_empty(container) { return media_rect(container.x,container.y,0.0,0.0) }
+    let target = aspect.ratio().to_f64()
+    let cw = container.w.to_f64()
+    let ch = container.h.to_f64()
+    let w = cw
+    let h = ch
+    if cw/ch > target { w = std.num.min(ch*target,cw) }
+    else { h = std.num.min(cw/target,ch) }
+    media_rect((container.x.to_f64()+(cw-w)*0.5).to_f32(),(container.y.to_f64()+(ch-h)*0.5).to_f32(),
+        w.to_f32(),h.to_f32())
+}
+
+pub fn letterbox_bars(container: Rect, fitted: Rect) -> Vec<Rect> {
+    let bars: Vec<Rect> = []
+    let left = fitted.x-container.x
+    let right = container.right()-fitted.right()
+    let top = fitted.y-container.y
+    let bottom = container.bottom()-fitted.bottom()
+    if left > 0.01 { bars.push(media_rect(container.x,container.y,left,container.h)) }
+    if right > 0.01 { bars.push(media_rect(fitted.right(),container.y,right,container.h)) }
+    if top > 0.01 { bars.push(media_rect(container.x,container.y,container.w,top)) }
+    if bottom > 0.01 { bars.push(media_rect(container.x,fitted.bottom(),container.w,bottom)) }
+    move bars
+}
+
+/// Pan offsets the viewport centre in normalized source coordinates.
+@derive(Copy)
+pub struct ViewerCamera {
+    pub zoom: f32 = 1.0
+    pub pan: Point = .{ x:0.0,y:0.0 }
+}
+
+pub fn max_camera_pan(zoom: f32) -> f32 {
+    if zoom.is_finite() && zoom > 1.0 { 0.5*(1.0-1.0/zoom) } else { 0.0 }
+}
+
+pub fn clamp_camera(camera: ViewerCamera, min_zoom: f32 = 1.0, max_zoom: f32 = 16.0) -> ViewerCamera {
+    let lo = std.num.max(media_finite(min_zoom),1.0)
+    let hi = if max_zoom.is_finite() && max_zoom >= lo { max_zoom } else { std.num.max(16.0,lo) }
+    let zoom = std.num.clamp(media_finite(camera.zoom,lo),lo,hi)
+    let limit = max_camera_pan(zoom)
+    ViewerCamera { zoom,pan:.{ x:std.num.clamp(media_finite(camera.pan.x),-limit,limit)+0.0,
+        y:std.num.clamp(media_finite(camera.pan.y),-limit,limit)+0.0 } }
+}
+
+pub fn displayed_media_rect(stage: Rect, camera: ViewerCamera) -> Rect {
+    if media_empty(stage) { return media_rect(stage.x,stage.y,0.0,0.0) }
+    let cam = clamp_camera(camera,1.0,std.f32.MAX)
+    let z = cam.zoom.to_f64()
+    let w = stage.w.to_f64()
+    let h = stage.h.to_f64()
+    let x = stage.x.to_f64()+w*(0.5-(0.5+cam.pan.x.to_f64())*z)
+    let y = stage.y.to_f64()+h*(0.5-(0.5+cam.pan.y.to_f64())*z)
+    media_rect(x.to_f32(),y.to_f32(),(w*z).to_f32(),(h*z).to_f32())
+}
+
+priv fn media_offset(coord: f32, origin: f32, size: f32) -> f64 {
+    (coord.to_f64()-origin.to_f64())/size.to_f64()-0.5
+}
+
+/// Unclamped coordinates keep offscreen annotations aligned across panes.
+pub fn screen_to_media(pt: Point, stage: Rect, camera: ViewerCamera) -> Point {
+    if media_empty(stage) { return .{ x:0.0,y:0.0 } }
+    let cam = clamp_camera(camera,1.0,std.f32.MAX)
+    let z = cam.zoom.to_f64()
+    let u = 0.5+cam.pan.x.to_f64()+media_offset(pt.x,stage.x,stage.w)/z
+    let v = 0.5+cam.pan.y.to_f64()+media_offset(pt.y,stage.y,stage.h)/z
+    Point { x:media_finite(u.to_f32()),y:media_finite(v.to_f32()) }
+}
+
+pub fn media_to_screen(pt: Point, stage: Rect, camera: ViewerCamera) -> Point {
+    if media_empty(stage) { return .{ x:media_finite(stage.x),y:media_finite(stage.y) } }
+    let cam = clamp_camera(camera,1.0,std.f32.MAX)
+    let z = cam.zoom.to_f64()
+    let x = stage.x.to_f64()+stage.w.to_f64()*(0.5+(pt.x.to_f64()-(0.5+cam.pan.x.to_f64()))*z)
+    let y = stage.y.to_f64()+stage.h.to_f64()*(0.5+(pt.y.to_f64()-(0.5+cam.pan.y.to_f64()))*z)
+    Point { x:media_finite(x.to_f32(),stage.x),y:media_finite(y.to_f32(),stage.y) }
+}
+
+@derive(Copy, Eq)
+pub struct NormPoint {
+    pub x: f32
+    pub y: f32
+    pub pressure: f32
+}
+
+pub fn NormPoint.new(x: f32, y: f32, pressure: f32 = 1.0) -> NormPoint {
+    NormPoint { x:media_unit(x,0.0),y:media_unit(y,0.0),pressure:media_unit(pressure,1.0) }
+}
+
+pub fn NormPoint.xy(p: NormPoint) -> Point { Point { x:p.x,y:p.y } }
+
+pub fn screen_to_media_clamped(pt: Point, stage: Rect, camera: ViewerCamera, pressure: f32) -> NormPoint {
+    let p = screen_to_media(pt,stage,camera)
+    NormPoint.new(p.x,p.y,pressure)
+}
+
+pub fn media_to_export_px(pt: NormPoint, width: u32, height: u32) -> Point {
+    Point { x:(pt.x.to_f64()*width.to_f64()).to_f32(),y:(pt.y.to_f64()*height.to_f64()).to_f32() }
+}
+
+pub fn export_px_to_media(px: Point, width: u32, height: u32) -> NormPoint {
+    if width == 0 || height == 0 { return NormPoint.new(0.0,0.0) }
+    NormPoint.new((px.x.to_f64()/width.to_f64()).to_f32(),(px.y.to_f64()/height.to_f64()).to_f32())
+}
+
+/// Preserve the source point under the pointer until the pan limit is reached.
+pub fn zoom_camera_at(camera: ViewerCamera, next_zoom: f32, anchor: Point, stage: Rect,
+    min_zoom: f32 = 1.0, max_zoom: f32 = 16.0) -> ViewerCamera {
+    let cam = clamp_camera(camera,min_zoom,max_zoom)
+    let next = clamp_camera(ViewerCamera { zoom:media_finite(next_zoom,cam.zoom),pan:cam.pan },min_zoom,max_zoom)
+    if media_empty(stage) { return next }
+    let center = stage.center()
+    let pt = Point { x:media_finite(anchor.x,center.x),y:media_finite(anchor.y,center.y) }
+    let source = screen_to_media(pt,stage,cam)
+    let z = next.zoom.to_f64()
+    next.pan.x = (source.x.to_f64()-0.5-media_offset(pt.x,stage.x,stage.w)/z).to_f32()
+    next.pan.y = (source.y.to_f64()-0.5-media_offset(pt.y,stage.y,stage.h)/z).to_f32()
+    clamp_camera(next,min_zoom,max_zoom)
+}
+
+pub fn pan_camera_by(camera: ViewerCamera, delta: Point, stage: Rect,
+    min_zoom: f32 = 1.0, max_zoom: f32 = 16.0) -> ViewerCamera {
+    let cam = clamp_camera(camera,min_zoom,max_zoom)
+    if media_empty(stage) || cam.zoom <= 1.0 { return cam }
+    let z = cam.zoom.to_f64()
+    cam.pan.x -= (media_finite(delta.x).to_f64()/(stage.w.to_f64()*z)).to_f32()
+    cam.pan.y -= (media_finite(delta.y).to_f64()/(stage.h.to_f64()*z)).to_f32()
+    clamp_camera(cam,min_zoom,max_zoom)
+}
+
+@derive(Copy, Eq)
+pub enum ViewerMode { Single, TwoUp, SplitWipe }
+@derive(Copy, Eq)
+pub enum WipeOrientation { Vertical, Horizontal }
+@derive(Copy, Eq)
+pub enum MediaSlot { Primary, Secondary, Shared }
+
+@derive(Copy)
+pub struct PaneLayout {
+    pub slot: MediaSlot
+    pub outer: Rect
+    pub stage: Rect
+    pub media: Rect
+    pub clip: Rect
+}
+
+@derive(Copy)
+pub struct ViewerLayout {
+    pub viewport: Point
+    pub mode: ViewerMode
+    pub primary: PaneLayout
+    pub secondary: Option<PaneLayout> = .None
+    pub wipe_divider: Option<(Point,Point)> = .None
+    pub wipe_handle: Option<Point> = .None
+}
+
+priv fn viewer_pane(slot: MediaSlot, outer: Rect, aspect: AspectRatio, camera: ViewerCamera) -> PaneLayout {
+    let stage = fit_aspect_rect(outer,aspect)
+    PaneLayout { slot,outer,stage,media:displayed_media_rect(stage,camera),clip:stage }
+}
+
+/// The two panes share a camera. A wipe clips a single fitted stage.
+pub fn compute_viewer_layout(viewport: Point, aspect: AspectRatio, mode: ViewerMode, camera: ViewerCamera,
+    wipe_position: f32 = 0.5, wipe_orientation: WipeOrientation = .Vertical, two_up_gap: f32 = 8.0) -> ViewerLayout {
+    let outer = media_rect(0.0,0.0,viewport.x,viewport.y)
+    let size = Point { x:outer.w,y:outer.h }
+    if mode == .TwoUp {
+        let gap = std.num.clamp(media_finite(two_up_gap),0.0,outer.w*0.25)
+        outer.w = (outer.w-gap)*0.5
+        let primary = viewer_pane(.Primary,outer,aspect,camera)
+        outer.x = outer.w+gap
+        return ViewerLayout { viewport:size,mode,primary,secondary:.Some(viewer_pane(.Secondary,outer,aspect,camera)) }
+    }
+    let layout = ViewerLayout { viewport:size,mode,primary:viewer_pane(.Primary,outer,aspect,camera) }
+    if mode == .Single { return layout }
+    let other = layout.primary
+    other.slot = .Secondary
+    let s = other.stage
+    let t = media_unit(wipe_position,0.5)
+    if wipe_orientation == .Vertical {
+        let w = s.w*t
+        let x = s.x+w
+        layout.primary.clip = media_rect(s.x,s.y,w,s.h)
+        other.clip = media_rect(x,s.y,s.w-w,s.h)
+        layout.wipe_divider = .Some((Point { x,y:s.y },Point { x,y:s.bottom() }))
+        layout.wipe_handle = .Some(Point { x,y:s.center().y })
+    } else {
+        let h = s.h*t
+        let y = s.y+h
+        layout.primary.clip = media_rect(s.x,s.y,s.w,h)
+        other.clip = media_rect(s.x,y,s.w,s.h-h)
+        layout.wipe_divider = .Some((Point { x:s.x,y },Point { x:s.right(),y }))
+        layout.wipe_handle = .Some(Point { x:s.center().x,y })
+    }
+    layout.secondary = .Some(other)
+    layout
+}
+
+pub fn hit_test_wipe_handle(pt: Point, layout: ViewerLayout, hit_slop: f32 = 10.0) -> bool {
+    if layout.mode != .SplitWipe || !pt.x.is_finite() || !pt.y.is_finite() { return false }
+    if layout.wipe_divider is .Some(line) {
+        let (a,b) = line
+        let dx = b.x-a.x
+        let dy = b.y-a.y
+        let len_sq = dx*dx+dy*dy
+        if len_sq <= 0.000001 { return false }
+        let t = std.num.clamp(((pt.x-a.x)*dx+(pt.y-a.y)*dy)/len_sq,0.0,1.0)
+        let ex = pt.x-(a.x+t*dx)
+        let ey = pt.y-(a.y+t*dy)
+        let slop = std.num.max(media_finite(hit_slop,10.0),2.0)
+        return ex*ex+ey*ey <= slop*slop
+    }
+    false
+}
+
+pub fn screen_to_wipe_position(pt: Point, stage: Rect, orientation: WipeOrientation) -> f32 {
+    if orientation == .Vertical {
+        if stage.w <= 0.0 || !pt.x.is_finite() { return 0.5 }
+        return std.num.clamp((pt.x-stage.x)/stage.w,0.0,1.0)
+    }
+    if stage.h <= 0.0 || !pt.y.is_finite() { return 0.5 }
+    std.num.clamp((pt.y-stage.y)/stage.h,0.0,1.0)
+}
+
+// Rune includes the right and bottom edges of viewer panes.
+priv fn media_contains(r: Rect, p: Point) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.x >= r.x && p.x <= r.right() && p.y >= r.y && p.y <= r.bottom()
+}
+
+pub fn pane_at_point(pt: Point, layout: ViewerLayout) -> Option<PaneLayout> {
+    let a = layout.primary
+    if layout.secondary is .Some(b) {
+        if layout.mode == .TwoUp && (media_contains(b.stage,pt) || media_contains(b.outer,pt)) { return .Some(b) }
+        if layout.mode == .SplitWipe && !media_empty(b.clip) && media_contains(b.clip,pt) &&
+            (media_empty(a.clip) || !media_contains(a.clip,pt)) { return .Some(b) }
+    }
+    if media_contains(a.stage,pt) || media_contains(a.outer,pt) { return .Some(a) }
+    .None
+}
+
+@derive(Copy)
+pub struct GhostConfig {
+    pub enabled: bool = false
+    pub frames_before: u32 = 2
+    pub frames_after: u32 = 2
+    pub hold_frames: u32 = 0
+    pub max_opacity: f32 = 0.55
+    pub min_opacity: f32 = 0.15
+    pub tint_before: Option<u32> = .None
+    pub tint_after: Option<u32> = .None
+}
+
+pub fn GhostConfig.symmetric(frames: u32) -> GhostConfig {
+    GhostConfig { enabled:frames > 0,frames_before:frames,frames_after:frames }
+}
+
+@derive(Copy, Eq)
+pub enum GhostKind { Active, Held { age: u32 }, Before { distance: u32 }, After { distance: u32 } }
+
+@derive(Copy, Eq)
+pub struct GhostVisibility {
+    pub kind: GhostKind
+    pub opacity_scale: f32 = 1.0
+    pub tint: Option<u32> = .None
+}
+
+/// Held strokes stay fully visible even with onion skinning disabled.
+/// Saturation keeps opposite i64 endpoints outside any u32 frame window.
+pub fn evaluate_ghost_visibility(ann_frame: i64, ann_hold: u32, current_frame: i64,
+    config: GhostConfig) -> Option<GhostVisibility> {
+    let hold_end = ann_frame.saturating_add(std.num.max(ann_hold,config.hold_frames).to_i64())
+    if current_frame == ann_frame { return .Some(GhostVisibility { kind:.Active }) }
+    if current_frame > ann_frame && current_frame <= hold_end {
+        return .Some(GhostVisibility { kind:.Held { age:(current_frame-ann_frame).to_u32() } })
+    }
+    if !config.enabled { return .None }
+    let past = current_frame > hold_end
+    let frames = if past { config.frames_before } else { config.frames_after }
+    let diff = if past { current_frame.saturating_sub(hold_end) } else { ann_frame.saturating_sub(current_frame) }
+    if diff > frames.to_i64() { return .None }
+    let distance = diff.to_u32()
+    let high = media_unit(config.max_opacity,0.55)
+    let low = std.num.min(media_unit(config.min_opacity,0.15),high)
+    let opacity_scale = high
+    if distance > 1 {
+        let t = (distance-1).to_f32()/(frames-1).to_f32()
+        opacity_scale += (low-high)*t
+    }
+    if past {
+        return .Some(GhostVisibility { kind:.Before { distance },opacity_scale,tint:config.tint_before })
+    }
+    .Some(GhostVisibility { kind:.After { distance },opacity_scale,tint:config.tint_after })
+}
+
+/// Distance in media-height units, keeping a circular brush round on screen.
+pub fn aspect_distance(a: Point, b: Point, aspect: AspectRatio) -> f32 {
+    let dx = (a.x-b.x)*aspect.ratio()
+    let dy = a.y-b.y
+    (dx*dx+dy*dy).sqrt()
+}
+
+/// Project onto the finite segment in aspect-corrected media coordinates.
+pub fn distance_to_segment_aspect(p: Point, a: Point, b: Point, aspect: AspectRatio) -> f32 {
+    let ratio = aspect.ratio()
+    let px = p.x*ratio
+    let ax = a.x*ratio
+    let vx = b.x*ratio-ax
+    let vy = b.y-a.y
+    let length_sq = vx*vx+vy*vy
+    let t = if length_sq <= 0.000000000001f32 { 0.0f32 } else {
+        std.num.clamp(((px-ax)*vx+(p.y-a.y)*vy)/length_sq,0.0,1.0)
+    }
+    let dx = px-(ax+t*vx)
+    let dy = p.y-(a.y+t*vy)
+    (dx*dx+dy*dy).sqrt()
+}
+
+/// Shared ink is visible in either pane. A shared eraser targets both.
+pub fn slot_matches(stroke_slot: MediaSlot, target_slot: MediaSlot) -> bool {
+    stroke_slot == .Shared || target_slot == .Shared || stroke_slot == target_slot
+}
+
+/// One continuous eraser sweep in normalized coordinates on a single pane.
+@derive(Copy)
+pub struct EraseSegment {
+    pub slot: MediaSlot
+    pub a: NormPoint
+    pub b: NormPoint
+}
+
+// Rune media_viewer/interaction.rs interpolates the crossing in screen space.
+priv fn split_wipe_crossing(a: Point, b: Point, clip: Rect, vertical: bool) -> Point {
+    let start = if vertical { a.x.to_f64() } else { a.y.to_f64() }
+    let end = if vertical { b.x.to_f64() } else { b.y.to_f64() }
+    let split = if vertical { clip.right().to_f64() } else { clip.bottom().to_f64() }
+    let t = 0.5f64
+    if (end-start).abs() > 0.0000000000000002220446049250313 {
+        let raw = (split-start)/(end-start)
+        if raw.is_finite() { t = std.num.clamp(raw,0.0,1.0) }
+    }
+    let x = a.x.to_f64()+(b.x.to_f64()-a.x.to_f64())*t
+    let y = a.y.to_f64()+(b.y.to_f64()-a.y.to_f64())*t
+    Point { x:x.to_f32(),y:y.to_f32() }
+}
+
+/// Two-up drags retain the starting pane. A wipe crossing returns the previous
+/// pane's sweep followed by the new pane's sweep, joined at the divider.
+pub fn ViewerLayout.erase_move(layout: ViewerLayout, camera: ViewerCamera, previous: MediaSlot,
+    last: NormPoint, cursor: Point) -> (EraseSegment,Option<EraseSegment>) {
+    let slot = previous
+    let stage = layout.primary.stage
+    if layout.mode == .SplitWipe {
+        let probe = cursor
+        if !media_empty(stage) && cursor.x.is_finite() && cursor.y.is_finite() {
+            probe.x = std.num.clamp(cursor.x,stage.x,stage.right())
+            probe.y = std.num.clamp(cursor.y,stage.y,stage.bottom())
+        }
+        if pane_at_point(probe,layout) is .Some(pane) { slot = pane.slot }
+    }
+    if slot == .Secondary && layout.secondary is .Some(other) { stage = other.stage }
+    let pt = screen_to_media_clamped(cursor,stage,camera,1.0)
+    if slot != previous && layout.wipe_divider is .Some(line) {
+        let (a,b) = line
+        let start = media_to_screen(last.xy(),stage,camera)
+        let end = media_to_screen(pt.xy(),stage,camera)
+        let crossing = split_wipe_crossing(start,end,layout.primary.clip,a.x == b.x)
+        let mid = screen_to_media_clamped(crossing,stage,camera,1.0)
+        return (EraseSegment { slot:previous,a:last,b:mid },.Some(EraseSegment { slot,a:mid,b:pt }))
+    }
+    (EraseSegment { slot,a:last,b:pt },.None)
+}
+
+@derive(Copy, Eq)
+pub enum EraseMode { Segment, WholeStroke }
+
+pub enum AnnotationKind {
+    Freehand(Vec<NormPoint>),
+    Line { start: NormPoint, end: NormPoint },
+    Arrow { start: NormPoint, end: NormPoint },
+    Rect { min: NormPoint, max: NormPoint },
+    Ellipse { center: NormPoint, radius: Point }
+}
+
+pub struct AnnotationStroke {
+    pub id: u64
+    pub frame: i64
+    pub slot: MediaSlot = .Shared
+    pub kind: AnnotationKind
+    pub color: u32
+    pub stroke_width: f32 = 0.005
+    pub opacity: f32 = 1.0
+    pub hold_frames: u32 = 0
+}
+
+priv fn media_cross(a: Point, b: Point, p: Point) -> f32 {
+    (b.x-a.x)*(p.y-a.y)-(b.y-a.y)*(p.x-a.x)
+}
+
+priv fn media_opposite(a: f32, b: f32) -> bool {
+    (a > 0.0 && b < 0.0) || (a < 0.0 && b > 0.0)
+}
+
+priv fn sweep_hits(a: Point, b: Point, p: Point, q: Point, threshold: f32, aspect: AspectRatio) -> bool {
+    if media_opposite(media_cross(a,b,p),media_cross(a,b,q)) &&
+        media_opposite(media_cross(p,q,a),media_cross(p,q,b)) { return true }
+    distance_to_segment_aspect(a,p,q,aspect) <= threshold ||
+        distance_to_segment_aspect(b,p,q,aspect) <= threshold ||
+        distance_to_segment_aspect(p,a,b,aspect) <= threshold ||
+        distance_to_segment_aspect(q,a,b,aspect) <= threshold
+}
+
+priv fn annotation_hit(kind: AnnotationKind, a: Point, b: Point, threshold: f32, aspect: AspectRatio) -> bool {
+    match kind {
+        .Freehand(points) => {
+            if points.len() == 1 { return distance_to_segment_aspect(points[0].xy(),a,b,aspect) <= threshold }
+            for i in 1..points.len() {
+                if sweep_hits(points[i-1].xy(),points[i].xy(),a,b,threshold,aspect) { return true }
+            }
+            false
+        }
+        .Line { start,end } => sweep_hits(start.xy(),end.xy(),a,b,threshold,aspect)
+        .Arrow { start,end } => sweep_hits(start.xy(),end.xy(),a,b,threshold,aspect)
+        .Rect { min,max } => {
+            let p = Point { x:max.x,y:min.y }
+            let q = Point { x:min.x,y:max.y }
+            sweep_hits(min.xy(),p,a,b,threshold,aspect) || sweep_hits(p,max.xy(),a,b,threshold,aspect) ||
+                sweep_hits(max.xy(),q,a,b,threshold,aspect) || sweep_hits(q,min.xy(),a,b,threshold,aspect)
+        }
+        .Ellipse { center,radius } => {
+            let rx = radius.x.abs()
+            let ry = radius.y.abs()
+            let prev = Point { x:center.x+rx,y:center.y }
+            for i in 1..25 {
+                let (sn,cs) = (i.to_f32()/24.0*std.f32.TAU).sin_cos()
+                let pt = Point { x:center.x+rx*cs,y:center.y+ry*sn }
+                if sweep_hits(prev,pt,a,b,threshold,aspect) { return true }
+                prev = pt
+            }
+            false
+        }
+    }
+}
+
+/// Erase contours only on the selected frame and pane. The first surviving
+/// freehand run retains its ID, subsequent runs receive fresh IDs in order.
+pub fn erase_annotations_along_segment(mut annotations: Vec<AnnotationStroke>, frame: i64,
+    target_slot: MediaSlot, a: Point, b: Point, radius: f32, aspect: AspectRatio,
+    mode: EraseMode, mut next_id: u64) -> bool {
+    let eligible = false
+    for stroke in annotations {
+        if stroke.frame == frame && slot_matches(stroke.slot,target_slot) { eligible = true; break }
+    }
+    if !eligible { return false }
+    let r = std.num.max(0.001f32,media_finite(radius,0.025))
+    let changed = false
+    let updated: Vec<AnnotationStroke> = []
+    annotations.reverse()
+    while !annotations.is_empty() {
+        let item: Option<AnnotationStroke> = try annotations.pop()
+        let .Some(stroke) = move item else { break }
+        let width = std.num.max(0.0005f32,media_finite(stroke.stroke_width,0.005))
+        let threshold = r+width*0.5
+        if stroke.frame != frame || !slot_matches(stroke.slot,target_slot) ||
+            !annotation_hit(stroke.kind,a,b,threshold,aspect) {
+            updated.push(move stroke)
+            continue
+        }
+        changed = true
+        if mode == .WholeStroke { continue }
+        if stroke.kind is .Freehand(points) {
+            let run: Vec<NormPoint> = []
+            let first = true
+            // A crossing between samples also breaks the polyline.
+            for i in 0..points.len()+1 {
+                let hit = i == points.len() || distance_to_segment_aspect(points[i].xy(),a,b,aspect) <= threshold
+                if hit || (!run.is_empty() && sweep_hits(points[i-1].xy(),points[i].xy(),a,b,threshold,aspect)) {
+                    if run.len() >= 2 {
+                        let id = if first { stroke.id } else { next_id }
+                        if !first { next_id = next_id.saturating_add(1) }
+                        first = false
+                        updated.push(AnnotationStroke { id,frame,slot:stroke.slot,kind:.Freehand(move run),
+                            color:stroke.color,stroke_width:width,opacity:stroke.opacity,hold_frames:stroke.hold_frames })
+                        run = []
+                    } else { run.clear() }
+                }
+                if !hit { run.push(points[i]) }
+            }
+        }
+    }
+    annotations = move updated
+    changed
+}
+
+/// Committed annotations and edit history from Rune media_viewer/state.rs.
+/// IDs advance independently of undo, redo and cancelled eraser gestures.
+pub struct MediaViewerState {
+    priv ink: Vec<AnnotationStroke> = []
+    priv next_id: u64 = 1
+    priv undo_stack: Vec<Vec<AnnotationStroke>> = []
+    priv redo_stack: Vec<Vec<AnnotationStroke>> = []
+    priv erase_snapshot: Option<Vec<AnnotationStroke>> = .None
+    priv erased_any: bool = false
+}
+
+pub fn MediaViewerState.annotations(s: MediaViewerState) -> [AnnotationStroke] { s.ink.view_of() }
+
+pub fn MediaViewerState.allocate_annotation_id(mut s: MediaViewerState) -> u64 {
+    let id = s.next_id
+    s.next_id = id.saturating_add(1)
+    id
+}
+
+priv fn MediaViewerState.record_edit(mut s: MediaViewerState, move before: Vec<AnnotationStroke>) {
+    if s.undo_stack.len() >= 128 { let _ = s.undo_stack.try_remove(0) }
+    s.undo_stack.push(move before)
+    s.redo_stack.clear()
+}
+
+/// All segments until finish or cancellation form one undoable edit.
+pub fn MediaViewerState.erase_segment(mut s: MediaViewerState, frame: i64, segment: EraseSegment,
+    aspect: AspectRatio, radius: f32 = 0.025, mode: EraseMode = .Segment) -> bool {
+    if s.erase_snapshot.is_none() { s.erase_snapshot = .Some(s.ink.clone()) }
+    let hit = erase_annotations_along_segment(mut s.ink,frame,segment.slot,segment.a.xy(),segment.b.xy(),
+        radius,aspect,mode,mut s.next_id)
+    if hit { s.erased_any = true }
+    hit
+}
+
+pub fn MediaViewerState.finish_erase(mut s: MediaViewerState) -> bool {
+    let snapshot = s.erase_snapshot.take()
+    let .Some(before) = move snapshot else { return false }
+    if !s.erased_any { return false }
+    s.erased_any = false
+    s.record_edit(move before)
+    true
+}
+
+pub fn MediaViewerState.cancel_erase(mut s: MediaViewerState) {
+    let snapshot = s.erase_snapshot.take()
+    if move snapshot is .Some(before) { s.ink = move before }
+    s.erased_any = false
+}
+
+pub fn MediaViewerState.add_annotation(mut s: MediaViewerState, move stroke: AnnotationStroke) {
+    let _ = s.finish_erase()
+    let before = s.ink.clone()
+    s.record_edit(move before)
+    if stroke.id >= s.next_id { s.next_id = stroke.id.saturating_add(1) }
+    s.ink.push(move stroke)
+}
+
+pub fn MediaViewerState.clear_frame_annotations(mut s: MediaViewerState, frame: i64) -> bool {
+    let _ = s.finish_erase()
+    let found = false
+    for stroke in s.ink { if stroke.frame == frame { found = true; break } }
+    if !found { return false }
+    let before = s.ink.clone()
+    s.record_edit(move before)
+    s.ink.retain({ item => item.frame != frame })
+    true
+}
+
+pub fn MediaViewerState.clear_all_annotations(mut s: MediaViewerState) -> bool {
+    let _ = s.finish_erase()
+    if s.ink.is_empty() { return false }
+    let before: Vec<AnnotationStroke> = []
+    std.mem.swap(mut before,mut s.ink)
+    s.record_edit(move before)
+    true
+}
+
+pub fn MediaViewerState.can_undo(s: MediaViewerState) -> bool { !s.undo_stack.is_empty() }
+pub fn MediaViewerState.can_redo(s: MediaViewerState) -> bool { !s.redo_stack.is_empty() }
+
+pub fn MediaViewerState.undo(mut s: MediaViewerState) -> bool {
+    let _ = s.finish_erase()
+    let item: Option<Vec<AnnotationStroke>> = try s.undo_stack.pop()
+    let .Some(before) = move item else { return false }
+    s.redo_stack.push(std.mem.replace(mut s.ink,move before))
+    true
+}
+
+pub fn MediaViewerState.redo(mut s: MediaViewerState) -> bool {
+    let _ = s.finish_erase()
+    let item: Option<Vec<AnnotationStroke>> = try s.redo_stack.pop()
+    let .Some(after) = move item else { return false }
+    s.undo_stack.push(std.mem.replace(mut s.ink,move after))
+    true
+}
+
+// Allocate one full u32 distance range per paint layer. Within each layer,
+// larger distances sort earlier, including at the maximum hold duration.
+priv fn ghost_paint_rank(kind: GhostKind) -> i64 {
+    let layer = 4294967296i64
+    match kind {
+        .Before { distance } => -distance.to_i64()
+        .After { distance } => layer-distance.to_i64()
+        .Held { age } => 2*layer-age.to_i64()
+        .Active => 3*layer
+    }
+}
+
+/// Return (source index, visibility) in paint order without cloning stroke
+/// points. Stable sorting keeps equal-rank annotations in insertion order.
+pub fn visible_annotations_for_frame(annotations: [AnnotationStroke], current_frame: i64,
+    config: GhostConfig) -> Vec<(u64,GhostVisibility)> {
+    let visible: Vec<(u64,GhostVisibility)> = []
+    for i in 0..annotations.len() {
+        let visibility = evaluate_ghost_visibility(annotations[i].frame,annotations[i].hold_frames,current_frame,config)
+        if visibility is .Some(v) { visible.push((i,v)) }
+    }
+    visible.sort_by_key { pair => ghost_paint_rank(pair.1.kind) }
+    move visible
+}

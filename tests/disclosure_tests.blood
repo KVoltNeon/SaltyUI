@@ -42,8 +42,10 @@ test "accordion header navigation wraps within enabled siblings without activati
         let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: code } },mut out)
         assert f.focus == key && app.calls == 0
     }
-    let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 40,modifiers: 1 } },mut out)
-    assert f.focus == first
+    for modifiers in [1u32,2,4,16] {
+        let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 40,modifiers } },mut out)
+        assert f.focus == first && app.calls == 0
+    }
     let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 32 } },mut out)
     assert app.calls == 1
     assert f.hit(25.0,84.0) == 0
@@ -88,13 +90,16 @@ priv fn section_scroll(mut f: Frame) {
     f.commit()
 }
 
-priv fn scroll_sections(mut f: Frame, ids: [u64], open: bool, named: bool = false, locked: bool = false) {
+priv fn scroll_sections(mut f: Frame, ids: [u64], open: bool, named: bool = false, locked: bool = false,
+    actions: bool = false) {
     f.begin(.{ width:220.0,height:72.0 })
     let group = accordion("sections","Sections").scroll()
     for id in ids {
         let body = if id == 4 { el().named("edit").h(80.0).press("Edit",SectionAction.Edit) } else { el() }
+        let style = DisclosureStyle {}
+        if actions { style.trailing.push(el().named("reset").size(24.0,24.0).press("Reset",SectionAction.Edit)) }
         let item = accordion_item("s$id","S$id",open && id == 4,SectionAction.Toggle(id),move body,
-            id == 2 || id == 4 && locked)
+            id == 2 || id == 4 && locked,.{},"",move style)
         if named { item = item.named("item$id") }
         group.push(move item)
     }
@@ -103,25 +108,25 @@ priv fn scroll_sections(mut f: Frame, ids: [u64], open: bool, named: bool = fals
 }
 
 test "a scrolled accordion follows the returning header through reorder and removal" {
-    for named in [false,true] {
+    for (named,actions) in [(false,false),(true,false),(false,true),(true,true)] {
         for remove in [false,true] {
             let f = Frame.new(0,0,Rect.new(0.0,0.0,220.0,72.0))
             let app = SectionInput {}
             let out = Commands.new()
             f.focused = true
             f.set_reduced_motion(true)
-            scroll_sections(mut f,[1,2,3,4],true,named)
+            scroll_sections(mut f,[1,2,3,4],true,named,false,actions)
             let pane = f.path(["sections"])
             let h4 = if named { f.path(["sections","item4","s4"]) } else { f.path(["sections","s4"]) }
             let h1 = if named { f.path(["sections","item1","s1"]) } else { f.path(["sections","s1"]) }
             let edit = if named { f.path(["sections","item4","panel-s4","edit"]) }
                 else { f.path(["sections","panel-s4","edit"]) }
             let _ = dispatch(mut app,mut f,.{ kind:.Wheel,data:.{ key:1,x:8.0,y:28.0,delta:-2.0 } },mut out)
-            scroll_sections(mut f,[1,2,3,4],true,named)
+            scroll_sections(mut f,[1,2,3,4],true,named,false,actions)
             assert f.scroll_info(pane) is .Some(s) && s.offset == 136.0 && !f.access.contains(h4)
             assert f.request_focus(edit)
-            if remove { scroll_sections(mut f,[4,2,1],false,named) }
-            else { scroll_sections(mut f,[4,2,1,3],false,named) }
+            if remove { scroll_sections(mut f,[4,2,1],false,named,false,actions) }
+            else { scroll_sections(mut f,[4,2,1,3],false,named,false,actions) }
             assert f.scroll_info(pane) is .Some(s) && s.offset == 0.0 && f.focus == h4 && f.access.contains(h4)
             let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:40 } },mut out)
             assert f.focus == h1 && app.calls == 0
@@ -580,5 +585,208 @@ test "accordion restoration keeps the inset ring inside the same clip as the nex
             }
             assert found && clips.is_empty()
         }
+    }
+}
+
+test "standalone and grouped disclosures preserve accessible labels across toggles" {
+    for width in [156.0f32,640.0] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,240.0))
+        f.set_reduced_motion(true)
+        for open in [false,true,false] {
+            f.begin(.{ width,height: 240.0 })
+            let item = accordion_item("info","Info",open,SectionAction.Toggle(1),el().h(28.0),
+                false,.{}," File information ")
+            let group = accordion("files","Files")
+                .child(accordion_item("info","Info",open,SectionAction.Toggle(2),el().h(28.0),
+                    false,.{},"Revision information"))
+                .child(accordion_item("more","History",false,SectionAction.Toggle(3),el(),true,.{},"  \t "))
+            assert f.show_actions<SectionAction>(col().child(move item).child(move group))
+            f.commit()
+            assert f.scene.commands.any({ cmd => cmd is .Text { first,last,.. } &&
+                std.text.from_utf8_lossy(f.scene.bytes[first..last]) == "Info" })
+            let first = f.path(["info"])
+            let second = f.path(["files","info"])
+            for (id,label) in [(first," File information "),(second,"Revision information"),
+                (f.path(["files","more"]),"History")] {
+                let .Some(i) = f.access.entries.find_index({ node => node.key == id }) else { assert false; return }
+                assert semantic_name_at(f,i) == label
+            }
+            if open {
+                for (id,label) in [(f.path(["panel-info"])," File information "),
+                    (f.path(["files","panel-info"]),"Revision information")] {
+                    assert f.access.find(id,.Region).is_some()
+                    let .Some(i) = f.access.entries.find_index({ node => node.key == id }) else { assert false; return }
+                    assert semantic_name_at(f,i) == label
+                }
+            }
+            assert f.access.find(first,.Button,.{ expanded: open,collapsed: !open }).is_some()
+            assert f.access.find(second,.Button,.{ expanded: open,collapsed: !open }).is_some()
+            assert f.action<SectionAction>(.{ kind: .Activate,data: .{ key: first } }) is .Some(.Toggle(1))
+            assert f.action<SectionAction>(.{ kind: .Activate,data: .{ key: second } }) is .Some(.Toggle(2))
+        }
+    }
+}
+
+test "a leading disclosure icon belongs to the trigger and item fills stay local" {
+    for width in [156.0f32,640.0] {
+        for grouped in [false,true] {
+            let app = SectionInput {}
+            let out = Commands.new()
+            let f = Frame.new(0,0,Rect.new(0.0,0.0,width,200.0))
+            f.set_reduced_motion(true)
+            for hot in [false,true] {
+                f.begin(.{ width,height: 200.0 })
+                let item = accordion_item("details","Details",true,SectionAction.Toggle(1),el().h(40.0),
+                    false,.{},"",.{ leading: [icon(Icon.check(),16.0)],title_with: .Some(text("Custom")),
+                        header_fill: .Some(0x223344ff),
+                        hover_fill: .Some(0x445566ff),content_fill: .Some(0x667788ff) })
+                let root = if grouped {
+                    accordion("files","Files").child(move item)
+                        .child(accordion_item("next","Next",false,SectionAction.Toggle(2),el()))
+                } else { col().child(move item) }
+                assert f.show_actions<SectionAction>(move root)
+                f.commit()
+                let key = if grouped { f.path(["files","details"]) } else { f.path(["details"]) }
+                assert f.hit(18.0,16.0) == key
+                assert f.scene.commands.any({ cmd => cmd is .Text { first,last,.. } &&
+                    std.text.from_utf8_lossy(f.scene.bytes[first..last]) == "Custom" })
+                let names = std.text.from_utf8_lossy(f.access.strings.view_of())
+                assert names.contains("Details\u{0}") && !names.contains("Custom\u{0}")
+                assert f.tab_order().len() == (if grouped { 2 } else { 1 })
+                let fill = if hot { 0x445566ffu32 } else { 0x223344ff }
+                assert f.scene.commands.any({ cmd => cmd is .Box { rect,color,.. } &&
+                    rect.y == 0.0 && rect.w == width && color == fill })
+                assert f.scene.commands.any({ cmd => cmd is .Box { rect,color,.. } &&
+                    rect.y == 32.0 && rect.h == 40.0 && color == 0x667788ff })
+                if !hot {
+                    let _ = dispatch(mut app,mut f,.{ kind: .Move,data: .{ x: 18.0,y: 16.0 } },mut out)
+                    assert f.hover == key
+                } else {
+                    for kind in [Kind.Down,Kind.Up] {
+                        let _ = dispatch(mut app,mut f,.{ kind,data: .{ key: 1,x: 18.0,y: 16.0 } },mut out)
+                    }
+                    assert app.calls == 1 && f.focus == key
+                    let _ = dispatch(mut app,mut f,.{ kind: .KeyDown,data: .{ key: 13 } },mut out)
+                    assert app.calls == 2
+                }
+            }
+        }
+    }
+}
+
+test "disclosure title and leading slots reject nested actions before publishing" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,240.0,120.0))
+    f.begin(.{ width: 240.0,height: 120.0 })
+    assert f.show_actions<SectionAction>(accordion_item("info","Info",false,SectionAction.Edit,el()))
+    f.commit()
+    let key = f.path(["info"])
+    let revision = f.revision()
+    assert f.request_focus(key)
+    for leading in [false,true] {
+        let nested = row().child(button("nested","Edit",SectionAction.Edit))
+        let style = if leading { DisclosureStyle { leading: [move nested] } }
+            else { DisclosureStyle { title_with: .Some(move nested) } }
+        f.begin(.{ width: 240.0,height: 120.0 })
+        let item = accordion_item("info","Info",false,SectionAction.Toggle(1),el(),false,.{},"",move style)
+        assert !f.show_actions<SectionAction>(move item) && f.issue().is_some()
+        f.commit()
+        assert f.revision() == revision && f.focus == key
+    }
+}
+
+priv fn section_actions(mut f: Frame, width: f32, grouped: bool, open: bool, locked: bool = false) {
+    f.begin(.{ width,height: 160.0 })
+    let info = el().named("info").size(24.0,24.0).press("Info",SectionAction.Toggle(2))
+    let reset = el().named("reset").size(24.0,24.0).press("Reset",SectionAction.Toggle(4))
+    let body = el().named("edit").h(32.0).press("Edit",SectionAction.Edit)
+    let item = accordion_item("audio","Audio",open,SectionAction.Toggle(1),move body,locked,.{},"",
+        .{ inline_trailing: [move info],trailing: [move reset] })
+    let root = if grouped {
+        accordion("files","Files").child(move item)
+            .child(accordion_item("next","Next",false,SectionAction.Toggle(8),el()))
+    } else { col().named("files").child(move item) }
+    assert f.show_actions<SectionAction>(move root)
+    f.commit()
+}
+
+test "disclosure sibling actions have separate hits and Tab stops outside header navigation" {
+    for width in [192.0f32,640.0] {
+        for grouped in [false,true] {
+            let f = Frame.new(0,0,Rect.new(0.0,0.0,width,160.0))
+            f.focused = true
+            f.set_reduced_motion(true)
+            let app = SectionInput {}
+            let out = Commands.new()
+            section_actions(mut f,width,grouped,true)
+            let trigger = f.path(["files","audio"])
+            let info = f.path(["files","inline-audio","info"])
+            let reset = f.path(["files","trailing-audio","reset"])
+            let edit = f.path(["files","panel-audio","edit"])
+            for (key,count) in [(info,2u64),(reset,6),(trigger,7)] {
+                let .Some(bounds) = f.target_bounds(key) else { assert false; return }
+                let point = bounds.center()
+                assert f.hit(point.x,point.y) == key && f.access.actionable(key)
+                for kind in [Kind.Down,Kind.Up] {
+                    let _ = dispatch(mut app,mut f,.{ kind,data: .{ key:1,x:point.x,y:point.y } },mut out)
+                }
+                assert f.focus == key && app.calls == count
+            }
+            if grouped {
+                let next = f.path(["files","next"])
+                for (code,key) in [(40u64,next),(38,trigger)] {
+                    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:code } },mut out)
+                    assert f.focus == key && app.calls == 7
+                }
+            }
+            for key in [info,reset,edit] {
+                let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:9 } },mut out)
+                assert f.focus == key && app.calls == 7
+                for code in [35u64,36,38,40] {
+                    let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:code } },mut out)
+                    assert f.focus == key && app.calls == 7
+                }
+            }
+            section_actions(mut f,width,grouped,false)
+            assert f.focus == trigger && !f.access.contains(edit)
+            section_actions(mut f,width,grouped,false,true)
+            assert !f.access.actionable(trigger) && f.access.actionable(info) && f.access.actionable(reset)
+            assert f.request_focus(reset)
+            let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:13 } },mut out)
+            assert app.calls == 11
+        }
+    }
+}
+
+test "only accordion groups move the arrow beyond sibling actions and navigate between items" {
+    for grouped in [false,true] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,160.0))
+        let app = SectionInput {}
+        let out = Commands.new()
+        f.begin(.{ width:320.0,height:160.0 })
+        let root = if grouped { accordion("files","Files") } else { col().named("files") }
+        let reset = el().named("reset").size(24.0,24.0).press("Reset",SectionAction.Edit)
+        root.push(accordion_item("audio","Audio",false,SectionAction.Toggle(1),el(),false,.{},"",
+            .{ trailing:[move reset] }))
+        root.push(accordion_item("next","Next",false,SectionAction.Toggle(2),el()))
+        assert f.show_actions<SectionAction>(move root)
+        f.commit()
+        let first = f.path(["files","audio"])
+        let next = f.path(["files","next"])
+        let .Some(action) = f.target_bounds(f.path(["files","trailing-audio","reset"])) else { assert false; return }
+        let found = false
+        for cmd in f.scene.commands {
+            if cmd is .Premium { kind,first:start,last,.. } && kind == 4 && last-start == 27 {
+                let x = std.f32.from_bits(std.bytes.load_u32_le(f.scene.bytes,start+10))
+                let y = std.f32.from_bits(std.bytes.load_u32_le(f.scene.bytes,start+14))
+                if y < 32.0 {
+                    assert !found
+                    assert (if grouped { x > action.right() } else { x < action.x })
+                    found = true
+                }
+            }
+        }
+        assert found && f.request_focus(first)
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:40 } },mut out)
+        assert f.focus == (if grouped { next } else { first }) && app.calls == 0
     }
 }

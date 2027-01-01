@@ -1,29 +1,91 @@
 namespace salty
 
-// Slot rules informed by Rune Kit shell/toolbar at 4db55851 (MIT,
+// Slot rules informed by Rune Kit shell/toolbar and shell/titlebar at 4db55851 (MIT,
 // copyright 2026 Anomaly, see NOTICE.md).
 
 /// Keep actions at the window edges and center a title where space permits.
 /// Use row().gap(4.0) for several actions on one side. Use toolbar() when
 /// every action must stay visible and wrapping is appropriate.
+/// A blank label defers to a plain center title. Give a custom center
+/// its own toolbar label so the child action never names the group.
+/// RTL mirrors slot placement and the overflow fade. Children within each
+/// supplied group keep their authored order.
 pub fn window_toolbar(name: str, label: str, move leading: El, move trailing: El,
-    move center: Option<El> = .None) -> El {
-    let band = el().named(name).padding(12.0,0.0).clip().motion(.Still)
+    move center: Option<El> = .None, rtl: bool = false) -> El {
+    let first = el().align(if rtl { Alignment.End } else { Alignment.Start },.Center).child(move leading)
+    window_band(name,label,move first,move trailing,move center,true).gap(8.0).padding(12.0,0.0)
+}
+
+priv fn window_band(name: str, label: str, move first: El, move trailing: El, move center: Option<El>,
+    use_title: bool = false) -> El {
+    let band = el().named(name).clip().motion(.Still)
     band.axis = .Across
     band.packing = .Some(.WindowToolbar)
     band.role = .Some(.Toolbar)
-    band.name = label.clone()
     band.weight = 500
     let middle = center.take() ?? el()
+    band.name = if use_title && std.text.trim(label).is_empty() && !middle.has_press && middle.role.is_none() {
+        middle.caption.clone()
+    } else { label.clone() }
     if !middle.caption.is_empty() {
         middle.horizontal = .Center
         if middle.leading == 0.0 { middle.leading = 20.0 }
     }
     // Stable slots keep the side actions mounted when the title changes.
-    band.push(el().align(.Start,.Center).child(move leading))
+    band.push(move first)
     band.push(el().clip().center().child(move middle))
-    band.push(el().align(.End,.Center).child(move trailing).child(el().absolute(0.0,0.0)))
+    band.push(el().align(.End,.Center).child(move trailing).child(el()))
     move band
+}
+
+/// Physical space reserved by native window controls, in DIPs.
+@derive(Copy)
+pub struct ChromeInsets {
+    pub height: f32 = 0.0
+    pub left: f32 = 0.0
+    pub right: f32 = 0.0
+}
+
+/// Logical padding inside the physical chrome reservations. Gap separates
+/// the middle slot from the side controls, including a tab strip.
+@derive(Copy)
+pub struct TitlebarSpacing {
+    pub leading_padding: f32 = 14.0
+    pub trailing_padding: f32 = 12.0
+    pub gap: f32 = 6.0
+}
+
+/// Layout for a client-drawn title band. The title names the toolbar even
+/// with custom center content. A tab strip replaces the centered slot and
+/// takes all remaining space. Configure the native drag strip via Caption.
+pub fn window_titlebar(name: str, title: str, move leading: El, move trailing: El,
+    insets: ChromeInsets = .{}, move center: Option<El> = .None, rtl: bool = false,
+    top_padding: f32 = 0.0, move tabs: Option<El> = .None, spacing: TitlebarSpacing = .{}) -> El {
+    let height = positive_size(insets.height)
+    let start = positive_size(spacing.leading_padding)
+    let end = positive_size(spacing.trailing_padding)
+    let left = positive_size(insets.left) + (if rtl { end } else { start })
+    let right = positive_size(insets.right) + (if rtl { start } else { end })
+    if rtl { std.mem.swap(mut leading,mut trailing) }
+    let first = row().child(el().w(left)).child(move leading)
+    let last = row().child(move trailing).child(el().w(right))
+    let strip = tabs.is_some()
+    if strip { center = tabs.take() }
+    else if center.is_none() { center = .Some(text(title)) }
+    let total = if height > 0.0 { height } else { 44.0 }
+    let top = std.num.min(total,positive_size(top_padding))
+    let band = window_band(name,title,move first,move last,move center).gap(positive_size(spacing.gap)).h(total-top)
+    if strip {
+        band.children[1].stretch = true
+        band.children[1].horizontal = if rtl { Alignment.End } else { Alignment.Start }
+    }
+    if top == 0.0 { return move band }
+    // Keep the padded area inside the accessible toolbar bounds.
+    let outer = col().named(name).h(total).clip().motion(.Still)
+    outer.role = band.role.take()
+    outer.name = std.mem.replace(mut band.name,"")
+    band.local_name = ""
+    outer.child(el().h(top)).child(move band)
 }
 
 priv fn pack_window_toolbar(mut f: Frame, mut e: El, width: f32, theme: WidgetTheme) -> f32 {
@@ -38,32 +100,54 @@ priv fn pack_window_toolbar(mut f: Frame, mut e: El, width: f32, theme: WidgetTh
     let end = width-right
     let x = left
     let clipped = false
-    if middle > 0.0 {
+    // A titlebar's leading row starts with the physical chrome spacer.
+    // Keep the opposite edge anchored even when neither side fits.
+    let titlebar = e.children[0].axis == .Across
+    if titlebar {
+        let inset = e.children[0].children[0].natural_w
+        left = std.num.min(left,std.num.max(inset,end))
+        clipped = left > end
+    }
+    if middle > 0.0 || titlebar {
         // The title yields before its margins, which disappear at zero width.
-        middle = std.num.min(middle,std.num.max(0.0,width-left-right-16.0))
+        let room = std.num.max(0.0,width-left-right-2.0*e.spacing)
+        middle = if titlebar && e.children[1].stretch { room } else { std.num.min(middle,room) }
         end = std.num.max(left,end)
-        if middle > 0.0 { x = std.num.clamp((width-middle)*0.5,left+8.0,end-8.0-middle) }
+        if middle > 0.0 { x = std.num.clamp((width-middle)*0.5,left+e.spacing,end-e.spacing-middle) }
     } else {
-        left = std.num.min(left,std.num.max(96.0,width-right-16.0))
+        left = std.num.min(left,std.num.max(96.0,width-right-2.0*e.spacing))
         clipped = left > end
         end = std.num.max(left,end)
     }
     let visible = if clipped { std.num.max(0.0,width-end) } else { right }
     e.cells = [Rect.new(0.0,0.0,left,h),Rect.new(x,0.0,middle,h),Rect.new(end,0.0,visible,h)]
+    // The leading wrapper aligns to the logical start. Mirror only the
+    // allocated cells so reading order and control identities stay stable.
+    let rtl = !titlebar && e.children[0].horizontal == .End
+    if rtl {
+        for cell in mut e.cells { cell.x = width-cell.x-cell.w }
+    }
     e.children[0].mask = left < e.children[0].natural_w
     measure_el_height(mut f,mut e.children[0],left,theme)
+    // Rune applies shrink to the center child itself. Preserve the measured
+    // preferred width but let the overlay allocate less on a compact frame.
+    if titlebar && !e.children[1].stretch && e.children[1].children[0].width > middle {
+        e.children[1].children[0].width = -1.0
+    }
     measure_el_height(mut f,mut e.children[1],middle,theme)
     measure_el_height(mut f,mut e.children[2],right,theme)
-    // Preserve full trailing geometry and clip its left edge. A command
+    // Preserve full trailing geometry and clip its inner edge. A command
     // behind the leading label cannot receive a click through that label.
     let row = e.children[2].children[0]
     let y = (h-row.natural_h)*0.5
     e.children[2].mask = clipped
-    e.children[2].cells = [Rect.new(visible-right,y,right,row.natural_h),
-        Rect.new(0.0,0.0,if clipped { std.num.min(visible,16.0) } else { 0.0 },h)]
+    // An absolute overlay would bypass these cells and lose the fade.
+    let fade = if clipped { std.num.min(visible,16.0) } else { 0.0 }
+    e.children[2].cells = [Rect.new(if rtl { 0.0 } else { visible-right },y,right,row.natural_h),
+        Rect.new(if rtl { visible-fade } else { 0.0 },0.0,fade,h)]
     let bg = if (e.background & 255) == 255 { e.background } else { theme.canvas }
-    e.children[2].children[1].background = bg
-    e.children[2].children[1].stop = .Some(bg & 0xffffff00)
+    e.children[2].children[1].background = if rtl { bg & 0xffffff00 } else { bg }
+    e.children[2].children[1].stop = .Some(if rtl { bg } else { bg & 0xffffff00 })
     e.children[2].children[1].down = false
     h
 }

@@ -1,0 +1,193 @@
+namespace salty
+
+test "Rune danger submit and ghost skins preserve identity and disabled opacity" {
+    for t in [WidgetTheme.light(),WidgetTheme.dark()] {
+        for intent in [ButtonIntent.Danger,.Submit,.GhostMuted,.GhostFaint] {
+            for disabled in [false,true] {
+                let bounds = Rect.new(0.0,0.0,120.0,28.0)
+                let f = Frame.new(0,0,bounds)
+                let style = WidgetStyle { theme:t,intent,disabled }
+                f.set_label_width("Send",t.size,button_caption_weight(style),32.0)
+                assert f.button(9,bounds,"Send",style)
+                f.commit()
+                let ink = if intent == .Danger { control_danger(t) } else if intent == .Submit { t.surface }
+                    else if intent == .GhostMuted { t.muted } else { (t.muted & 0xffffff00) | 204 }
+                let weight: u32 = if intent == .GhostMuted { 400 } else { 500 }
+                assert f.scene.commands.any({ cmd => cmd is .Text { color,weight:w,.. } && color == ink && w == weight })
+                assert f.access.contains(9) && f.access.actionable(9) == !disabled
+                assert (f.hit(60.0,14.0) == 9) == !disabled
+                if disabled {
+                    let alpha: f32 = if intent == .Submit { 0.4 } else { 0.5 }
+                    assert f.scene.commands.any({ cmd => cmd is .Premium { kind,width,.. } && kind == 9 && width == alpha })
+                }
+                assert f.scene.is_balanced()
+            }
+        }
+    }
+}
+
+test "active muted ghost restores base ink and faint icons differ from captions" {
+    let t = WidgetTheme.dark()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,28.0))
+    let (fill,ink) = button_colors(f,1,.{ theme:t,intent:.GhostMuted,selected:true },true)
+    assert fill == control_pressed(t) && ink == t.text
+    assert f.show_actions<u64>(icon_button("add","Add",Icon.plus(),7u64,.{ intent:.GhostFaint }),t)
+    f.commit()
+    let faint = control_color(0,t.muted,0.7)
+    assert f.scene.commands.any({ cmd => cmd is .Premium { kind,b,.. } && kind == 4 && b == faint })
+}
+
+test "submit owns the primary action slot and muted captions measure at their painted weight" {
+    let group = View.actions("tools",[
+        View.button("later","Later",.{ intent:.GhostMuted }),
+        View.button("send","Send",.{ intent:.Submit })
+    ])
+    assert group.valid()
+    assert !View.actions("tools",[
+        View.button("save","Save"),
+        View.button("send","Send",.{ intent:.Submit })
+    ]).valid()
+    for width in [120.0f32,340.0f32] {
+        let t = WidgetTheme.light()
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,100.0))
+        f.set_label_width("Later",t.size,400,40.0)
+        f.set_label_width("Later",t.size,500,80.0)
+        f.set_label_width("Send",t.size,500,50.0)
+        let size = control_size(mut f,group.children[0],.{ theme:t },400)
+        assert size.width == 40.0+2.0*t.padding
+        assert f.mount(group,t)
+        f.commit()
+        let key = f.path(["tools","send"])
+        assert key != 0 && f.access.actionable(key)
+        assert f.scene.is_balanced()
+    }
+}
+
+test "submit hover uses twelve percent white and a fixed hit target" {
+    for t in [WidgetTheme.light(),WidgetTheme.dark()] {
+        let bounds = Rect.new(0.0,0.0,80.0,28.0)
+        let f = Frame.new(0,0,bounds)
+        for ms in [0u64,100,150,200,500] {
+            f.begin_at(.{ width:80.0,height:28.0 },(1000+ms)*1000000)
+            f.hover = if ms == 100 || ms == 150 { 9 } else { 0 }
+            f.pressed = if ms == 150 { 9 } else { 0 }
+            assert f.button(9,bounds,"Send",.{ theme:t,intent:.Submit,press_scale:1.0 })
+            f.commit()
+            assert f.hit(0.0,0.0) == 9 && f.hit(79.9,27.9) == 9 && f.access.actionable(9)
+            let wash = f.scene.commands.any({ cmd => cmd is .Box { color,stroke,.. } && color == 0xffffff1f && stroke == 0.0 })
+            assert wash == (ms == 100 || ms == 150)
+        }
+    }
+}
+
+test "reduced motion preserves button color fades without moving targets" {
+    for width in [64.0f32,180.0f32] {
+        let t = WidgetTheme.dark()
+        let bounds = Rect.new(0.0,0.0,width,28.0)
+        let f = Frame.new(0,0,bounds)
+        f.set_reduced_motion(true)
+        f.set_refresh_rate(60)
+        for ms in [0u64,100,150,350,400,450,500,600] {
+            f.begin_at(.{ width,height:28.0 },(1000+ms)*1000000)
+            f.hover = if ms >= 100 && ms < 400 { 9 } else { 0 }
+            f.pressed = if ms >= 150 && ms < 400 { 9 } else { 0 }
+            assert f.button(9,bounds,"Send",.{ theme:t,intent:.Submit })
+            f.commit()
+            assert f.access.actionable(9) && f.hit(width-0.1,27.9) == 9 && f.scene.is_balanced()
+            let hover = 0.0f32
+            let pressure = 0.0f32
+            for layer in f.animation.scalars.live {
+                if layer.key != 9 { continue }
+                if layer.id == 319 { hover = layer.value.value() }
+                if layer.id == 320 { pressure = layer.value.value() }
+            }
+            if ms == 100 { assert hover == 1.0 && pressure == 0.0 }
+            if ms == 150 { assert pressure > 0.0 && pressure < 0.1 }
+            if ms == 350 { assert pressure == 1.0 && hover == 1.0 }
+            if ms == 400 || ms == 450 { assert hover > 0.0 && hover < pressure && pressure < 1.0 }
+            if ms == 500 { assert hover == 0.0 && pressure > 0.0 && pressure < 1.0 }
+            if ms == 600 { assert pressure == 0.0 && !f.animating() && f.animation_deadline().is_none() }
+        }
+    }
+}
+
+test "active icon toggles use pressed ink while selected text actions keep selection" {
+    for t in [WidgetTheme.light(),WidgetTheme.dark()] {
+        for intent in [ButtonIntent.Quiet,.Outline] {
+            let f = Frame.new(0,0,Rect.new(0.0,0.0,28.0,28.0))
+            let style = WidgetStyle { theme:t,intent,selected:true }
+            let (ordinary,_) = button_colors(f,9,style,false)
+            assert ordinary == t.selection
+            assert f.icon_toggle(9,Rect.new(0.0,0.0,28.0,28.0),"Save",true,Icon.heart(),Icon.heart_filled(),style)
+            f.commit()
+            let pressed = control_pressed(t)
+            assert f.scene.commands.any({ cmd => cmd is .Box { color,stroke,.. } && color == pressed && stroke == 0.0 })
+            if intent == .Outline {
+                assert f.scene.commands.any({ cmd => cmd is .Box { stroke,.. } && stroke == 1.0 })
+            }
+            assert f.access.entry(9) is .Some(node) && (node.state & 8) != 0
+        }
+    }
+}
+
+// Rune 4db55851 controls/actions_skin_tests.rs, explicit press takes priority
+// over hover, which itself overrides the variant's stock ink.
+test "custom icon state colors keep resting ink and respect pointer capture" {
+    let t = WidgetTheme.light()
+    let bounds = Rect.new(0.0,0.0,28.0,28.0)
+    let glyph = Icon.plus()
+    glyph.style.color = .Custom(0x184432ff)
+    glyph.style.icon_hover = .Some(0xb3131aff)
+    glyph.style.icon_pressed = .Some(0xffeb94ff)
+    for (hover,pressed,expected) in [(0u64,0u64,0x184432ffu32),(9,0,0xb3131aff),
+        (9,9,0xffeb94ff),(9,10,0x184432ff),(0,9,0x184432ff)] {
+        let f = Frame.new(0,0,bounds)
+        f.hover = hover
+        f.pressed = pressed
+        assert f.icon_action(9,bounds,"Close",glyph,.{ theme:t,intent:.GhostMuted,press_scale:1.0 })
+        f.commit()
+        assert f.scene.commands.any({ cmd => cmd is .Premium { kind,b,.. } && kind == 4 && b == expected })
+        assert f.access.actionable(9) && f.hit(10.0,10.0) == 9
+    }
+    glyph.style.icon_pressed = .None
+    let f = Frame.new(0,0,bounds)
+    f.hover = 9
+    f.pressed = 9
+    assert f.icon_action(9,bounds,"Close",glyph,.{ theme:t,intent:.GhostMuted,press_scale:1.0 })
+    f.commit()
+    assert f.scene.commands.any({ cmd => cmd is .Premium { kind,b,.. } && kind == 4 && b == 0xb3131aff })
+}
+
+test "muted icon button brightens on hover without changing the labeled variant" {
+    let t = WidgetTheme.dark()
+    let bounds = Rect.new(0.0,0.0,160.0,28.0)
+    for caption in [false,true] {
+        let f = Frame.new(0,0,bounds)
+        f.hover = 9
+        let style = WidgetStyle { theme:t,intent:.GhostMuted }
+        if caption { assert f.icon_label(9,bounds,"Add",Icon.plus(),style) }
+        else { assert f.icon_action(9,bounds,"Add",Icon.plus(),style) }
+        f.commit()
+        let expected = if caption { t.muted } else { t.text }
+        assert f.scene.commands.any({ cmd => cmd is .Premium { kind,b,.. } && kind == 4 && b == expected })
+    }
+}
+
+test "selected disabled and loading icons ignore stale hover and captured pressure ink" {
+    let t = WidgetTheme.light()
+    let bounds = Rect.new(0.0,0.0,28.0,28.0)
+    let glyph = Icon.plus()
+    glyph.style.color = .Custom(0x184432ff)
+    glyph.style.icon_hover = .Some(0xb3131aff)
+    glyph.style.icon_pressed = .Some(0xffeb94ff)
+    for style in [WidgetStyle { theme:t,intent:.GhostMuted,selected:true },
+        WidgetStyle { theme:t,intent:.GhostMuted,disabled:true },WidgetStyle { theme:t,intent:.Loading }] {
+        let f = Frame.new(0,0,bounds)
+        f.hover = 9
+        f.pressed = 9
+        assert f.icon_action(9,bounds,"Save",glyph,style)
+        f.commit()
+        assert f.scene.commands.any({ cmd => cmd is .Premium { kind,b,.. } && kind == 4 && b == 0x184432ff })
+        assert f.access.actionable(9) == style.selected
+    }
+}

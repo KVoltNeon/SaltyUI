@@ -154,3 +154,143 @@ test "control target collisions cannot redirect inline list activation" {
     assert p.add(4,"New in the model")
     assert p.handle_list(.{ kind:.Activate,data:.{ key:4 } },f) == .Ignored && p.selected == 0
 }
+
+test "pointer menu restoration survives keyboard navigation without hiding the live row ring" {
+    let box = Rect.new(0.0,0.0,160.0,40.0)
+    for pointer in [false,true] {
+        let f = Frame.new(0,0,box)
+        f.focus = 10
+        if pointer { f.pointer_focus = 10 }
+        f.begin_popup(10,box,2)
+        f.focus = 3
+        f.pointer_focus = 0
+        reset_popup(mut f)
+        f.begin_popup(10,box,2)
+        assert f.focus == 3 && f.pointer_focus == 0
+        reset_popup(mut f)
+        assert f.focus == 10 && (f.pointer_focus == 10) == pointer
+    }
+}
+
+test "Tab out of a pointer menu gives the next target a keyboard cue" {
+    let box = Rect.new(0.0,0.0,160.0,40.0)
+    let f = Frame.new(0,0,box)
+    f.focus = 10
+    f.pointer_focus = 10
+    f.begin_popup(10,box,2)
+    f.pointer_focus = 0
+    if f.popup is .Some(layer) {
+        let closing = layer
+        closing.restore = 11
+        f.popup = .Some(closing)
+    }
+    reset_popup(mut f)
+    assert f.focus == 11 && f.pointer_focus == 0
+}
+
+test "panel return transfers pointer modality and semantic focus without painting a keyboard ring" {
+    let box = Rect.new(0.0,0.0,160.0,40.0)
+    for pointer in [false,true] {
+        let f = Frame.new(0,0,box)
+        f.focused = true
+        f.focus = 5
+        if pointer { f.pointer_focus = 5 }
+        f.ids.live.insert("@trigger",2)
+        f.panels.push(Panel { key:4,target:box,bounds:box,members:[5u64],restore:"@trigger" })
+        assert f.control_target(2,box,"Trigger")
+        f.focus_ring(2,Rect.new(8.0,8.0,100.0,24.0))
+        assert f.scene.len() == 0 && f.panel_rings.len() == 1
+        f.commit()
+        assert f.focus == 2 && (f.pointer_focus == 2) == pointer
+        assert f.access.entry(2) is .Some(node) && (node.state & 1) != 0
+        assert (f.scene.len() == 0) == pointer
+    }
+}
+
+test "a keyboard submenu returns to its row before restoring the pointer-opened parent" {
+    let box = Rect.new(0.0,0.0,160.0,40.0)
+    for chain in [false,true] {
+        let f = Frame.new(0,0,box)
+        f.focused = true
+        f.focus = 10
+        f.pointer_focus = 10
+        f.begin_popup(10,box,2)
+        f.pointer_focus = 0
+        f.focus = 3
+        f.begin_popup(3,box,4)
+        if chain && f.popup is .Some(layer) {
+            let child = layer
+            child.restore = 10
+            f.popup = .Some(child)
+        }
+        reset_popup(mut f)
+        f.begin_popup(10,box,2)
+        assert f.focus == 3 && f.pointer_focus == 0
+        assert f.control_target(3,box,"Branch")
+        assert f.access.entry(3) is .Some(row) && (row.state & 1) != 0
+        reset_popup(mut f)
+        assert f.focus == 10 && f.pointer_focus == 10
+    }
+}
+
+test "a modal losing its saved opener never arms the adjacent action" {
+    let box = Rect.new(0.0,0.0,160.0,40.0)
+    for removed in [false,true] {
+        let f = Frame.new(0,0,box)
+        f.focused = true
+        f.focus = 10
+        f.begin_popup(20,box,30,true)
+        if f.popup is .Some(layer) {
+            let drawer = layer
+            drawer.restore = 10
+            drawer.auto_focus = true
+            drawer.after = 11
+            f.popup = .Some(drawer)
+        }
+        f.pointer_focus = 30
+        assert f.control_target(30,box,"Dismiss")
+        f.commit()
+        f.begin(.{ width:160.0,height:40.0 })
+        if !removed { assert f.control_target(10,box,"Open",.Button,.{ disabled:true }) }
+        assert f.control_target(11,box,"Delete")
+        f.commit()
+        assert f.focus == 0 && f.pointer_focus == 0 && !f.access.focused
+        assert f.access.entry(11) is .Some(node) && (node.state & 1) == 0
+    }
+}
+
+test "a lost inner opener falls back inside the surviving modal in current Tab order" {
+    for removed in [false,true] {
+        for first in [11u64,12u64] {
+            let box = Rect.new(0.0,0.0,160.0,40.0)
+            let f = Frame.new(0,0,box)
+            f.focused = true
+            f.begin_popup(1,box,10,true)
+            assert f.control_target(10,box,"Open")
+            assert f.control_target(11,box,"Next")
+            assert f.control_target(12,box,"Last")
+            f.begin_popup(10,box,20,true)
+            assert f.control_target(20,box,"Confirm")
+            let pointer = first == 12
+            if pointer { f.pointer_focus = 20 }
+            f.commit()
+            f.begin(.{ width:160.0,height:40.0 })
+            assert f.control_target(1,box,"Page")
+            f.begin_popup(1,box,10,true)
+            if !removed { assert f.control_target(10,box,"Open",.Button,.{ disabled:true }) }
+            assert f.control_target(first,box,"First live")
+            assert f.control_target(23-first,box,"Second live")
+            f.commit()
+            assert f.popup_trigger() == 1 && f.focus == first
+            assert f.access.entry(first) is .Some(node) && (node.state & 1) != 0
+            assert !f.order.contains(1) && !f.order.contains(10)
+            assert (f.pointer_focus == first) == pointer
+            let a = PaintedActions { keys:[] }
+            let out = Commands.new()
+            let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key:9 } },mut out)
+            assert f.focus == 23-first && f.pointer_focus == 0
+            let _ = dispatch(mut a,mut f,.{ kind:.KeyDown,data:.{ key:9,modifiers:1 } },mut out)
+            assert f.focus == first && a.keys.is_empty()
+        }
+    }
+}

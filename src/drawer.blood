@@ -7,6 +7,8 @@ priv struct DrawerZone {
     priv key: u64
     priv open: bool
     priv width: f32
+    priv edge_width: f32
+    priv fling: FlingRule = .{}
     priv sign: f32
 }
 
@@ -52,7 +54,7 @@ priv fn arm_drawer(mut f: Frame, e: Event) {
             if !(f.popup is .Some(layer) && layer.trigger == zone.key && layer.bounds.contains(e.data.x,e.data.y)) { continue }
         } else {
             let edge = if zone.sign > 0.0 { e.data.x-f.bounds.x } else { f.bounds.right()-e.data.x }
-            if edge > 24.0 || f.popup.is_some() { continue }
+            if edge > zone.edge_width || f.popup.is_some() { continue }
         }
         let grab = DrawerGrab { key:zone.key,open:zone.open,sign:zone.sign,x:e.data.x,y:e.data.y }
         if zone.open { sample_drag(mut grab,e.time_ns) }
@@ -74,12 +76,12 @@ priv fn sample_drag(mut drag: DrawerGrab, now: u64) {
 
 priv fn swipe_speed(drag: DrawerGrab, now: u64) -> f32 {
     // A mounted drawer receives on_drag velocity. The opening edge pan
-    // has no raw velocity. A zero raw speed uses the same fallback.
+    // has no raw velocity. Near-zero raw speeds use the same fallback.
     if drag.open {
         let raw = DragVelocity {}
         for (time,distance) in drag.samples { drag_sample(mut raw,time,distance) }
         let speed = drag_speed(raw,now)
-        if speed != 0.0 { return speed }
+        if speed.is_finite() && speed.abs() > 0.01 { return speed }
     }
     let i = drag.samples.len()
     let last = now
@@ -108,6 +110,9 @@ priv fn swipe_speed(drag: DrawerGrab, now: u64) -> f32 {
 
 priv fn drawer_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out: Commands) -> Option<Update> {
     if e.kind == .Down && e.data.key == 1 {
+        // PointerEdgePanRecognizer keeps the original contact through
+        // duplicate Down events. Do not re-arm or press content underneath.
+        if f.drawer_grab.key != 0 && !f.drawer_grab.open { return .Some(.Quiet) }
         arm_drawer(mut f,e)
         return .None
     }
@@ -133,11 +138,23 @@ priv fn drawer_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out
                 return .None
             }
             f.drawer_grab.active = true
-            if !f.drawer_grab.open { sample_drag(mut f.drawer_grab,e.time_ns) }
+            if !f.drawer_grab.open {
+                sample_drag(mut f.drawer_grab,e.time_ns)
+                f.drawer_grab.distance = x-8.0
+            }
             f.pressed = 0
             f.hover = 0
+        } else if !f.drawer_grab.open {
+            // Rune's pointer edge recognizer accumulates Move deltas and
+            // omits stationary events from the release velocity history.
+            if x == 0.0 && dy == 0.0 { return .Some(.Quiet) }
+            f.drawer_grab.distance += x
         }
-        f.drawer_grab.distance = if f.drawer_grab.open { -x } else { x-8.0 }
+        if f.drawer_grab.open { f.drawer_grab.distance = -x }
+        else {
+            f.drawer_grab.x = e.data.x
+            f.drawer_grab.y = e.data.y
+        }
         sample_drag(mut f.drawer_grab,e.time_ns)
         return .Some(.Redraw)
     }
@@ -154,8 +171,7 @@ priv fn drawer_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out
     }
     sample_drag(mut drag,e.time_ns)
     let speed = swipe_speed(drag,e.time_ns)
-    let flick = speed >= 500.0 && drag.distance >= 24.0
-    let commit = speed > -500.0 && (flick || drag.distance > 0.35*zone.width)
+    let commit = zone.fling.commits(drag.distance,speed,std.num.max(1.0,zone.width))
     if commit != zone.open && zone.width > 0.0 {
         f.drawer_velocity = .Some((zone.key,(if zone.open { -speed } else { speed })/zone.width))
     }
@@ -174,9 +190,9 @@ priv fn drawer_input<A: Application>(mut app: A, mut f: Frame, e: Event, mut out
 
 // Position and scrim follow the pointer with no lag. Only their destination
 // animates on release. A closed panel fades at the captured position.
-priv fn drawer_position(mut f: Frame, zone: DrawerZone, progress: f32) -> (f32,f32) {
+priv fn drawer_position(mut f: Frame, zone: DrawerZone, progress: f32, drag: bool) -> (f32,f32) {
     let start = control_start(f)
-    if f.drawer_grab.key == zone.key && f.drawer_grab.active {
+    if drag {
         let dx = f.drawer_grab.distance
         let width = std.num.max(1.0,zone.width)
         let amount = std.num.max(0.0,if zone.open { width-dx } else { dx })

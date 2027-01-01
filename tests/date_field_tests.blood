@@ -52,6 +52,22 @@ priv fn type_digits(mut app: SegmentTrial, mut f: Frame, ascii: str) {
     for i in 0..ascii.len() { input_event(mut app,mut f,.{ kind:.Text,data:.{},text:ascii[i..i+1].clone() }) }
 }
 
+test "time and combined period segments toggle on space and use the first input character" {
+    for kind in [DateTimeKind.Time,DateTimeKind.Both] {
+        let app = input_trial(kind)
+        let f = input_frame(app)
+        let period = f.path(["due","period"])
+        assert f.request_focus(period)
+        let entries = [" ","PM","am"," "]
+        for i in 0..entries.len() {
+            input_event(mut app,mut f,.{ kind:.Text,data:.{},text:entries[i].clone() })
+            let hour = if i%2 == 0 { 11i32 } else { 23 }
+            assert app.field.value().time == ClockTime.new(hour,58,29)
+            assert f.focus == period && app.reply == .Changed
+        }
+    }
+}
+
 test "a segmented clock auto-advances once, changes period and wraps each unit independently" {
     let app = input_trial(.Time)
     let f = input_frame(app)
@@ -146,6 +162,92 @@ test "calendar date plus time paste is atomic, preserves hidden seconds and reje
     input_key(mut app,mut f,9)
     input_event(mut app,mut f,.{ kind:.Paste,data:.{},text:"2024-02-29T02:00" })
     assert app.reply == .Ignored && app.field.value().date == CivilDate.new(2024,4,5)
+}
+
+test "required segments reset to defaults without clearing adjacent data" {
+    let app = input_trial(.Both)
+    app.field.allow_empty = false
+    let f = input_frame(app)
+    assert f.request_focus(f.path(["due","year"]))
+    input_key(mut app,mut f,8)
+    assert app.field.value().date == CivilDate.new(2026,2,28)
+    assert f.request_focus(f.path(["due","hour"]))
+    input_key(mut app,mut f,46)
+    assert app.field.value().time == ClockTime.new(12,58,29)
+    assert f.request_focus(f.path(["due","period"]))
+    input_key(mut app,mut f,8)
+    assert app.field.value().time == ClockTime.new(0,58,29)
+    assert f.request_focus(f.path(["due","minute"]))
+    input_key(mut app,mut f,46)
+    assert app.field.value().time == ClockTime.new(0,0,29)
+    app.field.set(.{})
+    type_digits(mut app,mut f,"34")
+    input_key(mut app,mut f,13)
+    assert app.reply == .Committed && app.field.value() == DateTimeValue {}
+    input_draw(app,mut f)
+    assert std.text.from_utf8_lossy(f.access.strings.view_of()).contains("Minute\u{0}empty\u{0}")
+}
+
+test "combined clock endpoints clamp only after assembling a cleared segment" {
+    let app = input_trial(.Both,"en-GB")
+    app.field.min = .{ date:CivilDate.new(2024,2,28),time:ClockTime.new(8,17) }
+    app.field.max = .{ date:CivilDate.new(2024,3,1),time:ClockTime.new(17,43) }
+    app.field.set(.{ date:CivilDate.new(2024,2,29),time:ClockTime.new(10,30) })
+    let f = input_frame(app)
+    assert f.request_focus(f.path(["due","minute"]))
+    input_key(mut app,mut f,46)
+    input_key(mut app,mut f,38)
+    assert app.field.value().time == ClockTime.new(10,0)
+    app.field.set(app.field.min)
+    input_key(mut app,mut f,46)
+    input_key(mut app,mut f,38)
+    assert app.field.value() == app.field.min
+}
+
+test "bounded dates seed cleared parts and preserve month and day on year limits" {
+    for kind in [DateTimeKind.Date,DateTimeKind.Both] {
+        let app = input_trial(kind)
+        app.field.min = .{ date:CivilDate.new(2020,3,4) }
+        app.field.max = .{ date:CivilDate.new(2030,9,21) }
+        app.field.set(.{ date:CivilDate.new(2024,6,12),time:ClockTime.new(14,30) })
+        let f = input_frame(app)
+        assert f.request_focus(f.path(["due","month"]))
+        input_key(mut app,mut f,46)
+        input_key(mut app,mut f,38)
+        assert app.field.value().date == CivilDate.new(2024,3,12)
+        assert f.request_focus(f.path(["due","day"]))
+        input_key(mut app,mut f,8)
+        input_key(mut app,mut f,34)
+        assert app.field.value().date == CivilDate.new(2024,3,21)
+        assert f.request_focus(f.path(["due","year"]))
+        input_key(mut app,mut f,36)
+        assert app.field.value().date == CivilDate.new(2020,3,21)
+        input_key(mut app,mut f,35)
+        assert app.field.value().date == CivilDate.new(2030,3,21)
+        input_key(mut app,mut f,46)
+        input_key(mut app,mut f,38)
+        assert app.field.value().date == CivilDate.new(2021,3,21)
+    }
+}
+
+test "cleared clock segments use the bound even when off the step grid" {
+    let app = input_trial(.Time,"en-GB")
+    app.field.min = .{ time:ClockTime.new(8,17,9) }
+    app.field.max = .{ time:ClockTime.new(17,43,53) }
+    app.field.set(.{ time:ClockTime.new(12,30,12) })
+    app.field.minute_step = 15
+    let f = input_frame(app)
+    assert f.request_focus(f.path(["due","minute"]))
+    input_key(mut app,mut f,46)
+    input_key(mut app,mut f,38)
+    assert app.field.value().time == ClockTime.new(12,17,12)
+    input_key(mut app,mut f,46)
+    input_key(mut app,mut f,40)
+    assert app.field.value().time == ClockTime.new(12,43,12)
+    assert f.request_focus(f.path(["due","second"]))
+    input_key(mut app,mut f,46)
+    input_key(mut app,mut f,34)
+    assert app.field.value().time == ClockTime.new(12,43,53)
 }
 
 test "bounded drafts keep the last accepted time until commit and blocked controls do not edit" {
@@ -314,6 +416,50 @@ test "read-only clock separators can navigate while numbers and stepping remain 
     input_key(mut app,mut f,38)
     input_key(mut app,mut f,8)
     assert app.field.value() == before
+}
+
+test "localized period keys clamp both clock endpoints immediately and announce the result" {
+    for kind in [DateTimeKind.Time,DateTimeKind.Both] {
+        let app = input_trial(kind)
+        app.labels = .{ period:"Period",am:"a.m.",pm:"p.m." }
+        let day: Option<CivilDate> = if kind == .Both { CivilDate.new(2024,2,29) } else { .None }
+        app.field.min = .{ date:day,time:ClockTime.new(8,30) }
+        app.field.max = .{ date:day,time:ClockTime.new(17,15) }
+        app.field.set(.{ date:day,time:ClockTime.new(10,45) })
+        let f = input_frame(app)
+        let period = f.path(["due","period"])
+        assert f.request_focus(period)
+        input_event(mut app,mut f,.{ kind:.Text,data:.{},text:"PM" })
+        assert app.reply == .Changed && app.field.value() == app.field.max
+        input_draw(app,mut f)
+        let evening = std.text.from_utf8_lossy(f.access.strings.view_of())
+        assert evening.contains("Period\u{0}p.m.\u{0}") && evening.contains("Minute\u{0}15\u{0}")
+        type_digits(mut app,mut f," ")
+        assert app.reply == .Changed && app.field.value() == app.field.min
+        input_draw(app,mut f)
+        let morning = std.text.from_utf8_lossy(f.access.strings.view_of())
+        assert morning.contains("Period\u{0}a.m.\u{0}") && morning.contains("Hour\u{0}08\u{0}")
+        assert f.focus == period && !app.field.invalid()
+    }
+}
+
+test "combined segments separate localized placeholders from spoken empty values" {
+    let app = input_trial(.Both)
+    app.labels = .{ period:"Period",am:"a.m.",pm:"p.m.",empty:"unset",
+        year_placeholder:"YYYY",month_placeholder:"M",day_placeholder:"D",time_placeholder:"xx" }
+    let f = input_frame(app)
+    assert std.text.from_utf8_lossy(f.access.strings.view_of()).contains("Period\u{0}p.m.\u{0}")
+    assert f.request_focus(f.path(["due","period"]))
+    type_digits(mut app,mut f," ")
+    input_draw(app,mut f)
+    assert std.text.from_utf8_lossy(f.access.strings.view_of()).contains("Period\u{0}a.m.\u{0}")
+    app.field.set(.{})
+    input_draw(app,mut f)
+    let exposed = std.text.from_utf8_lossy(f.access.strings.view_of())
+    assert exposed.contains("Period\u{0}unset\u{0}") && exposed.contains("Year\u{0}unset\u{0}")
+    let (year,empty) = date_display(app.field,.Year,false,app.labels)
+    let (minute,blank) = date_display(app.field,.Minute,false,app.labels)
+    assert empty && year == "YYYY" && blank && minute == "xx"
 }
 
 test "a locale switch during year entry preserves both focus and the partial value" {

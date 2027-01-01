@@ -169,3 +169,92 @@ test "drag velocity keeps brief pullbacks and trims sustained reversals at their
         assert drag_speed(v,20000000) == speed
     }
 }
+
+test "custom cubic clamps time controls and carries tangent on interruption" {
+    let ease = Easing.cubic(0.25,0.0,0.75,1.0)
+    let (y,slope) = ease.eval_with_slope(0.5)
+    assert y == 0.5 && (slope-4.0/3.0).abs() < 0.000001
+    let vertical = Easing.cubic(-1.0,0.5,2.0,1.5)
+    let (_,start) = vertical.eval_with_slope(0.0)
+    let (_,end) = vertical.eval_with_slope(1.0)
+    assert start == 1000.0 && end == -1000.0
+    let invalid = Easing.cubic(0.0,std.f32.NAN,0.0,0.0)
+    assert invalid.eval(0.25) == 0.25
+    let m = Motion.new(0.0)
+    m.to(3.0,.Tween { seconds:1.0,easing:ease },0,false)
+    m.to(0.0,.Spring { seconds:1.0,bounce:0.0 },500000000,false)
+    assert m.value() == 1.5 && (m.velocity()-4.0).abs() < 0.000001
+    assert m.tick(510000000) && m.value() > 1.5
+}
+
+test "Rune CSS steps hold with zero velocity and round wake boundaries upward" {
+    let end = Easing.Steps(4,.End)
+    assert end.eval(0.0) == 0.0 && end.eval(0.3) == 0.25
+    assert Easing.Steps(4,.Start).eval(0.3) == 0.5
+    assert Easing.Steps(2,.None).eval(0.5) == 1.0
+    assert Easing.Steps(2,.Both).eval(0.4) == 1.0f32/3.0
+    assert Easing.Steps(0,.Start).eval(-1.0) == 1.0
+    assert end.flat_segment_end(0.25) == .Some(0.5)
+    assert end.flat_segment_end(1.0).is_none()
+    assert end.flat_segment_end(std.f64.NAN).is_none()
+    assert Easing.Linear.flat_segment_end(0.5).is_none()
+    let precise = Easing.Steps(22,.End)
+    let wake = precise.flat_segment_end(13.0/22.0) ?? 0.0
+    assert wake > 13.0/22.0 && wake < 14.0/22.0
+    assert precise.eval(wake.to_f32()) == 13.0f32/22.0
+    let m = Motion.new(0.0)
+    m.to(8.0,.Tween { seconds:1.0,easing:end },0,false)
+    assert m.tick(499999900) && m.value() == 2.0 && m.velocity() == 0.0
+    m.to(8.0,.Spring { seconds:1.0,bounce:0.0 },500000000,false)
+    assert m.value() == 4.0 && m.velocity() == 0.0
+}
+
+test "Rune layers cap long tweens and spring tails at 120 seconds" {
+    let tween = Motion.new(0.0)
+    tween.to(12.0,.Tween { seconds:240.0,easing:.Linear },0,false)
+    assert tween.tick(60000000000) && tween.value() == 6.0
+    assert !tween.tick(120000000000) && tween.value() == 12.0
+    let spring = Motion.new(1.0)
+    spring.to(0.0,.Spring { seconds:1000.0,bounce:0.5 },0,false)
+    assert spring.tick(119999999999) && spring.value() > 0.5
+    assert !spring.tick(120000000000) && spring.value() == 0.0 && spring.velocity() == 0.0
+}
+
+test "Rune near-critical damping chooses the critical solution from both sides" {
+    let reference = Motion.new(0.0)
+    reference.to(100.0,.Spring { seconds:1.0,bounce:0.0 },0,false)
+    assert reference.tick(250000000)
+    for bounce in [-0.00005f32,0.00005f32] {
+        let near = Motion.new(0.0)
+        near.to(100.0,.Spring { seconds:1.0,bounce },0,false)
+        assert near.tick(250000000)
+        assert near.value() == reference.value() && near.velocity() == reference.velocity()
+    }
+}
+
+test "spring settlement checks future peaks and absolute speed" {
+    // A tiny critical displacement initially has zero speed but exceeds
+    // the speed threshold one time constant later.
+    let fast = Motion.new(0.00009)
+    fast.to(0.0,.Spring { seconds:0.1,bounce:0.0 },0,false)
+    assert fast.tick(1)
+    assert fast.tick(16000000) && fast.velocity().abs() > 0.001
+    assert !fast.tick(1000000000)
+    // At a zero crossing, the next underdamped peak is still visible.
+    let slow = Motion.new(0.001)
+    slow.to(0.0,.Spring { seconds:10.0,bounce:0.99 },0,false)
+    assert slow.tick(2500000000) && slow.value().abs() < 0.0001
+    assert slow.tick(5000000000) && slow.value() < -0.0001
+}
+
+test "initial spring tails distinguish scalar and presence tolerances" {
+    let scalar = Motion.new(0.00005)
+    scalar.to(0.0,.Spring { seconds:1.0,bounce:0.0 },42,false)
+    let presence = scalar
+    assert !scalar.tick(42) && scalar.value() == 0.0
+    assert tick_motion(mut presence,42,true) && presence.value() == 0.00005
+    assert !tick_motion(mut presence,3000000042,true)
+    let fast = Motion.new(0.00005)
+    fast.to(0.0,.Spring { seconds:0.05,bounce:0.0 },42,false)
+    assert fast.tick(42) && fast.velocity() == 0.0
+}

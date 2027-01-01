@@ -1,0 +1,108 @@
+namespace salty
+
+// Range math from Rune 4db55851, rune-headless/src/slider (MIT, 2026 Anomaly).
+// Values stay in f64 until the single-precision Kit input boundary.
+@derive(Copy)
+pub struct SliderSpec {
+    pub value: f64
+    pub min: f64
+    pub max: f64
+    pub kbd_step: f64
+    pub knob: f32
+    pub knobless: bool
+    pub mixed: bool
+    priv grid: f64
+    priv independent: bool
+}
+
+// Public bounds can change after construction. Rune normalizes them on use.
+priv fn slider_bounds(min: f64, max: f64) -> (f64,f64) {
+    if !min.is_finite() || !max.is_finite() || max > min && !(max-min).is_finite() { return (0.0,1.0) }
+    (min,std.num.max(min,max))
+}
+
+pub fn SliderSpec.new(value: f64, min: f64 = 0.0, max: f64 = 1.0, step: f64 = 0.0,
+    keyboard_step: f64 = 0.0, knob: f32 = 0.0, knobless: bool = false, mixed: bool = false) -> SliderSpec {
+    let (low,high) = slider_bounds(min,max)
+    let grid = if step.is_finite() && step > 0.0 { step } else { 0.0 }
+    let independent = keyboard_step.is_finite() && keyboard_step > 0.0
+    let kbd_step = if independent { keyboard_step } else if grid > 0.0 { grid } else { (high-low)/20.0 }
+    SliderSpec { min:low,max:high,grid,independent,kbd_step,knobless,mixed,
+        value:if value.is_nan() { low } else { std.num.clamp(value,low,high) },
+        knob:if knobless || !knob.is_finite() || knob < 0.0 { 0.0 } else { knob } }
+}
+
+pub fn SliderSpec.frac(s: SliderSpec, value: f64) -> f64 {
+    let (low,high) = slider_bounds(s.min,s.max)
+    if high <= low || value.is_nan() { return 0.0 }
+    std.num.clamp((value-low)/(high-low),0.0,1.0)
+}
+
+pub fn SliderSpec.snap(s: SliderSpec, value: f64) -> f64 {
+    let (low,high) = slider_bounds(s.min,s.max)
+    slider_mark(value,low,high,s.grid)
+}
+
+pub fn SliderSpec.value_from_frac(s: SliderSpec, fraction: f64) -> f64 {
+    let (low,high) = slider_bounds(s.min,s.max)
+    let f = if fraction.is_nan() { 0.0 } else { std.num.clamp(fraction,0.0,1.0) }
+    slider_mark(low+f*(high-low),low,high,s.grid)
+}
+
+pub fn SliderSpec.step_by(s: SliderSpec, current: f64, delta: i32) -> f64 {
+    let (low,high) = slider_bounds(s.min,s.max)
+    if high <= low || !s.kbd_step.is_finite() || s.kbd_step <= 0.0 { return low }
+    let base = if current.is_nan() { low } else { current }
+    let target = base+delta.to_f64()*s.kbd_step
+    let next = if s.independent { std.num.clamp(target,low,high) } else { slider_mark(target,low,high,s.grid) }
+    let prior = std.num.clamp(base,low,high)
+    if delta > 0 && next < prior || delta < 0 && next > prior { prior } else { next }
+}
+
+pub fn SliderSpec.limit(s: SliderSpec, high: bool) -> f64 {
+    let (min,max) = slider_bounds(s.min,s.max)
+    if high { max } else { min }
+}
+
+pub fn SliderSpec.a11y_value(s: SliderSpec) -> f64 { if s.mixed { std.f64.NAN } else { s.value } }
+
+pub fn SliderSpec.value_from_a11y(s: SliderSpec, current: f64, requested: f64) -> f64 {
+    if requested.is_finite() { s.snap(requested) } else { current }
+}
+
+/// Keep this snapshot until release. A mixed grab stores NaN in before.
+/// On cancellation restore the mixed state without emitting a numeric edit.
+@derive(Copy)
+pub struct SliderDrag {
+    pub before: f64
+    pub mixed: bool
+    priv start: f32
+    priv grabbed: bool
+}
+
+/// Coordinates are relative to the track. A mixed value always jumps on press.
+pub fn SliderSpec.grab(s: SliderSpec, x: f32, width: f32, rtl: bool = false) -> SliderDrag {
+    let local = if rtl { width-x } else { x }
+    let middle = s.knob*0.5+s.frac(s.value).to_f32()*std.num.max(0.0,width-s.knob)
+    SliderDrag { before:s.a11y_value(),mixed:s.mixed,start:x,
+        grabbed:!s.knobless && !s.mixed && (local-middle).abs() <= s.knob*0.5+2.0 }
+}
+
+pub fn SliderSpec.dragged(s: SliderSpec, drag: SliderDrag, x: f32, width: f32, rtl: bool = false) -> f64 {
+    let (low,high) = slider_bounds(s.min,s.max)
+    if high <= low { return low }
+    if !x.is_finite() || !width.is_finite() { return s.value }
+    let travel = (width-s.knob).to_f64()
+    let local = if rtl { width-x } else { x }
+    // Rune checks the logical coordinate after mirroring, which can overflow
+    // even when both physical inputs are finite.
+    if !local.is_finite() { return s.value }
+    if drag.grabbed {
+        let start = if rtl { width-drag.start } else { drag.start }
+        if local == start || travel <= 0.0 || !start.is_finite() { return drag.before }
+        let delta = (local.to_f64()-start.to_f64())/travel
+        return s.value_from_frac(s.frac(drag.before)+delta)
+    }
+    if travel <= 0.0 || !travel.is_finite() || !s.knob.is_finite() { return low }
+    s.value_from_frac((local.to_f64()-s.knob.to_f64()*0.5)/travel)
+}

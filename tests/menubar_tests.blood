@@ -8,9 +8,10 @@ priv struct BarPage {
     priv fail_on_popup: bool = false
 }
 
-priv fn bar_page() -> BarPage {
-    let bar = MenuBar.new<u64>()
+priv fn bar_page(rtl: bool = false, file_rtl: bool = false) -> BarPage {
+    let bar = MenuBar.new<u64>(rtl)
     let file = Menu.new<u64>(80)
+    file.rtl = file_rtl
     let share = Menu.new<u64>(82)
     let edit = Menu.new<u64>(100)
     let scene = Menu.new<u64>(120)
@@ -67,6 +68,43 @@ priv fn bar_input(mut app: BarPage, mut f: Frame, kind: Kind, key: u64, x: f32 =
     assert f.issue().is_none()
 }
 
+test "lone Alt activates on release and rejects interrupted taps or disabled activation" {
+    let app = bar_page()
+    app.bar.alt_activation = true
+    assert app.bar.update(80,.{ disabled:true })
+    let f = bar_frame(app)
+    let after = f.path(["after"])
+    assert f.request_focus(after)
+    let out = Commands.new()
+    let down = Event { kind:.KeyDown,data:.{ key:18,modifiers:4 } }
+    let up = Event { kind:.KeyUp,data:.{ key:18 } }
+    assert app.bar.handle(up,f,mut out) is .Ignored
+    for target in [100u64,after] {
+        let prior = f.focus
+        let _ = dispatch(mut app,mut f,down,mut out)
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{ key:18,modifiers:4,delta:1.0 } },mut out)
+        assert f.focus == prior
+        let _ = dispatch(mut app,mut f,up,mut out)
+        draw(app,mut f,.{ width:440.0,height:270.0 })
+        assert f.has_focus(target) && f.popup_trigger() == 0
+    }
+    for kind in [Kind.KeyDown,.Down,.Blur,.Cancel,.Composition] {
+        let _ = app.bar.handle(down,f,mut out)
+        let _ = app.bar.handle(.{ kind,data:.{ key:88,modifiers:4 } },f,mut out)
+        assert app.bar.handle(up,f,mut out) is .Ignored
+    }
+    for modifiers in [5u32,6,20] {
+        let _ = app.bar.handle(down,f,mut out)
+        let _ = app.bar.handle(.{ kind:.KeyDown,data:.{ key:18,modifiers,delta:1.0 } },f,mut out)
+        assert app.bar.handle(up,f,mut out) is .Ignored
+    }
+    app.bar.alt_activation = false
+    let _ = app.bar.handle(down,f,mut out)
+    assert app.bar.handle(up,f,mut out) is .Ignored
+    assert app.bar.handle(.{ kind:.KeyDown,data:.{ key:121 } },f,mut out) is .Ignored
+    assert f.has_focus(after) && app.hits.is_empty()
+}
+
 test "plain F10 arms the first enabled menu and restores page focus through nested menus" {
     let app = bar_page()
     assert app.bar.update(80,.{ disabled:true })
@@ -110,7 +148,10 @@ test "Alt mnemonics cycle enabled menus and preserve the original return target"
     assert share.add(91,"Print",1u64,.{ access_key:"P" })
     assert file.submenu("Share",move share,"s")
     assert view.add(101,"Grid",2u64)
+    let edit = Menu.new<u64>(120)
+    assert edit.add(121,"Undo",3u64)
     assert bar.add("file","File",move file,false,"f")
+    assert bar.add("edit","Edit",move edit,false,"e")
     assert bar.add("locked","Locked",Menu.new<u64>(110),true,"F")
     assert bar.add("view","View",move view,false,"F")
     let app = BarPage { bar:move bar }
@@ -122,6 +163,10 @@ test "Alt mnemonics cycle enabled menus and preserve the original return target"
         assert app.bar.handle(.{ kind:.KeyDown,data:.{ key:70,modifiers:mods } },f,mut out) is .Ignored
     }
     if std.os.target() is .MacOs { return }
+    // From Edit, the first Alt+F must start at File even though View follows Edit.
+    let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:69,modifiers:4}},mut out)
+    draw(app,mut f,.{width:440.0,height:270.0})
+    assert f.popup_trigger() == 120 && f.has_focus(121)
     for id in [80u64,100,80] {
         let _ = dispatch(mut app,mut f,.{kind:.KeyDown,data:.{key:70,modifiers:4}},mut out)
         draw(app,mut f,.{width:440.0,height:270.0})
@@ -232,8 +277,42 @@ test "a direct press promotes a preview submenu and selects the pressed child be
     assert f.popup_trigger() == 0 && app.hits == [3u64]
 }
 
+test "RTL menubar reverses sibling steps and submenu arrows while preserving command order" {
+    let app = bar_page(true)
+    let f = bar_frame(app)
+    // Rune menubar_tests.rs rtl_swaps_left_and_right_stepping_and_submenu_arrows.
+    for step in [(9u64,80u64),(39,120),(37,80),(13,81),(37,101),(37,121),(39,101),(39,81),
+        (40,82),(37,91),(39,82)] {
+        bar_input(mut app,mut f,.KeyDown,step.0)
+        assert f.focus == step.1
+    }
+    assert f.popup_trigger() == 80 && f.access.find(82,.MenuItem,.{ focused:true,collapsed:true }).is_some()
+    assert app.hits.is_empty()
+}
+
+test "RTL wraps past disabled edges and does not reopen its sole enabled menu" {
+    let app = bar_page(true)
+    assert app.bar.update(80,.{ disabled:true })
+    let f = bar_frame(app)
+    for step in [(9u64,100u64),(39,120),(37,100),(13,101),(39,121),(37,101)] {
+        bar_input(mut app,mut f,.KeyDown,step.0)
+        assert f.focus == step.1 && !f.access.actionable(80) && !f.access.actionable(110)
+    }
+    assert app.bar.update(120,.{ disabled:true })
+    bar_input(mut app,mut f,.KeyDown,40)
+    assert f.has_focus(102) && !f.access.actionable(120)
+    let out = Commands.new()
+    for key in [37u64,39] {
+        assert app.bar.handle(.{ kind:.KeyDown,data:.{ key } },f,mut out) is .Consumed
+        draw(app,mut f,.{ width:440.0,height:270.0 })
+        assert f.popup_trigger() == 100 && f.has_focus(102)
+    }
+    assert app.hits.is_empty() && out.items.is_empty()
+}
+
 test "a menu bar wraps across enabled triggers, enters the last enabled command and restores Tab order" {
-    let app = bar_page()
+    // Moving an RTL menu into an LTR bar adopts the bar's submenu arrows.
+    let app = bar_page(false,true)
     let f = bar_frame(app)
     let after = f.path(["after"])
     let group = f.path(["main"])
@@ -403,7 +482,7 @@ test "a fading bar sibling cannot intercept an overlapping command in the live m
     assert app.hits == [7u64] && f.popup_trigger() == 0
 }
 
-test "a bar hover preview exposes the child menu and Escape closes its focused parent" {
+test "Escape dismisses a bar hover preview before closing the focused parent" {
     let app = bar_page()
     let f = bar_frame(app)
     bar_input(mut app,mut f,.Activate,80)
@@ -412,7 +491,36 @@ test "a bar hover preview exposes the child menu and Escape closes its focused p
     assert f.focus == 82 && f.popup_trigger() == 80 && f.access.actionable(91)
     assert f.access.find(f.key(82,"\u{0}menu") ?? 0,.Menu,.{ expanded:true }).is_some()
     bar_input(mut app,mut f,.KeyDown,27)
+    assert f.focus == 82 && f.popup_trigger() == 80 && !f.access.contains(91)
+    assert f.access.find(82,.MenuItem,.{ focused:true,collapsed:true }).is_some()
+    bar_input(mut app,mut f,.KeyDown,27)
     assert f.focus == 80 && f.popup_trigger() == 0 && app.hits.is_empty()
+}
+
+test "dismissed previews require a fresh hover entry but reopen immediately by keyboard" {
+    for rtl in [false,true] {
+        let app = bar_page(rtl,!rtl)
+        let f = bar_frame(app)
+        bar_input(mut app,mut f,.Activate,80)
+        let .Some(row) = f.target_bounds(82) else { assert false; return }
+        let at = row.center()
+        bar_input(mut app,mut f,.Move,0,at.x,at.y)
+        for i in 0..4 { bar_input(mut app,mut f,.Timeout,80) }
+        assert f.access.actionable(91) && f.focus == 82
+        bar_input(mut app,mut f,.KeyDown,27)
+        bar_input(mut app,mut f,.Move,0,at.x+1.0,at.y)
+        for i in 0..5 { bar_input(mut app,mut f,.Timeout,80) }
+        assert f.focus == 82 && !f.access.contains(91)
+        let enter: u64 = if rtl { 37 } else { 39 }
+        bar_input(mut app,mut f,.KeyDown,enter)
+        assert f.focus == 91 && f.popup_trigger() == 82
+        bar_input(mut app,mut f,.KeyDown,27)
+        assert f.focus == 82 && !f.access.contains(91)
+        bar_input(mut app,mut f,.Leave,0)
+        bar_input(mut app,mut f,.Move,0,at.x,at.y)
+        for i in 0..4 { bar_input(mut app,mut f,.Timeout,80) }
+        assert f.focus == 82 && f.access.actionable(91) && app.hits.is_empty()
+    }
 }
 
 test "holding Escape after a menu closes leaves focus on its trigger until a new press" {

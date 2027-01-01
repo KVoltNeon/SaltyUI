@@ -107,6 +107,11 @@ pub struct ColorPicker {
     pub disabled: bool = false
     pub show_alpha: bool = false
     pub rgb: bool = false
+    /// Fine and Shift/Page keyboard increments, in unit fractions for the
+    /// plane and alpha and in degrees for hue.
+    pub plane_steps: (f32,f32)
+    pub hue_steps: (f32,f32)
+    pub alpha_steps: (f32,f32)
     priv color: Hsva
     priv editors: Vec<Field>
     priv swatches: Vec<u32>
@@ -142,7 +147,9 @@ pub fn ColorPicker.new(first_key: u64, rgba: u32, swatches: [u32] = []) -> Color
         let opaque = sample | 255
         if seen.insert(opaque) { colors.push(opaque) }
     }
-    ColorPicker { color: Hsva.from_rgba(rgba),editors: move editors,swatches: move colors }
+    let units = (0.01f32,0.01f32*10.0)
+    ColorPicker { color: Hsva.from_rgba(rgba),editors: move editors,swatches: move colors,
+        plane_steps: units,hue_steps: (1.0f32,10.0f32),alpha_steps: units }
 }
 
 /// The accepted value with retained hue on gray and retained saturation on black.
@@ -150,9 +157,9 @@ pub fn ColorPicker.value(p: ColorPicker) -> Hsva { p.color }
 
 priv fn color_pending(input: Field) -> bool { input.composing() || input.document.cut_pending }
 
-priv fn sync_colors(mut p: ColorPicker) {
+priv fn sync_color_fields(mut p: ColorPicker, first: u64, end: u64) {
     let rgba = p.color.rgba()
-    for i in 0..p.editors.len() {
+    for i in first..end {
         let text = color_text(rgba,i)
         if p.editors[i].document.text() != text || color_pending(p.editors[i]) {
             let key = p.editors[i].key
@@ -160,6 +167,10 @@ priv fn sync_colors(mut p: ColorPicker) {
         }
         p.editors[i].invalid = false
     }
+}
+
+priv fn sync_colors(mut p: ColorPicker) {
+    sync_color_fields(mut p,0,4)
     p.dirty = .None
     p.direct = .None
 }
@@ -282,7 +293,8 @@ pub fn color_picker<T: std.Json>(name: str, model: ColorPicker, message: T, labe
 }
 
 /// Live reports a preview. Commit ends a gesture or accepts text. Cancel
-/// restores the exact value held at pointer down. Consumed only changes UI state.
+/// restores the starting hue or alpha exactly. Plane cancellation restores
+/// saturation and brightness to 12 bits each, as in Rune's packed drag data.
 @derive(Copy, Eq)
 pub enum ColorReply { Ignored, Consumed, Live, Commit, Cancel }
 
@@ -316,12 +328,24 @@ priv fn color_pointer(mut p: ColorPicker, e: Event, track: SemanticEntry, axis: 
 
 priv fn color_key(mut p: ColorPicker, e: Event, axis: ColorAxis) -> ColorReply {
     let key = e.data.key
-    let amount: f32 = if e.shift() || key == 33 || key == 34 { 10.0 } else { 1.0 }
+    // Plane Home and End use the runtime's unmodified step-limit fallback.
+    if axis == .Plane && e.shift() && (key == 35 || key == 36) { return .Ignored }
+    let (fine,coarse) = match axis {
+        .Plane => p.plane_steps
+        .Hue => p.hue_steps
+        .Alpha => p.alpha_steps
+    }
+    let large = e.shift() || key == 33 || key == 34
+    let amount = if large { coarse } else { fine }
+    let scale = if axis == .Hue { 1.0f32 } else { 0.01 }
+    let limit = if axis == .Hue { 360.0f32 } else { 1.0 }
+    if !amount.is_finite() || amount <= 0.0 { amount = if large { scale*10.0 } else { scale } }
+    amount = std.num.min(amount,limit)
     let delta = match key {
         37 | 40 | 34 => -amount
         39 | 38 | 33 => amount
-        35 => 360.0
-        36 => -360.0
+        35 => limit
+        36 => -limit
         _ => return .Ignored
     }
     let horizontal = key == 37 || key == 39 || key == 35 || key == 36
@@ -330,11 +354,17 @@ priv fn color_key(mut p: ColorPicker, e: Event, axis: ColorAxis) -> ColorReply {
         .Hue => p.color.h
         .Alpha => p.color.a
     }
-    let unit = color_unit(((value+delta*0.01)/0.01).round()*0.01)
+    // Rune snaps only whole degree or whole percentage steps.
+    let scaled = delta/scale
+    let snap = (scaled-scaled.round()).abs() < 0.0001
+    let next = if !snap { value+delta }
+        else if axis == .Hue { value.round()+delta }
+        else { ((value+delta)/scale).round()*scale }
+    let result = std.num.clamp(next,0.0,limit)
     match axis {
-        .Plane => if horizontal { p.color.s = unit } else { p.color.v = unit }
-        .Hue => p.color.h = std.num.clamp(value.round()+delta,0.0,360.0)
-        .Alpha => p.color.a = unit
+        .Plane => if horizontal { p.color.s = result } else { p.color.v = result }
+        .Hue => p.color.h = result
+        .Alpha => p.color.a = result
     }
     sync_colors(mut p)
     .Commit
@@ -361,12 +391,15 @@ priv fn replace_channel(rgba: u32, i: u64, n: u32) -> u32 {
     else { (rgba & 0xffff00ff) | (n << 8) }
 }
 
-priv fn accept_rgb(mut p: ColorPicker, rgb: u32) -> bool {
-    if p.color.rgba() >> 8 == rgb >> 8 { return false }
+priv fn accept_rgb(mut p: ColorPicker, rgb: u32, hex_commit: bool = false) -> bool {
+    // Rune reparses submitted hex even if its RGB bytes match a higher
+    // precision drag value. Equal live edits still suppress change callbacks.
+    let changed = p.color.rgba() >> 8 != rgb >> 8
+    if !changed && !hex_commit { return false }
     let next = keep_hue(Hsva.from_rgba(rgb),p.color)
     next.a = p.color.a
     p.color = next
-    true
+    changed
 }
 
 priv fn color_draft(mut p: ColorPicker, i: u64, commit: bool) -> ColorReply {
@@ -379,11 +412,15 @@ priv fn color_draft(mut p: ColorPicker, i: u64, commit: bool) -> ColorReply {
         p.editors[i].invalid = i != 0 && rgba.is_none()
     }
     let hue = p.color.h
-    let changed = rgba is .Some(color) && accept_rgb(mut p,color)
+    let changed = rgba is .Some(color) && accept_rgb(mut p,color,commit && i == 0)
     if changed { p.direct = .Some(if p.color.h == hue { .Plane } else { .Hue }) }
     if commit {
         sync_colors(mut p)
         if rgba.is_some() { return .Commit }
+    } else if changed {
+        // Keep the alternate format current without replacing the active draft.
+        if i == 0 { sync_color_fields(mut p,1,4) }
+        else { sync_color_fields(mut p,0,1) }
     }
     if changed { .Live } else { .Consumed }
 }
@@ -441,6 +478,10 @@ pub fn ColorPicker.handle(mut p: ColorPicker, e: Event, f: Frame, mut out: Comma
             e.kind == .Down && e.data.key == 1 || !f.has_focus(drag.key) || !captured_press(f,drag.key) ||
             picker_axis(p,f,root,drag.key) != .Some(drag.axis) {
             p.color = drag.start
+            if drag.axis == .Plane {
+                p.color.s = (p.color.s*4095.0).round()/4095.0
+                p.color.v = (p.color.v*4095.0).round()/4095.0
+            }
             p.drag = .None
             sync_colors(mut p)
             return .Cancel

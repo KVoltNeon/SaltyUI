@@ -8,6 +8,9 @@ test "WebVTT strips same-line markup, decodes entities once and skips metadata" 
     assert at.len() == 3 && at[0].text == "<x> A &#xD800;"
     assert at[1].text == "Hi & 😀\nNext" && at[2].text == "Same"
     assert at[1].order == 0 && at[2].order == 2
+    assert at[1].runs.len() == 1 && at[1].runs[0].text == at[1].text
+    assert at[1].runs[0].karaoke_ms.is_none() && at[1].runs[0].style.weight() == 400.0
+    assert at[1].run_colors(1.0)[0] == 0xffffffff && at[1].play_width == 0
     assert track.next_boundary(1.0) == .Some(2.0)
     assert track.active(2.0).len() == 1 && track.next_boundary(2.0) == .Some(3.125)
     assert track.active(3.125).is_empty() && track.next_boundary(3.125).is_none()
@@ -53,4 +56,82 @@ test "SSA converts legacy alignment and resolves the missing 1280 dimension" {
     let a = t.active(1.0)
     assert a.len() == 2 && a[0].play_height == 1024 && a[0].text == "Mixed text"
     assert a[0].alignment == 8 && a[1].alignment == 5 && a[1].vertical == 40.0
+}
+
+test "subtitle overlay resolves explicit margins and fallback sizes across seeks" {
+    let cue = SubtitleCue { start:0.0,end:3.0,order:0,left:10.0,right:20.0,vertical:5.0,
+        font_size:18.0,fade_in_ms:1000 }
+    let style = SubtitleOverlayStyle { font_scale:1.5,margin_scale:2.0,opacity:0.5,default_font_size:.Some(16.0) }
+    let compact = Rect.new(0.0,0.0,320.0,180.0)
+    let placed = cue.layout(1.5,compact,12.0,style)
+    assert placed.anchor.x == 150.0 && placed.anchor.y == 158.0 && placed.max_width == 260.0
+    assert placed.size == 27.0 && placed.opacity == 0.5
+    assert cue.layout(0.5,compact,12.0,style).opacity == 0.25
+    let plain = SubtitleCue { start:0.0,end:3.0,order:1 }
+    assert plain.layout(1.0,compact,0.0,style).size == 24.0
+    let script = SubtitleCue { start:0.0,end:3.0,order:2,play_width:1920,play_height:1080,
+        left:1500.0,right:1500.0,vertical:2000.0 }
+    let wide = script.layout(1.0,Rect.new(0.0,0.0,960.0,540.0))
+    assert wide.size == 10.0 && wide.max_width == 1.0 && wide.anchor.y == 1.0
+}
+
+test "ASS karaoke retains inline sizes and style resets across backward seeks" {
+    let src = "[Script Info]\nPlayResX: 1920\nPlayResY: 1080\n[V4+ Styles]\nFormat: Name, Fontsize, PrimaryColour, SecondaryColour\nStyle: Default,20,&HFFFFFF,&H0000FF\nStyle: Other,32,&H00FF00,&HFF0000\n[Events]\nDialogue: 0,0:00:01,0:00:05,Default,,0,0,0,,{\\fs48\\k50}He{comment}l{\\rOther\\kf40}lo{\\r}!"
+    let .Some(track) = SubtitleTrack.parse(src) else { assert false; return }
+    let cues = track.active(1.25)
+    assert cues.len() == 1
+    let cue = cues[0].clone()
+    assert cue.text == "Hello!" && cue.runs.len() == 3
+    assert cue.runs[0].text == "Hel" && cue.runs[0].karaoke_ms == .Some(500)
+    assert cue.runs[1].font_size == 32.0 && cue.runs[1].karaoke_ms == .Some(400)
+    assert cue.runs[2].font_size == 20.0 && cue.runs[2].karaoke_ms.is_none()
+    assert cue.layout(1.25,Rect.new(0.0,0.0,960.0,540.0)).size == 24.0
+    assert cue.run_colors(1.5)[1] == 0x00ff00ff
+    let early = cue.run_colors(1.25)
+    assert early[0] == 0xffffffff && early[1] == 0x0000ffff && early[2] == 0xffffffff
+}
+
+test "karaoke delay consumes time and oversized tracks preserve trailing text" {
+    let cue = SubtitleCue { start:1.0,end:5.0,order:0,runs:[
+        SubtitleRun { text:"",karaoke_ms:.Some(200) },
+        SubtitleRun { text:"Hel",karaoke_ms:.Some(500) },
+        SubtitleRun { text:"lo",karaoke_ms:.Some(400) }
+    ] }
+    let waiting = cue.run_colors(1.1)
+    let singing = cue.run_colors(1.3)
+    assert waiting[1] == 0xff0000ff && waiting[2] == 0xff0000ff
+    assert singing[1] == 0xffffffff && singing[2] == 0xff0000ff
+    assert cue.run_colors(1.8)[2] == 0xffffffff
+    let src = "[Events]\nDialogue: 0,0:00:01,0:00:05,Default,,0,0,0,,{\\K4294967295}X"
+    for i in 0..1024 { src.push("{\\ko1}Y") }
+    let .Some(track) = SubtitleTrack.parse(src) else { assert false; return }
+    let cues = track.active(1.0)
+    assert cues.len() == 1 && cues[0].runs.len() == 1024
+    assert cues[0].runs[0].karaoke_ms == .Some(4294967295)
+    assert cues[0].runs[1023].text == "YY" && cues[0].text.len() == 1025
+}
+
+test "ASS RGB and alpha overrides reset independent channels" {
+    let source = "[V4+ Styles]\nFormat: Name, PrimaryColour, SecondaryColour\nStyle: Default,&H80112233,&H400000FF\n[Events]\nDialogue: 0,0:00:01,0:00:03,Default,,0,0,0,,{\\alpha&H20&\\cH00FF00\\2c&HFF0000&}A{\\1a\\2a255}B{\\1c\\2c\\alpha}C{\\1c&HbadXX&}D"
+    let .Some(track) = SubtitleTrack.parse(source) else { assert false; return }
+    let cues = track.active(1.5)
+    assert cues.len() == 1 && cues[0].runs.len() == 3
+    assert cues[0].runs[0].color == 0x00ff00df && cues[0].runs[0].secondary_color == 0x0000ffdf
+    assert cues[0].runs[1].color == 0x00ff007f && cues[0].runs[1].secondary_color == 0x0000ff00
+    assert cues[0].runs[2].color == 0x3322117f && cues[0].runs[2].secondary_color == 0xff0000bf
+    assert cues[0].runs[2].text == "CD"
+}
+
+test "ASS mixed runs keep weight and decorations separate across resets" {
+    let src = "[V4+ Styles]\nFormat: Name, Bold, Italic, Underline, StrikeOut\nStyle: Default,-1,-1,0,0\n[Events]\nDialogue: 0,0:00:00,0:00:04,Default,,0,0,0,,{\\u1}A{\\b500\\i0\\u0\\s1}B{\\b\\i\\s}C{\\b1000}D{\\b0}E"
+    let .Some(track) = SubtitleTrack.parse(src) else { assert false; return }
+    let active = track.active(1.0)
+    assert active.len() == 1 && active[0].runs.len() == 5
+    let a = active[0].runs[0].style
+    let b = active[0].runs[1].style
+    let c = active[0].runs[2].style
+    assert a.italic && a.underline && a.weight() == 700.0
+    assert !b.bold && !b.italic && !b.underline && b.strikeout && b.weight() == 500.0
+    assert c.bold && c.italic && !c.strikeout && c.font_weight.is_none()
+    assert active[0].runs[3].style.weight() == 900.0 && active[0].runs[4].style.weight() == 400.0
 }

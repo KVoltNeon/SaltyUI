@@ -6,6 +6,9 @@
 #include "window.h"
 #include <gtk/gtk.h>
 #include <gtk/gtk-a11y.h>
+#ifdef GDK_WINDOWING_WAYLAND
+#include <gdk/gdkwayland.h>
+#endif
 #include <pango/pangocairo.h>
 #include <pango/pangofc-fontmap.h>
 #include <hb-ot.h>
@@ -100,11 +103,15 @@ typedef struct {
     gsize picture_bytes;
     GtkIMContext *im;
     GHashTable *keys_down;
-    gboolean composing, masked;
+    GHashTable *wayland_buttons;
+    gboolean composing, masked, present_drag;
     cairo_surface_t *surface;
     cairo_t *cr;
     int width, height, scale;
     GdkEvent *trigger;
+    guint placement_idle;
+    char *last_placement;
+    int placement_scale;
 } Window;
 typedef struct { SuiEvent packet; uint32_t length; char bytes[]; } Message;
 _Static_assert(sizeof(SemanticEntry) == 32, "SemanticEntry ABI");
@@ -125,6 +132,12 @@ static void emit(Window *w, unsigned kind, uint64_t key, double x, double y, dou
     unsigned mods = (state & GDK_SHIFT_MASK ? 1 : 0) | (state & GDK_CONTROL_MASK ? 2 : 0) |
                     (state & GDK_MOD1_MASK ? 4 : 0);
     if ((kind == KEY_DOWN || kind == KEY_UP) && (state & (GDK_SUPER_MASK | GDK_MOD4_MASK))) mods |= 16;
+    if (kind == POINTER_DOWN && w->trigger) {
+        // The triggering button event owns this borrowed device. A
+        // touchscreen can deliver an emulated primary button via GTK.
+        GdkDevice *source = gdk_event_get_source_device(w->trigger);
+        if (source && gdk_device_get_source(source) == GDK_SOURCE_TOUCHSCREEN) mods |= 32;
+    }
     SuiEvent packet = {w->id, key, kind, mods, x, y, w->width, w->height, w->scale, delta};
     Message *m = g_queue_peek_tail(&queue);
     if ((kind == PAINT_FRAME || kind == POINTER_MOVE) && m &&
@@ -261,15 +274,37 @@ static gboolean input(GtkWidget *widget, GdkEvent *event, Window *w) {
         return FALSE;
     case GDK_BUTTON_PRESS: case GDK_BUTTON_RELEASE: {
         if (w->trigger) gdk_event_free(w->trigger);
-        w->trigger = gdk_event_copy(event);
+        // A popup trigger needs a GdkWindow. Copying a windowless button
+        // event asks GDK for the default display, which may not exist.
+        w->trigger = event->button.window ? gdk_event_copy(event) : NULL;
         guint b = event->button.button;
+        if (w->wayland_buttons) {
+            if (event->type == GDK_BUTTON_PRESS)
+                g_hash_table_add(w->wayland_buttons, GUINT_TO_POINTER(b));
+            else
+                g_hash_table_remove(w->wayland_buttons, GUINT_TO_POINTER(b));
+        }
         emit(w, event->type == GDK_BUTTON_PRESS ? POINTER_DOWN : POINTER_UP,
              b == 3 ? 2 : b == 2 ? 3 : b, x, y, 0, mods, NULL);
         break;
     }
     case GDK_MOTION_NOTIFY: emit(w, POINTER_MOVE, 0, x, y, 0, mods, NULL); break;
-    case GDK_LEAVE_NOTIFY: signal_only(w, POINTER_LEAVE); break;
-    case GDK_GRAB_BROKEN: signal_only(w, CANCEL_POINTER); break;
+    case GDK_LEAVE_NOTIFY:
+        // Rune 4db55851 unix/wayland/seat/pointer.rs. A real surface leave
+        // ends an implicit Wayland grab. GTK also synthesizes crossings for
+        // child widgets and grabs, which must keep the press alive.
+        if (w->wayland_buttons && event->crossing.mode == GDK_CROSSING_NORMAL &&
+            event->crossing.detail != GDK_NOTIFY_INFERIOR && g_hash_table_size(w->wayland_buttons)) {
+            g_hash_table_remove_all(w->wayland_buttons);
+            signal_only(w, CANCEL_POINTER);
+        }
+        signal_only(w, POINTER_LEAVE);
+        break;
+    case GDK_GRAB_BROKEN:
+        if (event->grab_broken.keyboard) return FALSE;
+        if (w->wayland_buttons) g_hash_table_remove_all(w->wayland_buttons);
+        signal_only(w, CANCEL_POINTER);
+        break;
     case GDK_SCROLL: {
         GdkEventScroll *e = &event->scroll;
         double dy = e->direction == GDK_SCROLL_SMOOTH ? -e->delta_y :
@@ -312,12 +347,28 @@ static void set_masked(Window *w, gboolean masked) {
     g_object_set(w->im,"input-purpose",masked ? GTK_INPUT_PURPOSE_PASSWORD : GTK_INPUT_PURPOSE_FREE_FORM,NULL);
     g_signal_handlers_unblock_matched(w->im,G_SIGNAL_MATCH_DATA,0,0,NULL,NULL,w);
 }
-static void dropped(GtkWidget *area, GdkDragContext *drag, int x, int y, GtkSelectionData *data,
-                    unsigned info, unsigned time, Window *w) {
-    char **uris = gtk_selection_data_get_uris(data);
+// Select the first supported destination format. URI targets precede plain text.
+// GTK_DEST_DEFAULT_DROP would finish the operation before checking the payload.
+static gboolean request_drop(GtkWidget *area, GdkDragContext *drag, int x, int y, unsigned time, Window *w) {
+    GdkAtom target = gtk_drag_dest_find_target(area, drag, NULL);
+    if (target == GDK_NONE) return FALSE;
+    gtk_drag_get_data(area, drag, target, time);
+    return TRUE;
+}
+
+static gboolean drop_uris(Window *w, int x, int y, char **uris) {
     gboolean accepted = FALSE;
     for (int i = 0; uris && uris[i]; ++i) {
-        char *path = g_filename_from_uri(uris[i], NULL, NULL);
+        if (g_ascii_strncasecmp(uris[i], "file://", 7)) continue;
+        // Trim URI delimiters before GLib decodes escaped filename bytes.
+        const char *suffix = strpbrk(uris[i], "?#");
+        char *base = suffix ? g_strndup(uris[i], suffix - uris[i]) : NULL;
+        char *host = NULL;
+        char *path = g_filename_from_uri(base ? base : uris[i], &host, NULL);
+        g_free(base);
+        gboolean local = !host || !*host || !g_ascii_strcasecmp(host, "localhost");
+        g_free(host);
+        if (!local) { g_free(path); continue; }
         if (!path) continue;
         char *utf8 = g_filename_to_utf8(path, -1, NULL, NULL, NULL);
         if (utf8) {
@@ -327,7 +378,26 @@ static void dropped(GtkWidget *area, GdkDragContext *drag, int x, int y, GtkSele
         g_free(utf8);
         g_free(path);
     }
-    g_strfreev(uris);
+    return accepted;
+}
+
+static gboolean drop_selection(Window *w, int x, int y, GtkSelectionData *data) {
+    if (gtk_selection_data_get_target(data) == gdk_atom_intern_static_string("text/uri-list")) {
+        char **uris = gtk_selection_data_get_uris(data);
+        gboolean accepted = drop_uris(w, x, y, uris);
+        g_strfreev(uris);
+        return accepted;
+    }
+    guchar *text = gtk_selection_data_get_text(data);
+    if (!text) return FALSE;
+    emit(w, DROP_TEXT, 0, x, y, 0, 0, (char *)text);
+    g_free(text);
+    return TRUE;
+}
+
+static void dropped(GtkWidget *area, GdkDragContext *drag, int x, int y, GtkSelectionData *data,
+                    unsigned info, unsigned time, Window *w) {
+    gboolean accepted = drop_selection(w, x, y, data);
     gtk_drag_finish(drag, accepted, FALSE, time);
 }
 
@@ -356,8 +426,15 @@ uint64_t sui_open(const char *title, size_t len, int width, int height) {
     gtk_widget_add_events(w->area, GDK_KEY_PRESS_MASK | GDK_KEY_RELEASE_MASK | GDK_FOCUS_CHANGE_MASK |
         GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_LEAVE_NOTIFY_MASK |
         GDK_POINTER_MOTION_MASK | GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK);
-    gtk_drag_dest_set(w->area, GTK_DEST_DEFAULT_ALL, NULL, 0, GDK_ACTION_COPY);
+    gtk_drag_dest_set(w->area, GTK_DEST_DEFAULT_MOTION | GTK_DEST_DEFAULT_HIGHLIGHT, NULL, 0, GDK_ACTION_COPY);
     gtk_drag_dest_add_uri_targets(w->area);
+#ifdef GDK_WINDOWING_WAYLAND
+    if (GDK_IS_WAYLAND_DISPLAY(gtk_widget_get_display(w->area))) {
+        w->wayland_buttons = g_hash_table_new(g_direct_hash, g_direct_equal);
+        gtk_drag_dest_add_text_targets(w->area);
+    }
+#endif
+    g_signal_connect(w->area, "drag-drop", G_CALLBACK(request_drop), w);
     g_signal_connect(w->win, "delete-event", G_CALLBACK(request_close), w);
     g_signal_connect(w->area, "size-allocate", G_CALLBACK(allocated), w);
     g_signal_connect(w->area, "notify::scale-factor", G_CALLBACK(rescaled), w);
@@ -371,8 +448,64 @@ uint64_t sui_open(const char *title, size_t len, int width, int height) {
     gtk_widget_grab_focus(w->area);
     return w->id;
 }
+// X11 exposes the outer frame and the client origin in GTK logical pixels.
+// Sample once at idle after the pending configure, scale and state signals.
+static gboolean placement_idle(gpointer data) {
+    Window *w = data;
+    w->placement_idle = 0;
+    GdkWindow *window = gtk_widget_get_window(w->win);
+    if (!window || !gtk_widget_get_mapped(w->win) || w->width <= 0 || w->height <= 0)
+        return G_SOURCE_REMOVE;
+    GdkMonitor *monitor = gdk_display_get_monitor_at_window(gdk_window_get_display(window), window);
+    if (!monitor) return G_SOURCE_REMOVE;
+    GdkRectangle frame, display, work;
+    int x, y;
+    gdk_window_get_frame_extents(window, &frame);
+    if (!gdk_window_get_origin(window, &x, &y)) return G_SOURCE_REMOVE;
+    gdk_monitor_get_geometry(monitor, &display);
+    gdk_monitor_get_workarea(monitor, &work);
+    if (work.width <= 0 || work.height <= 0) work = display;
+    GdkWindowState state = gdk_window_get_state(window);
+    int flags = (state & GDK_WINDOW_STATE_MAXIMIZED ? 1 : 0) |
+                (state & GDK_WINDOW_STATE_ICONIFIED ? 2 : 0) |
+                (state & GDK_WINDOW_STATE_FULLSCREEN ? 4 : 0);
+    char text[256];
+    g_snprintf(text, sizeof(text), "[%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d]",
+        frame.x, frame.y, x, y, w->width, w->height,
+        display.x, display.y, display.width, display.height,
+        work.x, work.y, work.width, work.height, flags);
+    if (w->placement_scale != w->scale || g_strcmp0(text, w->last_placement)) {
+        g_free(w->last_placement);
+        w->last_placement = g_strdup(text);
+        w->placement_scale = w->scale;
+        emit(w, WINDOW_PLACEMENT, 0, 0, 0, 0, 0, text);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+static void queue_placement(Window *w) {
+    if (!w->placement_idle && lookup(w->id)) w->placement_idle = g_idle_add(placement_idle, w);
+}
+
+static gboolean placement_event(GtkWidget *widget, GdkEvent *event, Window *w) {
+    if (event->type == GDK_CONFIGURE || event->type == GDK_WINDOW_STATE || event->type == GDK_MAP)
+        queue_placement(w);
+    return FALSE;
+}
+
+static void placement_scale_changed(GtkWidget *widget, GParamSpec *spec, Window *w) {
+    queue_placement(w);
+}
+
 uint64_t sui_open_config(const char *title, size_t len, int32_t width, int32_t height, uint32_t flags) {
-    return sui_open(title, len, width, height);
+    uint64_t id = sui_open(title, len, width, height);
+    Window *w = lookup(id);
+    if (!w || !(flags & 16)) return id;
+    if (!g_str_equal(G_OBJECT_TYPE_NAME(gtk_widget_get_display(w->win)), "GdkX11Display")) return id;
+    g_signal_connect(w->win, "event", G_CALLBACK(placement_event), w);
+    g_signal_connect(w->area, "notify::scale-factor", G_CALLBACK(placement_scale_changed), w);
+    queue_placement(w);
+    return id;
 }
 uint32_t sui_caption(uint64_t id, float height, float left, float right) { return 0; }
 void sui_window_minimum(uint64_t id, int32_t width, int32_t height) {
@@ -396,6 +529,13 @@ void sui_window_action(uint64_t id, uint32_t action) {
     Window *w = lookup(id);
     if (!w) return;
     GtkWindow *win = GTK_WINDOW(w->win);
+    if (action == 5) {
+        // gtk_window_present also shows hidden windows. Only restore visible ones.
+        if (!gtk_widget_get_visible(w->win)) return;
+        gtk_window_deiconify(win);
+        gtk_window_present_with_time(win, gtk_get_current_event_time());
+        return;
+    }
     if (action == 1) gtk_window_iconify(win);
     else if (gtk_window_is_maximized(win)) gtk_window_unmaximize(win);
     else gtk_window_maximize(win);
@@ -405,10 +545,13 @@ void sui_close(uint64_t id) {
     if (!w) return;
     sui_accessibility_publish(id, NULL, 0, NULL, 0);
     g_hash_table_remove(windows, GSIZE_TO_POINTER((gsize)id));
+    if (w->placement_idle) g_source_remove(w->placement_idle);
+    g_free(w->last_placement);
     gtk_im_context_set_client_window(w->im, NULL);
     gtk_widget_destroy(w->win);
     g_object_unref(w->im);
     g_clear_pointer(&w->keys_down,g_hash_table_unref);
+    g_clear_pointer(&w->wayland_buttons,g_hash_table_unref);
     if (w->trigger) gdk_event_free(w->trigger);
     release_surface(w);
     if (w->pictures) g_hash_table_unref(w->pictures);
@@ -484,6 +627,7 @@ uint32_t sui_render_begin(uint64_t id, uint32_t bg) {
         if (cairo_surface_status(w->surface) != CAIRO_STATUS_SUCCESS) { release_surface(w); return 0; }
         cairo_surface_set_device_scale(w->surface, w->scale, w->scale);
     }
+    w->present_drag = FALSE;
     w->cr = cairo_create(w->surface);
     cairo_set_operator(w->cr, CAIRO_OPERATOR_SOURCE);
     color(w->cr, bg);
@@ -491,12 +635,39 @@ uint32_t sui_render_begin(uint64_t id, uint32_t bg) {
     cairo_set_operator(w->cr, CAIRO_OPERATOR_OVER);
     return 1;
 }
+
+// During capture GTK can defer a queued draw until the next frame clock tick.
+// Only submit directly when the X11 toplevel is exactly the drawing area.
+// Keep the backing surface for subsequent GTK exposes.
+static gboolean present_drag_frame(Window *w) {
+    if (!w->area || !gtk_widget_get_mapped(w->area)) return FALSE;
+    GdkWindow *root = gtk_widget_get_window(w->win);
+    if (!root || !gdk_window_is_viewable(root) ||
+        gdk_window_get_width(root) != w->width || gdk_window_get_height(root) != w->height ||
+        gdk_window_get_scale_factor(root) != w->scale) return FALSE;
+    GdkDisplay *display = gdk_window_get_display(root);
+    GType x11 = g_type_from_name("GdkX11Display");
+    if (!x11 || !G_TYPE_CHECK_INSTANCE_TYPE(display,x11)) return FALSE;
+    cairo_rectangle_int_t rect = {0,0,w->width,w->height};
+    cairo_region_t *region = cairo_region_create_rectangle(&rect);
+    GdkDrawingContext *frame = gdk_window_begin_draw_frame(root,region);
+    cairo_region_destroy(region);
+    if (!frame) return FALSE;
+    cairo_t *cr = gdk_drawing_context_get_cairo_context(frame);
+    draw(w->area,cr,w);
+    gboolean ok = cairo_status(cr) == CAIRO_STATUS_SUCCESS;
+    gdk_window_end_draw_frame(root,frame);
+    gdk_display_flush(display);
+    return ok;
+}
+
 uint32_t sui_render_end(uint64_t id) {
     Window *w = lookup(id);
     if (!w || !w->cr) return 0;
     gboolean ok = cairo_status(w->cr) == CAIRO_STATUS_SUCCESS;
     cairo_destroy(w->cr);
     w->cr = NULL;
+    if (ok && w->present_drag && present_drag_frame(w)) return 1;
     if (ok) gtk_widget_queue_draw(w->area);
     return ok;
 }
@@ -524,7 +695,35 @@ static void round_box(cairo_t *cr, float x, float y, float w, float h, float r) 
 static void track_layout(PangoLayout *line, double width) {
     PangoAttrList *attrs = pango_attr_list_new();
     int spacing = (int)CLAMP(width*PANGO_SCALE, G_MININT, G_MAXINT);
-    pango_attr_list_insert(attrs,pango_attr_letter_spacing_new(spacing));
+    const char *text = pango_layout_get_text(line);
+    if (g_str_is_ascii(text)) {
+        pango_attr_list_insert(attrs,pango_attr_letter_spacing_new(spacing));
+    } else {
+        // Rune 4db55851 engine/shaper/mod.rs is_cursive_script (MIT).
+        // Use Pango's resolved script runs so inherited marks stay attached.
+        PangoScriptIter *it = pango_script_iter_new(text,-1);
+        do {
+            const char *start, *end;
+            PangoScript script;
+            pango_script_iter_get_range(it,&start,&end,&script);
+            switch ((GUnicodeScript)script) {
+                case G_UNICODE_SCRIPT_ARABIC:
+                case G_UNICODE_SCRIPT_HANIFI_ROHINGYA:
+                case G_UNICODE_SCRIPT_MANDAIC:
+                case G_UNICODE_SCRIPT_MONGOLIAN:
+                case G_UNICODE_SCRIPT_NKO:
+                case G_UNICODE_SCRIPT_PHAGS_PA:
+                case G_UNICODE_SCRIPT_SYRIAC:
+                    continue;
+                default: break;
+            }
+            PangoAttribute *gap = pango_attr_letter_spacing_new(spacing);
+            gap->start_index = start-text;
+            gap->end_index = end-text;
+            pango_attr_list_insert(attrs,gap);
+        } while (pango_script_iter_next(it));
+        pango_script_iter_free(it);
+    }
     pango_layout_set_attributes(line,attrs);
     pango_attr_list_unref(attrs);
 }
@@ -549,7 +748,10 @@ static void primary_spaces(PangoLayout *line, const char *s, size_t n) {
         PangoAttribute *space = pango_attr_fallback_new(FALSE);
         space->start_index = first;
         space->end_index = i+1;
-        if (!attrs) attrs = pango_attr_list_new();
+        if (!attrs) {
+            PangoAttrList *existing = pango_layout_get_attributes(line);
+            attrs = existing ? pango_attr_list_copy(existing) : pango_attr_list_new();
+        }
         pango_attr_list_insert(attrs,space);
     }
     if (attrs) {
@@ -684,17 +886,17 @@ static PangoLayout *layout(cairo_t *cr, const char *s, size_t n, float size, uns
         g_snprintf(axes,sizeof axes,"wght=%u,opsz=%s",weight,optical);
         pango_font_description_set_variations(font,axes);
     }
+    pango_layout_set_text(l, n ? s : "", (int)n);
     // Explicit spacing replaces the face default, as in DirectWrite.
     if (tracking) track_layout(l,*tracking);
     else if (custom) {
         double spacing = face.display_at > 0 && size >= face.display_at ? (double)size * face.display_em : face.tracking;
         if (spacing != 0) track_layout(l,spacing);
-        else if (face.coverage && s) primary_spaces(l,s,n);
     }
+    if (custom && face.coverage && s) primary_spaces(l,s,n);
     pango_font_description_set_absolute_size(font, size * PANGO_SCALE);
     pango_layout_set_font_description(l, font);
     pango_font_description_free(font);
-    pango_layout_set_text(l, n ? s : "", (int)n);
     return l;
 }
 
@@ -838,13 +1040,89 @@ uint64_t sui_clipboard_read(uint64_t id, char *out, size_t cap) {
     g_free(s);
     return n;
 }
+static void provide_text(GtkClipboard *cb, GtkSelectionData *data, guint info, gpointer value) {
+    gtk_selection_data_set_text(data, value, -1);
+}
+static void release_text(GtkClipboard *cb, gpointer value) { g_free(value); }
+
+// gtk_clipboard_set_text discards the ownership result. Only acknowledge a
+// cut after GTK accepts the offer. GTK retains its own copy until clear.
+static gboolean offer_text(GtkClipboard *cb, const char *s, size_t n) {
+    if (n > INT_MAX || (n && (!s || !g_utf8_validate(s, (gssize)n, NULL)))) return FALSE;
+    GtkTargetList *list = gtk_target_list_new(NULL, 0);
+    gtk_target_list_add_text_targets(list, 0);
+    gint count;
+    GtkTargetEntry *targets = gtk_target_table_new_from_list(list, &count);
+    gtk_target_list_unref(list);
+    char *copy = g_strndup(n ? s : "", n);
+    gboolean accepted = gtk_clipboard_set_with_data(cb, targets, count, provide_text, release_text, copy);
+    gtk_target_table_free(targets, count);
+    if (!accepted) g_free(copy);
+    return accepted;
+}
 uint32_t sui_clipboard_write(uint64_t id, const char *s, size_t n) {
-    if (!lookup(id) || n > INT_MAX) return 0;
+    if (!lookup(id)) return 0;
     GtkClipboard *cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
-    gtk_clipboard_set_text(cb, n ? s : "", (int)n);
+    if (!offer_text(cb, s, n)) return 0;
     gtk_clipboard_set_can_store(cb, NULL, 0);
     return 1;
 }
+// Each info index selects one owned GBytes. GTK can request any format
+// after the BLOOD buffers have gone out of scope, until release_formats.
+static void provide_format(GtkClipboard *cb, GtkSelectionData *data, guint info, gpointer user) {
+    GPtrArray *forms = user;
+    if (info >= forms->len) return;
+    gsize n;
+    const guchar *bytes = g_bytes_get_data(g_ptr_array_index(forms, info), &n);
+    gtk_selection_data_set(data, gtk_selection_data_get_target(data), 8, bytes, (gint)n);
+}
+static void release_formats(GtkClipboard *cb, gpointer user) { g_ptr_array_unref(user); }
+
+static gboolean offer_formats(GtkClipboard *cb, const uint64_t *lens, size_t count,
+                              const guchar *buf, size_t len, uint64_t plain) {
+    if (!lens || !buf || !count || count % 2 || count / 2 > INT_MAX - 3) return FALSE;
+    GPtrArray *forms = g_ptr_array_new_with_free_func((GDestroyNotify)g_bytes_unref);
+    GtkTargetList *list = gtk_target_list_new(NULL, 0);
+    gboolean accepted = FALSE;
+    for (size_t i = 0; i < count; i += 2) {
+        uint64_t name = lens[i], bytes = lens[i+1];
+        if (!name || name > 255 || name > len || bytes > len-name || bytes > 32u*1024*1024) goto done;
+        for (size_t j = 0; j < name; ++j) if (buf[j] < 33 || buf[j] > 126) goto done;
+        char *target = g_strndup((const char *)buf, name);
+        gtk_target_list_add(list, gdk_atom_intern(target, FALSE), 0, forms->len);
+        g_free(target);
+        g_ptr_array_add(forms, g_bytes_new(buf+name, bytes));
+        buf += name + bytes;
+        len -= name + bytes;
+    }
+    if (len) goto done;
+    if (plain < forms->len) {
+        // Preserve explicitly offered X11 atoms over the plain fallback.
+        const char *aliases[] = {"UTF8_STRING", "STRING", "TEXT"};
+        for (unsigned i = 0; i < G_N_ELEMENTS(aliases); ++i) {
+            GdkAtom atom = gdk_atom_intern_static_string(aliases[i]);
+            if (!gtk_target_list_find(list, atom, NULL)) gtk_target_list_add(list, atom, 0, (guint)plain);
+        }
+    }
+    gint n;
+    GtkTargetEntry *targets = gtk_target_table_new_from_list(list, &n);
+    accepted = gtk_clipboard_set_with_data(cb, targets, n, provide_format, release_formats, forms);
+    gtk_target_table_free(targets, n);
+done:
+    gtk_target_list_unref(list);
+    if (!accepted) g_ptr_array_unref(forms);
+    return accepted;
+}
+
+uint32_t sui_clipboard_write_formats(uint64_t id, const uint64_t *lens, size_t count,
+                                     const guchar *buf, size_t len, uint64_t plain) {
+    if (!lookup(id)) return 0;
+    GtkClipboard *cb = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    if (!offer_formats(cb, lens, count, buf, len, plain)) return 0;
+    gtk_clipboard_set_can_store(cb, NULL, 0);
+    return 1;
+}
+
 uint64_t sui_file_dialog(uint64_t id, uint32_t save, char *out, size_t cap) {
     Window *w = lookup(id);
     if (!w) return 0;
@@ -895,15 +1173,53 @@ typedef GtkWidgetAccessibleClass SuiAccessibleClass;
 typedef GtkDrawingArea SuiArea;
 typedef GtkDrawingAreaClass SuiAreaClass;
 
-static gint actions(AtkAction *action) {
-    SuiNode *n = (SuiNode *)action;
+static gboolean can_adjust(SuiNode *n) {
+    return n->id && ATK_IS_VALUE(n) && !(n->data.state & (2 | 256 | SUI_OFFSCREEN));
+}
+typedef struct { uint64_t revision; int32_t id; char name[]; } SuiCustomAction;
+static gint standard_actions(SuiNode *n) {
+    if (can_adjust(n)) return 2;
     return n->id && sui_actionable(&n->data);
 }
-static const gchar *action_name(AtkAction *action, gint i) { return !i && actions(action) ? "activate" : NULL; }
+static GPtrArray *custom_actions(SuiNode *n) {
+    if (!n->id || (n->data.state & (2 | 256 | SUI_OFFSCREEN))) return NULL;
+    return g_object_get_data(G_OBJECT(n), "sui-custom-actions");
+}
+static gint actions(AtkAction *action) {
+    SuiNode *n = (SuiNode *)action;
+    if (!lookup(n->id)) return 0;
+    GPtrArray *extra = custom_actions(n);
+    return standard_actions(n) + (extra ? (gint)extra->len : 0);
+}
+static SuiCustomAction *custom_at(SuiNode *n, gint i) {
+    i -= standard_actions(n);
+    if (i < 0) return NULL;
+    GPtrArray *extra = custom_actions(n);
+    return extra && (guint)i < extra->len ? g_ptr_array_index(extra, i) : NULL;
+}
+static const gchar *action_name(AtkAction *action, gint i) {
+    if (i < 0 || i >= actions(action)) return NULL;
+    SuiCustomAction *extra = custom_at((SuiNode *)action, i);
+    if (extra) return extra->name;
+    if (ATK_IS_VALUE(action)) return i ? "decrement" : "increment";
+    return "click";
+}
 static gboolean activate(AtkAction *action, gint i) {
     SuiNode *node = (SuiNode *)action;
     Window *w = lookup(node->id);
-    if (!w || i || !actions(action)) return FALSE;
+    if (!w || i < 0 || i >= actions(action)) return FALSE;
+    SuiCustomAction *extra = custom_at(node, i);
+    if (extra) {
+        char request[80];
+        g_snprintf(request, sizeof request, "{\"revision\":%" G_GUINT64_FORMAT ",\"id\":%d}",
+                   (guint64)extra->revision, extra->id);
+        emit(w, CUSTOM_ACTION, node->data.key, 0, 0, 0, 0, request);
+        return TRUE;
+    }
+    if (can_adjust(node)) {
+        emit(w, ADJUST_RANGE, node->data.key, 0, 0, i ? -1 : 1, 0, NULL);
+        return TRUE;
+    }
     emit(w, ACTIVATE, node->data.key, 0, 0, 0, 0, NULL);
     return TRUE;
 }
@@ -960,6 +1276,9 @@ static void node_states(const SemanticEntry *entry, guint8 *set) {
     uint32_t bits = entry->state;
     set[ATK_STATE_ENABLED] = set[ATK_STATE_SENSITIVE] = !(bits & 2);
     set[ATK_STATE_FOCUSED] = !!(bits & 1);
+    set[ATK_STATE_BUSY] = !!(bits & SUI_BUSY);
+    set[ATK_STATE_CHECKABLE] = entry->role == SUI_CHECKBOX || entry->role == SUI_RADIO ||
+        entry->role == SUI_CHECK_MENU_ITEM || entry->role == SUI_RADIO_MENU_ITEM;
     set[ATK_STATE_CHECKED] = !!(bits & 4);
     set[ATK_STATE_INDETERMINATE] = !!(bits & 64) ||
         (entry->role == SUI_PROGRESS_BAR && (bits & SUI_INDETERMINATE));
@@ -967,8 +1286,10 @@ static void node_states(const SemanticEntry *entry, guint8 *set) {
     set[ATK_STATE_EXPANDABLE] = !!(bits & 48);
     set[ATK_STATE_EXPANDED] = !!(bits & 16);
     set[ATK_STATE_SELECTABLE] = sui_selectable(entry);
-    if (entry->role == SUI_EDITOR)
+    if (entry->role == SUI_EDITOR) {
+        set[ATK_STATE_SELECTABLE_TEXT] = !(bits & SUI_MASKED);
         set[bits & 128 ? ATK_STATE_MULTI_LINE : ATK_STATE_SINGLE_LINE] = 1;
+    }
     if (entry->role == SUI_EDITOR || entry->role == SUI_SPIN_BUTTON)
         set[ATK_STATE_EDITABLE] = !(bits & (2 | 256));
     set[ATK_STATE_READ_ONLY] = !!(bits & 256);
@@ -994,6 +1315,64 @@ static void sui_node_class_init(SuiNodeClass *klass) {
     klass->get_index_in_parent = node_index;
 }
 static void sui_node_init(SuiNode *node) { node->index = -1; }
+
+// Ranges follow the order of their keyed entries. Copy their numeric data
+// into the ATK child before returning. The caller owns both input slices.
+typedef struct { uint64_t key; float current, min, max, step; } SemanticRange;
+_Static_assert(sizeof(SemanticRange) == 24, "SemanticRange ABI");
+typedef struct { SuiNode parent; SemanticRange range; } SuiSlider;
+typedef SuiNodeClass SuiSliderClass;
+static void slider_value(AtkValue *obj, gdouble *value, gchar **text) {
+    SuiSlider *s = (SuiSlider *)obj;
+    if (value) *value = s->parent.id ? s->range.current : NAN;
+    if (text) *text = s->parent.id ? g_strdup(atk_object_get_description(ATK_OBJECT(obj))) : NULL;
+}
+static AtkRange *slider_range(AtkValue *obj) {
+    SuiSlider *s = (SuiSlider *)obj;
+    return s->parent.id ? atk_range_new(s->range.min, s->range.max, NULL) : NULL;
+}
+static gdouble slider_increment(AtkValue *obj) {
+    SuiSlider *s = (SuiSlider *)obj;
+    return s->parent.id ? s->range.step : 0;
+}
+static gboolean request_slider_value(AtkValue *obj, gdouble value) {
+    SuiNode *n = (SuiNode *)obj;
+    Window *w = lookup(n->id);
+    if (!w || !can_adjust(n) || !isfinite(value)) return FALSE;
+    emit(w, ADJUST_RANGE, n->data.key, CLAMP(value,-G_MAXFLOAT,G_MAXFLOAT), 0, 0, 0, NULL);
+    return TRUE;
+}
+static void slider_set(AtkValue *obj, gdouble value) { request_slider_value(obj, value); }
+static void slider_number(GValue *out, gdouble v) {
+    g_value_init(out, G_TYPE_DOUBLE);
+    g_value_set_double(out, v);
+}
+static void slider_current(AtkValue *obj, GValue *v) {
+    gdouble n;
+    slider_value(obj, &n, NULL);
+    slider_number(v, n);
+}
+static void slider_min(AtkValue *obj, GValue *v) { slider_number(v, ((SuiSlider *)obj)->range.min); }
+static void slider_max(AtkValue *obj, GValue *v) { slider_number(v, ((SuiSlider *)obj)->range.max); }
+static void slider_step(AtkValue *obj, GValue *v) { slider_number(v, slider_increment(obj)); }
+static gboolean slider_set_current(AtkValue *obj, const GValue *v) {
+    return G_VALUE_HOLDS_DOUBLE(v) && request_slider_value(obj, g_value_get_double(v));
+}
+static void slider_value_init(AtkValueIface *iface) {
+    iface->get_value_and_text = slider_value;
+    iface->get_range = slider_range;
+    iface->get_increment = slider_increment;
+    iface->set_value = slider_set;
+    iface->get_current_value = slider_current;
+    iface->get_minimum_value = slider_min;
+    iface->get_maximum_value = slider_max;
+    iface->get_minimum_increment = slider_step;
+    iface->set_current_value = slider_set_current;
+}
+G_DEFINE_TYPE_WITH_CODE(SuiSlider, sui_slider, sui_node_get_type(),
+                        G_IMPLEMENT_INTERFACE(ATK_TYPE_VALUE, slider_value_init))
+static void sui_slider_init(SuiSlider *s) { (void)s; }
+static void sui_slider_class_init(SuiSliderClass *klass) { (void)klass; }
 
 // Only ordinary editors implement AtkText. ATK offsets count Unicode scalars.
 // The description is already the owned, committed value from the current tree.
@@ -1158,8 +1537,8 @@ static void remove_child(SuiAccessible *root, unsigned i) {
     node->index = -1;
     if (node->data.role == SUI_EDITOR) atk_object_set_description(ATK_OBJECT(node), "");
     atk_object_set_parent(ATK_OBJECT(node), NULL);
-    atk_object_notify_state_change(ATK_OBJECT(node), ATK_STATE_DEFUNCT, TRUE);
     g_signal_emit_by_name(root, "children-changed::remove", i, node);
+    atk_object_notify_state_change(ATK_OBJECT(node), ATK_STATE_DEFUNCT, TRUE);
     g_object_unref(node);
 }
 #if ATK_CHECK_VERSION(2,46,0)
@@ -1186,10 +1565,43 @@ static guint8 *live_changes(SuiAccessible *root, const SemanticEntry *items, siz
     return changed;
 }
 #endif
-uint32_t sui_accessibility_publish_editor(uint64_t id, const SemanticEntry *items, size_t count,
-        const char *strings, size_t n, uint64_t key, uint64_t anchor, uint64_t caret, uint64_t revision) {
+static void release_custom_actions(gpointer actions) {
+    g_ptr_array_unref(actions);
+}
+// Action keys follow publication order, with one NUL-terminated UTF-8 name per id.
+// Borrow all inputs for this call only. Reject invalid batches before changing live nodes.
+uint32_t sui_accessibility_publish_actions(uint64_t id, const SemanticEntry *items, size_t count,
+        const char *strings, size_t n, uint64_t key, uint64_t anchor, uint64_t caret, uint64_t revision,
+        const SemanticRange *ranges, size_t range_count, const uint64_t *keys, size_t action_count,
+        const int32_t *ids, size_t id_count, const char *names, size_t name_bytes) {
     Window *w = lookup(id);
-    if (!w || count > INT_MAX || (count && (!strings || !items))) return 0;
+    if (!w || count > INT_MAX || (count && (!strings || !items)) ||
+        range_count > count || (range_count && !ranges)) return 0;
+    if (action_count != id_count || action_count > INT_MAX - 2 ||
+        (action_count && (!keys || !ids || !names))) return 0;
+    size_t ai = 0, pos = 0;
+    for (size_t i = 0; i < count && ai < action_count; ++i) {
+        while (ai < action_count && keys[ai] == items[i].key) {
+            if (pos >= name_bytes) return 0;
+            const char *end = memchr(names + pos, 0, name_bytes - pos);
+            if (!end || !g_utf8_validate(names + pos, end - (names + pos), NULL)) return 0;
+            pos = end - names + 1;
+            ++ai;
+        }
+    }
+    if (ai != action_count || pos != name_bytes) return 0;
+    ai = 0;
+    size_t ri = 0;
+    for (size_t i = 0; i < count && ri < range_count; ++i) {
+        const SemanticRange *r = &ranges[ri];
+        if (r->key != items[i].key) continue;
+        if (items[i].role != SUI_SLIDER || !isfinite(r->min) || !isfinite(r->max) ||
+            r->min >= r->max || !isfinite(r->step) || r->step <= 0 ||
+            r->current < r->min || r->current > r->max) return 0;
+        ++ri;
+    }
+    if (ri != range_count) return 0;
+    ri = 0;
     size_t off = 0;
     gboolean masked = FALSE;
     for (size_t i = 0; i < 2 * count; i++) {
@@ -1236,14 +1648,15 @@ uint32_t sui_accessibility_publish_editor(uint64_t id, const SemanticEntry *item
         SuiNode *node = i < root->children->len ? g_ptr_array_index(root->children, i) : NULL;
         gboolean hidden = (items[i].state & SUI_MASKED) != 0;
         gboolean editor = items[i].role == SUI_EDITOR && !hidden;
-        if (node && (node->data.key != items[i].key || ATK_IS_TEXT(node) != editor ||
+        gboolean slider = ri < range_count && ranges[ri].key == items[i].key;
+        if (node && (node->data.key != items[i].key || ATK_IS_TEXT(node) != editor || ATK_IS_VALUE(node) != slider ||
                      ((node->data.state ^ items[i].state) & SUI_MASKED))) {
             remove_child(root, i);
             node = NULL;
         }
         gboolean fresh = !node;
         if (fresh) {
-            node = g_object_new(editor ? sui_editor_get_type() : sui_node_get_type(), NULL);
+            node = g_object_new(editor ? sui_editor_get_type() : slider ? sui_slider_get_type() : sui_node_get_type(), NULL);
             atk_object_initialize(ATK_OBJECT(node), NULL);
             node->id = id;
             node->index = (int)i;
@@ -1253,6 +1666,25 @@ uint32_t sui_accessibility_publish_editor(uint64_t id, const SemanticEntry *item
         AtkObject *a = ATK_OBJECT(node);
         SemanticEntry previous = node->data;
         node->data = items[i];
+        GPtrArray *extra = NULL;
+        while (ai < action_count && keys[ai] == items[i].key) {
+            if (!extra) extra = g_ptr_array_new_with_free_func(g_free);
+            size_t len = strlen(names) + 1;
+            SuiCustomAction *copy = g_malloc(sizeof *copy + len);
+            copy->revision = revision;
+            copy->id = ids[ai++];
+            memcpy(copy->name, names, len);
+            names += len;
+            g_ptr_array_add(extra, copy);
+        }
+        if (extra || (!fresh && g_object_get_data(G_OBJECT(node), "sui-custom-actions")))
+            g_object_set_data_full(G_OBJECT(node), "sui-custom-actions", extra, release_custom_actions);
+        gboolean range_changed = FALSE;
+        if (slider) {
+            SuiSlider *s = (SuiSlider *)node;
+            range_changed = !fresh && memcmp(&s->range, ranges + ri, sizeof s->range) != 0;
+            s->range = ranges[ri++];
+        }
         atk_object_set_role(a, hidden ? ATK_ROLE_PASSWORD_TEXT :
             roles[items[i].role < G_N_ELEMENTS(roles) ? items[i].role : 0]);
         atk_object_set_name(a, p);
@@ -1271,7 +1703,13 @@ uint32_t sui_accessibility_publish_editor(uint64_t id, const SemanticEntry *item
                 g_signal_emit_by_name(a, "text-caret-moved", e->caret);
             if (!fresh && (prior != before || e->anchor != e->caret) && (prior != e->anchor || before != e->caret))
                 g_signal_emit_by_name(a, "text-selection-changed");
-        } else atk_object_set_description(a, p);
+        } else {
+            const char *old = atk_object_get_description(a);
+            gboolean text_changed = slider && !fresh && g_strcmp0(old, p);
+            atk_object_set_description(a, p);
+            if (range_changed || text_changed)
+                g_signal_emit_by_name(a, "value-changed", (double)((SuiSlider *)node)->range.current, p);
+        }
         p += strlen(p) + 1;
         if (fresh) g_signal_emit_by_name(root, "children-changed::add", (unsigned)i, a);
         if (!fresh && (previous.x != node->data.x || previous.y != node->data.y ||
@@ -1304,6 +1742,18 @@ uint32_t sui_accessibility_publish_editor(uint64_t id, const SemanticEntry *item
     g_free(changed);
 #endif
     return 1;
+}
+
+uint32_t sui_accessibility_publish_ranges(uint64_t id, const SemanticEntry *items, size_t count,
+        const char *strings, size_t n, uint64_t key, uint64_t anchor, uint64_t caret, uint64_t revision,
+        const SemanticRange *ranges, size_t range_count) {
+    return sui_accessibility_publish_actions(id,items,count,strings,n,key,anchor,caret,revision,
+        ranges,range_count,NULL,0,NULL,0,NULL,0);
+}
+
+uint32_t sui_accessibility_publish_editor(uint64_t id, const SemanticEntry *items, size_t count,
+        const char *strings, size_t n, uint64_t key, uint64_t anchor, uint64_t caret, uint64_t revision) {
+    return sui_accessibility_publish_ranges(id,items,count,strings,n,key,anchor,caret,revision,NULL,0);
 }
 
 uint32_t sui_accessibility_publish(uint64_t id, const SemanticEntry *items, size_t count,

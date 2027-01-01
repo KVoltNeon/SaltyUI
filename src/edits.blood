@@ -7,6 +7,8 @@ pub enum ViewEdit {
     Label { target: str, text: str }
     Move { target: str, into: str }
     Button { target: str, choice: str }
+    InsertChild { parent: str, child: str, index: Option<u64> }
+    MoveChild { parent: str, child: str, index: u64 }
 }
 
 @derive(std.Json)
@@ -91,29 +93,31 @@ priv fn editable_group(v: View) -> bool {
     v.kind is .Column | .Row | .Stack | .Toolbar | .Grid { .. }
 }
 
-priv fn detach_view(mut v: View, target: str) -> Option<View> {
+priv fn detach_view(mut v: View, target: str, parent: str, mut previous: Option<u64>) -> Option<View> {
     // The label, validation and accessible name travel with their editor.
     if v.form_field { return .None }
     for i in 0..v.children.len() {
         if v.children[i].explicit_id && v.children[i].logical == target {
+            if v.explicit_id && v.logical == parent { previous = .Some(i) }
             return v.children.try_remove(i)
         }
-        let result = detach_view(mut v.children[i],target)
+        let result = detach_view(mut v.children[i],target,parent,mut previous)
         if result.is_some() { return move result }
     }
     .None
 }
 
-priv fn update_view(mut v: View, target: str, edit: ViewEdit, choices: [ButtonChoice], mut item: Option<View>) -> bool {
+priv fn update_view(mut v: View, target: str, edit: ViewEdit, choices: [ButtonChoice], mut item: Option<View>, previous: Option<u64>, mut changed: bool) -> bool {
     if !v.explicit_id || v.logical != target {
         for child in mut v.children {
-            if update_view(mut child,target,edit,choices,mut item) { return true }
+            if update_view(mut child,target,edit,choices,mut item,previous,mut changed) { return true }
         }
         return false
     }
     match edit {
         .Spacing { gap, padding, .. } => {
             if !editable_group(v) || gap > 64 || padding > 64 { return false }
+            if v.style.gap != gap.to_f32() || v.style.padding != padding.to_f32() { changed = true }
             v.style.gap = gap.to_f32()
             v.style.padding = padding.to_f32()
         }
@@ -122,12 +126,16 @@ priv fn update_view(mut v: View, target: str, edit: ViewEdit, choices: [ButtonCh
             for option in choices {
                 if option.target == target { return false }
             }
-            v.caption = text.clone()
+            if v.caption != text {
+                changed = true
+                v.caption = text.clone()
+            }
         }
         .Button { choice, .. } => {
             if !(v.kind is .Button | .Icon) || !edit_name(choice) { return false }
             for option in choices {
                 if option.target == target && option.name == choice {
+                    changed = true
                     v.message = option.message.clone()
                     v.icon = option.icon.clone()
                     v.caption = option.label.clone()
@@ -137,23 +145,48 @@ priv fn update_view(mut v: View, target: str, edit: ViewEdit, choices: [ButtonCh
             }
             return false
         }
-        .Move { .. } => {
+        .Move { .. } | .MoveChild { .. } | .InsertChild { .. } => {
             if !editable_group(v) { return false }
-            let .Some(child) = item.take() else { return false }
-            v.children.push(move child)
+            let last = v.children.len()
+            let at = match edit {
+                .Move { .. } => last
+                .MoveChild { index, .. } => {
+                    if previous.is_none() || index > last { return false }
+                    index
+                }
+                .InsertChild { index, .. } => {
+                    let requested = index ?? last
+                    // Rune accepts the original length for same-parent append.
+                    if requested > last && !(previous.is_some() && requested == last+1) { return false }
+                    if requested > last { last } else { requested }
+                }
+                _ => return false
+            }
+            let .Some(node) = item.take() else { return false }
+            v.children.push(move node)
+            let pos = last
+            while pos > at { v.children.swap(pos,pos-1); pos -= 1 }
+            if previous.is_none() || (previous ?? last) != at { changed = true }
         }
     }
     true
 }
 
-priv fn edit_one(mut tree: View, edit: ViewEdit, choices: [ButtonChoice], index: u64) -> Option<ViewIssue> {
+priv fn edit_one(mut tree: View, edit: ViewEdit, choices: [ButtonChoice], index: u64, mut changed: bool) -> Option<ViewIssue> {
     let path = "edits[$index]"
     let item: Option<View> = .None
+    let previous: Option<u64> = .None
     let destination = match edit {
+        .MoveChild { parent, child, .. } | .InsertChild { parent, child, .. } => {
+            if !edit_name(parent) || !edit_name(child) { return bad_view(path,"identity","Use explicit IDs up to 96 bytes") }
+            item = detach_view(mut tree,child,parent,mut previous)
+            if item.is_none() { return bad_view(path,"child","Identify an existing non-root child") }
+            parent.clone()
+        }
         .Move { target, into } => {
             if !edit_name(target) || !edit_name(into) { return bad_view(path,"identity","Use explicit IDs up to 96 bytes") }
             // Detach first. A descendant (or the target itself) is now unreachable.
-            item = detach_view(mut tree,target)
+            item = detach_view(mut tree,target,into,mut previous)
             if item.is_none() { return bad_view(path,"target","Identify an existing non-root child") }
             into.clone()
         }
@@ -162,8 +195,10 @@ priv fn edit_one(mut tree: View, edit: ViewEdit, choices: [ButtonChoice], index:
             target.clone()
         }
     }
-    if update_view(mut tree,destination,edit,choices,mut item) { return .None }
+    if update_view(mut tree,destination,edit,choices,mut item,previous,mut changed) { return .None }
     match edit {
+        .InsertChild { .. } => bad_view(path,"child","Select a group outside the child and an insertion index up to its length")
+        .MoveChild { .. } => bad_view(path,"child","Identify a direct child and an index within its group")
         .Move { .. } => bad_view(path,"into","Move to an existing group outside the moved subtree")
         .Spacing { .. } => bad_view(path,"spacing","Identify a group and use 0 to 64 DIPs per value")
         .Label { .. } => bad_view(path,"label","Identify text, badge or simple button and supply a name up to 256 bytes")
@@ -184,13 +219,15 @@ pub fn EditSurface.apply(mut s: EditSurface, batch: EditBatch) -> Option<ViewIss
     if !editable_size(s.tree,mut count,0) { return bad_view("batch","tree","Use at most 512 nodes and depth 24") }
     let issue = s.tree.issue()
     if issue.is_some() { return move issue }
+    let changed = false
     let candidate = s.tree.clone()
     for i in 0..batch.edits.len() {
-        let error = edit_one(mut candidate,batch.edits[i],s.buttons,i)
+        let error = edit_one(mut candidate,batch.edits[i],s.buttons,i,mut changed)
         if error.is_some() { return move error }
         count = 0
-        if !editable_size(candidate,mut count,0) { return bad_view("batch","tree","Reduce nesting to depth 24") }
+        if !editable_size(candidate,mut count,0) { return bad_view("edits[$i]","tree","Reduce nesting to depth 24") }
     }
+    if !changed { return .None }
     let failure = candidate.issue()
     if failure.is_some() { return move failure }
     s.tree = move candidate

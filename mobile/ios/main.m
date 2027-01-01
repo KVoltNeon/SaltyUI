@@ -1,6 +1,8 @@
 #import <UIKit/UIKit.h>
 #include "commands.h"
 
+static const uint32_t touchUp = 0x10004;
+
 static UIColor *ink(uint32_t color) {
     return [UIColor colorWithRed:(color >> 24) / 255.0 green:((color >> 16) & 255) / 255.0
                            blue:((color >> 8) & 255) / 255.0 alpha:(color & 255) / 255.0];
@@ -9,10 +11,15 @@ static UIColor *ink(uint32_t color) {
 @interface LightsView : UIView {
     uint32_t state;
     SuiMobileFrame frameData;
+    NSMutableSet *contacts;
+    id owner;
+    BOOL reportedActive, pendingCancel;
 #if TARGET_OS_SIMULATOR
     BOOL probeStarted;
 #endif
 }
+- (void)cancelTouch;
+- (void)setHostActive:(BOOL)active;
 @end
 
 @implementation LightsView
@@ -36,21 +43,73 @@ static UIColor *ink(uint32_t color) {
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
-    [self step:1 key:0 at:CGPointZero];
+    UIWindowScene *scene = self.window.windowScene;
+    BOOL active = scene && scene.activationState == UISceneActivationStateForegroundActive;
+    if (self.bounds.size.width <= 0 || self.bounds.size.height <= 0) return;
+    if (pendingCancel) {
+        pendingCancel = NO;
+        [self step:16 key:0 at:CGPointZero];
+    }
+    if (reportedActive != active) [self setHostActive:active];
+    else [self step:1 key:0 at:CGPointZero];
+}
+// Keep contact identities until the whole interrupted gesture drains. A remaining
+// finger never inherits the cancelled press, even when another finger joins it.
+- (void)beginContacts:(NSSet *)touches at:(CGPoint)point {
+    if (!contacts) contacts = [NSMutableSet set];
+    BOOL idle = contacts.count == 0;
+    [contacts unionSet:touches];
+    if (idle && contacts.count == 1) {
+        owner = touches.anyObject;
+        [self step:3 key:1 at:point];
+    } else if (owner && contacts.count > 1) {
+        owner = nil;
+        [self step:16 key:0 at:CGPointZero];
+    }
+}
+- (void)endContacts:(NSSet *)touches at:(CGPoint)point cancelled:(BOOL)cancelled {
+    [contacts minusSet:touches];
+    if (!owner || ![touches containsObject:owner]) return;
+    owner = nil;
+    if (cancelled) [self step:16 key:0 at:CGPointZero];
+    else [self step:touchUp key:1 at:point];
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self step:3 key:1 at:[touches.anyObject locationInView:self]];
+    [self beginContacts:touches at:[touches.anyObject locationInView:self]];
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self step:5 key:1 at:[touches.anyObject locationInView:self]];
+    if (owner && [touches containsObject:owner]) [self step:5 key:1 at:[(UITouch *)owner locationInView:self]];
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [self step:4 key:1 at:[touches.anyObject locationInView:self]];
+    CGPoint point = owner ? [(UITouch *)owner locationInView:self] : CGPointZero;
+    [self endContacts:touches at:point cancelled:NO];
 }
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    [self endContacts:touches at:CGPointZero cancelled:YES];
+}
+- (void)cancelTouch {
+    [contacts removeAllObjects];
+    owner = nil;
+    pendingCancel = self.bounds.size.width <= 0 || self.bounds.size.height <= 0;
+    if (pendingCancel) return;
     [self step:16 key:0 at:CGPointZero];
 }
+- (void)setHostActive:(BOOL)active {
+    if (reportedActive == active) return;
+    if (!active) owner = nil;
+    if (self.bounds.size.width <= 0 || self.bounds.size.height <= 0) {
+        if (!active) pendingCancel = YES;
+        return;
+    }
+    [self step:(active ? 10 : 11) key:0 at:CGPointZero];
+    reportedActive = active;
+}
+- (void)willMoveToWindow:(UIWindow *)window {
+    if (self.window && self.window != window) [self cancelTouch];
+    [super willMoveToWindow:window];
+}
 - (BOOL)accessibilityActivate {
+    if (!self.window || !frameData.key || self.bounds.size.width <= 0 || self.bounds.size.height <= 0) return NO;
     [self step:14 key:(uint32_t)frameData.key at:CGPointZero];
     return YES;
 }
@@ -59,13 +118,42 @@ static UIColor *ink(uint32_t color) {
     BOOL valid = self.window != nil && frameData.key == 1 && frameData.role == 4 &&
                  frameData.count == 3 && !(frameData.flags & 4);
     CGPoint center = CGPointMake(frameData.x + frameData.width / 2, frameData.y + frameData.height / 2);
-    [self step:3 key:1 at:center];
-    [self step:16 key:0 at:CGPointZero];
-    [self step:4 key:1 at:center];
+    NSSet *first = [NSSet setWithObject:[NSObject new]];
+    NSSet *second = [NSSet setWithObject:[NSObject new]];
+    [self beginContacts:first at:center];
+    [self endContacts:first at:CGPointZero cancelled:YES];
+    [self endContacts:first at:center cancelled:NO];
     valid = valid && !(frameData.flags & 4);
-    [self step:3 key:1 at:center];
-    [self step:4 key:1 at:center];
+    [self beginContacts:first at:center];
+    [self beginContacts:second at:center];
+    [self endContacts:first at:center cancelled:NO];
+    [self beginContacts:first at:center];
+    [self endContacts:second at:center cancelled:NO];
+    [self endContacts:first at:center cancelled:NO];
+    valid = valid && self.multipleTouchEnabled && !(frameData.flags & 4);
+    [self beginContacts:first at:center];
+    UIWindowScene *scene = self.window.windowScene;
+    [scene.delegate sceneWillResignActive:scene];
+    valid = valid && !(frameData.flags & 1);
+    [scene.delegate sceneDidEnterBackground:scene];
+    [scene.delegate sceneDidBecomeActive:scene];
+    [self beginContacts:second at:center];
+    [self endContacts:first at:center cancelled:NO];
+    valid = valid && !(frameData.flags & 4);
+    [self endContacts:second at:center cancelled:NO];
     valid = valid && (frameData.flags & 4) && [self.accessibilityValue isEqualToString:@"Lights on"];
+    [scene.delegate sceneWillResignActive:scene];
+    valid = valid && (frameData.flags & 5) == 4;
+    [scene.delegate sceneDidBecomeActive:scene];
+    valid = valid && (frameData.flags & 5) == 5;
+    [self beginContacts:first at:center];
+    [scene.delegate sceneDidEnterBackground:scene];
+    valid = valid && (frameData.flags & 5) == 4;
+    [scene.delegate sceneDidBecomeActive:scene];
+    [self endContacts:first at:center cancelled:NO];
+    valid = valid && (frameData.flags & 5) == 5;
+    LightsView *unattached = [LightsView new];
+    valid = valid && ![unattached accessibilityActivate];
     valid = valid && [self accessibilityActivate] && !(frameData.flags & 4);
     NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/lights-check.txt"];
     NSString *result = valid ? @"passed" : @"failed";
@@ -127,7 +215,10 @@ static UIColor *ink(uint32_t color) {
 @interface LightsController : UIViewController
 @end
 @implementation LightsController
-- (void)loadView { self.view = [LightsView new]; }
+- (void)loadView {
+    self.view = [LightsView new];
+    self.view.multipleTouchEnabled = YES;
+}
 @end
 
 @interface LightsScene : UIResponder <UIWindowSceneDelegate>
@@ -139,6 +230,19 @@ static UIColor *ink(uint32_t color) {
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     self.window.rootViewController = [LightsController new];
     [self.window makeKeyAndVisible];
+}
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+    LightsView *view = (LightsView *)self.window.rootViewController.view;
+    [view setHostActive:YES];
+}
+- (void)sceneWillResignActive:(UIScene *)scene {
+    LightsView *view = (LightsView *)self.window.rootViewController.viewIfLoaded;
+    [view setHostActive:NO];
+}
+- (void)sceneDidEnterBackground:(UIScene *)scene {
+    LightsView *view = (LightsView *)self.window.rootViewController.viewIfLoaded;
+    [view cancelTouch];
+    [view setHostActive:NO];
 }
 @end
 

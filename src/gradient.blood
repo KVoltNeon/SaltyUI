@@ -1,0 +1,215 @@
+namespace salty
+
+// Rune rune-shape/src/gradient.rs. Shape gradients normalize before sampling.
+// Frame's low-level command stream has its own stricter stop budget.
+@derive(Copy)
+pub enum GradientKind {
+    Linear { start: Point, end: Point }
+    LinearAngle(f32)
+    Radial { center: Point, radius: Point, rotation: f32 }
+}
+
+pub struct Gradient {
+    priv geometry: GradientKind
+    priv ramp: Vec<GradientStop>
+}
+
+priv fn shape_gradient(geometry: GradientKind, valid: bool, raw: [GradientStop]) -> Gradient {
+    let ramp: Vec<GradientStop> = []
+    if valid {
+        // Bounded stable insertion keeps the earliest 64 stops in sorted order.
+        for stop in raw {
+            if !stop.offset.is_finite() { continue }
+            // Rune uses total_cmp. Preserve negative zero and order it before
+            // positive zero without changing the order of bit-identical ties.
+            let t = if stop.offset < 0.0 { 0.0f32 } else if stop.offset > 1.0 { 1.0f32 } else { stop.offset }
+            let negative_zero = t.to_bits() == 0x80000000
+            let i = ramp.len()
+            while i > 0 && (ramp[i-1].offset > t || (negative_zero && ramp[i-1].offset.to_bits() == 0)) {
+                i -= 1
+            }
+            if i == 64 { continue }
+            if ramp.len() < 64 { ramp.push(stop) }
+            let j = ramp.len()-1
+            while j > i { ramp[j] = ramp[j-1]; j -= 1 }
+            ramp[i] = GradientStop.new(t,stop.color)
+        }
+        if ramp.len() == 1 {
+            let color = ramp[0].color
+            ramp[0] = GradientStop.new(0.0,color)
+            ramp.push(GradientStop.new(1.0,color))
+        }
+    }
+    Gradient { geometry, ramp: move ramp }
+}
+
+pub fn Gradient.linear(start: Point, end: Point, stops: [GradientStop]) -> Gradient {
+    shape_gradient(.Linear { start,end },start.x.is_finite() && start.y.is_finite() &&
+        end.x.is_finite() && end.y.is_finite(),stops)
+}
+
+pub fn Gradient.linear_angle(angle: f32, stops: [GradientStop]) -> Gradient {
+    shape_gradient(.LinearAngle(angle),angle.is_finite(),stops)
+}
+
+pub fn Gradient.vertical(top: u32, bottom: u32) -> Gradient {
+    Gradient.linear_angle(std.f32.TAU*0.5,[GradientStop.new(0.0,top),GradientStop.new(1.0,bottom)])
+}
+
+pub fn Gradient.radial(center: Point, radius: Point, stops: [GradientStop]) -> Gradient {
+    shape_gradient(.Radial { center,radius,rotation:0.0 },center.x.is_finite() && center.y.is_finite() &&
+        radius.x.is_finite() && radius.y.is_finite() && radius.x > 0.0 && radius.y > 0.0,stops)
+}
+
+pub fn Gradient.kind(g: Gradient) -> GradientKind { g.geometry }
+pub fn Gradient.stops(g: Gradient) -> [GradientStop] { g.ramp.view_of() }
+pub fn Gradient.is_empty(g: Gradient) -> bool { g.ramp.is_empty() }
+
+/// Sample in premultiplied linear light, returning packed RGBA.
+pub fn Gradient.sample(g: Gradient, position: f32) -> u32 {
+    if g.is_empty() { return 0 }
+    let t = if position.is_finite() { std.num.clamp(position,0.0,1.0) } else { 0.0 }
+    if t <= g.ramp[0].offset { return g.ramp[0].color }
+    let last = g.ramp[g.ramp.len()-1]
+    if t >= last.offset { return last.color }
+    for i in 1..g.ramp.len() {
+        let b = g.ramp[i]
+        if t <= b.offset {
+            let a = g.ramp[i-1]
+            if b.offset <= a.offset+0.000001 { return b.color }
+            return mix_color(a.color,b.color,(t-a.offset)/(b.offset-a.offset))
+        }
+    }
+    last.color
+}
+
+pub fn Gradient.with_alpha(g: Gradient, alpha: f32) -> Gradient {
+    let a = if alpha.is_finite() { std.num.clamp(alpha,0.0,1.0) } else { 1.0 }
+    let ramp: Vec<GradientStop> = []
+    for stop in g.ramp {
+        let byte = ((stop.color & 255).to_f32()*a).round().to_u32()
+        ramp.push(GradientStop.new(stop.offset,(stop.color & 0xffffff00) | byte))
+    }
+    Gradient { geometry:g.geometry,ramp:move ramp }
+}
+
+priv fn shape_rotation(radians: f32, pivot: Point) -> bool {
+    radians.is_finite() && radians.abs() > 1e-6 && pivot.x.is_finite() && pivot.y.is_finite()
+}
+
+priv fn rotate_point(p: Point, pivot: Point, s: f32, c: f32) -> Point {
+    let dx = p.x-pivot.x
+    let dy = p.y-pivot.y
+    Point { x:pivot.x+c*dx-s*dy,y:pivot.y+s*dx+c*dy }
+}
+
+/// Rotate shape-space geometry around a pivot without changing the ramp.
+pub fn Gradient.rotated(g: Gradient, radians: f32, pivot: Point) -> Gradient {
+    let geometry = g.geometry
+    if shape_rotation(radians,pivot) {
+        let (s,c) = radians.sin_cos()
+        geometry = match g.geometry {
+            .Linear { start,end } => .Linear {
+                start:rotate_point(start,pivot,s,c),end:rotate_point(end,pivot,s,c) }
+            .LinearAngle(angle) => .LinearAngle(angle+radians)
+            .Radial { center,radius,rotation } => .Radial {
+                center:rotate_point(center,pivot,s,c),radius,rotation:rotation+radians }
+        }
+    }
+    Gradient { geometry,ramp:g.ramp.clone() }
+}
+
+priv fn shape_identity(m: Transform2D) -> bool {
+    (m.xx-1.0).abs() <= 1e-6 && (m.yy-1.0).abs() <= 1e-6 &&
+        m.xy.abs() <= 1e-6 && m.yx.abs() <= 1e-6 &&
+        m.tx.abs() <= 1e-6 && m.ty.abs() <= 1e-6
+}
+
+// Snap only exact quarter turns within one revolution. A small deviation
+// from an axis can become significant under a highly nonuniform scale.
+priv fn gradient_axes(angle: f32) -> (f64,f64) {
+    let quarter = std.f32.TAU*0.25
+    let r = angle.abs()
+    if r == 0.0 || r == std.f32.TAU { return (0.0,1.0) }
+    if r == 2.0*quarter { return (0.0,-1.0) }
+    if r == quarter || r == 3.0*quarter {
+        if (angle > 0.0) == (r == quarter) { return (1.0,0.0) }
+        return (-1.0,0.0)
+    }
+    angle.to_f64().sin_cos()
+}
+
+priv fn gradient_map(m: Transform2D, p: Point) -> Point {
+    let x = p.x.to_f64()
+    let y = p.y.to_f64()
+    Point { x:(m.xx.to_f64()*x+m.xy.to_f64()*y+m.tx.to_f64()).to_f32(),
+        y:(m.yx.to_f64()*x+m.yy.to_f64()*y+m.ty.to_f64()).to_f32() }
+}
+
+priv fn gradient_geometry(kind: GradientKind, m: Transform2D) -> Option<GradientKind> {
+    let a = m.xx.to_f64()
+    let b = m.yx.to_f64()
+    let c = m.xy.to_f64()
+    let d = m.yy.to_f64()
+    match kind {
+        .Linear { start,end } => {
+            let p = gradient_map(m,start)
+            let q = gradient_map(m,end)
+            if !p.x.is_finite() || !p.y.is_finite() || !q.x.is_finite() || !q.y.is_finite() ||
+                (p.x == q.x && p.y == q.y) { return .None }
+            .Some(.Linear { start:p,end:q })
+        }
+        .LinearAngle(angle) => {
+            let (s,co) = gradient_axes(angle)
+            let x = a*s-c*co
+            let y = b*s-d*co
+            if !x.is_finite() || !y.is_finite() || x*x+y*y <= 1e-24 { return .None }
+            .Some(.LinearAngle(x.atan2(-y).to_f32()))
+        }
+        .Radial { center,radius,rotation } => {
+            let p = gradient_map(m,center)
+            let rx = radius.x.to_f64()
+            let ry = radius.y.to_f64()
+            let det = ((a*d-b*c)*rx*ry).abs()
+            if !p.x.is_finite() || !p.y.is_finite() || !(det > 0.0) { return .None }
+            let (s,co) = gradient_axes(rotation)
+            let ux = a*(rx*co)+c*(rx*s)
+            let uy = b*(rx*co)+d*(rx*s)
+            let vx = a*(-ry*s)+c*(ry*co)
+            let vy = b*(-ry*s)+d*(ry*co)
+            let xx = ux*ux+vx*vx
+            let yy = uy*uy+vy*vy
+            let xy = ux*uy+vx*vy
+            let trace = xx+yy
+            if !trace.is_finite() || !xy.is_finite() { return .None }
+            let x = xx.sqrt()
+            let y = yy.sqrt()
+            let angle = 0.0f32
+            if xy.abs() > 1e-12*trace {
+                // Scale the discriminant to avoid overflowing the squared
+                // matrix entries. Recover the minor radius via the determinant.
+                let diff = xx-yy
+                let scale = std.num.max(diff.abs(),(2.0*xy).abs())
+                let u = diff/scale
+                let v = 2.0*xy/scale
+                x = (0.5*(trace+scale*(u*u+v*v).sqrt())).sqrt()
+                y = det/x
+                angle = (0.5*(2.0*xy).atan2(diff)).to_f32()
+            }
+            let axes = Point { x:x.to_f32(),y:y.to_f32() }
+            if !axes.x.is_finite() || !axes.y.is_finite() || axes.x <= 0.0 || axes.y <= 0.0 { return .None }
+            .Some(.Radial { center:p,radius:axes,rotation:angle })
+        }
+    }
+}
+
+/// Apply an affine transform to the gradient in shape coordinates.
+pub fn Gradient.transformed(g: Gradient, matrix: Transform2D) -> Gradient {
+    if g.is_empty() || !valid_matrix(matrix) || shape_identity(matrix) {
+        return Gradient { geometry:g.geometry,ramp:g.ramp.clone() }
+    }
+    if gradient_geometry(g.geometry,matrix) is .Some(geometry) {
+        return Gradient { geometry,ramp:g.ramp.clone() }
+    }
+    Gradient { geometry:g.geometry,ramp:[] }
+}

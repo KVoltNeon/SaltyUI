@@ -1,0 +1,379 @@
+namespace salty
+
+// Rune 4db55851, rune-runtime-a11y/runtime/web and rune-el/a11y/roles/catalog.
+// Copyright 2026 Anomaly, MIT, see NOTICE.md.
+
+priv fn aria_key_name(token: str) -> str {
+    let name = if token.len() <= 10 && std.text.is_ascii(token) { std.text.lower(token) } else { token.clone() }
+    match name {
+        "ctrl" | "control" => "Control"
+        "cmd" | "command" | "meta" | "super" => "Meta"
+        "alt" | "opt" | "option" => "Alt"
+        "shift" => "Shift"
+        "esc" | "escape" | "⎋" => "Escape"
+        "return" | "enter" | "⏎" | "↩" | "↵" | "⌤" => "Enter"
+        "backspace" | "⌫" => "Backspace"
+        "del" | "delete" | "⌦" => "Delete"
+        "tab" | "⇥" => "Tab"
+        "space" | "spacebar" | "␣" => "Space"
+        "ins" | "insert" => "Insert"
+        "home" | "↖" => "Home"
+        "end" | "↘" => "End"
+        "pgup" | "pageup" | "⇞" => "PageUp"
+        "pgdn" | "pagedown" | "⇟" => "PageDown"
+        "up" | "arrowup" | "↑" => "ArrowUp"
+        "down" | "arrowdown" | "↓" => "ArrowDown"
+        "left" | "arrowleft" | "←" => "ArrowLeft"
+        "right" | "arrowright" | "→" => "ArrowRight"
+        _ => token.clone()
+    }
+}
+
+priv fn aria_token(mut out: str, start: u64, token: str) {
+    if out.len() > start { out.push("+") }
+    else if start > 0 { out.push(" ") }
+    out.push(token)
+}
+
+// An unpaired plus between keys separates them. Leading and trailing runs
+// can also represent a literal plus key.
+priv fn aria_pluses(mut out: str, start: u64, count: u64, trailing: bool) {
+    let keys = if out.len() == start { (count+1)/2 } else { count/2 }
+    if trailing && count > 0 && keys == 0 { keys = 1 }
+    for i in 0..keys { aria_token(mut out,start,"+") }
+}
+
+/// Convert platform shortcut hints into the value of aria-keyshortcuts.
+pub fn normalize_aria_keyshortcuts(raw: str) -> Option<str> {
+    let words: Vec<str> = []
+    let chars = std.text.chars(raw)
+    let first = 0u64
+    let edge = 0u64
+    while chars.next() is .Some(c) {
+        if std.text.is_whitespace(c) {
+            if first < edge { words.push(raw[first..edge].clone()) }
+            first = chars.at
+        }
+        edge = chars.at
+    }
+    if first < edge { words.push(raw[first..edge].clone()) }
+    if words.is_empty() { return .None }
+    let out = ""
+    let i = 0u64
+    while i < words.len() {
+        let start = out.len()
+        let count = 0u64
+        loop {
+            let word = words[i]
+            let at = 0u64
+            while at < word.len() {
+                if word.byte(at) == 43 {
+                    count += 1
+                    at += 1
+                    continue
+                }
+                aria_pluses(mut out,start,count,false)
+                count = 0
+                let end = at
+                while end < word.len() && word.byte(end) != 43 { end += 1 }
+                // All four Mac modifier glyphs occupy three UTF-8 bytes.
+                while at < end {
+                    let code = std.text.decode_char_bounded(word,at,end).c
+                    let modifier = match code.to_u64() {
+                        8984 => "Meta"
+                        8997 => "Alt"
+                        8679 => "Shift"
+                        8963 => "Control"
+                        _ => ""
+                    }
+                    if modifier.is_empty() { break }
+                    aria_token(mut out,start,modifier)
+                    at += 3
+                }
+                if at < end { aria_token(mut out,start,aria_key_name(word[at..end].clone())) }
+                at = end
+            }
+            i += 1
+            if i+1 >= words.len() || words[i] != "+" { break }
+            i += 1
+            count += 1
+        }
+        aria_pluses(mut out,start,count,true)
+    }
+    .Some(move out)
+}
+
+priv fn html_anchor_id(key: str) -> bool {
+    for c in key.chars() {
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95) {
+            return false
+        }
+    }
+    !key.is_empty()
+}
+
+priv fn html_container_tag(role: str) -> str {
+    match role {
+        "list" | "sidebar-list" => "ul"
+        "listitem" => "li"
+        "region" => "section"
+        "navigation" => "nav"
+        "complementary" => "aside"
+        "banner" => "header"
+        "contentinfo" => "footer"
+        "description-list" => "dl"
+        "term" => "dt"
+        "definition" => "dd"
+        "main" | "figure" | "blockquote" | "article" => role.clone()
+        "listbox" | "dialog" | "alert" | "mark" | "menu" | "status" | "tree" | "row" |
+        "toolbar" | "radiogroup" | "note" | "gridcell" | "code" | "columnheader" |
+        "separator" | "tablist" | "grid" | "document" | "table" | "search" | "tabpanel" |
+        "form" | "alertdialog" | "log" | "feed" | "treegrid" | "rowgroup" | "cell" |
+        "rowheader" | "menubar" | "application" => "div"
+        _ => ""
+    }
+}
+
+/// Semantic portion of a static HTML container without direct text or media.
+/// Attributes include their leading spaces, as in Rune's ExportNode.
+pub struct HtmlContainer {
+    pub tag: str
+    pub attrs: str
+}
+
+priv fn html_has_words(value: str) -> bool {
+    for c in value.chars() {
+        if !std.text.is_whitespace(c) { return true }
+    }
+    false
+}
+
+priv fn html_attribute(value: str) -> str {
+    value.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;").replace("'","&#39;")
+}
+
+// Rune rune-el/src/el/a11y.rs and rune-runtime-a11y/src/runtime/web/export.rs.
+@derive(Copy, Eq)
+pub enum Current { Page, Step, Location, Date, Time, True }
+
+pub fn Current.as_aria(value: Current) -> str {
+    match value {
+        .Page => "page"
+        .Step => "step"
+        .Location => "location"
+        .Date => "date"
+        .Time => "time"
+        .True => "true"
+    }
+}
+
+/// Pass a Rune role and resolved accessibility metadata for containers or headings.
+/// Controls and links need separate projection.
+pub fn HtmlContainer.project(role: str, key: str = "", label: str = "",
+    list_start: Option<u64> = .None, role_description: str = "", level: u64 = 2,
+    current: Option<Current> = .None, hidden: bool = false) -> Option<HtmlContainer> {
+    let tag = html_container_tag(role)
+    if role == "heading" {
+        let depth = std.num.max(1u64,std.num.min(level,6u64))
+        tag = "h${depth}"
+    }
+    if tag.is_empty() { return .None }
+    let attrs = ""
+    if html_anchor_id(key) { attrs.push(" id=\"${key}\"") }
+    if role == "list" && list_start is .Some(n) {
+        tag = "ol"
+        if n != 1 { attrs.push(" start=\"${n}\"") }
+    }
+    if tag == "div" { attrs.push(" role=\"${role}\"") }
+    if html_has_words(label) { attrs.push(" aria-label=\"${html_attribute(label)}\"") }
+    if !hidden && html_has_words(role_description) {
+        attrs.push(" aria-roledescription=\"${html_attribute(role_description)}\"")
+    }
+    if hidden {
+        attrs.push(" aria-hidden=\"true\"")
+    } else if current is .Some(item) {
+        attrs.push(" aria-current=\"${item.as_aria()}\"")
+    }
+    .Some(HtmlContainer { tag:move tag, attrs:move attrs })
+}
+
+// Rune runtime/web/a11y/tree/mirror.rs and a11y/node/relations.rs.
+// Relation values are already resolved words. Pass only visible help rows.
+pub struct MirrorText {
+    pub label: str = ""
+    pub labelled_by: str = ""
+    pub content: str = ""
+    pub description: Option<str> = .None
+    pub described_by: str = ""
+    pub help: str = ""
+    pub help_cut: bool = false
+}
+
+priv fn mirror_help_words(raw: str) -> str {
+    if !raw.contains("\u{1f}") && !raw.contains("\u{1e}") { return raw.clone() }
+    let out = ""
+    let first = true
+    for row in raw.split("\u{1e}") {
+        if !first { out.push("\n") }
+        first = false
+        let wrote = false
+        for part in row.split("\u{1f}") {
+            if part.is_empty() { continue }
+            if wrote { out.push(" ") }
+            out.push(part)
+            wrote = true
+        }
+    }
+    move out
+}
+
+priv fn mirror_repeats(name: str, words: str) -> bool {
+    let n = name.trim()
+    if n.is_empty() || words.is_empty() { return false }
+    if words.starts_with(n) { return true }
+    if n.starts_with(words) && !std.text.is_alphanumeric(std.text.decode_char_bounded(n,words.len(),n.len()).c) {
+        return true
+    }
+    if n.ends_with(words) {
+        let i = std.text.floor_char_boundary(n,n.len()-words.len()-1)
+        return !std.text.is_alphanumeric(std.text.decode_char_bounded(n,i,n.len()).c)
+    }
+    false
+}
+
+priv fn MirrorText.detail(m: MirrorText, name: str, help_as_name: bool) -> str {
+    // Even a blank explicit description suppresses all fallback sources.
+    if m.description is .Some(value) {
+        if html_has_words(value) { return value.clone() }
+        return ""
+    }
+    if html_has_words(m.described_by) { return m.described_by.clone() }
+    if help_as_name || m.help.is_empty() { return "" }
+    if !m.help.contains("\u{1e}") && m.help.contains("\u{1f}") {
+        let parts = std.text.splitn(m.help,"\u{1f}",2)
+        if parts.len() == 2 && mirror_repeats(name,parts[0].trim()) {
+            let keys = mirror_help_words(parts[1])
+            if html_has_words(keys) { return move keys }
+            return ""
+        }
+    }
+    let words = mirror_help_words(m.help)
+    if !html_has_words(words) || mirror_repeats(name,words.trim()) { return "" }
+    move words
+}
+
+/// Accessible name and description for an exposed, non-secure DOM mirror item.
+pub fn MirrorText.resolve(m: MirrorText) -> (str,str) {
+    let name = ""
+    let from_help = false
+    if html_has_words(m.label) { name = m.label.clone() }
+    else if html_has_words(m.labelled_by) { name = m.labelled_by.clone() }
+    else if html_has_words(m.content) { name = m.content.clone() }
+    else if !m.help_cut {
+        name = mirror_help_words(m.help)
+        from_help = html_has_words(name)
+        if !from_help { name = "" }
+    }
+    let detail = m.detail(name,from_help)
+    (move name,move detail)
+}
+
+// Rune rune-el/src/a11y/roles.rs and runtime/web/a11y/tree/mirror.rs.
+priv fn mirror_ordered_set(parent: str) -> bool {
+    match parent {
+        "feed" | "group" | "list" | "sidebar-list" | "listbox" | "menu" |
+        "menubar" | "radiogroup" | "segmented" | "rowgroup" | "tablist" |
+        "tree" | "treegrid" => true
+        _ => false
+    }
+}
+
+priv fn mirror_ordered_item(role: str, parent: str) -> bool {
+    if role == "row" { return mirror_ordered_set(parent) }
+    match role {
+        "article" | "listitem" | "option" | "menuitem" | "menuitemcheckbox" |
+        "menuitemradio" | "radio" | "segment" | "tab" | "treeitem" => true
+        _ => false
+    }
+}
+
+/// One-based position in the logical set. Unknown totals remain absent on the wire.
+@derive(Copy, Eq)
+pub struct MirrorSetPosition {
+    pub position: u64
+    pub size: Option<u64> = .None
+}
+
+/// Use the logical index and total across mounted and unmounted items.
+pub fn MirrorSetPosition.virtual_item(index: u64, total: u64) -> Option<MirrorSetPosition> {
+    if index >= total { return .None }
+    .Some(MirrorSetPosition { position:index+1, size:.Some(total) })
+}
+
+/// Use the nearest exposed parent role. Explicit positions override virtual ones.
+pub fn MirrorSetPosition.resolve(role: str, parent: str,
+    explicit_position: Option<(u64,u64)> = .None,
+    virtual_position: Option<MirrorSetPosition> = .None) -> Option<MirrorSetPosition> {
+    if !mirror_ordered_item(role,parent) { return .None }
+    if explicit_position is .Some(pair) {
+        let (position,size) = pair
+        return .Some(MirrorSetPosition { position, size:.Some(size) })
+    }
+    virtual_position
+}
+
+/// The DOM mirror and focus proxy both encode unknown set size as -1.
+pub fn MirrorSetPosition.attributes(p: MirrorSetPosition) -> str {
+    let count = if p.size is .Some(n) { "${n}" } else { "-1" }
+    " aria-posinset=\"${p.position}\" aria-setsize=\"${count}\""
+}
+
+// Rune runtime/web/a11y/tree/mirror.rs mirror_node_id_with.
+/// Index only exposed nodes present in the scene. A fresh snapshot drops
+/// stale collisions when a previously mounted literal key disappears.
+pub struct IdKeyCounts {
+    priv counts: Map<str,u64> = Map.new()
+}
+
+pub fn IdKeyCounts.new(keys: [str]) -> IdKeyCounts {
+    let ids = IdKeyCounts {}
+    for key in keys {
+        if !html_anchor_id(key) { continue }
+        let count = ids.counts.get(key) ?? 0u64
+        ids.counts.insert(key.clone(),count+1)
+    }
+    move ids
+}
+
+/// Use the same ID for the target and any resolved ARIA references to it.
+pub fn IdKeyCounts.mirror_node_id(ids: IdKeyCounts, key: str, node: u64) -> Option<str> {
+    if !html_anchor_id(key) { return .None }
+    let count = ids.counts.get(key) ?? 0u64
+    if count < 2 { return .Some(key.clone()) }
+    let base = "${key}--p${node}"
+    let candidate = base.clone()
+    let suffix = 2u64
+    while (ids.counts.get(candidate) ?? 0u64) != 0 {
+        candidate = "${base}-${suffix}"
+        suffix += 1
+    }
+    .Some(move candidate)
+}
+
+/// Resolve aria-controls for an exposed item. Supply its explicit target first,
+/// then portal-owned targets in tree order. Secure subtrees omit this relation.
+/// Rune runtime/web/a11y/tree/mirror/aria.rs uses controls to avoid reparenting.
+pub fn IdKeyCounts.mirror_controls(ids: IdKeyCounts, targets: [(str,u64)], secure: bool) -> Option<str> {
+    if secure || targets.is_empty() { return .None }
+    let tokens = ""
+    let seen: Set<str> = Set.new()
+    for target in targets {
+        if (ids.counts.get(target.0) ?? 0u64) == 0 { continue }
+        let .Some(id) = ids.mirror_node_id(target.0,target.1) else { continue }
+        if !seen.insert(id.clone()) { continue }
+        if !tokens.is_empty() { tokens.push(" ") }
+        tokens.push(id)
+    }
+    if tokens.is_empty() { return .None }
+    .Some(move tokens)
+}

@@ -10,7 +10,11 @@ priv struct PopupScope {
     priv modal: bool
     priv modeless: bool = false
     priv pass_through: bool = false
+    priv exclude_anchor_press: bool = false
+    priv close_on_escape: bool = true
     priv alert: bool = false
+    priv close_disabled: bool = false
+    priv outside_dismiss: Option<bool> = .None
     priv auto_focus: bool = false
     priv grip: Option<DialogGrip> = .None
     priv first: u64 = 0
@@ -18,6 +22,10 @@ priv struct PopupScope {
     priv compact_picker: bool = false
     priv context_target: u64 = 0
     priv context_pointer: bool = false
+    // Rune 4db55851 runtime/input/modal_focus::Opened::PointerMenu
+    // (MIT, Anomaly 2026). The opening cue belongs to the return target.
+    priv pointer_return: u64 = 0
+    priv inner_pointer: u64 = 0
     priv before: u64
     priv after: u64
     priv restore: u64
@@ -73,7 +81,9 @@ priv fn reset_popup(mut f: Frame) {
     f.last_popup = .None
     if f.popup is .Some(layer) {
         f.last_popup_focus = f.focus
-        f.last_popup = .Some(layer)
+        let previous = layer
+        previous.inner_pointer = f.pointer_focus
+        f.last_popup = .Some(previous)
         let inside = layer.modeless && f.focus != 0 && f.staging &&
             f.saved[0].order.find_index({ id => id == f.focus }) is .Some(i) && i >= layer.first
         if !layer.modeless || inside {
@@ -81,6 +91,9 @@ priv fn reset_popup(mut f: Frame) {
             // Restore the trigger's original focus cue even if the menu
             // itself was navigated with a different input device.
             if layer.context_pointer { f.pointer_focus = layer.context_target }
+            else if layer.context_target == 0 && layer.pointer_return != 0 && layer.restore == layer.pointer_return {
+                f.pointer_focus = layer.restore
+            }
             // A typed overlay hands the current focus cue back to its owner.
             // A press on the scrim or a draggable header has no control ID.
             else if (layer.auto_focus || inside) && layer.restore != 0 && f.pointer_focus != 0 &&
@@ -93,13 +106,13 @@ priv fn reset_popup(mut f: Frame) {
 }
 
 // A changed action gets a fresh input identity. Only the surface's focus
-// return follows its named trigger, before the trigger paints its ring.
+// return follows the named target, before that control paints its ring.
 priv fn restore_overlay_key(mut f: Frame, path: str, key: u64) {
     let .Some(old) = f.last_popup else { return }
-    if !(old.modeless || old.auto_focus) || old.restore != old.trigger || f.focus != old.trigger ||
+    if !(old.modeless || old.auto_focus) || old.restore == 0 || f.focus != old.restore ||
         f.focus == key || f.paint_only || f.access.focused { return }
     let original = if f.saved_keys is .Some(keys) { keys.get(path) ?? 0 } else { f.ids.keys.get(path) ?? 0 }
-    if original != old.trigger { return }
+    if original != old.restore { return }
     if f.pointer_focus == f.focus { f.pointer_focus = key }
     f.focus = key
 }
@@ -110,6 +123,21 @@ pub fn Frame.begin_popup(mut f: Frame, trigger: u64, bounds: Rect, initial: u64,
     let layer = PopupScope {
         trigger, parent: f.popup_trigger(), bounds: f.bounds.intersect(bounds), modal, restore: trigger,
         before: scroll_tab(f,f.pending_scrolls,trigger,true), after: scroll_tab(f,f.pending_scrolls,trigger,false)
+    }
+    if !modal {
+        if f.popup is .Some(parent) && !parent.modal && !parent.modeless {
+            layer.pointer_return = parent.pointer_return
+        } else if f.last_popup is .Some(previous) && !previous.modal && !previous.modeless &&
+            (previous.restore == trigger || previous.parent == trigger) {
+            layer.pointer_return = previous.pointer_return
+            // The provisional return is for the background paint only.
+            // A surviving menu keeps its live keyboard or pointer cue.
+            if previous.context_target == 0 && previous.pointer_return != 0 && previous.restore == trigger {
+                f.pointer_focus = previous.inner_pointer
+            }
+        } else if f.pointer_focus == trigger {
+            layer.pointer_return = trigger
+        }
     }
     let parent_focus = f.focus
     f.begin_modal()
@@ -126,7 +154,11 @@ pub fn Frame.begin_popup(mut f: Frame, trigger: u64, bounds: Rect, initial: u64,
             // reset_popup already distinguishes a modeless child's own
             // focus from a live editor in the parent.
             f.focus = if old.modeless { parent_focus }
-                else if old.context_target != 0 { old.context_target } else { old.restore }
+                else if old.context_target != 0 { old.context_target }
+                // A chain carries the root return for full dismissal, but
+                // closing only its top layer must focus the parent row.
+                else if !old.modal && old.restore == trigger { old.trigger }
+                else { old.restore }
         }
     }
 }
@@ -182,13 +214,29 @@ priv fn commit_popup(mut f: Frame, prev_popup: Option<PopupScope>, prev_depth: u
         !f.swallowed.contains(1) { f.swallowed.push(1) }
     let fallback = f.popup is .Some(layer) && layer.auto_focus && !f.order.contains(f.focus)
     let after = 0u64
+    let pointer_fallback = false
     if f.last_popup is .Some(old) && old.trigger != f.popup_trigger() {
+        // With focus return disabled, reset_popup cleared the child's focus.
+        // Retire its pointer cue only once we know the surface really closed.
+        if old.modeless && old.restore == 0 && f.pointer_focus != 0 &&
+            f.pointer_focus == f.last_popup_focus && !f.order.contains(f.pointer_focus) {
+            f.pointer_focus = 0
+        }
         if (!old.modeless && old.restore != 0 || f.focus != 0) && !f.order.contains(f.focus) {
-            if (old.auto_focus || old.modeless) && old.restore == old.trigger && f.popup_trigger() == old.parent {
-                // A missing or disabled return must not arm an unrelated action.
-                if f.pointer_focus == f.focus { f.pointer_focus = 0 }
+            // A drawer can save an opener distinct from its own key.
+            // Rune modal_focus::Return filters the saved target for liveness.
+            let returning = old.modal && old.restore != 0 ||
+                (old.auto_focus || old.modeless) && old.restore == old.trigger
+            if returning && f.popup_trigger() == old.parent {
+                // Losing the opener on the page drops focus. A surviving
+                // outer dialog must still trap focus in its current order.
+                // Rune modal_focus::FocusLost carries keyboard modality
+                // through recovery, even when the previous node vanished.
+                pointer_fallback = f.pointer_focus != 0 && (f.pointer_focus == f.focus ||
+                    f.pointer_focus == f.last_popup_focus || f.pointer_focus == old.trigger)
+                if pointer_fallback { f.pointer_focus = 0 }
                 f.focus = 0
-                fallback = false
+                fallback = f.popup is .Some(parent) && parent.modal
             } else {
                 fallback = true
                 after = old.after
@@ -198,6 +246,7 @@ priv fn commit_popup(mut f: Frame, prev_popup: Option<PopupScope>, prev_depth: u
     if !capture_survives_overlay(f,prev_popup,prev_depth,staged) { f.pressed = 0 }
     if !fallback { return }
     f.focus = if f.order.contains(after) { after } else { next_tab(f,0,false) }
+    if pointer_fallback { f.pointer_focus = f.focus }
     if f.focused {
         for node in mut f.access.entries {
             if node.key == f.focus && (node.state & 2) == 0 {
@@ -226,16 +275,24 @@ priv fn popup_key(f: Frame, e: Event, key: u64) -> bool {
 /// dismissals consume an outside click unless pass-through is enabled.
 pub fn Frame.dismiss_popup(f: Frame, trigger: u64, e: Event) -> bool {
     let .Some(layer) = f.popup else { return false }
-    if layer.trigger != trigger { return false }
+    if layer.trigger != trigger || layer.close_disabled { return false }
     if layer.grip is .Some(g) && g.press.is_some() { return false }
     if e.kind is .Down | .Up {
         if e.kind == .Up && f.dismiss_drag == trigger { return !layer.alert }
-        if layer.alert || popup_contains(f,layer,e.data.x,e.data.y) { return false }
-        if layer.modeless && !layer.pass_through { return e.kind == .Up && layer.outside == .Some(e.data.key) }
+        if !(layer.outside_dismiss ?? !layer.alert) || popup_contains(f,layer,e.data.x,e.data.y) { return false }
+        if layer.modeless {
+            // Rune's scrim handles primary and secondary. The passive
+            // observer also accepts middle, excluding toggle presses.
+            if !layer.pass_through {
+                return (e.data.key == 1 || e.data.key == 2) && e.kind == .Up && layer.outside == .Some(e.data.key)
+            }
+            if e.data.key < 1 || e.data.key > 3 { return false }
+            if layer.exclude_anchor_press && f.hit(e.data.x,e.data.y) == trigger { return false }
+        }
         return e.kind == .Down
     }
     if e.kind == .Blur || e.kind == .Cancel { return !layer.modal }
-    popup_key(f,e,27) || (!layer.modal && !layer.modeless && popup_key(f,e,9))
+    (layer.close_on_escape && popup_key(f,e,27)) || (!layer.modal && !layer.modeless && popup_key(f,e,9))
 }
 
 /// Center and paint a modal surface. Place its children in the returned rect.

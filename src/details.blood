@@ -3,53 +3,207 @@ namespace salty
 // Geometry follows Rune 4db55851, rune-kit-core/containers/{callout,description_list}.
 // MIT copyright 2026 Anomaly, see NOTICE.md.
 
-/// A static note by default. Set alert for urgent updates independently of the ink.
-/// Use a theme color for accent and append a typed close button as a trailing child.
-pub fn callout(name: str, title: str, description: str, theme: WidgetTheme = .{},
-    accent: u32 = 0, move leading: Icon = .{}, alert: bool = false) -> El {
-    let ink = if accent == 0 { theme.text } else { accent }
-    let fill = if accent == 0 { theme.selection } else { mix_color(theme.canvas,ink,0.09) }
-    let edge = if accent == 0 { mix_color(0,theme.track,0.5) } else { mix_color(theme.canvas,ink,0.32) }
-    let note = row().named(name).align(.Start,.Start).gap(10.0).padding(13.0,11.0)
-        .radius(theme.radius).fill(fill).border(edge)
-    note.role = if alert { .Some(.Alert) } else { .Some(.Note) }
-    note.name = if has_name(title) { title.clone() } else { description.clone() }
-    if alert && has_name(title) && has_name(description) { note.value = description.clone() }
-    if leading.present() {
-        let tint = if accent == 0 { theme.muted } else { ink }
-        note.push(el().size(16.0,20.0).center().child(icon(move leading,16.0).color(tint)))
+/// Sets the callout colors and default icon independently of its accessible role.
+@derive(Copy)
+pub enum CalloutVariant { Info, Warning, Danger, Success, Neutral }
+
+/// Choose a rounded card or a square banner with a single bottom border.
+@derive(Copy)
+pub enum CalloutAppearance { Card, Banner }
+
+// Rune tokens/glyphs.rs. The three circular marks share the kit-circle-x contour.
+priv fn callout_icon(variant: CalloutVariant) -> Icon {
+    let ring = "M14.5 8C14.5 11.5899 11.5899 14.5 8 14.5C4.41015 14.5 1.5 11.5899 1.5 8C1.5 4.41015 4.41015 1.5 8 1.5C11.5899 1.5 14.5 4.41015 14.5 8Z"
+    match variant {
+        .Info => kit_glyph("${ring}M8 7.5V11.25M8 4.75V5.25")
+        .Warning => kit_glyph("M8 2.25L14.25 13.5H1.75L8 2.25ZM8 6.5V9.5M8 11.25V11.75")
+        .Danger => kit_glyph("M6 6L10 10M10 6L6 10$ring")
+        .Success => kit_glyph("${ring}M5.25 8.25L7.25 10.5L11 5.75")
+        .Neutral => Icon {}
     }
-    let body = col().grow().gap(4.0)
+}
+
+// The neutral Kit defines state colors in OKLCH, independently of alert urgency.
+priv fn callout_colors(variant: CalloutVariant, theme: WidgetTheme) -> (u32,u32,u32) {
+    if variant is .Neutral { return (theme.text,control_track(theme),card_border(theme)) }
+    let hue: f32 = match variant {
+        .Warning => 80.0, .Danger => 25.0, .Success => 150.0, _ => 256.0
+    }
+    let dark = luminance(theme.surface) < 0.18
+    let (sn,cs) = (hue*(std.f32.TAU/360.0)).sin_cos()
+    (from_oklab(if dark { 0.75 } else { 0.5 },0.15*cs,0.15*sn),
+        from_oklab(if dark { 0.3 } else { 0.95 },0.04*cs,0.04*sn),
+        from_oklab(if dark { 0.4 } else { 0.85 },0.08*cs,0.08*sn))
+}
+
+/// A static note by default. Set alert for urgent updates independently of the ink.
+/// A nonblank accessibility label overrides the title. Body children follow the description.
+/// Info is the default. A custom accent replaces the variant palette and default glyph.
+/// Actions wrap below the body with eight DIP gaps. Use trailing for controls alongside either appearance.
+pub fn callout(name: str, title: str, description: str, theme: WidgetTheme = .{},
+    accent: u32 = 0, move leading: Icon = .{}, alert: bool = false,
+    a11y_label: str = "", description_style: TextStyle = .{}, move children: Vec<El> = [],
+    variant: CalloutVariant = .Info, hide_icon: bool = false,
+    appearance: CalloutAppearance = .Card, move trailing: Option<El> = .None,
+    move custom_leading: Option<El> = .None, move actions: Vec<El> = []) -> El {
+    let (ink,fill,edge) = if accent == 0 { callout_colors(variant,theme) } else {
+        (accent,mix_color(theme.canvas,accent,0.09),mix_color(theme.canvas,accent,0.32))
+    }
+    let line = row().align(.Start,.Start).gap(10.0)
+    if move custom_leading is .Some(item) {
+        line.push(el().named("leading").center().child(el().h(20.0)).child(move item))
+    } else if !hide_icon {
+        if !leading.present() && accent == 0 { leading = callout_icon(variant) }
+        if leading.present() {
+            let tint = if accent == 0 && variant is .Neutral { theme.muted } else { ink }
+            line.push(el().named("icon").size(16.0,20.0).center().child(icon(move leading,16.0).color(tint)))
+        }
+    }
+    let body = col().named("body").grow().gap(4.0)
     if has_name(title) {
-        body.push(paragraph("title",title,.{ color: ink,weight: 500,text: .{ line_height: 20.0 } }))
+        body.push(paragraph("title",title,.{ size: 13.0,color: ink,weight: 500,text: .{ line_height: 20.0 } }))
     }
     if has_name(description) {
-        body.push(paragraph("description",description,.{ text: .{ line_height: 20.0 } }))
+        let style = description_style
+        if style.line_height == 0.0 { style.line_height = 20.0 }
+        if style.size == 0.0 { style.size = 13.0 }
+        if style.color == 0 { style.color = theme.text }
+        body.push(paragraph("description",description,.{ text: style }))
     }
-    note.child(move body)
+    body = body.children(move children)
+    if !actions.is_empty() {
+        // The body gap and the four-point top inset are separate. An actions-only
+        // callout still has its inset without a gap before the first child.
+        body.push(col().child(el().h(4.0))
+            .child(toolbar().named("actions").gap(8.0).children(move actions)))
+    }
+    line.push(move body)
+    if move trailing is .Some(item) {
+        line.push(row().named("trailing").align(.Start,.Center).child(move item))
+    }
+    let note = if appearance is .Banner {
+        col().child(line.padding(12.0,10.0).grow()).child(el().h(1.0).fill(edge))
+    } else {
+        line.padding(13.0,11.0).radius(theme.radius).border(edge)
+    }
+    note.role = if alert { .Some(.Alert) } else { .Some(.Note) }
+    note.name = if has_name(a11y_label) { a11y_label.clone() } else if has_name(title) { title.clone() } else { description.clone() }
+    if alert && (has_name(title) || has_name(a11y_label)) && has_name(description) { note.value = description.clone() }
+    note.named(name).fill(fill)
+}
+
+/// Mixed values for a description list. A custom element keeps its own actions and accessibility.
+pub enum DescriptionValue { Text(str), Mono(str), Custom(El) }
+
+@derive(Copy, Eq)
+pub enum DescriptionSize { Mini, Small, Regular, Large, ExtraLarge }
+
+@derive(Copy)
+priv struct DescriptionMetrics {
+    priv width: f32
+    priv column: f32
+    priv gap: f32
+    priv stack: f32
+    priv divider: f32
+    priv term_size: f32
+    priv term_line: f32
+    priv value_size: f32
+    priv value_line: f32
+}
+
+// Rune 4db55851 description_list.rs list_metrics and neutral.rs Type.
+priv fn description_metrics(size: DescriptionSize, t: WidgetTheme) -> DescriptionMetrics {
+    match size {
+        .Mini => .{ width:88.0,column:8.0,gap:4.0,stack:1.0,divider:3.0,
+            term_size:11.0,term_line:16.0,value_size:11.0,value_line:16.0 }
+        .Small => .{ width:100.0,column:10.0,gap:6.0,stack:1.0,divider:4.0,
+            term_size:t.caption,term_line:16.0,value_size:12.0,value_line:16.0 }
+        .Regular => .{ width:112.0,column:12.0,gap:8.0,stack:2.0,divider:6.0,
+            term_size:t.caption,term_line:16.0,value_size:t.size,value_line:20.0 }
+        .Large => .{ width:132.0,column:14.0,gap:10.0,stack:2.0,divider:8.0,
+            term_size:12.0,term_line:18.0,value_size:14.0,value_line:21.0 }
+        .ExtraLarge => .{ width:152.0,column:16.0,gap:12.0,stack:3.0,divider:10.0,
+            term_size:13.0,term_line:20.0,value_size:14.0,value_line:21.0 }
+    }
+}
+
+priv fn description_text(content: str, mono: bool, m: DescriptionMetrics, start: Alignment) -> El {
+    let style = Style { size:m.value_size,text: .{ line_height:m.value_line,align:start } }
+    if mono {
+        style.text.family = .Mono
+        style.size = std.num.max(10.0,m.value_size-1.0)
+    }
+    let v = View.body("definition",content,style)
+    v.text_role = .Definition
+    measured(move v)
 }
 
 /// A named group with wrapping terms and selectable values. Inline terms take at most half the row.
+/// With dividers each row takes half of the explicit gap on either side, defaulting to six DIPs at Regular.
+/// Label selection is opt-in and follows selectable. Decorative lines do not enter the reading order.
+/// std.f32.MAX selects the size-specific term width or column gap.
+/// RTL mirrors columns and logical text alignment while selection and reading order remain term first.
+/// Mixed entries follow plain items. Use an empty items slice to interleave all value kinds.
 pub fn description_list(name: str, label: str, items: [(str,str)], stacked: bool = false,
-    theme: WidgetTheme = .{}, term_width: f32 = 112.0) -> El {
-    let list = col().named(name).gap(8.0).selectable()
+    theme: WidgetTheme = .{}, term_width: f32 = std.f32.MAX, selectable: bool = true,
+    selectable_labels: bool = false, column_gap: f32 = std.f32.MAX, row_gap: Option<f32> = .None,
+    dividers: bool = false, label_align: Alignment = .Start,
+    move entries: Vec<(str,DescriptionValue)> = [], size: DescriptionSize = .Regular, rtl: bool = false) -> El {
+    let start = if rtl { Alignment.End } else { Alignment.Start }
+    let align = if !rtl { label_align } else {
+        match label_align { .Start => Alignment.End, .End => Alignment.Start, .Center => Alignment.Center }
+    }
+    let m = description_metrics(size,theme)
+    let width = if term_width == std.f32.MAX { m.width } else { positive_size(term_width) }
+    let column = if column_gap == std.f32.MAX { m.column } else { positive_size(column_gap) }
+    let top = positive_size((m.value_line-m.term_line)*0.5)
+    let gap = positive_size(row_gap ?? (if dividers { 2.0*m.divider } else { m.gap }))
+    let list = col().named(name).gap(if dividers { 0.0 } else { gap }).selectable(selectable)
     list.role = .Some(.DescriptionList)
-    list.name = label.clone()
-    for i in 0..items.len() {
-        let t = View.body("term",items[i].0,.{ size: theme.caption,color: theme.muted,
-            text: .{ line_height: 16.0 } })
-        t.text_role = .Term
-        let term = measured(move t).selectable(false)
-        let v = View.body("definition",items[i].1,.{ text: .{ line_height: 20.0 } })
-        v.text_role = .Definition
-        let value = measured(move v)
-        let pair = if stacked {
-            col().gap(2.0).child(move term).child(move value)
-        } else {
-            row().align(.Start,.Start).gap(12.0)
-                .child(col().w_fraction(0.5,0.0,positive_size(term_width)).child(el().h(2.0)).child(move term))
-                .child(value.grow())
+    if has_name(label) { list.name = label.clone() }
+    let count = items.len()+entries.len()
+    for i in 0..count {
+        if dividers && i > 0 {
+            list.push(el().named("divider-$i").h(1.0).fill(control_separator(theme)))
         }
+        let style = Style { size: m.term_size,color: theme.muted,
+            text: .{ line_height: m.term_line,align } }
+        let t = if i < items.len() { View.body("term",items[i].0,style) }
+            else { View.body("term",entries[i-items.len()].0,style) }
+        t.text_role = .Term
+        let term = measured(move t).selectable(selectable && selectable_labels)
+        let value = if i < items.len() {
+            description_text(items[i].1,false,m,start)
+        } else {
+            let entry = std.mem.replace(mut entries[i-items.len()],("",DescriptionValue.Text("")))
+            let (_,content) = move entry
+            match move content {
+                .Text(s) => description_text(s,false,m,start)
+                .Mono(s) => description_text(s,true,m,start)
+                .Custom(child) => {
+                    let wrapper = col().named("definition").align(start,.Start)
+                    wrapper.role = .Some(.Definition)
+                    wrapper.child(move child)
+                }
+            }
+        }
+        let pair = if stacked {
+            col().gap(m.stack).child(move term).child(move value)
+        } else {
+            let labels = col().w_fraction(0.5,0.0,width)
+            if top > 0.0 { labels.push(el().h(top)) }
+            labels.push(move term)
+            if rtl {
+                // Both rows reserve the same fractional track. Painting the term layer
+                // first preserves the semantic sequence and the order of selectable spans.
+                let right = row().align(.Start,.Start).gap(column).child(el().grow()).child(move labels)
+                let left = row().align(.Start,.Start).gap(column).child(value.grow()).child(el().w_fraction(0.5,0.0,width))
+                el().child(move right).child(move left)
+            } else {
+                row().align(.Start,.Start).gap(column).child(move labels).child(value.grow())
+            }
+        }
+        if dividers { pair = pair.padding(0.0,gap*0.5) }
         list.push(pair.named("item-$i"))
     }
     move list

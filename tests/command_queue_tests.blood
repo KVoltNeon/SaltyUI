@@ -455,3 +455,153 @@ test "stable redraws and rejected replacements below an unchanged modeless popov
         assert a.editor.document.text() == "old!"
     }
 }
+
+priv struct StartupProbe {
+    priv calls: u64 = 0
+    priv index: u64 = 0
+    priv time: u64 = 0
+}
+
+impl Application for StartupProbe {
+    fn view(a: StartupProbe, mut f: Frame) {
+        if f.bounds.w < 100.0 {
+            assert !f.show(col().child(text("One").key(77)).child(text("Two").key(77)))
+            return
+        }
+        let _ = f.target(if a.calls == 0 { 10 } else { 20 },f.bounds)
+    }
+
+    fn event(mut a: StartupProbe, e: Event, _f: Frame, mut out: Commands) -> Update {
+        if e.kind == .Ready {
+            a.calls += 1
+            a.index = e.data.key
+            a.time = e.time_ns
+            out.send(.Focus(10))
+        }
+        .Quiet
+    }
+}
+
+test "headless startup opts in once after paint and keeps recorded playback literal" {
+    let bounds = Rect.new(0.0,0.0,160.0,100.0)
+    let tape = Tape.new()
+    tape.record(.{ kind:.Paint,data:.{ width:160.0,height:100.0 },time_ns:70 })
+    let a = StartupProbe {}
+    let _ = tape.run(mut a,7,bounds)
+    assert a.calls == 0
+    tape.record(.{ kind:.Ready,data:.{ key:8 },time_ns:71 })
+    tape.record(.{ kind:.Paint,data:.{ width:320.0,height:200.0 },time_ns:72 })
+    let replay = tape.run(mut a,7,bounds,true)
+    assert a.calls == 1 && a.index == 7 && a.time == 70
+    assert replay.trace[0].focus == 10 && replay.trace[0].update == .Redraw
+    assert replay.effects.items.len() == 1 && replay.frame.order.contains(20)
+    let literal = StartupProbe {}
+    let _ = tape.run(mut literal,7,bounds)
+    assert literal.calls == 1 && literal.index == 8 && literal.time == 71
+}
+
+test "closing before the first headless paint drops startup" {
+    let tape = Tape.new()
+    tape.record(.{ kind:.Close,data:.{} })
+    tape.record(.{ kind:.Paint,data:.{ width:160.0,height:100.0 } })
+    let a = StartupProbe {}
+    let replay = tape.run(mut a,7,Rect.new(0.0,0.0,160.0,100.0),true)
+    assert replay.trace.len() == 1 && replay.trace[0].update == .Close
+    assert a.calls == 0 && replay.effects.items.is_empty()
+}
+
+test "a rejected first paint leaves startup pending for the next commit" {
+    let tape = Tape.new()
+    tape.record(.{ kind:.Paint,data:.{ width:80.0,height:100.0 },time_ns:1 })
+    tape.record(.{ kind:.Paint,data:.{ width:160.0,height:100.0 },time_ns:2 })
+    let a = StartupProbe {}
+    let replay = tape.run(mut a,3,Rect.new(0.0,0.0,80.0,100.0),true)
+    assert a.calls == 1 && a.time == 2 && a.index == 3
+    assert replay.trace[0].update == .Quiet && replay.trace[1].focus == 10
+}
+
+priv struct CloseHandoff {
+    priv defer_close: bool
+    priv destination: u64
+}
+
+impl Application for CloseHandoff {
+    fn view(_a: CloseHandoff, mut f: Frame) {
+        for key in 11..14 { let _ = f.target(key,f.bounds) }
+    }
+
+    fn event(mut a: CloseHandoff, e: Event, f: Frame, mut out: Commands) -> Update {
+        if e.kind != .Close { return .Quiet }
+        out.send(.InWindow { index:a.destination, action:.Focus(12) })
+        out.send(.InWindow { index:f.index, action:.Focus(12) })
+        out.send(.InWindow { index:a.destination, action:.Focus(13) })
+        if a.defer_close { .Veto } else { .Quiet }
+    }
+}
+
+test "closing a source preserves ordered sibling requests and only a veto keeps local effects" {
+    provide { std.sys.Host, Desktop, Graphics, Services } {
+        for veto in [true,false] {
+            let windows = WindowSet { frames: [] }
+            let _ = attach_window(mut windows,0,.{ title:"draft" },0)
+            let destination = attach_window(mut windows,0,.{ title:"library" },0)
+            let a = CloseHandoff { defer_close:veto,destination }
+            for f in mut windows.frames {
+                draw(a,mut f,.{ width:160.0,height:100.0 })
+                assert f.request_focus(11)
+            }
+            let timers = Timers.new()
+            let result = handle(mut a,mut windows,0,.{ kind:.Close,data:.{} },mut timers)
+            assert windows.frames[1].focus == 13
+            if veto {
+                assert result == .Veto && windows.frames[0].focus == 12
+                assert take_ready(mut windows.frames[0],1,true)
+            } else {
+                assert result == .Close && windows.frames[0].focus == 11
+                detach_window(mut windows,0)
+                assert windows.frames[0].index == destination
+                assert take_ready(mut windows.frames[0],1,true)
+            }
+        }
+    }
+}
+
+test "native fallback identifies the surviving window and leaves a same-token timer intact" {
+    provide { std.sys.Host, Desktop, Graphics, Services } {
+        let windows = WindowSet { frames: [] }
+        let _ = attach_window(mut windows,10,.{ title:"closed" },0)
+        let target = attach_window(mut windows,20,.{ title:"covered",width:320,height:200 },0)
+        detach_window(mut windows,0)
+        windows.frames[0].ready_deadline = .Some(0)
+        let timers = Timers.new()
+        timers.set(20,target,0)
+        let .Some(ready) = upcoming(mut timers,mut windows) else { assert false; return }
+        assert ready.kind == .Ready && ready.data.key == target && ready.data.window == 20
+        assert ready.data.width == 320.0 && ready.data.height == 200.0
+        assert !take_ready(mut windows.frames[0],ready.time_ns,true)
+        assert timers.poll(ready.time_ns) is .Some(event) && event.data.key == target && event.kind == .Timeout
+    }
+}
+
+test "native activation resolves the last request after opens and ignores stale ids" {
+    let windows = WindowSet { frames: [] }
+    let source = attach_window(mut windows,21,.{ title:"source" },0)
+    let out = Commands.new()
+    out.focus_window(source)
+    out.focus_window(1)
+    let sibling = attach_window(mut windows,22,.{ title:"sibling" },0)
+    assert activation_target(windows,source,.Quiet,mut out) == .Some(22)
+    assert out.take_focus_window().is_none()
+    out.focus_window(source)
+    assert activation_target(windows,source,.Veto,mut out) == .Some(21)
+    out.focus_window(source)
+    assert activation_target(windows,source,.Close,mut out).is_none()
+    out.focus_window(sibling)
+    assert activation_target(windows,source,.Close,mut out) == .Some(22)
+    out.focus_window(source)
+    out.focus_window(sibling)
+    detach_window(mut windows,1)
+    let _ = attach_window(mut windows,22,.{ title:"replacement" },0)
+    assert activation_target(windows,source,.Quiet,mut out).is_none()
+    assert out.take_focus_window().is_none()
+}

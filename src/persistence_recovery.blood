@@ -1,0 +1,174 @@
+namespace salty
+
+// Rune Host 4db55851 app/saved_state.rs and app/dev_state.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+pub struct SavedState {
+    priv bytes: Vec<u8> = []
+}
+
+pub fn SavedState.max_bytes() -> u64 { 256 * 1024 }
+
+pub fn SavedState.new(move bytes: Vec<u8>) -> Option<SavedState> {
+    if bytes.len() > SavedState.max_bytes() { return .None }
+    .Some(SavedState { bytes: move bytes })
+}
+
+pub fn SavedState.len(s: SavedState) -> u64 { s.bytes.len() }
+pub fn SavedState.is_empty(s: SavedState) -> bool { s.bytes.is_empty() }
+pub fn SavedState.as_bytes(s: SavedState) -> [u8] { s.bytes.view_of() }
+pub fn SavedState.into_bytes(move s: SavedState) -> Vec<u8> { move s.bytes }
+
+/// Result of a window save hook. Empty saves carry no restore payload.
+pub enum SaveOutcome {
+    Empty
+    Bytes(Vec<u8>)
+    Oversized(u64)
+}
+
+pub fn finalize_save_bytes(move bytes: Vec<u8>) -> SaveOutcome {
+    if bytes.is_empty() { return .Empty }
+    if bytes.len() > SavedState.max_bytes() { return .Oversized(bytes.len()) }
+    .Bytes(move bytes)
+}
+
+/// Decoded startup data supplied by the host. Raw root payloads use the "main" key.
+pub struct SavedBundle {
+    pub visible_stack: Vec<str> = []
+    pub entries: Vec<(str,Vec<u8>)> = []
+    pub raw_root: bool = false
+}
+
+pub fn SavedBundle.is_empty(bundle: SavedBundle) -> bool {
+    bundle.visible_stack.is_empty() && bundle.entries.is_empty()
+}
+
+// Enforce the decoded RNSS0001 structure before exposing any entry. The
+// 44-byte header and both little-endian counts share the 256 KiB cap.
+// Raw root saves occupy the full budget without envelope overhead.
+priv fn valid_staged_bundle(bundle: SavedBundle) -> bool {
+    if bundle.raw_root {
+        return bundle.visible_stack.is_empty() && bundle.entries.len() == 1 &&
+            bundle.entries[0].0 == "main" && !bundle.entries[0].1.is_empty() &&
+            bundle.entries[0].1.len() <= SavedState.max_bytes()
+    }
+    if bundle.is_empty() || bundle.visible_stack.len() > 64 || bundle.entries.len() > 64 { return false }
+    let total = 52u64
+    for key in bundle.visible_stack {
+        if key.is_empty() || key.len() > 256 { return false }
+        total += 4+key.len()
+    }
+    for entry in bundle.entries {
+        if entry.0.is_empty() || entry.0.len() > 256 || entry.1.is_empty() { return false }
+        if entry.1.len() > SavedState.max_bytes() { return false }
+        total += 8+entry.0.len()+entry.1.len()
+    }
+    total <= SavedState.max_bytes()
+}
+
+/// Replace the UI thread's decoded startup slot. An absent or rejected
+/// snapshot clears stale bytes even if an earlier startup never consumed them.
+pub fn stage_pending_bundle(mut pending: Option<SavedBundle>, move decoded: Option<SavedBundle>) -> bool {
+    let valid = decoded is .Some(bundle) && valid_staged_bundle(bundle)
+    if valid {
+        pending = move decoded
+        return true
+    }
+    pending = .None
+    false
+}
+
+// Window construction inspects an owned copy without consuming other windows.
+pub fn SavedBundle.peek_pending_key_bytes(bundle: SavedBundle, key: str) -> Option<SavedState> {
+    if !valid_staged_bundle(bundle) { return .None }
+    for entry in bundle.entries {
+        if entry.0 == key {
+            return SavedState.new(entry.1.clone())
+        }
+    }
+    .None
+}
+
+// Android restores each window once. Ordered removal preserves the first
+// match when repeated keys occur, including repeated pages in a stack.
+pub fn SavedBundle.take_entry(mut bundle: SavedBundle, key: str) -> Option<SavedState> {
+    if !valid_staged_bundle(bundle) { return .None }
+    for i in 0..bundle.entries.len() {
+        if bundle.entries[i].0 != key { continue }
+        let .Some(pair) = bundle.entries.try_remove(i) else { return .None }
+        return SavedState.new(move pair.1)
+    }
+    .None
+}
+
+pub fn SavedBundle.take_root_bytes(mut bundle: SavedBundle) -> Option<SavedState> {
+    bundle.take_entry("main")
+}
+
+// One buffer per window. Explicit initialization replaces any pending state,
+// while invalid runtime events leave an earlier pending restore intact.
+pub struct SavedStateBuffer {
+    priv initial: Option<SavedState> = .None
+    priv from_staged: bool = false
+}
+
+pub fn SavedStateBuffer.with_staged_root(bundle: SavedBundle) -> SavedStateBuffer {
+    let root = bundle.peek_pending_key_bytes("main")
+    let staged = root.is_some()
+    .{ initial:move root,from_staged:staged }
+}
+
+pub fn SavedStateBuffer.rebind_staged_key(mut b: SavedStateBuffer, bundle: SavedBundle, key: str) {
+    if b.from_staged { b.initial = bundle.peek_pending_key_bytes(key) }
+}
+
+pub fn SavedStateBuffer.clear_staged_initial(mut b: SavedStateBuffer) {
+    if b.from_staged {
+        b.initial = .None
+        b.from_staged = false
+    }
+}
+
+// The host owns one pending slot per UI thread. Explicit bytes leave the slot
+// untouched. A staged preview yields to a newer root on startup.
+pub fn SavedStateBuffer.resolve_startup_bytes(mut b: SavedStateBuffer,
+    mut pending: Option<SavedBundle>) -> Option<SavedState> {
+    let staged = b.from_staged
+    let initial = b.take_initial()
+    if !staged && initial.is_some() { return move initial }
+    if pending.take() is .Some(bundle) {
+        let root = bundle.take_root_bytes()
+        if root.is_some() { return move root }
+    }
+    move initial
+}
+
+pub fn SavedStateBuffer.set_initial(mut b: SavedStateBuffer, move bytes: Vec<u8>) {
+    b.from_staged = false
+    b.initial = if bytes.is_empty() { .None } else { SavedState.new(move bytes) }
+}
+
+pub fn SavedStateBuffer.take_initial(mut b: SavedStateBuffer) -> Option<SavedState> {
+    b.from_staged = false
+    b.initial.take()
+}
+
+// True means the caller should deliver bytes directly to its restore hook.
+pub fn SavedStateBuffer.prepare_restore(mut b: SavedStateBuffer, has_restore: bool, bytes: [u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > SavedState.max_bytes() { return false }
+    if has_restore { return true }
+    let copy: Vec<u8> = []
+    copy.push_bytes(bytes)
+    b.set_initial(move copy)
+    false
+}
+
+// Browser dev snapshots use a separate 4 MiB encoded budget.
+pub fn encode_dev_state_payload(bytes: [u8]) -> Option<str> {
+    if bytes.len() > 3 * 1024 * 1024 { return .None }
+    .Some(std.enc.base64_str(bytes,.Standard))
+}
+
+pub fn decode_dev_state_payload(encoded: str) -> Option<Vec<u8>> {
+    if encoded.len() > 4 * 1024 * 1024 || encoded.len() % 4 != 0 { return .None }
+    try std.enc.base64_decode_vec(encoded,.Standard)
+}

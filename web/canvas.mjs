@@ -158,7 +158,7 @@ export function paintPremium(context, kind, x, y, w, h, bytes, a, b, radius, wid
 // memory view for every call, including after a possible WebAssembly memory.grow.
 export async function createHost(bytes, context, publish) {
     const layers = [];
-    let runtime, state = 0, width = 0, height = 0, scale = 1;
+    let runtime, pendingNodes, state = 0, width = 0, height = 0, scale = 1;
     const slice = (ptr, len) => new Uint8Array(runtime.memory.buffer, ptr >>> 0, len >>> 0);
     const read = (ptr, len) => utf8.decode(slice(ptr, len));
     function clip(_window, x, y, w, h) {
@@ -303,7 +303,9 @@ export async function createHost(bytes, context, publish) {
                     label: strings[i * 2], value: strings[i * 2 + 1]
                 });
             }
-            publish(nodes);
+            // Publishing DOM changes can synchronously dispatch focus events.
+            // Wait until the outer WASM call commits its opaque state word.
+            pendingNodes = nodes;
             return 1;
         }
     };
@@ -312,9 +314,13 @@ export async function createHost(bytes, context, publish) {
     runtime.__wasm_call_ctors?.();
     function step(kind, key = 0, modifiers = 0, x = 0, y = 0) {
         if (!(width > 0 && height > 0)) return;
+        pendingNodes = undefined;
         const next = runtime.sui_web_step(state, kind, key, modifiers, x, y, width, height, scale);
         if (next === -1) throw new Error("BLOOD rejected the frame");
         state = next;
+        const nodes = pendingNodes;
+        pendingNodes = undefined;
+        if (nodes) publish(nodes);
     }
     return {
         step,
@@ -326,4 +332,158 @@ export async function createHost(bytes, context, publish) {
         },
         memoryBytes() { return runtime.memory.buffer.byteLength; }
     };
+}
+
+// Watch the canvas in its own window, including CSS-only layout and monitor changes.
+export function observeCanvasSize(canvas, host) {
+    const win = canvas.ownerDocument.defaultView;
+    let query, last, detached = false;
+    function resize(entry) {
+        if (detached) return;
+        const { width, height } = entry?.contentRect ?? canvas.getBoundingClientRect();
+        const scale = win.devicePixelRatio || 1;
+        const pixels = entry?.devicePixelContentBoxSize?.[0];
+        const w = pixels?.inlineSize ?? Math.round(width * scale);
+        const h = pixels?.blockSize ?? Math.round(height * scale);
+        if (last?.width === width && last.height === height && last.scale === scale &&
+            canvas.width === w && canvas.height === h) return;
+        last = { width, height, scale };
+        if (canvas.width !== w) canvas.width = w;
+        if (canvas.height !== h) canvas.height = h;
+        host.resize(width, height, scale);
+    }
+    function watchScale() {
+        query?.removeEventListener?.("change", watchScale);
+        if (detached) return;
+        query = win.matchMedia?.(`(resolution: ${win.devicePixelRatio || 1}dppx)`);
+        query?.addEventListener?.("change", watchScale);
+        resize();
+    }
+    const observer = win.ResizeObserver && new win.ResizeObserver(entries => resize(entries.at(-1)));
+    try {
+        observer?.observe(canvas, { box: "device-pixel-content-box" });
+    } catch {
+        observer.observe(canvas);
+    }
+    win.addEventListener("resize", resize);
+    watchScale();
+    return () => {
+        detached = true;
+        observer?.disconnect();
+        query?.removeEventListener?.("change", watchScale);
+        win.removeEventListener("resize", resize);
+    };
+}
+
+// Coalesced samples may lack valid offsetX/Y. Use one padding-box origin per event.
+function dispatchPointer(canvas, host, kind, event, modifiers) {
+    const rect = canvas.getBoundingClientRect();
+    const left = rect.left + canvas.clientLeft;
+    const top = rect.top + canvas.clientTop;
+    const key = event.button === 0 ? 1 : 2;
+    const samples = kind === 5 && event.button === -1 && event.getCoalescedEvents?.();
+    if (samples?.length) {
+        for (const sample of samples) {
+            host.step(kind, key, modifiers, sample.clientX - left, sample.clientY - top);
+        }
+    } else {
+        host.step(kind, key, modifiers, event.clientX - left, event.clientY - top);
+    }
+}
+
+// Lights has one pressed slot. Primary pointers of different device types can overlap.
+export function bindPointer(canvas, host, modifiers, focus) {
+    let active;
+    canvas.onpointerdown = e => {
+        if (!e.isPrimary || e.button !== 0 || active !== undefined) return;
+        e.preventDefault();
+        focus(e);
+        active = e.pointerId;
+        try { canvas.setPointerCapture(active); } catch {}
+        dispatchPointer(canvas, host, 3, e, modifiers(e));
+    };
+    canvas.onpointermove = e => {
+        if (!e.isPrimary || (active !== undefined && active !== e.pointerId)) return;
+        if (e.pointerType === "touch" && active === undefined) return;
+        dispatchPointer(canvas, host, 5, e, modifiers(e));
+    };
+    canvas.onpointerup = e => {
+        if (e.pointerId !== active || e.button !== 0) return;
+        active = undefined;
+        // A touch release includes Leave in the same BLOOD turn.
+        dispatchPointer(canvas, host, e.pointerType === "touch" ? 0x10004 : 4, e, modifiers(e));
+    };
+    canvas.onpointercancel = canvas.onlostpointercapture = e => {
+        if (e.pointerId !== active) return;
+        active = undefined;
+        dispatchPointer(canvas, host, 16, e, modifiers(e));
+    };
+    canvas.onpointerleave = e => {
+        if (!e.isPrimary || (active !== undefined && active !== e.pointerId)) return;
+        if (active !== undefined && !canvas.hasPointerCapture?.(active)) canvas.onpointercancel(e);
+        host.step(17);
+    };
+    function release() {
+        if (active === undefined) return false;
+        const id = active;
+        active = undefined;
+        if (canvas.hasPointerCapture?.(id)) canvas.releasePointerCapture(id);
+        return true;
+    }
+    return {
+        release,
+        detach() {
+            release();
+            canvas.onpointerdown = canvas.onpointermove = canvas.onpointerup = null;
+            canvas.onpointercancel = canvas.onlostpointercapture = canvas.onpointerleave = null;
+        }
+    };
+}
+
+// A window blur need not move DOM focus. Restore only the control that still owns it.
+export function bindFocus(control, host, pointer, key, dispose) {
+    const doc = control.ownerDocument;
+    const win = doc.defaultView;
+    let focused = false, suspended = false;
+    function gain() {
+        if (focused || suspended || doc.hidden || doc.activeElement !== control || !key()) return;
+        focused = true;
+        host.step(10, Number(key()));
+    }
+    function lose() {
+        if (!pointer.release() && !focused) return;
+        focused = false;
+        host.step(11);
+    }
+    function visibility() {
+        if (suspended) return;
+        if (doc.hidden) lose();
+        else if (doc.hasFocus()) gain();
+    }
+    function show(event) {
+        if (!event.persisted) return;
+        suspended = false;
+        visibility();
+    }
+    function hide(event) {
+        suspended = true;
+        lose();
+        if (event.persisted) return;
+        win.removeEventListener("blur", lose);
+        win.removeEventListener("focus", gain);
+        win.removeEventListener("pagehide", hide);
+        win.removeEventListener("pageshow", show);
+        doc.removeEventListener("visibilitychange", visibility);
+        control.onfocus = control.onblur = null;
+        pointer.detach();
+        dispose();
+    }
+    control.onfocus = gain;
+    control.onblur = lose;
+    win.addEventListener("blur", lose);
+    win.addEventListener("focus", gain);
+    win.addEventListener("pagehide", hide);
+    win.addEventListener("pageshow", show);
+    doc.addEventListener("visibilitychange", visibility);
+    gain();
 }

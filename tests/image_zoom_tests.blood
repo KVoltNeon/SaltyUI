@@ -1,0 +1,329 @@
+namespace salty
+
+// Adapted from Rune Kit 4db55851, image_zoom/engine_tests.rs (reduced motion).
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+test "image zoom measures the preview body and anchors actual size, pan and fit" {
+    let z = ImageZoom.new()
+    z.set_reduced_motion(true)
+    assert z.scale() == 1.0 && z.min_scale() == 1.0 && z.max_scale() == 1.0
+    assert !z.can_zoom_in() && !z.can_zoom_out()
+    assert z.offset().x == 0.0 && z.offset().y == 0.0
+    let (body,fitted) = z.measure(.{ x:800.0,y:600.0 },.{ x:1600.0,y:1200.0 },56.0)
+    assert body == Rect.new(24.0,56.0,752.0,488.0)
+    assert (fitted.x-618.66667).abs() < 0.001 && (fitted.y-464.0).abs() < 0.001
+    assert z.can_zoom_in() && !z.can_zoom_out()
+    let base = z.image_base_rect(body,fitted)
+    assert (base.x-(body.w-fitted.x)*0.5).abs() < 0.001 && (base.y-12.0).abs() < 0.001
+    assert base.w == fitted.x && base.h == fitted.y
+    let center = Point { x:376.0,y:244.0 }
+    assert z.hits_image(center) && !z.hits_image(.{ x:0.0,y:0.0 })
+    z.actual_size()
+    assert z.level() == 100 && z.zoomed() && z.can_zoom_in() && z.can_zoom_out()
+    z.pan_by(.{ x:10000.0,y:-10000.0 })
+    let off = z.offset()
+    assert (off.x-424.0).abs() < 0.01 && (off.y+356.0).abs() < 0.01
+    z.pan_by(.{ x:std.f32.NAN,y:10.0 })
+    z.pan_by(.{ x:-10.0,y:-std.f32.INFINITY })
+    assert z.offset().x == off.x && z.offset().y == off.y
+    z.zoom_at(10000.0,center)
+    assert z.scale() == z.max_scale() && !z.can_zoom_in() && z.can_zoom_out()
+    z.zoom_at(0.1,center)
+    assert z.scale() == 1.0 && z.offset().x == 0.0 && z.offset().y == 0.0
+    z.zoom_at(std.f32.NAN,center)
+    z.zoom_at(2.0,.{ x:std.f32.NAN,y:244.0 })
+    assert z.scale() == 1.0
+    z.zoom_at(3.0,.{ x:456.0,y:204.0 })
+    assert z.scale() == 3.0 && z.offset().x == -160.0 && z.offset().y == 80.0
+    z.fit()
+    assert z.scale() == 1.0 && z.offset().x == 0.0 && z.offset().y == 0.0
+}
+
+test "image zoom remeasures and clamps the camera when fit grows from five to one hundred percent" {
+    let z = ImageZoom.new()
+    z.set_reduced_motion(true)
+    let small = Point { x:140.0,y:124.0 }
+    let large = Point { x:2200.0,y:2200.0 }
+    let natural = Point { x:2000.0,y:2000.0 }
+    let center = Point { x:62.0,y:62.0 }
+    let _ = z.measure(small,natural,0.0)
+    z.zoom_at(20.0,center)
+    assert z.scale() == 20.0
+    let _ = z.measure(large,natural,0.0)
+    assert z.max_scale() == 8.0 && z.scale() == 8.0 && !z.can_zoom_in() && z.can_zoom_out()
+    z.zoom_out()
+    assert z.scale() < 7.0
+    let _ = z.measure(small,natural,0.0)
+    z.zoom_at(1000.0,center)
+    z.pan_by(.{ x:10000.0,y:-10000.0 })
+    assert z.offset().x > 7900.0 && z.offset().y < -7900.0
+    let _ = z.measure(large,natural,0.0)
+    assert z.scale() == 8.0 && z.offset().x == 6936.0 && z.offset().y == -6900.0
+}
+
+test "image zoom preserves tiny positive fit ratios for actual size" {
+    let z = ImageZoom.new()
+    z.set_reduced_motion(true)
+    let _ = z.measure(.{ x:800.0,y:600.0 },.{ x:10000000000.0,y:10000000000.0 },56.0)
+    z.actual_size()
+    assert z.scale().is_finite() && z.scale() <= z.max_scale() && z.level() == 100
+}
+
+test "image zoom inset bias fades continuously and allows edge to edge pan" {
+    let z = ImageZoom.new()
+    z.set_reduced_motion(true)
+    let pane = Point { x:600.0,y:500.0 }
+    let (body,fitted) = z.measure_in(pane,(12.0,16.0,80.0,40.0),.{ x:1600.0,y:1200.0 })
+    assert body == Rect.new(0.0,0.0,600.0,500.0)
+    assert (fitted.x-544.0).abs() < 0.001 && (fitted.y-408.0).abs() < 0.001
+    let base = z.image_base_rect(body,fitted)
+    let off = z.offset()
+    assert off.x == 12.0 && off.y == -34.0
+    assert (base.x+off.x-40.0).abs() < 0.001 && (base.y+off.y-12.0).abs() < 0.001
+    assert z.hits_image(.{ x:45.0,y:18.0 }) && !z.hits_image(.{ x:300.0,y:460.0 })
+    let prev = off.y
+    for step in 1..31 {
+        let scale = 1.0+step.to_f32()*0.02
+        z.zoom_at(scale,body.center())
+        let y = z.offset().y
+        assert (y-prev).abs() < 10.0
+        let h = fitted.y*scale
+        if h <= pane.y {
+            let top = (pane.y-h)*0.5+y
+            assert top >= -0.001 && top+h <= pane.y+0.001
+        }
+        prev = y
+    }
+    z.zoom_at(3.0,body.center())
+    z.pan_by(.{ x:10000.0,y:10000.0 })
+    let rect = z.image_base_rect(body,fitted)
+    assert (rect.x+z.offset().x).abs() < 0.01 && (rect.y+z.offset().y).abs() < 0.01
+    z.pan_by(.{ x:-20000.0,y:-20000.0 })
+    assert (rect.x+z.offset().x+rect.w-pane.x).abs() < 0.01
+    assert (rect.y+z.offset().y+rect.h-pane.y).abs() < 0.01
+}
+
+test "image zoom consumes invalid wheel and magnify input without moving" {
+    let z = ImageZoom.new()
+    z.set_reduced_motion(true)
+    let _ = z.measure(.{ x:800.0,y:600.0 },.{ x:1600.0,y:1200.0 },56.0)
+    let center = Point { x:376.0,y:244.0 }
+    z.zoom_at(2.0,center)
+    z.pan_by(.{ x:30.0,y:-20.0 })
+    for bad in [std.f32.NAN,std.f32.INFINITY,-std.f32.INFINITY] {
+        let at = Point { x:bad,y:244.0 }
+        assert z.wheel(center,.{ x:bad,y:10.0 })
+        assert z.wheel(center,.{ x:10.0,y:bad })
+        assert z.wheel(center,.{ x:0.0,y:bad },2)
+        assert z.wheel(at,.{ x:0.0,y:10.0 },2)
+        assert z.wheel(.{ x:376.0,y:bad },.{ x:0.0,y:10.0 },2)
+        assert z.magnify(center,bad) && z.magnify(center,bad,true)
+        assert z.magnify(at,0.2)
+        assert z.magnify(.{ x:376.0,y:bad },0.2)
+        assert z.scale() == 2.0 && z.offset().x == 30.0 && z.offset().y == -20.0
+    }
+    z.fit()
+    assert z.magnify(center,0.5) && (z.scale()-1.3498588).abs() < 0.001
+    assert z.wheel(center,.{ x:25.0,y:-15.0 })
+    assert z.offset().x == 25.0 && z.offset().y == -15.0
+    assert z.wheel(center,.{ x:0.0,y:-40.0 },2) && (z.scale()-1.0).abs() < 0.001
+    z.reset()
+    assert z.scale() == 1.0 && !z.can_zoom_in() && z.level() == 0
+}
+
+test "preview fits before dismissal and pane yields Escape at fit" {
+    let z = ImageZoom.new()
+    z.set_reduced_motion(true)
+    let _ = z.measure(.{ x:800.0,y:600.0 },.{ x:1600.0,y:1200.0 },56.0)
+    let esc = Event { kind:.KeyDown,data:.{ key:27 } }
+    assert !z.pane_key(esc)
+    assert !z.pane_key(.{ kind:.KeyDown,data:.{ key:187 } })
+    assert !z.pane_key(.{ kind:.KeyDown,data:.{ key:187,modifiers:6 } })
+    assert z.pane_key(.{ kind:.KeyDown,data:.{ key:187,modifiers:2 } })
+    assert z.owns_escape() && z.pane_key(esc)
+    assert !z.zoomed() && !z.pane_key(esc)
+    let .Some(close) = z.key(esc) else { assert false; return }
+    assert close
+    z.actual_size()
+    assert z.pane_key(.{ kind:.KeyDown,data:.{ key:48 } }) && !z.zoomed()
+}
+
+test "preview backdrop click, double click detail and interrupted pan" {
+    let z = ImageZoom.new()
+    z.set_reduced_motion(true)
+    let _ = z.measure_in(.{ x:320.0,y:200.0 },(0.0,0.0,0.0,0.0),.{ x:640.0,y:200.0 })
+    assert !z.press(.{ kind:.Down,data:.{ key:1,x:10.0,y:10.0 } },true)
+    assert z.press(.{ kind:.Up,data:.{ key:1,x:10.0,y:10.0 } },true)
+    z.press_pane(.{ kind:.Down,data:.{ key:1,x:120.0,y:100.0 } })
+    z.press_pane(.{ kind:.Up,data:.{ key:1,x:120.0,y:100.0 } },2)
+    assert z.level() == 100 && z.offset().x == 40.0
+    z.press_pane(.{ kind:.Down,data:.{ key:1,x:120.0,y:100.0 } })
+    assert z.dragging()
+    z.press_pane(.{ kind:.Move,data:.{ x:std.f32.NAN,y:100.0 } })
+    z.press_pane(.{ kind:.Move,data:.{ x:130.0,y:100.0 } })
+    assert z.offset().x == 50.0
+    z.press_pane(.{ kind:.Cancel,data:.{} })
+    assert !z.dragging() && z.offset().x == 50.0
+    z.press_pane(.{ kind:.Down,data:.{ key:1,x:130.0,y:100.0 } })
+    z.press_pane(.{ kind:.Up,data:.{ key:1,x:std.f32.NAN,y:100.0 } },2)
+    assert !z.dragging() && z.zoomed()
+}
+
+test "fitting during a zoomed backdrop pan disarms dismissal" {
+    let z = ImageZoom.new()
+    z.set_reduced_motion(true)
+    let _ = z.measure_in(.{ x:960.0,y:600.0 },(0.0,0.0,0.0,0.0),.{ x:300.0,y:100.0 })
+    z.zoom_in()
+    assert !z.press(.{ kind:.Down,data:.{ key:1,x:15.0,y:20.0 } },true)
+    assert z.dragging()
+    z.fit()
+    assert !z.dragging()
+    assert !z.press(.{ kind:.Up,data:.{ key:1,x:15.0,y:20.0 } },true)
+}
+
+test "preview layout ignores jitter and survives switching images" {
+    let z = ImageZoom.new()
+    z.set_reduced_motion(true)
+    assert !z.observe_layout(Rect.new(0.0,0.0,0.0,400.0))
+    assert !z.observe_layout(Rect.new(0.0,0.0,400.0,std.f32.NAN))
+    assert z.measured_size().is_none()
+    assert z.observe_layout(Rect.new(10.0,20.0,640.0,480.0))
+    assert !z.observe_layout(Rect.new(50.0,90.0,640.5,479.5))
+    assert z.observe_layout(Rect.new(50.0,90.0,640.75,480.0))
+    assert z.observe_layout(Rect.new(50.0,90.0,720.0,500.0))
+    let .Some(window) = z.measured_size() else { assert false; return }
+    let _ = z.measure(window,.{ x:1600.0,y:1200.0 },56.0)
+    z.zoom_in()
+    assert z.zoomed()
+    z.reset()
+    let .Some(size) = z.measured_size() else { assert false; return }
+    assert size.x == 720.0 && size.y == 500.0 && !z.zoomed()
+}
+
+test "fitted pane yields mouse scrolling but retains touch and command zoom" {
+    let z = ImageZoom.new()
+    z.set_reduced_motion(true)
+    let _ = z.measure_in(.{ x:320.0,y:240.0 },(0.0,0.0,0.0,0.0),.{ x:640.0,y:480.0 })
+    let center = Point { x:160.0,y:120.0 }
+    let delta = Point { x:0.0,y:20.0 }
+    assert !z.pane_wheel(center,delta)
+    assert !z.pane_wheel(center,delta,6)
+    assert z.pane_wheel(center,delta,0,true) && !z.zoomed()
+    assert z.pane_wheel(center,delta,2) && z.zoomed()
+    assert z.pane_wheel(center,delta) && z.offset().y == 20.0
+    z.fit()
+    assert !z.pane_wheel(center,delta) && z.wheel(center,delta)
+}
+
+test "preview retargets from the destination and Escape bubbles during the return" {
+    let z = ImageZoom.new()
+    let _ = z.measure_in(.{ x:320.0,y:240.0 },(0.0,0.0,0.0,0.0),.{ x:640.0,y:480.0 })
+    assert !z.poll(0.0)
+    z.zoom_in(1.0)
+    assert z.gliding() && z.owns_escape() && !z.zoomed()
+    assert !z.poll(std.f64.NAN) && z.gliding()
+    z.zoom_in(1.01)
+    assert z.poll(1.05)
+    // At t=0.05 the critically damped step toward 2x has covered about 28%.
+    assert z.scale() > 1.27 && z.scale() < 1.30
+    let before = z.scale()
+    let esc = Event { kind:.KeyDown,data:.{ key:27 },time_ns:1050000000 }
+    assert z.pane_key(esc) && !z.owns_escape() && z.zoomed()
+    assert !z.pane_key(esc)
+    assert z.poll(1.051) && z.scale() > before
+    for i in 1..61 {
+        let _ = z.poll(1.051+i.to_f64()/60.0)
+    }
+    assert !z.gliding() && !z.poll(3.0) && z.scale() == 1.0
+}
+
+test "preview double click holds the anchor and direct pan takes over mid flight" {
+    let z = ImageZoom.new()
+    let _ = z.measure_in(.{ x:320.0,y:240.0 },(0.0,0.0,0.0,0.0),.{ x:640.0,y:480.0 })
+    z.press_pane(.{ kind:.Down,data:.{ key:1,x:120.0,y:100.0 } })
+    z.press_pane(.{ kind:.Up,data:.{ key:1,x:120.0,y:100.0 } },2)
+    assert z.gliding() && z.poll(0.05)
+    assert (z.offset().x-40.0*(z.scale()-1.0)).abs() < 0.001
+    assert (z.offset().y-20.0*(z.scale()-1.0)).abs() < 0.001
+    let x = z.offset().x
+    z.pan_by(.{ x:5.0,y:0.0 })
+    assert !z.gliding() && !z.poll(0.1)
+    assert (z.offset().x-x-5.0).abs() < 0.001
+    z.set_reduced_motion(true)
+    z.fit()
+    assert !z.gliding() && z.scale() == 1.0
+}
+
+test "preview reclamps an in flight actual size destination on resize" {
+    let z = ImageZoom.new()
+    let _ = z.measure_in(.{ x:100.0,y:100.0 },(0.0,0.0,0.0,0.0),.{ x:2000.0,y:2000.0 })
+    z.actual_size()
+    assert z.poll(1.0)
+    assert z.scale() > 12.0 && z.scale() < 14.0
+    let _ = z.measure_in(.{ x:2000.0,y:2000.0 },(0.0,0.0,0.0,0.0),.{ x:2000.0,y:2000.0 })
+    assert z.scale() == 8.0 && !z.can_zoom_in()
+    assert z.poll(1.01) && !z.gliding()
+}
+
+// Adapted from Rune Kit image_zoom/stage_tests.rs, 4db55851.
+test "stage uses the fitted footprint for letterbox pan bounds" {
+    let z = StageZoom.new()
+    let base = z.measure(.{ x:400.0,y:300.0 },.{ x:1600.0,y:1200.0 })
+    assert (base.x-32.0).abs() < 0.001 && (base.y-24.0).abs() < 0.001
+    assert z.rect() == base && z.level() == 21 && z.can_zoom_out()
+    z.zoom_in()
+    assert z.scale() == 1.25
+    z.zoom_out()
+    assert z.scale() == 1.0
+    z.actual_size()
+    assert z.level() == 100 && z.zoomed()
+    z.pan_by(.{ x:5000.0,y:-5000.0 })
+    assert (z.offset().x-632.0).abs() < 0.01 && (z.offset().y+474.0).abs() < 0.01
+    assert (z.rect().x-32.0).abs() < 0.01
+    z.fit()
+    assert z.offset().x == 0.0 && z.offset().y == 0.0 && z.rect() == base
+}
+
+test "stage permits shrinking grown images and retains one to one at tiny fit" {
+    let z = StageZoom.new()
+    let size = Point { x:400.0,y:300.0 }
+    let fixed = z.measure(size,.{ x:100.0,y:100.0 })
+    assert fixed == Rect.new(150.0,100.0,100.0,100.0)
+    let grown = z.measure(size,.{ x:100.0,y:100.0 },true)
+    assert (grown.w-252.0).abs() < 0.001 && (grown.x-74.0).abs() < 0.001
+    z.actual_size()
+    assert z.level() == 100 && z.scale() < 1.0
+    let _ = z.measure(size,.{ x:10000000000.0,y:10000000000.0 })
+    z.actual_size()
+    assert z.level() == 100 && !z.can_zoom_in() && z.scale().is_finite()
+    assert (z.rect().w/10000000000.0-1.0).abs() < 0.00001
+}
+
+test "stage touch ownership and click suppression survive captured pan" {
+    let z = StageZoom.new()
+    let _ = z.measure(.{ x:368.0,y:288.0 },.{ x:640.0,y:480.0 })
+    let at = Point { x:184.0,y:144.0 }
+    let delta = Point { x:10.0,y:20.0 }
+    assert !z.wheel(at,delta) && z.wheel(at,delta,0,true)
+    let down = Event { kind:.Down,data:.{ key:1,x:184.0,y:144.0 } }
+    let up = Event { kind:.Up,data:.{ key:1,x:184.0,y:144.0 } }
+    z.drag(down)
+    z.drag(up)
+    assert z.scale() == 2.0 && !z.panning()
+    z.drag(down)
+    assert z.panning()
+    z.drag(.{ kind:.Move,data:.{ x:186.0,y:144.0 } })
+    assert z.offset().x == 0.0
+    z.drag(.{ kind:.Move,data:.{ x:187.0,y:144.0 } })
+    z.drag(.{ kind:.Move,data:.{ x:188.0,y:144.0 } })
+    z.drag(up)
+    assert !z.panning() && z.scale() == 2.0 && z.offset().x == 4.0
+    assert z.wheel(at,delta,6) && z.offset().x == 14.0
+    z.drag(down)
+    z.drag(.{ kind:.Cancel,data:.{} })
+    z.drag(up)
+    assert z.zoomed() && !z.panning()
+    z.drag(down)
+    z.drag(up)
+    assert z.scale() == 1.0
+}

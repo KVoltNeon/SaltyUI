@@ -1,0 +1,172 @@
+namespace salty
+
+// Adapted from Rune 4db55851, rune-el/src/memo.rs and rune-core/src/tracked.rs
+// (MIT, copyright 2026 Anomaly, see NOTICE.md).
+priv struct MemoElement {
+    priv version: u64
+    priv providers: Vec<u64> = []
+    priv environment: u64
+    priv scale: f32
+    priv reduced: bool
+    priv reads: Option<RegionReads> = .None
+    priv root: El
+}
+
+/// Keep one cache per window. Store the original tree before Frame.show
+/// assigns scopes, measures children or moves routes into the frame.
+pub struct MemoCache {
+    priv entries: Map<u64,MemoElement>
+    priv seen: Set<u64>
+    priv providers: Vec<u64> = []
+    priv environment: u64 = 0
+    priv scale: f32 = 1.0
+    priv reduced: bool = false
+    priv window_w: f32 = 0.0
+    priv window_h: f32 = 0.0
+}
+
+pub fn MemoCache.new() -> MemoCache {
+    MemoCache { entries:Map.new(),seen:Set.new() }
+}
+
+/// Drop retained trees and their dependencies between passes after a successful reload.
+pub fn MemoCache.clear(mut cache: MemoCache) {
+    cache.entries = Map.new()
+    cache.seen = Set.new()
+}
+
+/// Start each view pass, including retries. Change environment when theme,
+/// unscoped values or preferences other than scale and motion change.
+pub fn MemoCache.begin(mut cache: MemoCache, f: Frame, environment: u64 = 0) {
+    cache.seen = Set.new()
+    cache.window_w = f.bounds.w
+    cache.window_h = f.bounds.h
+    cache.scale = f.scale
+    cache.reduced = f.reduced_motion
+    cache.environment = environment
+}
+
+/// Include the entire provider chain in memo and region identity for this build.
+/// Borrow the typed handle in the closure and read it with value().
+pub fn MemoCache.provide<T>(mut cache: MemoCache, provider: Provided<T>, build: |mut MemoCache| -> El) -> El {
+    cache.providers.push(provider.id())
+    let root = build(mut cache)
+    let _ = cache.providers.pop() ?? 0
+    move root
+}
+
+/// Use a stable window-local id. Include all captured values, including
+/// actions and layout reads, in version. Duplicate ids bypass the cache.
+pub fn MemoCache.memo(mut cache: MemoCache, id: u64, version: u64, build: u64 -> El) -> El {
+    if !cache.seen.insert(id) { return build(id) }
+    if cache.entries.get_view(id) is .Some(old) {
+        if old.reads.is_none() && old.version == version && old.matches_environment(cache) {
+            return old.root.clone()
+        }
+    }
+    let root = build(id)
+    cache.entries.insert(id,MemoElement { version,environment:cache.environment,
+        providers:cache.providers.clone(),scale:cache.scale,reduced:cache.reduced,root:root.clone() })
+    move root
+}
+
+priv fn MemoElement.matches_environment(old: MemoElement, cache: MemoCache) -> bool {
+    if old.environment != cache.environment || old.scale != cache.scale || old.reduced != cache.reduced ||
+        old.providers.len() != cache.providers.len() { return false }
+    for i in 0..old.providers.len() {
+        if old.providers[i] != cache.providers[i] { return false }
+    }
+    true
+}
+
+/// One build's dependencies. Reads from outside the supplied store prevent reuse.
+pub struct RegionReads {
+    priv owner: u64
+    priv reusable: bool = true
+    priv window_w: f32 = 0.0
+    priv window_h: f32 = 0.0
+    priv used_width: bool = false
+    priv used_height: bool = false
+    priv dependencies: Vec<Watch> = []
+}
+
+// Rune rune-el/src/memo/reads.rs compares only the axes read by the builder.
+/// Subscribe to the content width in view points, independently of height.
+pub fn RegionReads.window_width(mut reads: RegionReads) -> f32 {
+    reads.used_width = true
+    reads.window_w
+}
+
+/// Subscribe to the content height in view points, independently of width.
+pub fn RegionReads.window_height(mut reads: RegionReads) -> f32 {
+    reads.used_height = true
+    reads.window_h
+}
+
+pub fn RegionReads.window_size(mut reads: RegionReads) -> (f32,f32) {
+    reads.used_width = true
+    reads.used_height = true
+    (reads.window_w,reads.window_h)
+}
+
+pub fn RegionReads.read<T: std.Clone>(mut reads: RegionReads, store: Store<T>, key: Entity) -> Option<T> {
+    if store.owner != reads.owner { reads.reusable = false }
+    let n = reads.dependencies.len()
+    if n == 0 || reads.dependencies[n-1].entity != key {
+        reads.dependencies.push(store.watch(key))
+    }
+    store.read(key)
+}
+
+// Consecutive reads are already folded. A non-adjacent repeat needs at least three reads.
+priv fn RegionReads.finish(mut reads: RegionReads) {
+    if reads.dependencies.len() < 3 { return }
+    let seen = Set.new<Entity>()
+    let kept = 0u64
+    for i in 0..reads.dependencies.len() {
+        let watch = reads.dependencies[i]
+        if seen.insert(watch.entity) {
+            reads.dependencies[kept] = watch
+            kept += 1
+        }
+    }
+    reads.dependencies.truncate(kept)
+}
+
+priv fn RegionReads.current<T>(reads: RegionReads, store: Store<T>) -> bool {
+    if !reads.reusable || reads.owner != store.owner { return false }
+    for watch in reads.dependencies {
+        if watch.entity.owner != store.owner || watch.seen != store.revision(watch.entity) {
+            return false
+        }
+    }
+    true
+}
+
+/// Read changing state through reads.read(store, key) inside the build.
+/// A rebuild replaces the previous dependencies, including conditional reads.
+/// Use memo with an explicit version for other changing captures.
+pub fn MemoCache.region<T>(mut cache: MemoCache, id: u64, store: Store<T>, build: |mut RegionReads| -> El) -> El {
+    let reads = RegionReads { owner:store.owner,window_w:cache.window_w,window_h:cache.window_h }
+    if !cache.seen.insert(id) { return build(mut reads) }
+    if cache.entries.get_view(id) is .Some(old) && old.matches_environment(cache) {
+        if old.reads is .Some(previous) &&
+            (!previous.used_width || previous.window_w == cache.window_w) &&
+            (!previous.used_height || previous.window_h == cache.window_h) &&
+            previous.current(store) {
+            return old.root.clone()
+        }
+    }
+    let root = build(mut reads)
+    reads.finish()
+    cache.entries.insert(id,MemoElement { version:0,environment:cache.environment,
+        providers:cache.providers.clone(),scale:cache.scale,reduced:cache.reduced,reads:.Some(move reads),root:root.clone() })
+    move root
+}
+
+/// Sweep only after the final pass applies. A declared but unmounted
+/// element stays cached without exposing any input or accessibility nodes.
+pub fn MemoCache.apply(mut cache: MemoCache) {
+    let stale = [id for id in cache.entries.keys_view() if !cache.seen.contains(id)]
+    for id in stale { let _ = cache.entries.remove(id) }
+}

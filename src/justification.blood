@@ -1,0 +1,136 @@
+namespace salty
+
+// Rune Kit 4db55851, rune-justify/src/lib.rs. MIT, copyright 2026
+// Anomaly. See NOTICE.md. Prefix sums cover the word and gaps before it.
+@derive(Copy)
+priv struct WordMeasure {
+    priv width: f64 = 0.0
+    priv characters: f64 = 0.0
+    priv inner: f64 = 0.0
+    priv gaps: f64 = 0.0
+    priv spaces: f64 = 0.0
+    priv opening: f64 = 0.0
+    priv hanging: f64 = 0.0
+}
+
+/// Measured words separated by breakable gaps. Word ranges are half open.
+pub struct Paragraph {
+    priv words: Vec<WordMeasure> = []
+    priv gap_width: f64 = 0.0
+    priv gap_spaces: f64 = 0.0
+    priv natural_space: f64 = 0.0
+}
+
+pub fn Paragraph.new(space: f64) -> Paragraph { Paragraph { natural_space:space } }
+pub fn Paragraph.len(p: Paragraph) -> u64 { p.words.len() }
+pub fn Paragraph.is_empty(p: Paragraph) -> bool { p.words.is_empty() }
+pub fn Paragraph.space(p: Paragraph) -> f64 { p.natural_space }
+pub fn Paragraph.set_space(mut p: Paragraph, space: f64) { p.natural_space = space }
+
+pub fn Paragraph.clear(mut p: Paragraph, space: f64) {
+    p.words.clear()
+    p.gap_width = 0.0
+    p.gap_spaces = 0.0
+    p.natural_space = space
+}
+
+/// Inner spaces stretch with the line but cannot split the word.
+pub fn Paragraph.push_word(mut p: Paragraph, width: f64, characters: f64, inner: u64) {
+    let prev = if p.is_empty() { WordMeasure {} } else { p.words[p.len()-1] }
+    let word = WordMeasure { width:prev.width+width, characters:prev.characters+characters,
+        inner:prev.inner+inner.to_f64(), gaps:p.gap_width, spaces:p.gap_spaces }
+    p.words.push(word)
+}
+
+pub fn Paragraph.push_gap(mut p: Paragraph, width: f64, opportunities: u64) {
+    if p.is_empty() { return }
+    p.gap_width += width
+    p.gap_spaces += opportunities.to_f64()
+}
+
+pub fn Paragraph.set_start_hang(mut p: Paragraph, i: u64, opening: f64) {
+    if i < p.len() { p.words[i].opening = opening }
+}
+
+pub fn Paragraph.set_end_hang(mut p: Paragraph, i: u64, hanging: f64) {
+    if i < p.len() { p.words[i].hanging = hanging }
+}
+
+pub fn Paragraph.natural(p: Paragraph, start: u64, end: u64) -> f64 {
+    let stop = std.num.min(end,p.len())
+    if start >= stop { return 0.0 }
+    let before = if start == 0 { 0.0f64 } else { p.words[start-1].width }
+    let tail = p.words[stop-1]
+    tail.width-before+tail.gaps-p.words[start].gaps
+}
+
+pub fn Paragraph.opportunities(p: Paragraph, start: u64, end: u64) -> f64 {
+    let stop = std.num.min(end,p.len())
+    if start >= stop { return 0.0 }
+    let before = if start == 0 { 0.0f64 } else { p.words[start-1].inner }
+    let tail = p.words[stop-1]
+    tail.spaces-p.words[start].spaces+tail.inner-before
+}
+
+priv fn Paragraph.characters(p: Paragraph, start: u64, end: u64) -> f64 {
+    let stop = std.num.min(end,p.len())
+    if start >= stop { return 0.0 }
+    let before = if start == 0 { 0.0f64 } else { p.words[start-1].characters }
+    p.words[stop-1].characters-before+(stop-start-1).to_f64()
+}
+
+priv fn justify_delimiter(b: u8) -> bool { b == 32 || b == 9 || b == 10 || b == 12 || b == 13 }
+
+priv fn margin_width(value: f64, width: f64) -> f64 {
+    if value.is_finite() { std.num.min(value,std.num.max(0.0,width)) } else { value }
+}
+
+/// Measure plain text with ASCII whitespace between words. Count Unicode
+/// scalars for tracking and measure punctuation runs in their own context.
+pub fn Paragraph.from_text(text: str, measure: |str| -> f64) -> Paragraph {
+    let space = measure(" ")
+    let p = Paragraph.new(space)
+    let at = 0u64
+    while at < text.len() {
+        if justify_delimiter(text.byte(at)) { at += 1; continue }
+        let start = at
+        let end = at
+        let count = 0u64
+        while at < text.len() && !justify_delimiter(text.byte(at)) {
+            let next = at+std.text.scalar_len(text.byte(at))
+            if !".,;:!?…’”'\"".contains(text[at..next]) { end = next }
+            at = next
+            count += 1
+        }
+        if !p.is_empty() { p.push_gap(space,1) }
+        let width = measure(text[start..at].clone())
+        let i = p.len()
+        p.push_word(width,count.to_f64(),0)
+        if end < at { p.set_end_hang(i,margin_width(measure(text[end..at].clone()),width)) }
+        let quote = text[start..start+std.text.scalar_len(text.byte(start))]
+        if "“‘\"'«‹".contains(quote) { p.set_start_hang(i,margin_width(measure(quote.clone()),width)) }
+    }
+    move p
+}
+
+/// A line's final advance includes its internal spaces and tracking.
+@derive(Copy)
+pub struct JustifiedLine {
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub width: f64 = 0.0
+    pub natural: f64 = 0.0
+    pub word_spacing: f64 = 0.0
+    pub tracking: f64 = 0.0
+    pub hanging: f64 = 0.0
+    pub opening: f64 = 0.0
+    pub residual: f64 = 0.0
+    pub relaxed: bool = false
+    pub cost: f64 = 0.0
+    pub last: bool = false
+    pub fitness: u8 = 0
+}
+
+pub fn JustifiedLine.set_width(line: JustifiedLine, p: Paragraph) -> f64 {
+    line.natural+line.word_spacing*p.opportunities(line.start,line.end)+line.tracking*p.characters(line.start,line.end)
+}

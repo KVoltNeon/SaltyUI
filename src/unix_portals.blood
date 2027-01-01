@@ -1,0 +1,254 @@
+namespace salty
+
+// Rune Kit 4db55851 rune-window/src/unix/mod.rs, rune-host/src/platform/portal.rs
+// and rune-dbus/src/error.rs. MIT copyright 2026 Anomaly, see NOTICE.md.
+
+@derive(Copy, Eq)
+pub enum UnixBackendPreference { Auto, Wayland, X11 }
+
+/// Share one instance across the host's portal clients. Rune allocates IDs
+/// before the request leaves the caller, including for cancelled operations.
+pub struct PortalTokens {
+    priv next: std.sync.Atomic<u64> = std.sync.Atomic.new(1u64)
+}
+
+pub fn PortalTokens.next_token(tokens: PortalTokens, prefix: str) -> str {
+    let n = tokens.next.fetch_add(1u64,.Relaxed)
+    "rune_${prefix}_$n"
+}
+
+// Supply RUNE_UNIX_BACKEND and WINIT_UNIX_BACKEND separately. A present but
+// unrecognized Rune override still shadows the legacy environment variable.
+pub fn resolve_backend_preference(preference: UnixBackendPreference, rune: Option<str>,
+                                  winit: Option<str>) -> UnixBackendPreference {
+    if preference != .Auto { return preference }
+    let hint = rune ?? (winit ?? "")
+    match std.text.ascii_lower_str(hint.trim()) {
+        "wayland" => .Wayland
+        "x11" => .X11
+        _ => .Auto
+    }
+}
+
+// Ordered attempts for the host to run until the first successful connection.
+// wayland includes wayland-core. Empty means the requested backend is unsupported.
+pub fn unix_backend_attempts(preference: UnixBackendPreference, wayland: bool,
+                             x11: bool) -> Vec<UnixBackendPreference> {
+    let attempts: Vec<UnixBackendPreference> = []
+    if wayland && preference != .X11 { attempts.push(.Wayland) }
+    if x11 && preference != .Wayland { attempts.push(.X11) }
+    attempts
+}
+
+priv fn portal_component(value: str) -> bool {
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !(b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95) {
+            return false
+        }
+    }
+    !value.is_empty()
+}
+
+pub fn portal_request_path(unique_name: str, token: str) -> Option<str> {
+    let start = 0u64
+    while start < unique_name.len() && unique_name.byte(start) == 58 { start += 1 }
+    let sender = unique_name[start..unique_name.len()].clone().replace(".", "_")
+    if !portal_component(sender) || !portal_component(token) { return .None }
+    .Some("/org/freedesktop/portal/desktop/request/$sender/$token")
+}
+
+pub fn portal_registry_app_id(app_id: Option<str>) -> Option<str> {
+    let id = (app_id ?? "").trim()
+    if id.is_empty() { return .None }
+    .Some(id)
+}
+
+pub fn portal_should_watch_settings(read_ok: bool, unavailable: bool) -> bool {
+    read_ok || !unavailable
+}
+
+priv fn dbus_service_absent(name: str) -> bool {
+    match name {
+        "org.freedesktop.DBus.Error.ServiceUnknown" => true
+        "org.freedesktop.DBus.Error.NameHasNoOwner" => true
+        "org.freedesktop.DBus.Error.UnknownObject" => true
+        "org.freedesktop.DBus.Error.UnknownInterface" => true
+        "org.freedesktop.DBus.Error.UnknownMethod" => true
+        "org.freedesktop.DBus.Error.Spawn.ServiceNotFound" => true
+        "org.freedesktop.DBus.Error.Spawn.ExecFailed" => true
+        _ => false
+    }
+}
+
+pub fn dbus_is_unavailable_error_name(name: str) -> bool {
+    match name {
+        "org.freedesktop.DBus.Error.UnknownProperty" => true
+        "org.freedesktop.DBus.Error.NotSupported" => true
+        "org.freedesktop.DBus.Error.AccessDenied" => true
+        "org.freedesktop.portal.Error.NotFound" => true
+        _ => dbus_service_absent(name)
+    }
+}
+
+// Portal fallback must not silently swallow access denial or a missing key.
+pub fn portal_is_unavailable_error_name(name: str) -> bool {
+    match name {
+        "org.freedesktop.DBus.Error.Spawn.ForkFailed" => true
+        "org.freedesktop.DBus.Error.Spawn.ChildExited" => true
+        "org.freedesktop.DBus.Error.Spawn.ChildSignaled" => true
+        "org.freedesktop.DBus.Error.Spawn.Failed" => true
+        "org.freedesktop.DBus.Error.Spawn.FileInvalid" => true
+        "org.freedesktop.DBus.Error.Spawn.PermissionsInvalid" => true
+        _ => dbus_service_absent(name)
+    }
+}
+
+// Pass the request reply's sender as active_owner. Reject signals from
+// unrelated peers and stale transitions queued before the reply.
+pub fn portal_owner_lost(active_owner: Option<str>, sender: Option<str>, name: str,
+                         old_owner: str, new_owner: str) -> bool {
+    if name != "org.freedesktop.portal.Desktop" || (sender ?? "") != "org.freedesktop.DBus" {
+        return false
+    }
+    let active = active_owner ?? ""
+    if active.is_empty() { return !old_owner.is_empty() && old_owner != new_owner }
+    old_owner == active && new_owner != active
+}
+
+// Rune 4db55851 rune-dbus/src/address.rs. Abstract names are arbitrary bytes.
+pub enum DbusTransport { UnixPath(str), UnixAbstract(Vec<u8>) }
+
+
+priv fn dbus_unescape(s: str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = []
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        i += 1
+        if b != 37 { bytes.push(b); continue }
+        if i+2 > s.len() { return .None }
+        let hi = uri_digit(s.byte(i))
+        let lo = uri_digit(s.byte(i+1))
+        if hi > 15 || lo > 15 { return .None }
+        bytes.push(hi*16+lo)
+        i += 2
+    }
+    .Some(move bytes)
+}
+
+/// Keep address order. A malformed Unix option invalidates the entire list.
+pub fn dbus_parse_address(raw: str, linux: bool) -> Option<Vec<DbusTransport>> {
+    let entries: Vec<DbusTransport> = []
+    for item in raw.split(";") {
+        let part = item.trim()
+        if part.is_empty() { continue }
+        let pair: Option<std.text.Pair> = try std.text.split_once(part,":")
+        let .Some(entry) = pair else { return .None }
+        if entry.before != "unix" { continue }
+        let path: Option<Vec<u8>> = .None
+        let name: Option<Vec<u8>> = .None
+        for kv in entry.after.split(",") {
+            if kv.is_empty() { continue }
+            let option: Option<std.text.Pair> = try std.text.split_once(kv,"=")
+            let .Some(field) = option else { return .None }
+            if field.before == "path" {
+                path = dbus_unescape(field.after)
+                if path is .None { return .None }
+            } else if field.before == "abstract" {
+                name = dbus_unescape(field.after)
+                if name is .None { return .None }
+            }
+        }
+        if path is .Some(bytes) {
+            let decoded: Option<str> = try std.text.from_utf8_slice(bytes.view_of())
+            let .Some(value) = decoded else { return .None }
+            entries.push(.UnixPath(move value))
+        } else if linux && name is .Some(socket) {
+            entries.push(.UnixAbstract(socket.clone()))
+        }
+    }
+    if entries.is_empty() { return .None }
+    .Some(move entries)
+}
+
+pub fn dbus_session_address(raw: str, runtime_dir: str, euid: u32, linux: bool) -> Option<Vec<DbusTransport>> {
+    if !raw.is_empty() { return dbus_parse_address(raw,linux) }
+    let dir = "/run/user/$euid"
+    if !runtime_dir.is_empty() {
+        let end = runtime_dir.len()
+        while end > 0 && runtime_dir.byte(end-1) == 47 { end -= 1 }
+        dir = runtime_dir[..end].clone()
+    }
+    .Some([DbusTransport.UnixPath("$dir/bus")])
+}
+
+pub fn dbus_system_address(raw: str, linux: bool) -> Option<Vec<DbusTransport>> {
+    if !raw.is_empty() { return dbus_parse_address(raw,linux) }
+    .Some([DbusTransport.UnixPath("/run/dbus/system_bus_socket"),
+           DbusTransport.UnixPath("/var/run/dbus/system_bus_socket")])
+}
+
+// rune-dbus/src/match_rule.rs and rune-host/src/platform/portal.rs.
+// The bus adapter supplies only signals. Resolve the well-known sender at
+// delivery time, separately from the owner captured by the method reply.
+pub struct PortalSignal {
+    pub sender: Option<str> = .None
+    pub resolved_owner: Option<str> = .None
+    pub path: str
+    pub interface: str
+    pub member: str
+    pub owner_change: Option<(str,str,str)> = .None
+}
+
+@derive(Copy, Eq)
+pub enum PortalPoll { Pending, Disconnected, Response(u64) }
+
+/// Return the index for body decoding. Rune drains the response subscription
+/// before checking queued owner changes, even when the bus reported loss first.
+pub fn portal_poll_signals(signals: [PortalSignal], request_path: str,
+                           active_owner: Option<str>, watch_owner: bool) -> PortalPoll {
+    let lost = false
+    for i in 0..signals.len() {
+        if signals[i].path == request_path && signals[i].interface == "org.freedesktop.portal.Request" &&
+            signals[i].member == "Response" && signals[i].sender is .Some(sender) &&
+            (sender == "org.freedesktop.portal.Desktop" || signals[i].resolved_owner == signals[i].sender) {
+            return .Response(i)
+        }
+        if watch_owner && signals[i].path == "/org/freedesktop/DBus" &&
+            signals[i].interface == "org.freedesktop.DBus" && signals[i].member == "NameOwnerChanged" &&
+            signals[i].owner_change is .Some(change) &&
+            portal_owner_lost(active_owner,signals[i].sender,change.0,change.1,change.2) {
+            lost = true
+        }
+    }
+    if lost { .Disconnected } else { .Pending }
+}
+
+/// A bus proxy may deny the owner subscription without denying the request.
+pub fn portal_can_skip_owner_watch(error_name: str) -> bool {
+    error_name == "org.freedesktop.DBus.Error.AccessDenied" || portal_is_unavailable_error_name(error_name)
+}
+
+// rune-host/src/platform/portal.rs request(). The method call can time out
+// after creating the request but before returning its object path.
+@derive(Copy, Eq)
+pub enum PortalRequestStage { Subscribe, Call, ReplaceSubscription, Wait }
+
+@derive(Copy, Eq)
+pub enum PortalRequestError { Dbus, Unavailable, TimedOut, Disconnected, Cancelled }
+
+pub struct PortalClose {
+    pub path: str
+    pub timeout_ms: u64
+}
+
+/// Drop signal subscriptions first. Use the reply path for older portals
+/// that ignore handle_token, including cancellation during resubscription.
+pub fn portal_close_on_failure(stage: PortalRequestStage, error: PortalRequestError,
+                               predicted: str, returned: str, rpc_timeout_ms: u64) -> Option<PortalClose> {
+    if stage == .Subscribe || error == .Disconnected { return .None }
+    if stage == .Call && error != .TimedOut && error != .Cancelled { return .None }
+    let path = if stage == .Call { predicted.clone() } else { returned.clone() }
+    .Some(PortalClose { path:move path,timeout_ms:std.num.min(rpc_timeout_ms,2000u64) })
+}

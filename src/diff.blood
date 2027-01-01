@@ -1,0 +1,278 @@
+namespace salty
+
+// Rune Headless 4db55851 diff/model.rs and diff/parse.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+pub enum DiffSide { Old, New }
+
+@derive(Copy, Eq)
+pub enum DiffLineKind { Context, Added, Removed }
+
+@derive(Copy, Eq)
+pub enum DiffFileStatus { Modified, Added, Deleted, Renamed, Copied }
+
+@derive(Copy, Eq)
+pub struct LineRef {
+    pub side: DiffSide
+    pub line: u32
+}
+
+@derive(Eq)
+pub struct DiffLine {
+    pub kind: DiffLineKind
+    pub old: Option<u32> = .None
+    pub new: Option<u32> = .None
+    pub text: str
+    pub changes: Vec<(u64,u64)> = []
+    pub pair: Option<u64> = .None
+    pub no_newline: bool = false
+}
+
+pub fn DiffLine.number(line: DiffLine, side: DiffSide) -> Option<u32> {
+    if side == .Old { line.old } else { line.new }
+}
+
+@derive(Eq)
+pub struct DiffHunk {
+    pub old_start: u32
+    pub old_count: u32
+    pub new_start: u32
+    pub new_count: u32
+    pub section: str = ""
+    pub lines: Vec<DiffLine> = []
+}
+
+// Zero-length ranges start after their anchor. Keep the exclusive end wide
+// even for patches whose last line number is u32::MAX.
+pub fn DiffHunk.first_u64(h: DiffHunk, side: DiffSide) -> u64 {
+    let (start,count) = if side == .Old { (h.old_start,h.old_count) } else { (h.new_start,h.new_count) }
+    if count == 0 { start.to_u64()+1 } else { std.num.max(1u64,start.to_u64()) }
+}
+
+pub fn DiffHunk.first(h: DiffHunk, side: DiffSide) -> u32 {
+    std.num.min(4294967295u64,h.first_u64(side)).to_u32()
+}
+
+pub fn DiffHunk.end_u64(h: DiffHunk, side: DiffSide) -> u64 {
+    h.first_u64(side) + (if side == .Old { h.old_count } else { h.new_count }).to_u64()
+}
+
+/// A patch-only file. Whole source text is unavailable.
+@derive(Eq)
+pub struct FileDiff {
+    pub old_path: Option<str> = .None
+    pub new_path: Option<str> = .None
+    pub status: DiffFileStatus = .Modified
+    pub similarity: Option<u8> = .None
+    pub old_mode: Option<str> = .None
+    pub new_mode: Option<str> = .None
+    pub binary: bool = false
+    pub hunks: Vec<DiffHunk> = []
+}
+
+priv fn diff_path_or(primary: Option<str>, fallback: Option<str>) -> str {
+    if primary is .Some(path) { return path.clone() }
+    if fallback is .Some(path) { return path.clone() }
+    ""
+}
+
+pub fn FileDiff.path(file: FileDiff) -> str { diff_path_or(file.new_path,file.old_path) }
+
+priv fn FileDiff.count_kind(file: FileDiff, kind: DiffLineKind) -> u64 {
+    let count = 0u64
+    for h in file.hunks {
+        for line in h.lines { if line.kind == kind { count += 1 } }
+    }
+    count
+}
+
+pub fn FileDiff.additions(file: FileDiff) -> u64 { file.count_kind(.Added) }
+pub fn FileDiff.deletions(file: FileDiff) -> u64 { file.count_kind(.Removed) }
+
+pub fn FileDiff.sole_side(file: FileDiff) -> Option<DiffSide> {
+    match file.status {
+        .Added => .Some(.New)
+        .Deleted => .Some(.Old)
+        _ => .None
+    }
+}
+
+pub fn FileDiff.line_text(file: FileDiff, at: LineRef) -> Option<str> {
+    if at.line == 0 { return .None }
+    for h in file.hunks {
+        for line in h.lines {
+            if line.number(at.side) == .Some(at.line) { return .Some(line.text.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn FileDiff.last_line(file: FileDiff) -> u32 {
+    let last = 0u64
+    for h in file.hunks {
+        last = std.num.max(last,std.num.max(h.end_u64(.Old),h.end_u64(.New))-1)
+        for line in h.lines {
+            last = std.num.max(last,std.num.max(line.old ?? 0,line.new ?? 0).to_u64())
+        }
+    }
+    std.num.min(last,4294967295u64).to_u32()
+}
+
+priv fn diff_trim_left(s: str) -> u64 {
+    let chars = std.text.chars(s)
+    let start = 0u64
+    while chars.next() is .Some(c) && std.text.is_whitespace(c) { start = chars.at }
+    start
+}
+
+priv fn diff_trim_right(s: str) -> u64 {
+    let end = s.len()
+    while end > 0 {
+        let at = std.text.floor_char_boundary(s,end-1)
+        if !std.text.is_whitespace(std.text.decode_char_bounded(s,at,end).c) { break }
+        end = at
+    }
+    end
+}
+
+priv fn diff_trim(s: str) -> str {
+    let start = diff_trim_left(s)
+    if start == s.len() { return "" }
+    s[start..diff_trim_right(s)].clone()
+}
+
+priv fn diff_uint(s: str) -> Option<u32> {
+    let start = if s.starts_with("+") { 1u64 } else { 0u64 }
+    if start == s.len() { return .None }
+    let value = 0u64
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return .None }
+        value = 10*value+b.to_u64()-48
+        if value > 4294967295 { return .None }
+    }
+    .Some(value.to_u32())
+}
+
+priv fn diff_range(s: str) -> Option<(u32,u32)> {
+    let comma = std.text.find_byte_in(s,0,s.len(),44)
+    let .Some(start) = diff_uint(s[0..comma]) else { return .None }
+    if comma == s.len() { return .Some((start,1)) }
+    let .Some(count) = diff_uint(s[comma+1..s.len()]) else { return .None }
+    .Some((start,count))
+}
+
+priv fn diff_hunk_header(s: str) -> Option<DiffHunk> {
+    if !s.starts_with("@@ -") { return .None }
+    let .Some(end) = std.text.find_sub_in(s,4,s.len()," @@") else { return .None }
+    let .Some(split) = std.text.find_sub_in(s,4,end," +") else { return .None }
+    let .Some((old_start,old_count)) = diff_range(s[4..split]) else { return .None }
+    let .Some((new_start,new_count)) = diff_range(s[split+2..end]) else { return .None }
+    .Some(.{old_start,old_count,new_start,new_count,section:diff_trim(s[end+3..s.len()])})
+}
+
+// Advance by the physical line width while excluding one optional CR from
+// the view. An offset equal to len still identifies the final empty line.
+priv fn diff_line_end(s: str, start: u64, mut next: u64) -> u64 {
+    let end = std.text.find_byte_in(s,start,s.len(),10)
+    next = end+1
+    if end > start && s.byte(end-1) == 13 { end-1 } else { end }
+}
+
+priv fn diff_hunk_body(mut h: DiffHunk, s: str, mut at: u64) {
+    let old = h.first(.Old)
+    let new = h.first(.New)
+    let left = h.old_count
+    let right = h.new_count
+    while at <= s.len() {
+        let next = 0u64
+        let end = diff_line_end(s,at,mut next)
+        let blank = end == at
+        let prefix = if blank { 32u8 } else { s.byte(at) }
+        if prefix == 92 {
+            let n = h.lines.len()
+            if n > 0 { h.lines[n-1].no_newline = true }
+            at = next
+            continue
+        }
+        if left == 0 && right == 0 || blank && next > s.len() { break }
+        let kind: DiffLineKind = if prefix == 32 && left > 0 && right > 0 { .Context }
+            else if prefix == 45 && left > 0 { .Removed }
+            else if prefix == 43 && right > 0 { .Added }
+            else { break }
+        let line = DiffLine { kind,text:if blank { "" } else { s[at+1..end].clone() } }
+        if kind != .Added {
+            line.old = .Some(old)
+            old = old.saturating_add(1)
+            left -= 1
+        }
+        if kind != .Removed {
+            line.new = .Some(new)
+            new = new.saturating_add(1)
+            right -= 1
+        }
+        h.lines.push(move line)
+        at = next
+    }
+    // A truncated hunk only covers the lines actually read.
+    h.old_count -= left
+    h.new_count -= right
+}
+
+priv fn diff_parse_clean(s: str) -> Vec<FileDiff> {
+    let files: Vec<FileDiff> = []
+    let at = 0u64
+    let header = false
+    while at <= s.len() {
+        let start = at
+        let end = diff_line_end(s,start,mut at)
+        let line = s[start..end]
+        if line.starts_with("diff --git ") {
+            let file = FileDiff {}
+            diff_git_paths(mut file,line[11..line.len()])
+            files.push(move file)
+            header = true
+            continue
+        }
+        // Bare unified headers require a following hunk. Git paths are
+        // provisional until the --- and +++ pair disambiguates them.
+        if line.starts_with("--- ") && at <= s.len() {
+            let after = 0u64
+            let next_end = diff_line_end(s,at,mut after)
+            let next = s[at..next_end]
+            if next.starts_with("+++ ") && after <= s.len() && s[after..s.len()].starts_with("@@ ") {
+                if !header { files.push(.{}) }
+                let i = files.len()-1
+                files[i].old_path = diff_path_of(line[4..line.len()])
+                files[i].new_path = diff_path_of(next[4..next.len()])
+                header = false
+                at = after
+                continue
+            }
+        }
+        if files.is_empty() { continue }
+        let i = files.len()-1
+        if line.starts_with("@@ ") {
+            header = false
+            if diff_hunk_header(line) is .Some(hunk) {
+                diff_hunk_body(mut hunk,s,mut at)
+                files[i].hunks.push(move hunk)
+            }
+        } else if header { diff_header_line(mut files[i],line) }
+    }
+    for i in 0..files.len() {
+        if files[i].status == .Modified {
+            if files[i].old_path.is_none() && files[i].new_path.is_some() { files[i].status = .Added }
+            else if files[i].old_path.is_some() && files[i].new_path.is_none() { files[i].status = .Deleted }
+            else if files[i].old_path != files[i].new_path { files[i].status = .Renamed }
+        }
+        pair_lines(mut files[i].hunks)
+    }
+    move files
+}
+
+/// Read a Git or unified patch, skipping surrounding mail and commit text.
+pub fn parse_diff(patch: str) -> Vec<FileDiff> {
+    if diff_without_ansi(patch) is .Some(clean) { return diff_parse_clean(clean) }
+    diff_parse_clean(patch)
+}

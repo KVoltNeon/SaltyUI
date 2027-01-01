@@ -28,9 +28,9 @@ bool ole;
 struct Local {
     WCHAR high;
     bool tracking;
+    bool inside;
     bool composing;
     bool has_ime;
-    bool releasing_capture;
     bool mediaKeys;
     uint32_t buttons;
     HMONITOR monitor;
@@ -77,11 +77,13 @@ void purge_kind(HWND hwnd, uint32_t kind) {
 }
 
 bool enqueue(HWND hwnd, uint32_t kind, uint64_t key = 0, int x = 0, int y = 0,
-             float delta = 0, const WCHAR *text = nullptr, int count = 0, uint32_t context = 0) {
+             float delta = 0, const WCHAR *text = nullptr, int count = 0, uint32_t context = 0,
+             const RECT *client = nullptr) {
     int n = count ? WideCharToMultiByte(CP_UTF8, 0, text, count, nullptr, 0, nullptr, nullptr) : 0;
     if (count && !n) return false;
     RECT r = {};
-    GetClientRect(hwnd, &r);
+    if (client) r = *client;
+    else GetClientRect(hwnd, &r);
     float s = scale(hwnd);
     uint32_t mods = context | (GetKeyState(VK_SHIFT) < 0 ? 1 : 0) |
                     (GetKeyState(VK_CONTROL) < 0 ? 2 : 0) | (GetKeyState(VK_MENU) < 0 ? 4 : 0);
@@ -248,40 +250,68 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
         }
         enqueue(h, FOCUS_OUT);
         return 0;
-    case WM_MOUSEMOVE:
-        if (state && !state->tracking) {
-            TRACKMOUSEEVENT t = {sizeof(t), TME_LEAVE, h, 0};
-            state->tracking = !!TrackMouseEvent(&t);
+    case WM_MOUSEMOVE: {
+        // An uncaptured move can be the first evidence of a missed release.
+        // While captured, queued moves can predate the latest button press.
+        if (state && state->buttons && GetCapture() != h && (state->buttons & ~LOWORD(w))) {
+            state->buttons = 0;
+            enqueue(h, CANCEL_POINTER);
         }
-        enqueue(h, POINTER_MOVE, 0, GET_X_LPARAM(l), GET_Y_LPARAM(l)); return 0;
-    case WM_MOUSELEAVE:
-        if (state) state->tracking = false;
-        enqueue(h, POINTER_LEAVE); return 0;
-    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: {
-        uint32_t bit = msg == WM_LBUTTONDOWN ? 1u : 2u;
-        if (state) state->buttons |= bit;
-        SetFocus(h);
-        if (GetCapture() != h) SetCapture(h);
-        // Windows menus may pass an outside secondary gesture to the
-        // newly exposed control. BLOOD owns dismissal and hit testing.
-        enqueue(h, POINTER_DOWN, bit, GET_X_LPARAM(l), GET_Y_LPARAM(l),
-                0, nullptr, 0, bit == 2 ? 8u : 0u);
+        // Captured moves continue beyond the client edge. Report the transition
+        // before the new position, even if Windows delays WM_MOUSELEAVE.
+        POINT point = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        RECT bounds = {};
+        if (GetClientRect(h, &bounds) && state) {
+            const bool inside = PtInRect(&bounds, point) != 0;
+            if (state->inside && !inside) enqueue(h, POINTER_LEAVE);
+            state->inside = inside;
+            if (inside && !state->tracking) {
+                TRACKMOUSEEVENT t = {sizeof(t), TME_LEAVE, h, 0};
+                state->tracking = !!TrackMouseEvent(&t);
+            }
+        }
+        enqueue(h, POINTER_MOVE, 0, point.x, point.y, 0, nullptr, 0, 0, &bounds);
         return 0;
     }
-    case WM_LBUTTONUP: case WM_RBUTTONUP: {
-        uint32_t bit = msg == WM_LBUTTONUP ? 1u : 2u;
-        enqueue(h, POINTER_UP, bit, GET_X_LPARAM(l), GET_Y_LPARAM(l));
-        if (state) state->buttons &= ~bit;
-        if ((!state || !state->buttons) && GetCapture() == h) {
-            if (state) state->releasing_capture = true;
-            ReleaseCapture();
-            if (state) state->releasing_capture = false;
+    case WM_MOUSELEAVE:
+        if (state) state->tracking = state->inside = false;
+        enqueue(h, POINTER_LEAVE); return 0;
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_XBUTTONDOWN:
+    case WM_LBUTTONUP: case WM_RBUTTONUP: case WM_MBUTTONUP: case WM_XBUTTONUP: {
+        const bool extra = msg == WM_XBUTTONDOWN || msg == WM_XBUTTONUP;
+        const bool down = msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN ||
+                          msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN;
+        uint32_t button;
+        if (extra) {
+            const WORD x = GET_XBUTTON_WPARAM(w);
+            if (x != XBUTTON1 && x != XBUTTON2) break;
+            button = x == XBUTTON1 ? 8u : 9u;
+        } else if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) {
+            button = 3;
+        } else {
+            button = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP ? 1u : 2u;
         }
-        return 0;
+        // Store native flags so an uncaptured move can reconcile all five buttons.
+        const uint32_t bit = button == 1 ? MK_LBUTTON : button == 2 ? MK_RBUTTON :
+                             button == 3 ? MK_MBUTTON : button == 8 ? MK_XBUTTON1 : MK_XBUTTON2;
+        if (down) {
+            if (state) state->buttons |= bit;
+            SetFocus(h);
+            if (GetCapture() != h) SetCapture(h);
+            // Only secondary presses request outside-menu dismissal and repost.
+            enqueue(h, POINTER_DOWN, button, GET_X_LPARAM(l), GET_Y_LPARAM(l),
+                    0, nullptr, 0, button == 2 ? 8u : 0u);
+        } else {
+            enqueue(h, POINTER_UP, button, GET_X_LPARAM(l), GET_Y_LPARAM(l));
+            if (state) state->buttons &= ~bit;
+            if ((!state || !state->buttons) && GetCapture() == h) ReleaseCapture();
+        }
+        return extra ? TRUE : 0;
     }
     case WM_CAPTURECHANGED:
-        if ((HWND)l == h || (state && state->releasing_capture)) return 0;
-        if (state) state->buttons = 0;
+        // Balanced release and repeated notifications have no tracked press.
+        if ((HWND)l == h || !state || !state->buttons) return 0;
+        state->buttons = 0;
         enqueue(h, CANCEL_POINTER);
         return 0;
     case WM_MOUSEWHEEL: {
@@ -349,10 +379,11 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
             enqueue(h, COMPOSING);
             break;
         }
-        // A cursor move can arrive without a change to the composition text.
-        const bool preedit = (l & GCS_COMPSTR) || ((l & GCS_CURSORPOS) && !(l & GCS_RESULTSTR));
+        // An IME can change the target clause or caret without resending the text.
+        const bool preedit = (l & (GCS_COMPSTR | GCS_CURSORPOS | GCS_COMPATTR | GCS_COMPCLAUSE)) != 0;
         HIMC ic = ((l & GCS_RESULTSTR) || preedit) ? ImmGetContext(h) : nullptr;
         bool committed = false;
+        bool refreshed = false;
         if (ic) {
             if (l & GCS_RESULTSTR) {
                 LONG bytes = ImmGetCompositionStringW(ic, GCS_RESULTSTR, nullptr, 0);
@@ -361,10 +392,10 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
                     if (buf) {
                         LONG got = ImmGetCompositionStringW(ic, GCS_RESULTSTR, buf, bytes);
                         if (got > 0 && got <= bytes && !(got & 1)) {
-                            if (!(l & GCS_COMPSTR) && state && state->composing) {
-                                state->composing = false;
-                                enqueue(h, COMPOSING);
-                            }
+                            // A combined result and preedit starts a new composition.
+                            // Clear the previous one before delivering the committed text.
+                            if (state) state->composing = false;
+                            enqueue(h, COMPOSING);
                             committed = enqueue(h, TEXT_INPUT, 0, 0, 0, 0, buf, got / 2);
                         }
                         free(buf);
@@ -377,7 +408,8 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
                     auto buf = (WCHAR *)calloc(1, (size_t)bytes + 2);
                     if (buf) {
                         LONG got = ImmGetCompositionStringW(ic, GCS_COMPSTR, buf, bytes);
-                        if (got >= 0 && got <= bytes && !(got & 1)) {
+                        if (got >= 0 && got <= bytes && !(got & 1) &&
+                            (got > 0 || (!committed && (l & GCS_COMPSTR)))) {
                             if (state) state->composing = got > 0;
                             // Unicode IMM32 positions are in WCHARs. Reject a split surrogate.
                             LONG at = ImmGetCompositionStringW(ic, GCS_CURSORPOS, nullptr, 0);
@@ -387,7 +419,7 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
                                                                       nullptr, 0, nullptr, nullptr) : 0;
                                 if (!at || prefix) key = (uint64_t)prefix + 1;
                             }
-                            enqueue(h, COMPOSING, key, 0, 0, 0, buf, got / 2);
+                            refreshed = enqueue(h, COMPOSING, key, 0, 0, 0, buf, got / 2);
                         }
                         free(buf);
                     }
@@ -395,7 +427,7 @@ LRESULT CALLBACK receive(HWND h, UINT msg, WPARAM w, LPARAM l) {
             }
             ImmReleaseContext(h, ic);
         }
-        if ((l & GCS_RESULTSTR) && !(l & GCS_COMPSTR) && state && state->composing) {
+        if (!committed && !refreshed && (l & GCS_RESULTSTR) && state && state->composing) {
             state->composing = false;
             enqueue(h, COMPOSING);
         }
@@ -528,8 +560,23 @@ extern "C" uint32_t sui_caption(uint64_t hwnd, float height, float left, float r
 }
 
 extern "C" void sui_window_action(uint64_t hwnd, uint32_t action) {
+    if (action == 3 || action == 4) return;
     HWND h = (HWND)hwnd;
-    PostMessageW(h, WM_SYSCOMMAND, action == 1 ? SC_MINIMIZE : IsZoomed(h) ? SC_RESTORE : SC_MAXIMIZE, 0);
+    WCHAR name[32] = {};
+    if (!h || GetWindowThreadProcessId(h, nullptr) != GetCurrentThreadId() ||
+        !GetClassNameW(h, name, 32) || lstrcmpW(name, L"SaltyUI.Window") ||
+        !GetWindowLongPtrW(h, GWLP_USERDATA)) return;
+    if (action == 5) {
+        if (!IsWindowVisible(h)) return;
+        // Restore directly so a window minimized from maximized retains its placement.
+        if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+        if (IsWindowVisible(h) && !IsIconic(h) && GetForegroundWindow() != h &&
+            AllowSetForegroundWindow(GetCurrentProcessId())) SetForegroundWindow(h);
+        return;
+    }
+    // Drain local commands before the final focus request in the same turn.
+    // Posting here would minimize the target after it was already focused.
+    SendMessageW(h, WM_SYSCOMMAND, action == 1 ? SC_MINIMIZE : IsZoomed(h) ? SC_RESTORE : SC_MAXIMIZE, 0);
 }
 
 extern "C" void sui_close(uint64_t hwnd) {

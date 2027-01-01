@@ -32,9 +32,13 @@ let list = salty.col().named("Notes").scroll().child(move section)
 let _ = f.show(move list)
 ~~~
 
-An optional inset in DIPs, such as `.sticky_top(4.0)`, leaves space above the header. Drawing, hit testing and accessible bounds move together. The header keeps its place in layout and Tab order. A covered row cannot receive a click through the header. Wheel input still scrolls the list.
+An optional inset in DIPs, such as `.sticky_top(4.0)`, leaves space above the header. Use `.sticky_top_showing(20.0)` to let the header scroll away until only its last 20 DIPs remain visible. The strip follows height changes on the same frame. Drawing, hit testing and accessible bounds move together. The header keeps its place in layout and Tab order. A covered row cannot receive a click through the header. Wheel input still scrolls the list.
 
-Use one flowing header per measured column. Multiple sections can each have one. A header outside a scroller has no effect. Direct virtual rows, absolute headers, horizontal pinning, bottom pinning and automatic sticky shadows are outside this scope.
+Use `.sticky_bottom(6.0)` on a footer to keep its bottom edge 6 DIPs above the viewport bottom. The start of its section pushes it down. Keyboard and named row reveal reserve space above the footer.
+
+Add `.stuck_shadow(.{ y:1.0,color:0x00000040 })` for a divider that fades in over the first 8 DIPs of shift. Multiple outer shadows stack in declaration order. Use `.stuck_reveal(8.0)` on a child to fade just that child in as its parent sticks. A shift of 4 DIPs gives half opacity.
+
+Use one flowing header or footer per measured column. Multiple sections can each have one. A header outside a scroller has no effect. Direct virtual rows, absolute headers, horizontal pinning and inset sticky shadows are outside this scope.
 
 ## Large lists of fixed-height rows
 
@@ -61,6 +65,14 @@ Use `Frame.table` or `Frame.tree` when rows share a selection cursor. Both build
 
 For a table, keep `Table.new(name,move columns)` and pass the available width and row count to `f.table`. The index callback returns a stable row ID. The cell callback receives row and column IDs. Pass the same count and index mapping to `table.handle`. Apply a `.Sort` reply to the app's order before repainting. The header stays fixed and can still sort an empty table. Row materialization is bounded by the viewport. Remapping an anchor after an arbitrary reorder can scan the ID callback, so keep it inexpensive.
 
+Use `table.select(id)` to set a single selection and Shift anchor without scrolling. Use `table.reveal(id,count,id_at)` to select a stable ID and scroll it into view. A queued reveal follows the ID through a reorder before paint. If the ID disappears, the current scroll position is preserved within the new bounds. A missing ID returns false and leaves selection unchanged. The lookup tries the cursor index and its reverse before scanning the rows.
+
+Use `table.clear_selection()` to keep the cursor and Shift anchor, or `table.reset_selection()` to clear all three. With `table.clear_anchor()` the next Shift gesture starts a new range. Use `table.clear_cursor()` to drop only the keyboard cursor.
+
+Use `table.move_column(from,to)` to move between zero-based visible slots. Hidden columns keep their order among the remaining columns. Invalid slots leave the order unchanged.
+
+Save the optional resize override with `table.column_width(id)`. Restore it with `table.set_column_width(id,width)` even while hidden. Layout clamps the override to the track bounds. Use `table.reset_column_width(id)` to return to the declared width. Divider range actions work independently of keyboard resizing. Each step transfers up to 16 DIPs between the visible neighbors while respecting both tracks.
+
 For a tree, add parents before their children with `tree.add(id,label,parent)`. Omit the parent at the root. Use `tree.reveal(id)` to expand ancestors and bring a node into view. Mount `f.tree(tree,action,theme)`. Route events through `tree.handle(e,f,mut out)`. The owner is a single keyboard stop. Both models expose `selection.cursor` and `selection.selected`. Treat `.Open(id)` as a request to open the item.
 
 Page Up and Page Down use the allocated body height, leaving one row of context. A clipped table or tree scrolls the cursor into the visible body. If the last row disappears before a queued End paints, the reveal stops at the new tail. Painting does not edit the app's selection. Home and End skip a lookup of the old cursor. Extending a selection or navigating from a missing ID can still scan all rows.
@@ -84,12 +96,16 @@ At a fractional scroll offset the accessible bounds of a partially visible row o
 ## Reading position
 
 - By default, `anchor` is true. Away from the top, inserting or resizing rows above the first visible keyed row preserves its inset in DIPs. If the row disappears, the next surviving visible key keeps its screen position where possible. The top stays at zero on prepends. Use `.scroll(.{ anchor: false })` to keep the numeric offset instead.
+- Use `.scroll(.{ maintain_visible_content_position: .Some(.{ autoscroll_to_bottom_threshold: .Some(20.0),animated: true }) })` to preserve prepends even at zero and follow new content within 20 DIPs of the end. The default `animate_above` threshold is 120 DIPs. Apply `.no_scroll_anchor()` to exclude a row or disable anchoring on the viewport.
 - `follow_end` defaults to false. Setting it to true starts at the bottom and follows appends while at the end. Scrolling up detaches. Returning to the end resumes following. Direct input wins over automatic repositioning.
 - For an initial position or a newly added row, set `.scroll(.{ reveal: "note-4" })`. Changing this name reveals the row once. A wheel or drag takes priority over this layout option.
 - For a toolbar action or shortcut in `event`, call `out.send(.RevealRow(f.path(["Notes","note-4"])))`. Each command reveals a mounted direct row using the next paint's measurements. Repeating the same command works. A missing row or active thumb drag ignores the command.
 - To focus a control in a clipped row, send `out.send(.Focus(f.path(["Notes","note-4","open"])))` in `event` or call `f.request_focus(key)` before drawing the list. Requesting an already focused live control returns false.
 - A wheel, navigation key, pointer press or focus change can supersede an earlier jump in the same list before paint. Commands run in order. Sending `Focus` after `RevealRow` shows the focused control. In the reverse order, the list takes focus if the jump hides that control.
 - After commit, `f.scroll_info(f.path(["Notes"]))` returns optional `ScrollInfo`. Read `viewport`, `content`, `offset`, the thumb hit rectangle `thumb` and the maximum `limit()` in DIPs. The viewport excludes padding and includes a reserved 12 DIP scrollbar gutter. A rejected paint preserves the previous committed geometry.
+- Use `.scroll(.{ min_thumb: 30.0, device_pixels: 2.0 })` for a 30 DIP minimum thumb and snapping at 2×. By default the minimum is 22 DIPs and snapping is off. A positive scale rounds the length and truncates the position in device pixels, advancing the first fractional movement to one pixel. A press on either end of the thumb starts a drag.
+- A track click pages 90% of the viewport toward the pointer. Holding repeats after 300 ms and every 60 ms thereafter while the pointer stays beyond the thumb in the original direction. Hold Shift on Windows or Alt elsewhere to center the thumb at the pointer and drag. When the track shrinks below the minimum thumb length or overflow falls to half a DIP or less, the pane hides the thumb and releases capture.
+- For a custom track with a known row pitch, `page_step(600.0,276.0)` returns `.Some(621.0)`. `page_offset` clamps the result and falls back to linear paging when one row cannot fit. `steer_drag` takes elapsed seconds and preserves fine nudges after a 100 ms pause. These headless helpers do not infer pitch from the rows of a measured column.
 - For a table or tree clipped at the bottom, `viewport` keeps the allocated geometry. Use `limit()` to get the reachable offset. For example, eight 28 DIP rows in a 300 DIP body with only its top 100 DIPs visible have 224 DIPs of content and a 124 DIP limit. A remounted row can have a new input key. Resolve it again from its data ID before checking hits or focus.
 
 ## Input and limits
@@ -98,17 +114,21 @@ A wheel notch moves 80 DIPs. Tables and trees ease a notch over 200 ms at scale 
 
 Table and tree captions align their baseline within each line before the row moves. During fast notched scrolling, captions and the cursor outline align to whole device pixels. Alignment starts at 320 pixels per second and returns to fractional positions below 200 pixels per second. Row boundaries, pointer hits and accessible bounds retain their original positions.
 
-Precise input, fractional deltas below one notch and thumb drags move directly. Before a paint, successive precise events accumulate from the last direct position. A precise event cancels a pending glide without jumping to its destination. Reduced motion settles immediately.
+For snapping, set `.scroll_snap_type(.Mandatory)` or `.scroll_snap_type(.Proximity)` on a measured column. Mark direct rows with `.scroll_snap_align(.Start)`, `.Center` or `.End`. Add `.scroll_snap_stop(.Always)` to stop a step at that row. Mandatory snapping accumulates partial notches. Precise input settles from its last position on paint because wheel packets carry no gesture end phase.
+
+Without snapping, precise input, fractional deltas below one notch and thumb drags move directly. Before a paint, successive precise events accumulate from the last direct position. A precise event cancels a pending glide without jumping to its destination. Reduced motion settles immediately.
 
 A timed wheel gesture near a shared edge stays with its first scrolling pane while the pointer remains less than 10 DIPs from the start and events arrive at most 500 ms apart. Once the pane has moved, reaching its edge keeps the same owner until the gesture ends. An initial wheel event that cannot move the pane never claims it. Changing focus, swapping panes or opening a popup ends that gesture. Untimed events use the current hit.
 
-Click the track to page. Release a drag outside the list or press Escape to stop dragging.
+Click the track to page. Hold Shift on Windows or Alt elsewhere while clicking the track to jump to the pointer. Release a drag outside the list or press Escape to stop dragging.
 
 Tab and Shift Tab reveal the next eligible control, including rows outside the viewport. A control inside the viewport rectangle but entirely hidden by a guarded corner is skipped. Inset small targets from rounded edges so keyboard access stays consistent as the list moves.
 
 An enabled editor reached by Tab or `request_focus` accepts text, paste and composition before the next paint. During composition, Tab leaves the pending text with its editor. Press Tab after committing to move on. Only visible controls receive pointer hits and accessible actions. Give `Field.handle` the event before handling shortcuts.
 
-With focus inside a list, arrows move 40 DIPs, Page Up and Page Down move 90% of the viewport, and Home and End jump to the edges. Space pages when the list itself has focus. Button activation, editors, sliders and segmented choices keep their own keys. An open modal shields background lists.
+Use `.key_scroll(salty.KeyScroll.new().line(24.0).page_overlap(32.0))` on a scrolling column to move 24 DIPs per arrow press and keep 32 DIPs visible between pages. Add `.glide(.Some(.Tween { seconds:0.15,easing:.EaseOut }))` to the key settings for animated steps on a measured list. Repeated presses accumulate at the destination. Reduced motion jumps immediately. The last call to `.page_fraction(...)` or `.page_overlap(...)` wins.
+
+By default, with focus inside a list, arrows move 40 DIPs, Page Up and Page Down move 90% of the viewport, and Home and End jump to the edges. Space pages when the list itself has focus. Page Up, Page Down, Home and End prefer the overflowing list that contains focus, then the list under the pointer, then the first overflowing list. A keyboard step interrupts wheel motion at its current position. Button activation, editors, sliders and segmented choices keep their own keys. An open modal shields background lists.
 
 Children keep their measured heights. A direct child's grow share does not stretch it vertically. Use `control(View.body(...))` for wrapped text. Keep gaps nonnegative. Put fixed layers outside the list, bind actions to children, and use sibling lists for independent panes. Nested scroll owners and absolute direct children reject the paint. A measured column lays out every row. [RowHeights](row_heights.md) supports custom variable-height virtualization.
 

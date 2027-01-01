@@ -595,3 +595,145 @@ test "a reduced timer shows a paused fraction but never runs a visual countdown"
     toast_frame(mut f,s,1000)
     assert !f.animating() && !f.scene.commands.any({ c => c is .Box { color,.. } && color == fill })
 }
+
+test "dismiss all drops buried actions and active timers without reusing IDs" {
+    let s = ToastStack.new<u64>(7)
+    let out = Commands.new()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,420.0))
+    f.set_reduced_motion(true)
+    for key in ["a","b","c","d"] {
+        let _ = s.show(key,"Saved",0,mut out,.{},.Some(("Undo",11)))
+    }
+    toast_frame(mut f,s)
+    let action = toast_button(f,7,s.items[3].card,"action")
+    assert action != 0
+    assert s.handle(toast_event(.Down,10,1,180.0,350.0),f,mut out) is .Changed
+    assert s.dismiss_all(20000000,mut out)
+    assert s.items.is_empty() && s.held && s.paused && s.expanded
+    assert s.leaving.len() == 3 && s.leaving[0].id == 2 && s.leaving[2].id == 4
+    assert !s.dismiss_all(30000000,mut out)
+    assert s.handle(toast_event(.Timeout,4000,7),f,mut out) is .Ignored
+    assert s.show("d","New",4100000000,mut out) == 5
+    assert s.handle(toast_event(.Activate,4200,action),f,mut out) is .Ignored
+    toast_frame(mut f,s,4200)
+    assert !f.access.contains(action)
+    assert s.held && s.paused && s.items[0].card.time == 4000000000
+    assert s.handle(toast_event(.Up,4300,1),f,mut out) is .Changed
+    assert !s.held && !s.paused && s.items[0].card.time == 8300000000
+}
+
+test "empty toast stacks release the hold even when their landmark has disappeared" {
+    for kind in [Kind.Up,.Cancel,.Blur] {
+        let s = ToastStack.new<u64>(7)
+        let out = Commands.new()
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,420.0))
+        f.set_reduced_motion(true)
+        assert s.show("edit","Saved",0,mut out) == 1
+        toast_frame(mut f,s)
+        assert s.handle(toast_event(.Down,10,1,180.0,350.0),f,mut out) is .Changed
+        assert s.dismiss(1,20000000,mut out)
+        toast_frame(mut f,s,20)
+        assert !f.access.contains(7) && s.held && s.paused
+        let _ = s.handle(toast_event(kind,30,1),f,mut out)
+        assert !s.held && !s.paused && !s.expanded
+        assert s.show("edit","Saved",40000000,mut out) == 2
+        assert s.items[0].card.time == 4040000000
+    }
+}
+
+test "toast region sanitizes landmark names and spacing without changing the collapsed stack" {
+    for width in [260.0f32,780.0f32] {
+        let s = ToastStack.new<u64>(7)
+        let out = Commands.new()
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,320.0))
+        f.set_reduced_motion(true)
+        f.enable_inspection(true)
+        assert s.show("a","One",0,mut out) == 1
+        assert s.show("b","Two",0,mut out) == 2
+        f.begin(.{ width,height:320.0 })
+        assert f.toasts(s,.{},false,.{ label:"Downloads",gap:6.0 })
+        f.commit()
+        let info = f.snapshot()
+        assert info.nodes.any({ n => n.key == 7 && n.label == "Downloads" })
+        assert f.access.find(7,.Region) is .Some(area) && area.height == 94.0
+        f.begin(.{ width,height:320.0 })
+        assert f.toasts(s,.{},false,.{ label:"  ",gap:-8.0 })
+        f.commit()
+        let fallback = f.snapshot()
+        assert fallback.nodes.any({ n => n.key == 7 && n.label == "Notifications" })
+        assert f.access.find(7,.Region) is .Some(area) && area.height == 88.0
+        f.begin(.{ width,height:320.0 })
+        assert f.toasts(s,.{},false,.{ gap:std.f32.NAN })
+        f.commit()
+        assert f.access.find(7,.Region) is .Some(area) && area.height == 100.0
+        f.begin(.{ width,height:320.0 })
+        assert f.toasts(s,.{},true,.{ gap:2.0 })
+        f.commit()
+        assert f.access.find(7,.Region) is .Some(area) && area.height == 56.0
+    }
+}
+
+test "wrapped toast titles reserve the description and keep one live name across replacement" {
+    for width in [260.0f32,780.0f32] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,420.0))
+        let s = ToastStack.new<u64>(7)
+        let out = Commands.new()
+        f.set_reduced_motion(true)
+        f.enable_inspection(true)
+        let title = "Sync stopped\nRetry later"
+        let id = s.show("sync",title,0,mut out,.{ wrap_title:true,description:"Offline",alert:true },.Some(("Retry",1)))
+        toast_frame(mut f,s)
+        let before = f.snapshot()
+        assert before.nodes.any({ n => n.role == "alert" && n.label == title })
+        assert !before.json().contains("Offline")
+        assert f.access.find(7,.Region) is .Some(area) && area.height == 124.0
+        let retry = toast_button(f,7,s.items[0].card,"action")
+        assert retry != 0 && f.access.actionable(retry)
+        assert s.show("sync","Sync complete",10000000,mut out) == id
+        toast_frame(mut f,s,10)
+        let after = f.snapshot()
+        assert !after.nodes.any({ n => n.role == "alert" })
+        assert after.nodes.any({ n => n.role == "status" && n.label == "Sync complete" })
+        assert !f.access.contains(retry)
+        assert f.access.find(7,.Region) is .Some(area) && area.height == 44.0
+    }
+}
+
+test "a stale timeout before replacement paint does not release a held toast" {
+    let s = ToastStack.new<u64>(7)
+    let out = Commands.new()
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,360.0,420.0))
+    f.set_reduced_motion(true)
+    assert s.show("old","Old",0,mut out,.{ timeout_ms:50 }) == 1
+    toast_frame(mut f,s)
+    assert s.handle(toast_event(.Down,10,1,180.0,350.0),f,mut out) is .Changed
+    assert s.dismiss_all(20000000,mut out)
+    toast_frame(mut f,s,20)
+    assert !f.access.contains(7)
+    assert s.show("next","Next",40000000,mut out,.{ timeout_ms:100 }) == 2
+    assert s.handle(toast_event(.Timeout,50,7),f,mut out) is .Ignored
+    assert s.held && s.paused && s.items[0].card.time == 100000000
+    toast_frame(mut f,s,60)
+    assert s.handle(toast_event(.Up,200,1),f,mut out) is .Changed
+    assert !s.paused && s.items[0].card.time == 300000000
+    assert s.handle(toast_event(.Timeout,300,7),f,mut out) is .Expired(ids) && ids[0] == 2
+}
+
+test "toast soft wrapping tracks available space without changing the status name" {
+    let title = "Download paused for a moment"
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,260.0,420.0))
+    let s = ToastStack.new<u64>(7)
+    let out = Commands.new()
+    f.set_reduced_motion(true)
+    f.enable_inspection(true)
+    assert s.show("file",title,0,mut out,.{ wrap_title:true }) == 1
+    for width in [260.0f32,780.0f32,260.0f32] {
+        f.begin(.{ width,height:420.0 })
+        assert f.toasts(s,WidgetTheme.dark())
+        f.commit()
+        let height = if width < 300.0 { 64.0f32 } else { 44.0f32 }
+        assert f.access.find(7,.Region) is .Some(area) && area.height == height
+        let state = f.snapshot()
+        assert state.nodes.any({ n => n.role == "status" && n.label == title })
+    }
+}

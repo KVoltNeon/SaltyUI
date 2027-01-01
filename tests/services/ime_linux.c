@@ -73,6 +73,35 @@ static void check_host_input(Window *w) {
     input(NULL,&wheel,w);
     expect_delta(w,WHEEL,0,"",-1);
 }
+static void check_pointer_leave(Window *w) {
+    GdkEvent *button = gdk_event_new(GDK_BUTTON_PRESS);
+    button->button.button = 1;
+    GdkEvent leave = {.crossing = {.type = GDK_LEAVE_NOTIFY, .mode = GDK_CROSSING_NORMAL}};
+    input(NULL,button,w);
+    expect(w,POINTER_DOWN,1,"");
+    assert(!w->trigger);
+    input(NULL,&leave,w);
+    expect(w,POINTER_LEAVE,0,"");
+    w->wayland_buttons = g_hash_table_new(g_direct_hash,g_direct_equal);
+    input(NULL,button,w);
+    expect(w,POINTER_DOWN,1,"");
+    GdkEvent keyboard = {.grab_broken = {.type = GDK_GRAB_BROKEN, .keyboard = TRUE}};
+    assert(!input(NULL,&keyboard,w) && g_queue_is_empty(&queue));
+    leave.crossing.mode = GDK_CROSSING_GRAB;
+    input(NULL,&leave,w);
+    expect(w,POINTER_LEAVE,0,"");
+    leave.crossing.mode = GDK_CROSSING_NORMAL;
+    input(NULL,&leave,w);
+    Message *cancel = g_queue_pop_head(&queue);
+    assert(cancel && cancel->packet.kind == CANCEL_POINTER && cancel->packet.window == w->id);
+    g_free(cancel);
+    expect(w,POINTER_LEAVE,0,"");
+    input(NULL,&leave,w);
+    expect(w,POINTER_LEAVE,0,"");
+    g_clear_pointer(&w->wayland_buttons,g_hash_table_unref);
+    assert(!w->trigger);
+    gdk_event_free(button);
+}
 static void check_key_repeat(Window *w) {
     GdkEvent esc = {.key = {.type = GDK_KEY_PRESS, .keyval = GDK_KEY_Escape, .hardware_keycode = 9}};
     GdkEvent key = {.key = {.type = GDK_KEY_PRESS, .keyval = GDK_KEY_a, .hardware_keycode = 38}};
@@ -137,6 +166,7 @@ int main(void) {
         expect(&w,FOCUS_OUT,0,"");
         assert(!w.composing);
         check_host_input(&w);
+        check_pointer_leave(&w);
         check_key_repeat(&w);
     }
     g_object_unref(p);

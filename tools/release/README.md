@@ -2,6 +2,10 @@
 
 The app-facing [updater](salty.blood.in) is a BLOOD script. Python 3.11+ is used here to create distribution archives and run maintainer tests. See the [consumer guide](../../docs/updates.md) for normal app builds.
 
+## Create a local starter
+
+From the repository root run `python -B tools/release/package.py --new ../my-app`. Use a new or empty directory. This writes the same files as the portable App.zip from the current checkout, including the offline runtime and component catalog. In the new directory run `blood run salty.blood -- offline`, then `blood test`. The package name stays `desk`. As in Rune, the command initializes Git when available outside an existing repository. Pass `--no-git` to skip this step.
+
 ## Verify
 
 To test the [consumer pin](salty.lock), run `python -B tools/release/verify.py --pinned`. This stages the local checkout in a sample app, syncs from a cold cache, compares every staged file with the pinned archive, runs the app test and builds with `--release`. The consumer lock changes only on a deliberate upgrade. New framework packages continue to generate their own starter locks.

@@ -1,0 +1,142 @@
+namespace salty
+
+// Rune 4db55851 rune-vector/src/tests.rs, affine2_composition_inverse_and_parity_with_motion_transform.
+test "vector transforms sanitize each lane and compose children before parents" {
+    let nan = std.f32.from_bits(0x7fc00000)
+    let inf = std.f32.from_bits(0x7f800000)
+    let bad = VectorTransform { translate:.{ x:nan,y:4.0 },scale:.{ x:inf,y:2.0 },
+        rotate:nan,skew:.{ x:-inf,y:0.0 },pivot:.{ x:nan,y:0.0 } }
+    let p = bad.to_affine().map(.{ x:3.0,y:5.0 })
+    assert p.x == 3.0 && p.y == 14.0
+    let parent = VectorTransform { translate:.{ x:100.0,y:0.0 },scale:.{ x:2.0,y:2.0 } }
+    let child = VectorTransform { translate:.{ x:5.0,y:3.0 } }
+    let q = child.to_affine().then(parent.to_affine()).map(.{ x:1.0,y:2.0 })
+    assert q.x == 112.0 && q.y == 10.0
+}
+
+test "vector keyframes retain complete turns about the pivot and extrapolate" {
+    let start = VectorTransform { pivot:.{ x:10.0,y:20.0 } }
+    let end = VectorTransform { pivot:start.pivot,rotate:std.f32.TAU,translate:.{ x:4.0,y:0.0 } }
+    let p = start.lerp(end,0.25).to_affine().map(.{ x:13.0,y:20.0 })
+    assert (p.x-11.0).abs() < 0.0001 && (p.y-23.0).abs() < 0.0001
+    assert start.lerp(end,1.25).translate.x == 5.0
+    assert start.lerp(end,std.f32.from_bits(0x7fc00000)).rotate == 0.0
+}
+
+// Rune rune-vector/src/tests.rs exercises these same time and value pairs.
+test "vector seeking respects inserted holds and the last key at a jump" {
+    let track = VectorTrack.new(.{})
+    assert track.to(1.0,.{ rotate:100.0 })
+    assert track.to(0.5,.{ rotate:40.0 },.Steps(1))
+    assert track.sample(0.75).rotate == 70.0
+    assert track.sample(0.25).rotate == 0.0
+    assert track.sample(0.5).rotate == 40.0
+    assert track.sample(2.0).rotate == 100.0
+    assert !track.to(0.8,.{},.Steps(0))
+    let jump = VectorTrack.new(.{})
+    assert jump.to(0.5,.{ rotate:10.0 })
+    assert jump.to(0.5,.{ rotate:90.0 })
+    assert jump.to(1.0,.{ rotate:100.0 })
+    assert jump.sample(0.25).rotate == 5.0
+    assert jump.sample(0.5).rotate == 90.0
+    assert jump.sample(0.75).rotate == 95.0
+    assert jump.sample(-1.0).rotate == 0.0
+    assert jump.sample(0.49999999).rotate == 90.0
+}
+
+test "independent vector tracks compose into the encoded path at the same timestamp" {
+    let parent = VectorTrack.new(.{})
+    let child = VectorTrack.new(.{})
+    assert parent.to(2.0,.{ scale:.{ x:3.0,y:3.0 } })
+    assert child.to(1.0,.{ translate:.{ x:5.0,y:3.0 } })
+    let m = child.sample(1.0).to_affine().then(parent.sample(1.0).to_affine())
+    let path = VectorPath.new()
+    path.move_to(1.0,2.0)
+    path.line_to(6.0,4.0)
+    let frame = Frame.new(0,0,Rect.new(0.0,0.0,100.0,100.0))
+    assert frame.draw_path(path,0,0xffffffff,1.0,m)
+    let data = frame.scene.bytes
+    assert data.len() == 18 && data[0] == 'M' && data[9] == 'L'
+    assert std.f32.from_bits(std.bytes.load_u32_le(data,1)) == 12.0
+    assert std.f32.from_bits(std.bytes.load_u32_le(data,5)) == 10.0
+    assert std.f32.from_bits(std.bytes.load_u32_le(data,10)) == 22.0
+    assert std.f32.from_bits(std.bytes.load_u32_le(data,14)) == 14.0
+}
+
+test "vector scene imports sort keys stably and ignore nonfinite times" {
+    let bad = VectorKey { at:std.f32.NAN,value:.{ rotate:999.0 } }
+    assert VectorTrack.try_from_keys([bad]).is_none()
+    let .Some(track) = VectorTrack.try_from_keys([
+        VectorKey { at:0.5,value:.{ rotate:10.0 } },
+        VectorKey { at:1.0,value:.{ rotate:100.0 } },
+        VectorKey { at:-1.0,value:.{} },
+        VectorKey { at:0.5,value:.{ rotate:90.0 } },
+        bad,
+    ]) else { assert false; return }
+    assert track.duration() == 1.0
+    assert track.sample(0.25).rotate == 5.0
+    assert track.sample(0.5).rotate == 90.0
+    assert track.sample(0.75).rotate == 95.0
+}
+
+test "imported vector keys hold before the first timestamp and accept earlier inserts" {
+    let .Some(track) = VectorTrack.try_from_keys([
+        VectorKey { at:2.0,value:.{ rotate:40.0 },timing:.Steps(1) },
+        VectorKey { at:4.0,value:.{ rotate:100.0 } },
+    ]) else { assert false; return }
+    assert track.sample(0.5).rotate == 40.0
+    assert track.to(0.0,.{})
+    assert track.sample(1.0).rotate == 20.0
+    assert track.sample(3.0).rotate == 40.0
+    assert track.sample(4.0).rotate == 100.0
+}
+
+test "vector key import rejects invalid timing and samples valid step curves" {
+    let bad = VectorKey { at:0.0,value:.{},timing:.Steps(0) }
+    assert VectorTrack.try_from_keys([bad]).is_none()
+    let .Some(track) = VectorTrack.try_from_keys([
+        VectorKey { at:0.0,value:.{},timing:.Steps(4) },
+        VectorKey { at:1.0,value:.{ rotate:80.0 } },
+    ]) else { assert false; return }
+    assert track.sample(0.375).rotate == 20.0
+    assert track.sample(0.625).rotate == 40.0
+}
+
+test "vector scene wraps after trailing holds and preserves explicit end seeks" {
+    let scene = VectorScene.new(20.0,10.0)
+    let track = VectorTrack.new(.{})
+    assert track.to(1.0,.{ translate:.{ x:8.0,y:0.0 } })
+    let path = VectorPath.new()
+    path.move_to(0.0,0.0)
+    path.line_to(1.0,0.0)
+    path.line_to(0.0,1.0)
+    path.close()
+    scene.push(move path,0xffffffff,move track)
+    scene.indefinite(true)
+    scene.duration_secs(2.0)
+    let frame = Frame.new(0,0,Rect.new(0.0,0.0,40.0,40.0))
+    let bounds = frame.bounds
+    frame.scene.fill(bounds,0xff0000ff,0.0)
+    let out = Scene.new()
+    scene.sample_into_in(.{ x:40.0,y:40.0 },2.5,false,.Contain,mut out)
+    assert std.f32.from_bits(std.bytes.load_u32_le(out.bytes,1)) == 8.0
+    assert std.f32.from_bits(std.bytes.load_u32_le(out.bytes,5)) == 10.0
+    let n = out.bytes.len()
+    scene.sample_into_at(2.0,false,mut out)
+    assert out.len() == 1 && out.bytes.len() == n
+    assert std.f32.from_bits(std.bytes.load_u32_le(out.bytes,1)) == 0.0
+    scene.sample_progress_into(1.0,mut out)
+    assert out.len() == 1 && out.bytes.len() == n
+    assert std.f32.from_bits(std.bytes.load_u32_le(out.bytes,1)) == 8.0
+    scene.sample_into_in(.{ x:0.0,y:40.0 },0.0,false,.Cover,mut out)
+    assert out.len() == 0 && out.bytes.is_empty() && out.is_balanced()
+    scene.sample_progress_into(0.25,mut out)
+    assert out.len() == 1 && std.f32.from_bits(std.bytes.load_u32_le(out.bytes,1)) == 4.0
+    scene.sample_into_in(.{ x:40.0,y:std.f32.NAN },0.0,false,.Stretch,mut out)
+    assert out.len() == 0 && out.bytes.is_empty()
+    assert frame.scene.len() == 1
+    scene.evaluate_with(2.0,false,.{},mut frame)
+    assert frame.scene.len() == 2 && std.f32.from_bits(std.bytes.load_u32_le(frame.scene.bytes,1)) == 0.0
+    scene.duration_secs(std.f32.NAN)
+    assert scene.duration() == 1.0
+}

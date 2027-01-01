@@ -1,0 +1,185 @@
+namespace salty
+
+// Pinned Rune Kit 4db55851 ansi_log/tests.rs. MIT copyright 2026 Anomaly,
+// see NOTICE.md. All byte offsets below refer to decoded, retained lines.
+test "ANSI scrollback wraps, resizes and keeps sequence IDs independent of indices" {
+    let log = AnsiLog.new(.Some(3))
+    log.push("zero\n\u{1b}[1mfi")
+    log.push("rst\u{1b}[0m\n\n")
+    assert log.structure_version() == 0 && log.has_trailing_newline()
+    log.push("last")
+    assert log.plain_text() == "first\n\nlast" && !log.has_trailing_newline()
+    assert log.row_key(0) == .Some("l-1") && log.row_key(3).is_none()
+    let .Some(first) = log.line(0) else { assert false; return }
+    assert first.line_number() == 2 && first.revision == 2
+    assert first.runs.len() == 1 && first.runs[0].style.bold && first.runs[0].end == 5
+    assert log.line(1) is .Some(blank) && blank.is_plain() && blank.is_empty()
+    assert log.revision() == 7 && log.structure_version() == 1
+    assert log.total_lines() == 4 && log.evicted_lines() == 1
+    log.set_max_lines(.Some(1))
+    assert log.plain_text() == "last" && log.evicted_lines() == 3
+    log.set_max_lines(.None)
+    log.push("!\nnext")
+    assert log.plain_text() == "last!\nnext" && log.row_key(1) == .Some("l-4")
+    assert first.text == "first" && log.line(2).is_none()
+}
+
+test "ANSI carriage return overwrites one open row and drops stale styles and links" {
+    let log = AnsiLog.new(.Some(3))
+    log.push("line 1\nline 2\nline 3\n")
+    log.push("\u{1b}]8;;https://old.example\u{7}\u{1b}[31mtemp 4\u{1b}[0m\u{1b}]8;;\u{7}\r")
+    log.push("final 4\r\n")
+    assert log.plain_text() == "line 2\nline 3\nfinal 4\n"
+    assert log.evicted_lines() == 1 && log.total_lines() == 4
+    assert log.line(2) is .Some(row) && row.line_number() == 4 && row.is_plain() && row.revision == 3
+    log.set_max_lines(.Some(5))
+    log.push("line 5\nline 6\n")
+    assert log.plain_text() == "line 2\nline 3\nfinal 4\nline 5\nline 6\n"
+}
+
+test "ANSI zero retention and clear preserve the limits but reset decoding" {
+    let log = AnsiLog.new(.Some(0))
+    log.push("ignored\nlines\n")
+    assert log.is_empty() && log.evicted_lines() == 2 && log.plain_text() == ""
+    log.set_max_lines(.Some(2))
+    log.set_overwrite_cr(false)
+    log.push("\u{1b}[35mpurple\u{1b}[38")
+    let version = log.structure_version()
+    assert log.has_pending_escape() && !log.active_style().is_default()
+    log.clear()
+    assert log.structure_version() == version+1 && log.max_lines() == .Some(2)
+    assert log.total_lines() == 0 && log.evicted_lines() == 0
+    assert !log.has_pending_escape() && log.active_style().is_default()
+    log.push("a\rb")
+    assert log.plain_text() == "ab" && log.row_key(0) == .Some("l-0")
+}
+
+test "ANSI hyperlinks and styles coalesce independently over UTF-8 chunks" {
+    let log = AnsiLog.new()
+    log.push("see \u{1b}]8;id=1;https://example.com\u{7}\u{1b}[1mfi")
+    log.push("rst\u{1b}[0m\u{1b}]8;;\u{7} and \u{1b}]8;;https://example.org\u{1b}\\sec\u{1b}]8;;\u{1b}\\ ")
+    log.push("\u{1b}]8;;javascript:alert(1)\u{7}bad\u{1b}]8;;\u{7}\n")
+    let .Some(row) = log.line(0) else { assert false; return }
+    assert row.text == "see first and sec bad" && !row.is_plain()
+    assert row.links.len() == 2 && row.links[0].uri == "https://example.com"
+    assert row.links[0].start == 4 && row.links[0].end == 9
+    assert row.links[1].start == 14 && row.links[1].end == 17 && row.links[1].uri == "https://example.org"
+    assert row.runs.len() == 1 && row.runs[0].start == 4 && row.runs[0].end == 9
+    log.push("\u{1b}]8;;https://ok.example\u{7}é\u{1b}[1m文")
+    log.reset_style()
+    log.push("!\u{1b}]8;;data:text/html,x\u{7}nope")
+    let .Some(next) = log.line(1) else { assert false; return }
+    assert next.links.len() == 1 && next.links[0].end == 6
+    assert next.runs.len() == 1 && next.runs[0].start == 2 && next.runs[0].end == 5
+}
+
+test "ANSI copy rounds to UTF-8 boundaries and search returns original byte ranges" {
+    let log = AnsiLog.parse("\u{1b}[32mHello café\u{1b}[0m\nMiddle LINE\n\u{1b}[31mEnd line\u{1b}[0m\n")
+    assert log.slice_lines(0,6,0,11) == .Some("café")
+    assert log.slice_lines(0,6,2,3) == .Some("café\nMiddle LINE\nEnd")
+    assert log.slice_lines(0,10,0,11) == .Some("é")
+    assert log.slice_lines(0,10,0,9) == .Some("")
+    assert log.slice_lines(0,10,0,8).is_none() && log.slice_lines(3,0,3,0).is_none()
+    let folded = log.find_matches("line")
+    assert folded.len() == 2 && folded[0] == AnsiMatch { line:1,start:7,end:11 }
+    assert folded[1] == AnsiMatch { line:2,start:4,end:8 }
+    let exact = log.find_matches("LINE",true)
+    assert exact.len() == 1 && exact[0] == folded[0]
+    let accent = log.find_matches("cafe")
+    assert accent.len() == 1 && accent[0] == AnsiMatch { line:0,start:6,end:11 }
+    assert log.find_matches("cafe",true).is_empty() && log.find_matches("").is_empty()
+}
+
+test "ANSI filtering combines minimum severity with the decoded text" {
+    let log = AnsiLog.parse("2026-12-18T12:34:56.789Z INFO started\n[12:34:57.001] WARN slow query\nERROR failed at src/main.rs:42:7 (see https://example.com/a.rs)\nerror_count=0 ok\n")
+    assert log.line(0) is .Some(first) && first.level() == .Some(.Info)
+    assert log.line(1) is .Some(second) && second.timestamp() == .Some((1,13))
+    assert log.matching_lines(.Some(.Warn)) == [1u64,2]
+    assert log.matching_lines(.Some(.Warn),"QUERY") == [1u64]
+    assert log.matching_lines(.Some(.Warn),"QUERY",true).is_empty()
+    assert log.matching_lines(.None,"error") == [2u64,3]
+    assert log.matching_lines(.Some(.Fatal)).is_empty()
+}
+
+priv fn ansi_same_stream(log: AnsiLog, expected: AnsiLog) {
+    assert log.line_count() == expected.line_count()
+    assert log.has_trailing_newline() == expected.has_trailing_newline()
+    assert log.active_style() == expected.active_style() && !log.has_pending_escape()
+    for i in 0..log.line_count() {
+        let .Some(a) = log.line(i) else { assert false; return }
+        let .Some(b) = expected.line(i) else { assert false; return }
+        assert a.text == b.text && a.runs == b.runs && a.links == b.links
+    }
+}
+
+test "ANSI mixed stream preserves all runs and OSC links across every text and byte split" {
+    let input = "\u{1b}[1;32mPASS\u{1b}[0m café "
+    input.push("\u{1b}[38;5;196m256-red\u{1b}[39m ")
+    input.push("\u{1b}[38;2;12;180;255;48;2;10;20;30mrgb\u{1b}[0m\r\n")
+    input.push("\u{1b}[3;4;9;53mdecor\u{1b}[23;24;29;55m plain\n")
+    input.push("\u{1b}[4:2;58:2::255:128:0mdbl\u{1b}[0m ")
+    input.push("\u{1b}]8;;https://example.com/path?a=1&b=2\u{7}click\u{1b}]8;;\u{7} ")
+    input.push("\u{1b}]8;;https://example.org\u{1b}\\st-link\u{1b}]8;;\u{1b}\\\n")
+    input.push("progress 10%\rprogress 50%\r\u{1b}[36mdone!\u{1b}[0m\r\n")
+    input.push("\u{1b}[31mcross-line\nstill-red\u{1b}[0m tail 😀\n")
+    input.push("trailing \u{1b}[33myellow \u{1b}[38;5;")
+    assert input.len() == 355
+    let expected = AnsiLog.parse(input)
+    assert expected.plain_text() == "PASS café 256-red rgb\ndecor plain\ndbl click st-link\ndone!\ncross-line\nstill-red tail 😀\ntrailing yellow [38;5;"
+    let .Some(first) = expected.line(0) else { assert false; return }
+    assert first.runs.len() == 3 && first.runs[0].start == 0 && first.runs[0].end == 4
+    assert first.runs[0].style.bold && first.runs[0].style.fg == .Some(.Indexed(2))
+    assert first.runs[1].start == 11 && first.runs[1].end == 18 && first.runs[1].style.fg == .Some(.Indexed(196))
+    assert first.runs[2].start == 19 && first.runs[2].end == 22 && first.runs[2].style.bg == .Some(.Rgb(10,20,30))
+    let .Some(links) = expected.line(2) else { assert false; return }
+    assert links.links.len() == 2 && links.links[0].start == 4 && links.links[0].end == 9
+    assert links.links[1].start == 10 && links.links[1].end == 17
+    assert links.runs[0].style.underline == .Double && links.runs[0].style.underline_color == .Some(.Rgb(255,128,0))
+    let raw: [u8] = input
+    let singles = AnsiLog.new()
+    for i in 0..input.len()+1 {
+        if input.is_char_boundary(i) {
+            let log = AnsiLog.new()
+            log.push(input[..i])
+            log.push(input[i..])
+            log.finish()
+            ansi_same_stream(log,expected)
+        }
+        let stream = AnsiLog.new()
+        stream.push_bytes(raw[..i])
+        stream.push_bytes(raw[i..])
+        stream.finish()
+        ansi_same_stream(stream,expected)
+        if i < input.len() { singles.push_bytes(raw[i..i+1]) }
+    }
+    singles.finish()
+    ansi_same_stream(singles,expected)
+}
+
+test "ANSI cap recovery and Unicode expansion keep original revisions and ranges" {
+    let log = AnsiLog.new()
+    log.set_max_escape_bytes(3)
+    log.push("\u{1b}[1234Zabc")
+    assert log.plain_text() == "[1234Zabc" && log.revision() == 3
+    let words = AnsiLog.parse("Café café\nStraße\nnaïve\nX café\n")
+    assert words.find_matches("cafe") == [AnsiMatch { line:0,start:0,end:5 },
+        AnsiMatch { line:0,start:6,end:11 },AnsiMatch { line:3,start:2,end:7 }]
+    assert words.find_matches("strasse") == [AnsiMatch { line:1,start:0,end:7 }]
+}
+
+test "ANSI retained searches and copy cross the physical end of the ring" {
+    let log = AnsiLog.new(.Some(3))
+    log.push("discard\nfirst\nWARN aAaA\nERROR áá\n")
+    assert log.slice_lines(1,5,2,10) == .Some("aAaA\nERROR áá")
+    assert log.matching_lines(.Some(.Warn),"aa") == [1u64,2]
+    assert log.find_matches("aa") == [AnsiMatch { line:1,start:5,end:7 },
+        AnsiMatch { line:1,start:7,end:9 },AnsiMatch { line:2,start:6,end:10 }]
+    assert log.find_matches("aA",true) == [AnsiMatch { line:1,start:5,end:7 },
+        AnsiMatch { line:1,start:7,end:9 }]
+    log.set_max_lines(.Some(0))
+    log.push("hidden")
+    log.set_max_lines(.Some(2))
+    log.push(" remainder\nkept")
+    assert log.plain_text() == "kept" && log.total_lines() == 6
+    assert log.evicted_lines() == 5 && log.row_key(0) == .Some("l-5")
+}

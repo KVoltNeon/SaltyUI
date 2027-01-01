@@ -1,0 +1,157 @@
+namespace salty
+
+// Rune 4db55851, rune-rand/tests/rand.rs UUID fixtures.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+test "UUID version 4 preserves every non-version and non-variant bit" {
+    let low = Uuid.from_random_bytes_v4([0u8; 16])
+    let high = Uuid.from_random_bytes_v4([255u8; 16])
+    assert low.version_num() == 4 && low.is_rfc9562_variant()
+    assert high.version_num() == 4 && high.is_rfc9562_variant()
+    assert low.encode_hyphenated() == "00000000-0000-4000-8000-000000000000"
+    assert high.encode_hyphenated() == "ffffffff-ffff-4fff-bfff-ffffffffffff"
+    assert Uuid.parse_str(high.encode_hyphenated()) == .Valid(high)
+}
+
+test "UUID byte order, mixed hex case and nil" {
+    let bytes: [u8; 16] = [0x01,0x23,0x45,0x67,0x89,0xab,0xcd,0xef,0xfe,0xdc,0xba,0x98,0x76,0x54,0x32,0x10]
+    let id = Uuid.from_bytes(bytes)
+    assert !id.is_nil() && id.version_num() == 12 && !id.is_rfc9562_variant()
+    let saved = id.into_bytes()
+    for i in 0..bytes.len() { assert saved[i] == bytes[i] }
+    assert id.encode_hyphenated() == "01234567-89ab-cdef-fedc-ba9876543210"
+    assert Uuid.parse_str(id.encode_hyphenated()) == .Valid(id)
+    assert Uuid.parse_str("01234567-89AB-CDEF-FEDC-BA9876543210") == .Valid(id)
+    assert Uuid.nil().is_nil()
+    assert Uuid.nil().encode_hyphenated() == "00000000-0000-0000-0000-000000000000"
+}
+
+test "UUID parsing rejects malformed input in byte order" {
+    assert Uuid.parse_str("") == .InvalidLength(0)
+    assert Uuid.parse_str("01234567-89ab-cdef-fedc-ba987654321") == .InvalidLength(35)
+    assert Uuid.parse_str("01234567-89ab-cdef-fedc-ba98765432100") == .InvalidLength(37)
+    assert Uuid.parse_str("0123456789abcdeffedcba9876543210") == .InvalidLength(32)
+    assert Uuid.parse_str("01234567_89ab-cdef-fedc-ba9876543210") == .InvalidHyphen(8)
+    assert Uuid.parse_str("01234567-89ab-cdef-fedc-ba987654321g") == .InvalidHexByte(35)
+    assert Uuid.parse_str("éééééééééééééééééé") == .InvalidHexByte(0)
+    assert Uuid.parse_str("01234567-89ab-cdef-fedc-ba98765432é") == .InvalidHexByte(34)
+    assert Uuid.parse_str("01234567-89ab-cdef-fedc-ba9876543€") == .InvalidHexByte(33)
+    assert Uuid.parse_str("01234567-89ab-cdef-fedc-ba987654😀") == .InvalidHexByte(32)
+    assert Uuid.parse_str("0123456é89ab-cdef-fedc-ba9876543210") == .InvalidHexByte(7)
+    assert Uuid.parse_str("01234567é9ab-cdef-fedc-ba9876543210") == .InvalidHyphen(8)
+}
+
+test "SplitMix64 matches Rune seed zero words across wraparound" {
+    let rng = SplitMix64.new(0)
+    let expected = [0xe220a8397b1dcdafu64,0x6e789e6aa1b965f4,0x06c45d188009454f,0xf88bb8a8724c81ec]
+    for word in expected { assert rng.next_u64() == word }
+    let other = SplitMix64.new(1)
+    assert other.next_u64() != expected[0]
+}
+
+test "SplitMix64 uses high bits for samples and little endian bytes for tails" {
+    let rng = SplitMix64.new(0)
+    let bytes = [0u8; 11]
+    rng.fill_bytes(mut bytes[..0])
+    rng.fill_bytes(mut bytes)
+    let expected = [175u8,205,29,123,57,168,32,226,244,101,185]
+    for i in 0..bytes.len() { assert bytes[i] == expected[i] }
+    assert rng.next_u32() == 0x06c45d18
+    assert rng.gen_bool()
+    let samples = SplitMix64.new(0)
+    assert samples.gen_f32() == 0xe220a8u64.to_f32()/16777216.0
+    assert samples.gen_f64() == (0x6e789e6aa1b965f4u64 >> 11).to_f64()/9007199254740992.0
+}
+
+test "WyRand folds both halves of the widening product" {
+    let rng = WyRand.new(0)
+    for word in [0x111cb3a78f59a58eu64,0xceabd938ff4e856d,0x61fb51318f47d2a4,0x78bd03c491909760] {
+        assert rng.next_u64() == word
+    }
+    let high = WyRand.new(0)
+    assert high.next_u32() == 0x111cb3a7
+}
+
+test "xoshiro256 star star expands seed zero and guards the zero state" {
+    let rng = Xoshiro256StarStar.new(0)
+    let zero = Xoshiro256StarStar.from_state([0u64; 4])
+    assert zero == rng
+    for word in [0x99ec5f36cb75f2b4u64,0xbf6e1f784956452a,0x1a5f849d4933e6e0,0x6aa594f1262d2d2c] {
+        assert rng.next_u64() == word
+        assert zero.next_u64() == word
+    }
+    let custom = Xoshiro256StarStar.from_state([1u64,2,3,4])
+    assert custom.next_u64() == 11520
+}
+
+test "Rune bounded samples use the high product and advance even at bound one" {
+    let split = SplitMix64.new(0)
+    assert split.gen_below_u64(16) == 14
+    assert split.gen_below_u64(1) == 0
+    assert split.next_u64() == 0x06c45d188009454fu64
+    let wy = WyRand.new(0)
+    assert wy.gen_below_u64(16) == 1
+    let xo = Xoshiro256StarStar.new(0)
+    assert xo.gen_below_u64(std.u64.MAX) == 0x99ec5f36cb75f2b3u64
+}
+
+test "Bound ten rejects the short product interval before accepting a word" {
+    let rng = Xoshiro256StarStar.from_state([1u64,0,2,3])
+    let words = rng
+    assert words.next_u64() == 0
+    assert words.next_u64() == 17280
+    assert rng.gen_below_u64(10) == 0
+    assert rng == words
+}
+
+test "Rune singleton ranges preserve state and full width draws one word" {
+    let wy = WyRand.new(0)
+    assert wy.gen_range_u64(5,6) == 5
+    assert wy.gen_range_u64(std.u64.MAX,std.u64.MAX,true) == std.u64.MAX
+    assert wy.gen_range_u64(0,std.u64.MAX,true) == 0x111cb3a78f59a58eu64
+    let split = SplitMix64.new(0)
+    assert split.gen_range_u64(std.u64.MAX-3,std.u64.MAX,true) == std.u64.MAX
+    let xo = Xoshiro256StarStar.new(0)
+    assert xo.gen_range_u64(10,20) == 16
+}
+
+test "Rune Fisher-Yates leaves short slices alone and consumes decreasing bounds" {
+    let wy = WyRand.new(123)
+    let untouched = wy
+    let single = [42u32]
+    wy.shuffle(mut single[..0])
+    wy.shuffle(mut single)
+    assert single[0] == 42 && wy == untouched
+    let split = SplitMix64.new(0)
+    let items = [0u32,1,2,3]
+    split.shuffle(mut items)
+    // First three seed-zero words yield swaps (3,3), (2,1), (1,0).
+    assert items[0] == 2 && items[1] == 0 && items[2] == 1 && items[3] == 3
+    assert split.next_u64() == 0xf88bb8a8724c81ecu64
+}
+
+test "Rune WyRand fill_bytes consumes a whole little endian word per partial tail" {
+    for len in [0u64,1,7,8,9,13,16,19] {
+        let words = WyRand.new(99)
+        let expected: Vec<u8> = []
+        while expected.len() < len { expected.push_u64_le(words.next_u64()) }
+        let rng = WyRand.new(99)
+        let actual = Vec.filled<u8>(len,204)
+        rng.fill_bytes(mut actual)
+        for i in 0..len { assert actual[i] == expected[i] }
+        assert words == rng
+    }
+}
+
+test "Rune xoshiro and WyRand take high bits for scalar samples" {
+    let xo = Xoshiro256StarStar.new(0)
+    let bytes = [0u8; 2]
+    xo.fill_bytes(mut bytes)
+    assert bytes[0] == 180 && bytes[1] == 242
+    assert xo.next_u32() == 0xbf6e1f78
+    assert !xo.gen_bool()
+    assert xo.gen_f32() == 0x6aa594u64.to_f32()/16777216.0
+    let wy = WyRand.new(0)
+    assert !wy.gen_bool()
+    assert wy.gen_f64() == (0xceabd938ff4e856du64 >> 11).to_f64()/9007199254740992.0
+}

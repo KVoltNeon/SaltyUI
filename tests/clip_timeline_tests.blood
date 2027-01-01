@@ -1,0 +1,342 @@
+namespace salty
+
+// Rune Kit Core 4db55851 timeline/tests.rs and timeline/math.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+test "clip timeline quantizes whole frames and formats signed deltas and timecodes" {
+    for bad in [0.0f64,-14.7,std.f64.NAN,-std.f64.INFINITY] { assert quantize_frame(bad) == 0 }
+    assert quantize_frame(12.49) == 12 && quantize_frame(12.50) == 13 && quantize_frame(99.9) == 100
+    assert quantize_delta(-12.49) == -12 && quantize_delta(-12.5) == -13 && quantize_delta(-12.51) == -13
+    assert quantize_delta(7.6) == 8 && quantize_delta(std.f64.NAN) == 0 && quantize_delta(std.f64.INFINITY) == 0
+    assert quantize_delta(-std.f64.MAX) == std.i64.MIN && quantize_delta(std.f64.MAX) == std.i64.MAX
+    for ppf in [0.5f64,2.0,8.0,32.0] {
+        for frame in [25i64,40,128,300] {
+            assert x_to_frame(frame_to_x(frame.to_f64(),25.0,ppf),25.0,ppf) == frame
+        }
+    }
+    assert format_frame_delta(0) == "Δ 0f" && format_frame_delta(14) == "Δ +14f" && format_frame_delta(-8) == "Δ -8f"
+    assert format_timecode(0,24.0) == "00:00:00:00" && format_timecode(-10,24.0) == "00:00:00:00"
+    assert format_timecode(24*62+4,24.0) == "00:01:02:04"
+    assert format_timecode(360000,1.0) == "100:00:00:00"
+}
+
+test "clip timeline zoom preserves the cursor frame until scroll reaches zero" {
+    let scroll = 200.0f64
+    let ppf = 8.0f64
+    let steps: Vec<(f64,f32)> = [(1.5,240.0),(2.0,240.0),(1.8,512.5),(0.5,512.5),(0.4,320.0),
+        (0.25,640.0),(3.5,110.0),(2.5,400.0),(0.3,400.0),(4.0,725.0)]
+    for (factor,x) in steps {
+        let frame = x_to_frame_f64(x,scroll,ppf)
+        let next = zoom_around_x(scroll,ppf,factor,x,0.05,120.0)
+        scroll = next.0
+        ppf = next.1
+        if scroll > 0.0 { assert (frame_to_x(frame,scroll,ppf)-x).abs() < 0.001 }
+    }
+    let high = zoom_around_x(scroll,ppf,1000.0,300.0,0.2,64.0)
+    let low = zoom_around_x(high.0,high.1,0.0001,300.0,0.2,64.0)
+    assert high.1 == 64.0 && low.1 == 0.2 && low.0 >= 0.0
+    let reset = zoom_around_x(std.f64.NAN,0.0,-1.0,0.0,-1.0,0.0)
+    assert reset.0 == 0.0 && reset.1 == 0.01
+}
+
+test "clip timeline snap threshold stays fixed in pixels and Alt bypasses snapping" {
+    let candidates: Vec<SnapCandidate> = [.{frame:200,source:.Marker("m1")},.{frame:500,source:.Playhead}]
+    for ppf in [0.25f64,2.0,10.0,40.0] {
+        let hit = find_best_snap([(200.0+8.0/ppf,150)],candidates,ppf,10.0,false)
+        let .Some((delta,target)) = hit else { assert false; return }
+        assert delta == 50 && target.frame == 200 && (target.distance_px-8.0).abs() < 0.05
+        assert find_best_snap([(200.0+12.5/ppf,150)],candidates,ppf,10.0,false).is_none()
+        assert find_best_snap([(200.0+1.0/ppf,150)],candidates,ppf,10.0,true).is_none()
+    }
+}
+
+test "clip timeline resolves competing snap targets and measures delta from the matched edge" {
+    let targets: Vec<SnapCandidate> = [.{frame:100,source:.Grid},.{frame:100,source:.ClipEnd("a")},
+        .{frame:100,source:.ClipStart("b")},.{frame:100,source:.Marker("m")},.{frame:100,source:.Playhead}]
+    let edges: Vec<(f64,i64)> = [(std.f64.NAN,0),(58.0,20),(98.0,60)]
+    let .Some((delta,m)) = find_best_snap(edges,targets,5.0,10.0,false) else { assert false; return }
+    assert delta == 40 && m.source == .Playhead && m.distance_px == 10.0
+    let .Some(marker) = find_best_snap(edges,targets[..4],5.0,10.0,false) else { assert false; return }
+    assert marker.1.source == .Marker("m")
+    let .Some(clip) = find_best_snap(edges,targets[..3],5.0,10.0,false) else { assert false; return }
+    assert clip.1.source == .ClipEnd("a")
+    let .Some(extreme) = find_best_snap([(100.0,std.i64.MIN)],targets,1.0,10.0,false) else { assert false; return }
+    assert extreme.0 == std.i64.MAX
+}
+
+test "clip timeline limits visible ruler ticks and rounds out the overscan" {
+    assert visible_frame_range(25.25,8.0,80.0,2.0) == (25i64,36i64)
+    assert ruler_major_step_frames(8.0,24.0) == 10 && ruler_minor_step_frames(10,8.0) == 2
+    let ticks = compute_ruler_ticks(25.25,8.0,80.0,24.0)
+    assert ticks.len() == 5
+    assert ticks[0].frame == 26 && ticks[0].x == 6.0 && !ticks[0].major
+    assert ticks[2].frame == 30 && ticks[2].x == 38.0 && ticks[2].major
+    assert compute_ruler_ticks(0.0,8.0,0.0,24.0).is_empty()
+    assert compute_ruler_ticks(0.0,8.0,std.f32.MAX,24.0).len() == 512
+    let last = compute_ruler_ticks(0.0,1e-300,100.0,24.0)
+    assert last.len() == 2 && last[1].frame == std.i64.MAX
+}
+
+test "clip timeline saturates extreme frame rates and viewport math" {
+    let top = std.i64.MAX
+    for bad in [std.f64.NAN,std.f64.INFINITY,-std.f64.INFINITY,-24.0,0.0,0.5] {
+        assert sanitize_fps_rate(bad) == 24 && format_timecode(24,bad) == "00:00:01:00"
+    }
+    assert sanitize_fps_rate(1.0) == 1 && sanitize_fps_rate(29.97) == 30
+    assert sanitize_fps_rate(top.to_f64()) == top && sanitize_fps_rate(std.f64.MAX) == top
+    assert format_timecode(0,std.f64.MAX) == "00:00:00:00" && format_timecode(12,std.f64.MAX) == "00:00:00:12"
+    assert format_timecode(top,std.f64.MAX) == "00:00:01:00"
+    assert ruler_major_step_frames(1.0,std.f64.NAN) == 120 && ruler_major_step_frames(1.0,std.f64.MAX) == top/2
+    assert ruler_major_step_frames(1e-300,std.f64.MAX) == top && ruler_major_step_frames(1e-308,std.f64.MAX) == top
+    assert ruler_major_step_frames(1e-300,24.0) == top && ruler_major_step_frames(1e-18,1e16) == top
+    for bad in [std.f64.NAN,std.f64.INFINITY,-std.f64.INFINITY] { assert x_to_frame_f64(40.0,bad,8.0) == 0.0 }
+    assert x_to_frame_f64(std.f32.NAN,25.0,8.0) == 25.0 && x_to_frame_f64(std.f32.NAN,-5.0,8.0) == 0.0
+    assert x_to_frame_f64(std.f32.NAN,std.f64.MAX,8.0) == top.to_f64()
+    let overflow = x_to_frame_f64(100.0,0.0,1e-308)
+    assert overflow == top.to_f64() && quantize_frame(overflow) == top && quantize_frame(std.f64.INFINITY) == top
+    assert x_to_frame_f64(-100.0,0.0,1e-308) == 0.0
+    assert visible_frame_range(10.0,1.0,std.f32.MAX,std.f32.MAX) == (0i64,top)
+    assert visible_frame_range(0.0,1e-300,100.0,10.0) == (0i64,top)
+    assert visible_frame_range(std.f64.INFINITY,1.0,800.0,16.0) == (0i64,0i64)
+}
+
+test "clip timeline replacements preserve snap order and exclude the edited clip" {
+    let t = TimelineState.new()
+    t.snap.snap_to_grid = false
+    t.set_playhead(12)
+    t.add_marker(TimelineMarker.new("a",-4))
+    t.add_marker(TimelineMarker.new("b",32))
+    assert t.markers()[0].frame == 0
+    t.add_marker(TimelineMarker.new("a",32))
+    t.add_clip(TimelineClip.new("first","lane",-1,0))
+    assert t.clips()[0].start == 0 && t.clips()[0].duration == 1
+    t.add_clip(TimelineClip.new("edited","lane",32,4))
+    t.add_clip(TimelineClip.new("last","other",std.i64.MAX-1,40))
+    t.add_clip(TimelineClip.new("first","lane",20,12))
+    t.add_track(TimelineTrack.new("lane","old"))
+    t.add_track(TimelineTrack.new("lane","new"))
+    assert t.tracks().len() == 1 && t.tracks()[0].name == "new"
+    let targets = t.collect_snap_candidates("edited")
+    assert targets.len() == 7 && targets[0].source == .Playhead && targets[0].frame == 12
+    assert targets[1].source == .Marker("a") && targets[1].frame == 32 && targets[2].source == .Marker("b")
+    assert targets[3].source == .ClipStart("first") && targets[3].frame == 20
+    assert targets[4].source == .ClipEnd("first") && targets[4].frame == 32
+    assert targets[5].source == .ClipStart("last") && targets[6].frame == std.i64.MAX
+    let .Some(hit) = find_best_snap([(32.5,18)],targets,t.px_per_frame,t.snap.threshold_px,false) else { assert false; return }
+    assert hit.0 == 14 && hit.1.source == .Marker("a")
+}
+
+test "clip timeline filters sources and emits only visible major ticks" {
+    let t = TimelineState.new()
+    t.set_playhead(-2)
+    assert t.playhead() == 0
+    t.add_marker(TimelineMarker.new("m",3))
+    t.add_clip(TimelineClip.new("c","orphan",4,3))
+    t.snap.enabled = false
+    t.snap.snap_to_playhead = false
+    t.snap.snap_to_markers = false
+    t.snap.snap_to_clips = false
+    t.scroll_frame = 5.0
+    t.viewport_width = 120.0
+    let ticks = t.collect_snap_candidates("")
+    assert ticks.len() == 2 && ticks[0].source == .Grid && ticks[0].frame == 10 && ticks[1].frame == 20
+    t.snap.snap_to_grid = false
+    assert t.collect_snap_candidates("").is_empty()
+}
+
+test "clip timeline whole frame hits distinguish trim handles body and scroll" {
+    let t = TimelineState.new()
+    t.px_per_frame = 5.0
+    t.set_viewport_size(.{ x:600.0,y:100.0 })
+    for id in ["v1","v2","v3"] {
+        let track = TimelineTrack.new(id,id)
+        track.height = 40.0
+        t.add_track(move track)
+    }
+    t.add_clip(TimelineClip.new("c1","v1",10,20))
+    t.add_clip(TimelineClip.new("c3","v3",20,10))
+    assert t.hit_test(52.0,20.0) == .ClipTrimStart { track_id:"v1",clip_id:"c1",frame:10 }
+    assert t.hit_test(100.0,20.0) == .ClipBody { track_id:"v1",clip_id:"c1",frame:20 }
+    assert t.hit_test(148.0,20.0) == .ClipTrimEnd { track_id:"v1",clip_id:"c1",frame:30 }
+    assert t.hit_test(200.0,20.0) == .TrackEmpty { track_id:"v1",frame:40 }
+    t.set_scroll_y(20.0)
+    assert t.hit_test(125.0,75.0) == .ClipBody { track_id:"v3",clip_id:"c3",frame:25 }
+    assert t.hit_test(125.0,100.0) == .Empty { frame:25 }
+    assert t.hit_test(125.0,std.f32.NAN) == .Empty { frame:25 }
+}
+
+test "clip timeline interior beats exterior hit and narrow clips have no trim targets" {
+    let t = TimelineState.new()
+    t.px_per_frame = 5.0
+    t.add_track(TimelineTrack.new("v","video"))
+    t.add_clip(TimelineClip.new("a","v",10,20))
+    t.add_clip(TimelineClip.new("b","v",30,10))
+    t.add_clip(TimelineClip.new("tiny","v",44,1))
+    assert t.hit_test(48.0,0.0) == .ClipTrimStart { track_id:"v",clip_id:"a",frame:10 }
+    assert t.hit_test(149.0,0.0) == .ClipTrimEnd { track_id:"v",clip_id:"a",frame:30 }
+    assert t.hit_test(150.0,0.0) == .ClipTrimStart { track_id:"v",clip_id:"b",frame:30 }
+    assert t.hit_test(219.0,0.0) == .TrackEmpty { track_id:"v",frame:44 }
+    assert t.hit_test(220.0,0.0) == .ClipBody { track_id:"v",clip_id:"tiny",frame:44 }
+    assert t.update_hover(149.0,0.0) && !t.update_hover(100.0,0.0)
+    assert t.hovered_clip() == .Some("a")
+    assert t.update_hover(150.0,0.0) && t.hovered_clip() == .Some("b")
+    assert t.update_hover(150.0,44.0) && !t.clear_hover()
+}
+
+test "clip timeline culls the 120 clip fixture by visible bands and inclusive frame bounds" {
+    let t = TimelineState.new()
+    t.px_per_frame = 4.0
+    t.set_viewport_size(.{ x:780.0,y:272.0 })
+    for i in 0..8 {
+        let track = TimelineTrack.new("t$i","Track $i")
+        track.height = 50.0
+        t.add_track(move track)
+        for j in 0..15 {
+            t.add_clip(TimelineClip.new("t$i-c$j","t$i",j.to_i64()*40,40))
+        }
+    }
+    let initial = t.visible_clip_ids(0.0)
+    assert initial.len() == 30 && initial[0] == "t0-c0" && initial[29] == "t5-c4"
+    assert t.visible_clip_ids(20.0).len() == 36
+    t.scroll_frame = 40.0
+    t.set_scroll_y(100.0)
+    let scrolled = t.visible_clip_ids(0.0)
+    assert scrolled.len() == 42 && scrolled[0] == "t1-c0" && scrolled[41] == "t7-c5"
+    t.set_scroll_y(999.0)
+    assert t.scroll_y == 128.0 && t.visible_clip_ids(0.0).len() == 36
+    t.snap.enabled = false
+    let .Ok(.Begin { snapshot,.. }) = t.begin_drag(.TrimEnd { clip_id:"t0-c2",ripple:true },120) else { assert false; return }
+    assert snapshot.len() == 13
+    for (raw,expected) in [(5.2f64,5i64),(11.7,12),(18.1,18)] {
+        let .Some(.Preview { preview,.. }) = t.preview_drag(raw,.None,false) else { assert false; return }
+        assert preview.is_valid() && preview.delta == expected && preview.primary_diff.after_duration == 40+expected
+        assert preview.ripple_diffs.len() == 12 && preview.ripple_diffs[0].clip_id == "t0-c3"
+        assert preview.ripple_diffs[0].after_start == 120+expected && preview.delta_readout() == "Δ +${expected}f"
+        assert t.clips()[2].duration == 40 && t.clips()[3].start == 120
+    }
+    let .Some(.Commit { delta,diffs,.. }) = t.commit_drag() else { assert false; return }
+    assert delta == 18 && diffs.len() == 13 && t.clips()[2].duration == 58 && t.clips()[3].start == 138
+    assert t.commit_drag().is_none()
+}
+
+test "clip timeline ripple trim start shifts unlocked tracks and rechecks locks before commit" {
+    let t = TimelineState.new()
+    t.snap.enabled = false
+    t.ripple_scope = .AllUnlockedTracks
+    t.add_track(TimelineTrack.new("v1","Video"))
+    t.add_track(TimelineTrack.new("a1","Audio"))
+    let fx = TimelineTrack.new("fx","Locked FX")
+    fx.locked = true
+    t.add_track(move fx)
+    let lead = TimelineClip.new("v-lead","v1",0,50)
+    lead.source_in = 10
+    lead.source_length = .Some(120)
+    t.add_clip(move lead)
+    t.add_clip(TimelineClip.new("v-next","v1",50,40))
+    t.add_clip(TimelineClip.new("a-next","a1",50,40))
+    t.add_clip(TimelineClip.new("fx-next","fx",50,40))
+    let kind = TimelineDragKind.TrimStart { clip_id:"v-lead",ripple:true }
+    assert t.begin_drag(kind,0) is .Ok(_)
+    let .Some(.Preview { preview,.. }) = t.preview_drag(10.0,.None,false) else { assert false; return }
+    assert preview.is_valid() && preview.ripple_diffs.len() == 2
+    assert preview.primary_diff.after_start == 0 && preview.primary_diff.after_duration == 40
+    assert preview.primary_diff.after_source_in == 20 && preview.ripple_diffs[0].clip_id == "a-next"
+    let locked = TimelineClip.new("a-next","a1",50,40)
+    locked.locked = true
+    t.add_clip(move locked)
+    let .Some(.Reject { reason,restored,.. }) = t.commit_drag() else { assert false; return }
+    assert reason == .ClipLocked { clip_id:"a-next" } && restored.len() == 3
+    assert t.clips()[0].duration == 50 && t.clips()[1].start == 50 && t.clips()[2].locked
+    t.add_clip(TimelineClip.new("a-next","a1",50,40))
+    assert t.begin_drag(kind,0) is .Ok(_)
+    assert t.preview_drag(10.0,.None,false).is_some()
+    let .Some(.Commit { diffs,.. }) = t.commit_drag() else { assert false; return }
+    assert diffs.len() == 3 && t.clips()[0].duration == 40 && t.clips()[0].source_in == 20
+    assert t.clips()[1].start == 40 && t.clips()[2].start == 40 && t.clips()[3].start == 50
+}
+
+test "clip timeline preview snap bypass overlap source rejection and cancel leave clips intact" {
+    let t = TimelineState.new()
+    t.add_track(TimelineTrack.new("a","A"))
+    t.add_clip(TimelineClip.new("one","a",5,10))
+    t.add_clip(TimelineClip.new("two","a",20,10))
+    t.snap.snap_to_grid = false
+    let kind = TimelineDragKind.TrimEnd { clip_id:"one",ripple:false }
+    assert t.begin_drag(kind,15) is .Ok(_)
+    let .Some(.Preview { preview,.. }) = t.preview_drag(6.0,.None,false) else { assert false; return }
+    assert preview.delta == 5 && preview.raw_delta == 6 && preview.is_valid()
+    assert t.preview_drag(6.0,.None,true).is_some()
+    let .Some(.Reject { reason,.. }) = t.commit_drag() else { assert false; return }
+    assert reason == .OverlapConflict { clip_id:"one",blocking_clip_id:"two" }
+    assert t.begin_drag(.TrimStart { clip_id:"one",ripple:false },5) is .Ok(_)
+    assert t.preview_drag(-2.0,.None,true).is_some()
+    assert t.commit_drag() is .Some(.Reject { reason:.BeyondSourceMedia { .. },.. })
+    assert t.begin_drag(kind,15) is .Ok(_)
+    assert t.commit_drag() is .Some(.Reject { reason:.Cancelled,.. })
+    assert t.clips()[0].start == 5 && t.clips()[0].duration == 10 && t.clips()[1].start == 20
+}
+
+test "clip timeline removal clears stale drags and keeps unrelated previews attached by ID" {
+    let t = TimelineState.new()
+    t.snap.enabled = false
+    t.add_track(TimelineTrack.new("v1","Video"))
+    t.add_track(TimelineTrack.new("v2","Other"))
+    t.add_clip(TimelineClip.new("other","v2",200,20))
+    t.add_clip(TimelineClip.new("c1","v1",0,20))
+    let kind = TimelineDragKind.Move { clip_id:"c1",target_track_id:"v1" }
+    assert t.update_hover(60.0,15.0)
+    assert t.begin_drag(kind,10) is .Ok(_)
+    assert t.preview_drag(10.0,.None,false).is_some()
+    assert t.remove_clip("other").is_some() && t.hovered_clip() == .Some("c1")
+    assert t.commit_drag() is .Some(.Commit { .. })
+    assert t.clips()[0].id == "c1" && t.clips()[0].start == 10
+    assert t.begin_drag(kind,10) is .Ok(_)
+    assert t.preview_drag(10.0,.None,false).is_some()
+    assert t.remove_clip("c1").is_some() && t.hovered_clip().is_none() && t.commit_drag().is_none()
+    t.add_clip(TimelineClip.new("c1","v1",0,20))
+    t.add_clip(TimelineClip.new("kept","v2",0,20))
+    assert t.begin_drag(kind,10) is .Ok(_)
+    assert t.preview_drag(10.0,.None,false).is_some()
+    assert t.remove_track("v1").is_some() && t.commit_drag().is_none()
+    assert t.tracks().len() == 1 && t.clips().len() == 1 && t.clips()[0].id == "kept"
+    assert t.hit_test(60.0,15.0) == .ClipBody { track_id:"v2",clip_id:"kept",frame:8 }
+}
+
+test "clip timeline sorted selection survives replacement and clears removed clips" {
+    let t = TimelineState.new()
+    t.add_track(TimelineTrack.new("video","Video"))
+    t.add_track(TimelineTrack.new("audio","Audio"))
+    t.add_clip(TimelineClip.new("z","video",20,10))
+    t.add_clip(TimelineClip.new("a","audio",20,10))
+    assert !t.select_clip("missing",false)
+    assert t.select_clip("z",false) && !t.select_clip("z",false)
+    assert t.select_clip("a",true) && t.select_clip("a",true) && !t.is_clip_selected("a")
+    assert t.select_clip("a",true)
+    let selected = t.selected_clips()
+    assert selected.len() == 2 && selected[0] == "a" && selected[1] == "z"
+    t.add_clip(TimelineClip.new("z","video",25,10))
+    assert t.is_clip_selected("z")
+    assert t.remove_track("audio").is_some() && !t.is_clip_selected("a") && t.is_clip_selected("z")
+    assert t.remove_clip("z").is_some() && !t.clear_selection()
+}
+
+priv fn timeline_limit_move(preview: TimelineDragPreview) -> Result<(),str> {
+    if preview.primary_diff.after_end() > 40 { return .Err("past limit") }
+    .Ok(())
+}
+
+test "clip timeline custom validation rejects changed diffs without applying them" {
+    let t = TimelineState.new()
+    t.add_track(TimelineTrack.new("v","Video"))
+    t.add_clip(TimelineClip.new("lead","v",0,20))
+    let kind = TimelineDragKind.Move { clip_id:"lead",target_track_id:"v" }
+    assert t.begin_drag(kind,10) is .Ok(_)
+    assert t.preview_drag(21.0,.None,true,.Some(timeline_limit_move)).is_some()
+    let .Some(.Reject { reason,.. }) = t.commit_drag() else { assert false; return }
+    assert reason == .Custom("past limit") && t.clips()[0].start == 0
+    assert t.begin_drag(kind,10) is .Ok(_)
+    assert t.preview_drag(10.0,.None,true,.Some(timeline_limit_move)).is_some()
+    t.add_clip(TimelineClip.new("lead","v",1,20))
+    let .Some(changed) = t.commit_drag() else { assert false; return }
+    assert changed is .Reject { reason:.Custom(_),.. }
+    assert t.clips()[0].start == 1
+}

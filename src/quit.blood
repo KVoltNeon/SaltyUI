@@ -1,0 +1,179 @@
+namespace salty
+
+// Rune 4db55851, rune-el/src/{quit,el/tx/quit,el/tx/app_hide}.rs.
+// MIT, 2026 Anomaly, see NOTICE.md.
+@derive(Copy, Eq)
+pub enum QuitReason { User, Update, SessionEnd, Unknown }
+
+pub fn QuitReason.is_session_end(reason: QuitReason) -> bool { reason == .SessionEnd }
+pub fn QuitReason.is_update(reason: QuitReason) -> bool { reason == .Update }
+
+pub fn QuitReason.merge(reason: QuitReason, next: QuitReason) -> QuitReason {
+    if reason == .SessionEnd || next == .SessionEnd { return .SessionEnd }
+    if reason == .Update || next == .Update { return .Update }
+    if reason == .User || next == .User { return .User }
+    .Unknown
+}
+
+@derive(Copy, Eq)
+pub enum QuitAfter { Exit, Relaunch }
+
+@derive(Copy, Eq)
+pub enum QuitConsentTx {
+    Request { after: QuitAfter, reason: QuitReason }
+    Cancel
+}
+
+pub fn QuitConsentTx.merge(prior: QuitConsentTx, next: QuitConsentTx) -> QuitConsentTx {
+    if prior is .Request { after:a,reason:r } && next is .Request { after:b,reason:s } {
+        let after: QuitAfter = if a == .Relaunch { a } else { b }
+        return .Request { after,reason:r.merge(s) }
+    }
+    next
+}
+
+priv fn queue_consent(mut out: Commands, next: QuitConsentTx) {
+    if out.quit_consent is .Some(prior) {
+        out.quit_consent = .Some(prior.merge(next))
+    } else {
+        out.quit_consent = .Some(next)
+    }
+}
+
+pub fn Commands.request_quit(mut out: Commands, reason: QuitReason = .User) {
+    queue_consent(mut out,.Request { after:.Exit,reason })
+}
+
+pub fn Commands.request_relaunch(mut out: Commands, reason: QuitReason = .User) {
+    queue_consent(mut out,.Request { after:.Relaunch,reason })
+}
+
+pub fn Commands.cancel_quit(mut out: Commands) { out.quit_consent = .Some(.Cancel) }
+
+pub fn Commands.take_quit_consent(mut out: Commands) -> Option<QuitConsentTx> {
+    let pending = out.quit_consent
+    out.quit_consent = .None
+    pending
+}
+
+@derive(Copy, Eq)
+pub enum AppHideRequest { Hide, Unhide }
+
+pub fn Commands.hide_app(mut out: Commands) { out.app_hide = .Some(.Hide) }
+pub fn Commands.unhide_app(mut out: Commands) { out.app_hide = .Some(.Unhide) }
+
+pub fn Commands.take_app_hide_request(mut out: Commands) -> Option<AppHideRequest> {
+    let pending = out.app_hide
+    out.app_hide = .None
+    pending
+}
+
+// rune-host/src/quit/request/step.rs. App-initiated exit and relaunch branch,
+// without an outstanding AppKit termination reply or update handoff.
+@derive(Copy, Eq)
+pub enum QuitResponse { Quit, Defer }
+
+@derive(Copy, Eq)
+pub enum QuitConsentState {
+    Idle
+    Asking { after: QuitAfter, reason: QuitReason }
+    Deferred { after: QuitAfter, reason: QuitReason }
+}
+
+@derive(Copy, Eq)
+pub enum ConsentEffect {
+    WakeLoop
+    ExecuteAction { after: QuitAfter, reason: QuitReason }
+}
+
+/// Drain a handler transaction. Repeated requests while asking share one wake.
+pub fn QuitConsentState.drain(mut state: QuitConsentState, mut out: Commands, has_hooks: bool) -> Option<ConsentEffect> {
+    let .Some(request) = out.take_quit_consent() else { return .None }
+    if request is .Cancel {
+        state = .Idle
+        return .None
+    }
+    let merged = request
+    let asking = false
+    match state {
+        .Idle => {}
+        .Asking { after,reason } => {
+            asking = true
+            let previous = QuitConsentTx.Request { after,reason }
+            merged = previous.merge(request)
+        }
+        .Deferred { after,reason } => {
+            let previous = QuitConsentTx.Request { after,reason }
+            merged = previous.merge(request)
+        }
+    }
+    if merged is .Request { after,reason } {
+        let action: QuitAfter = if reason.is_session_end() { .Exit } else { after }
+        if !asking && !has_hooks {
+            state = .Idle
+            return .Some(.ExecuteAction { after:action,reason })
+        }
+        state = .Asking { after:action,reason }
+        if !asking { return .Some(.WakeLoop) }
+    }
+    .None
+}
+
+/// Commit the combined live-window decision. Stale decisions after cancel are ignored.
+pub fn QuitConsentState.decided(mut state: QuitConsentState, response: QuitResponse) -> Option<ConsentEffect> {
+    if state is .Asking { after,reason } {
+        if response == .Defer {
+            state = .Deferred { after,reason }
+        } else {
+            state = .Idle
+            return .Some(.ExecuteAction { after,reason })
+        }
+    }
+    .None
+}
+
+/// Resolve a programmatic quit while consent is pending. Idle returns no
+/// override. A wake requires another hook pass before the host may exit.
+pub fn QuitConsentState.programmatic_quit(mut state: QuitConsentState, follow_up: QuitAfter = .Exit) -> Option<ConsentEffect> {
+    let deferred = false
+    let action = follow_up
+    let cause = QuitReason.Unknown
+    match state {
+        .Idle => return .None
+        .Asking { after,reason } => {
+            cause = reason
+            if after == .Relaunch { action = .Relaunch }
+        }
+        .Deferred { after,reason } => {
+            deferred = true
+            cause = reason
+            if after == .Relaunch { action = .Relaunch }
+        }
+    }
+    if cause.is_session_end() { action = .Exit }
+    if deferred && action == .Relaunch {
+        state = .Asking { after:action,reason:cause }
+        return .Some(.WakeLoop)
+    }
+    state = .Idle
+    .Some(.ExecuteAction { after:action,reason:cause })
+}
+
+/// A real OS session end abandons outstanding app consent immediately.
+pub fn QuitConsentState.os_session_end(mut state: QuitConsentState) { state = .Idle }
+
+/// Rune window/app_events.rs quit_request_hosts. Supply registration order
+/// with absent or finished windows represented by None. Only one host may
+/// prompt at a time. A missing hook consents without blocking later windows.
+pub fn QuitConsentState.ask_hosts(mut state: QuitConsentState, hosts: [Option<u64>],
+    ask: fn(u64,QuitReason) -> Option<QuitResponse>) -> Option<ConsentEffect> {
+    if state is .Asking { reason,.. } {
+        for host in hosts {
+            if host is .Some(index) && ask(index,reason) == .Some(.Defer) {
+                return state.decided(.Defer)
+            }
+        }
+        return state.decided(.Quit)
+    }
+    .None
+}

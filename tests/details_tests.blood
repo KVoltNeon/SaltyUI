@@ -25,6 +25,11 @@ test "a wrapping note reserves a trailing action and only an explicit alert requ
     }
 }
 
+priv fn description_selection(f: Frame, group: u64) -> str {
+    let sources: Vec<SelectedSource> = []
+    label_source(f,group,mut sources)
+}
+
 test "description terms and values keep reading order across widths and layouts" {
     for stacked in [true,false] {
         for width in [128.0f32,184.0,240.0,400.0,720.0] {
@@ -41,7 +46,7 @@ test "description terms and values keep reading order across widths and layouts"
             assert term.key == f.path(["files","item-0","term"])
             assert value.key == f.path(["files","item-0","definition"])
             assert f.access.find(term.key,.Term).is_some() && f.access.find(value.key,.Definition).is_some()
-            assert label_source(f,f.path(["files"])) == "Gemeinsamer Arbeitsbereich\nJune 4"
+            assert description_selection(f,f.path(["files"])) == "Gemeinsamer Arbeitsbereich\nJune 4"
             assert next.y >= value.y+value.height+8.0
             if stacked { assert value.x == term.x && value.y == term.y+term.height+2.0 }
             else { assert value.x == std.num.min(112.0,width*0.5)+12.0 && value.y <= term.y }
@@ -146,5 +151,228 @@ test "unusable term widths keep space for definitions" {
         f.commit()
         let .Some(value) = f.access.find(f.path(["file","item-0","definition"]),.Definition) else { assert false; return }
         assert value.x == 12.0 && value.width > 0.0
+    }
+}
+
+test "description selection can include terms or disable copying without losing semantics" {
+    for stacked in [true,false] {
+        for enabled in [true,false] {
+            let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,160.0))
+            let list = description_list("file","File",[("Owner","Alex"),("State","Open")],
+                stacked,.{},90.0,enabled,true,5.0,.Some(3.0))
+            assert f.show(col().child(move list))
+            f.commit()
+            assert f.access.len() == 5
+            let value = f.access.entries[2]
+            assert f.access.entries[3].y == value.y+value.height+(if stacked { 3.0 } else { 5.0 })
+            assert value.x == (if stacked { 0.0 } else { 95.0 })
+            let source = description_selection(f,f.path(["file"]))
+            if !enabled { assert source.is_empty() }
+            else if stacked { assert source == "Owner\nAlex\nState\nOpen" }
+            else { assert source == "Owner\tAlex\nState\tOpen" }
+        }
+    }
+}
+
+test "callout scoped body keeps custom description metrics and an explicit accessible label" {
+    for width in [200.0f32,720.0] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,300.0))
+        f.begin(.{ width,height: 300.0 })
+        let note = callout("note","Sync","Uploaded",.{},0,.{},true,"Transfer complete",
+            .{ size: 11.0,weight: 600,line_height: 15.0,color: 0xb86be0ff },
+            [el().named("open").size(48.0,20.0).press("Open",DetailAction.Close)])
+        let bounds = f.bounds
+        assert f.fit_actions<DetailAction>(bounds,move note).is_some()
+        f.commit()
+        let labels = std.text.from_utf8_lossy(f.access.strings.view_of())
+        assert labels.contains("Transfer complete\u{0}Uploaded\u{0}")
+        let .Some(desc) = f.access.entry(f.path(["note","body","description"])) else { assert false; return }
+        assert desc.height == 15.0
+        assert f.tab_order().len() == 1
+        assert f.hit(desc.x+8.0,desc.y+desc.height+10.0) == f.path(["note","body","open"])
+    }
+}
+
+test "kit callout variants reserve their icon independently of the note role" {
+    for theme in [WidgetTheme.light(),WidgetTheme.dark()] {
+        for variant in [CalloutVariant.Info,.Warning,.Danger,.Success,.Neutral] {
+            for hidden in [true,false] {
+                let f = Frame.new(0,0,Rect.new(0.0,0.0,220.0,180.0))
+                f.begin(.{ width: 220.0,height: 180.0 })
+                let note = callout("state","Sync","Ready",theme,0,.{},false,"  ",.{},[],variant,hidden)
+                assert f.show(col().child(move note),theme)
+                f.commit()
+                assert f.access.find(f.path(["state"]),.Note).is_some()
+                let .Some(title) = f.access.entry(f.path(["state","body","title"])) else { assert false; return }
+                let x = if hidden || variant is .Neutral { 13.0f32 } else { 39.0 }
+                assert title.x == x && title.y == 11.0 && f.tab_order().is_empty()
+            }
+        }
+    }
+}
+
+test "description dividers use row padding and stay out of selection and reading order" {
+    for width in [180.0f32,640.0] {
+        let t = WidgetTheme.light()
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,300.0))
+        let list = description_list("stacked","Package",[("Author","Anomaly"),("License","MIT"),("Channel","dev")],
+            true,t,112.0,true,false,12.0,.Some(12.0),true)
+        assert f.show(col().child(move list),t)
+        f.commit()
+        assert f.access.len() == 7 && f.tab_order().is_empty()
+        assert description_selection(f,f.path(["stacked"])) == "Anomaly\nMIT\ndev"
+        assert f.access.entries[1].y == 6.0
+        let count = 0u64
+        for cmd in f.scene.commands {
+            if cmd is .Box { rect,color,.. } && color == control_separator(t) {
+                assert rect.h == 1.0 && rect.w == width
+                assert rect.y == f.access.entries[2+count*2].y+f.access.entries[2+count*2].height+6.0
+                count += 1
+            }
+        }
+        assert count == 2
+    }
+}
+
+test "description gaps ignore nonfinite overrides" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,300.0,180.0))
+    let list = description_list("sanitized","Package",[("A","B"),("C","D")],
+        false,.{},90.0,true,false,std.f32.NAN,.Some(std.f32.INFINITY),false,.End)
+    assert f.show(col().child(move list))
+    f.commit()
+    assert f.access.entries[2].x == 90.0
+    assert f.access.entries[4].y == f.access.entries[2].y+f.access.entries[2].height
+}
+
+test "banner reserves only a bottom edge and scopes custom leading and trailing actions" {
+    for width in [178.0f32,640.0] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,180.0))
+        f.begin(.{ width,height: 180.0 })
+        let note = callout("sync","Saved","",.{},0,.{},false,"",.{},[],.Success,false,.Banner,
+            .Some(el().named("close").size(20.0,20.0).press("Close",DetailAction.Close)),
+            .Some(el().named("open").size(16.0,16.0).press("Open",DetailAction.Close)))
+        let bounds = f.bounds
+        let .Some(height) = f.fit_actions<DetailAction>(bounds,move note) else { assert false; return }
+        f.commit()
+        let .Some(title) = f.access.entry(f.path(["sync","body","title"])) else { assert false; return }
+        assert height == 41.0 && title.x == 38.0 && title.y == 10.0
+        let open = f.path(["sync","leading","open"])
+        let close = f.path(["sync","trailing","close"])
+        let order = f.tab_order()
+        assert order.len() == 2 && order[0] == open && order[1] == close
+        assert f.hit(20.0,20.0) == open && f.hit(width-22.0,20.0) == close
+        assert f.action<DetailAction>(.{ kind: .Activate,data: .{ key: close } }) is .Some(.Close)
+        let edges = 0u64
+        for cmd in f.scene.commands {
+            if cmd is .Box { rect,radius,.. } && rect.w == width && rect.h == 1.0 {
+                assert rect.y == 40.0 && radius == 0.0
+                edges += 1
+            }
+        }
+        assert edges == 1
+    }
+}
+
+test "neutral callouts retain the track and translucent card edge over custom surfaces" {
+    for theme in [WidgetTheme.light(),WidgetTheme.dark()] {
+        let (ink,fill,edge) = callout_colors(.Neutral,theme)
+        assert ink == theme.text && fill == control_track(theme)
+        let expected = if theme.surface == WidgetTheme.dark().surface { 0xffffff0du32 } else { 0x0000001a }
+        assert edge == expected
+    }
+    let (_,_,edge) = callout_colors(.Neutral,.{ divider: 0x345678ab })
+    assert edge == 0x345678ab
+}
+
+test "mixed definitions preserve a custom control, mono text and one selection group" {
+    for (width,stacked) in [(180.0f32,true),(640.0,false)] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,320.0))
+        let t = WidgetTheme.light()
+        let open = button("open","Open folder",1u64)
+        let list = description_list("details","Package details",[("Version","1.4.2")],stacked,t,
+            112.0,true,false,12.0,.None,false,.Start,[("Size",DescriptionValue.Text("3.1 MB")),("Location",DescriptionValue.Custom(move open)),
+                ("Hash",DescriptionValue.Mono("f3bc"))])
+        assert f.show_actions<u64>(col().child(move list),t)
+        f.commit()
+        let definition = f.path(["details","item-2","definition"])
+        let action = f.path(["details","item-2","definition","open"])
+        assert f.access.find(definition,.Definition).is_some()
+        assert f.access.find(action,.Button).is_some()
+        let order = f.tab_order()
+        assert order.len() == 1 && order[0] == action
+        assert f.action<u64>(.{ kind: .Activate,data: .{ key: action } }) == .Some(1u64)
+        assert description_selection(f,f.path(["details"])) == "1.4.2\n3.1 MB\nf3bc"
+        let mono = FontFamily.Mono.weight(400)
+        assert f.scene.commands.any({ cmd => cmd is .Text { weight,size,.. } && weight == mono && size == 12.0 })
+    }
+}
+
+test "callout actions wrap below the body and retain their activation order" {
+    for width in [160.0f32,640.0] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,220.0))
+        f.begin(.{ width,height: 220.0 })
+        let note = callout("sync","Ready","",.{},0,.{},false,"",.{},[],.Neutral,false,.Card,.None,.None,
+            [el().named("open").size(72.0,24.0).press("Open",1u64),
+             el().named("skip").size(72.0,24.0).press("Skip",2u64)])
+        let bounds = f.bounds
+        let .Some(height) = f.fit_actions<u64>(bounds,move note) else { assert false; return }
+        f.commit()
+        let open = f.path(["sync","body","actions","open"])
+        let skip = f.path(["sync","body","actions","skip"])
+        let order = f.tab_order()
+        assert order.len() == 2 && order[0] == open && order[1] == skip
+        assert f.hit(20.0,45.0) == open
+        if width < 200.0 {
+            assert height == 106.0 && f.hit(20.0,77.0) == skip
+        } else {
+            assert height == 74.0 && f.hit(100.0,45.0) == skip
+        }
+        assert f.action<u64>(.{ kind: .Activate,data: .{ key: skip } }) == .Some(2u64)
+    }
+}
+
+test "description sizes scale both columns and stacked gaps and ignore blank labels" {
+    for (size,x,stack) in [(DescriptionSize.Mini,96.0f32,1.0f32),(.Small,110.0,1.0),
+        (.Regular,124.0,2.0),(.Large,146.0,2.0),(.ExtraLarge,168.0,3.0)] {
+        for stacked in [true,false] {
+            let f = Frame.new(0,0,Rect.new(0.0,0.0,640.0,150.0))
+            let t = WidgetTheme.light()
+            let list = description_list("file","   ",[("K","V")],stacked,t,std.f32.MAX,
+                true,false,std.f32.MAX,.None,false,.Start,[],size)
+            assert f.show(col().child(move list),t)
+            f.commit()
+            let term = f.access.entries[1]
+            let value = f.access.entries[2]
+            if stacked { assert value.y == term.y+term.height+stack }
+            else { assert value.x == x }
+            assert !std.text.from_utf8_lossy(f.access.strings.view_of()).contains("   ")
+        }
+    }
+}
+
+test "RTL descriptions mirror inline columns without reversing selection or accessibility order" {
+    for width in [160.0f32,300.0,640.0] {
+        for stacked in [true,false] {
+            let t = WidgetTheme.light()
+            let f = Frame.new(0,0,Rect.new(0.0,0.0,width,200.0))
+            let list = description_list("rtl","Package",[("Version","1.4.2"),("Size","3 MB")],stacked,t,
+                90.0,true,true,10.0,.None,false,.End,[],.Regular,true)
+            assert f.show(col().child(move list),t)
+            f.commit()
+            assert f.access.len() == 5
+            let term = f.access.entries[1]
+            let value = f.access.entries[2]
+            assert term.key == f.path(["rtl","item-0","term"])
+            assert value.key == f.path(["rtl","item-0","definition"])
+            let source = description_selection(f,f.path(["rtl"]))
+            if stacked {
+                assert term.x == value.x && term.y < value.y
+                assert source == "Version\n1.4.2\nSize\n3 MB"
+            } else {
+                assert term.width == std.num.min(90.0,width*0.5)
+                assert term.x+term.width == width && value.x == 0.0 && value.width+10.0 == term.x
+                assert source == "Version\t1.4.2\nSize\t3 MB"
+            }
+        }
     }
 }

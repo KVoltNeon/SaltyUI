@@ -1,6 +1,7 @@
 namespace salty
 
-/// Main-axis length is fixed when nonnegative. Otherwise grow shares free space.
+/// A nonnegative main-axis length is fixed within min_size and max_size.
+/// Otherwise grow shares free space.
 /// Zero text color, font size and weight inherit from the nearest ancestor.
 @derive(Copy)
 pub struct Style {
@@ -22,7 +23,22 @@ pub struct Style {
     pub selected: bool = false
     /// Show a partially selected checkbox, independent of its binary value.
     pub mixed: bool = false
+    /// Horizontal space between the checkbox indicator and its visible label.
+    pub checkbox_gap: f32 = 12.0
+    /// Checked track fill for enabled switches, independent of the focus ring.
+    pub track_on_color: Option<u32> = .None
+    /// Remove the switch track sheen, thumb depth, rim and shadow.
+    pub flat_switch: bool = false
+    /// 24 by 16 DIP web switch with a 12 DIP thumb.
+    pub web_switch: bool = false
+    /// Mirror segments, radio indicators and horizontal choice navigation.
+    pub segment_rtl: bool = false
+    /// Navigate segments without selecting until Enter, Space or a click.
+    pub segment_manual: bool = false
     pub hide_label: bool = false
+    pub hide_description: bool = false
+    /// Override whether Enter activates a choice. Space remains available.
+    pub press_on_return: Option<bool> = .None
     pub intent: ButtonIntent = .Primary
     pub pulse: bool = false
     pub hover_scale: f32 = 1.0
@@ -38,7 +54,7 @@ pub struct Style {
 priv enum ViewKind {
     Stack, Grid { minimum: f32 }, Actions, Field, Picker, Glyph, Artwork, Badge, VisualButton,
     Reveal { open: bool }, Row, Column, Toolbar, Space, Text, Button, Icon, Checkbox { on: bool }, Switch { on: bool },
-    Slider { value: f32, min: f32, max: f32, step: f32, scrub: bool }, RangeSlider(SliderRange),
+    Slider { value: f32, min: f32, max: f32, step: f32, scrub: bool, snap: bool, options: SliderOptions }, RangeSlider(SliderRange),
     Segments, RadioGroup { horizontal: bool }, Radio
 }
 
@@ -53,6 +69,7 @@ pub struct View {
     priv search: bool = false
     priv picker_data: Option<Picker> = .None
     priv form_field: bool = false
+    priv mask_text: bool = false
     priv placeholder: str = ""
     priv icon: Icon = .{}
     priv alternate: Icon = .{}
@@ -121,12 +138,15 @@ pub fn View.button_with_icon(name: str, label: str, path: str, style: Style = .{
 
 /// A controlled range. Resolve input with Frame.slider_change or a bound action.
 pub fn View.slider(name: str, caption: str, value: f32, style: Style = .{},
-    min: f32 = 0.0, max: f32 = 1.0, step: f32 = 0.01) -> View {
-    slider_view(name,caption,value,style,min,max,step,true)
+    min: f32 = 0.0, max: f32 = 1.0, step: f32 = 0.01, snap: bool = false,
+    options: SliderOptions = .{}, value_text: str = "") -> View {
+    slider_view(name,caption,value,style,min,max,step,true,snap,options,value_text)
 }
 
-priv fn slider_view(name: str, caption: str, value: f32, style: Style, min: f32, max: f32, step: f32, scrub: bool) -> View {
-    View { name: name.clone(), kind: .Slider { value, min, max, step, scrub }, caption: caption.clone(), style }
+priv fn slider_view(name: str, caption: str, value: f32, style: Style, min: f32, max: f32, step: f32,
+    scrub: bool, snap: bool = false, options: SliderOptions = .{}, value_text: str = "") -> View {
+    View { name: name.clone(), kind: .Slider { value, min, max, step, scrub, snap, options },
+        caption: caption.clone(), placeholder:value_text.clone(), style }
 }
 
 /// A checked state controlled by the app. Changes animate on the window clock.
@@ -139,8 +159,15 @@ pub fn View.switch_control(name: str, caption: str, on: bool, style: Style = .{}
     View { name: name.clone(), kind: .Switch(on), caption: caption.clone(), style }
 }
 
+// Clamp the full track before scaling by reveal progress. Negative lengths
+// still request intrinsic or flexible allocation.
+priv fn resolved_length(s: Style) -> f32 {
+    if s.length < 0.0 { return s.length }
+    std.num.clamp(s.length,s.min_size,s.max_size)
+}
+
 pub fn Style.item(s: Style) -> FlexItem {
-    if s.length >= 0.0 { return FlexItem.fixed(s.length) }
+    if s.length >= 0.0 { return FlexItem.fixed(resolved_length(s)) }
     FlexItem.new(s.min_size, s.grow, s.min_size, s.max_size)
 }
 
@@ -152,6 +179,8 @@ pub fn Style.resolve(s: Style, inherited: WidgetStyle) -> WidgetStyle {
     if s.radius >= 0.0 { theme.radius = s.radius }
     WidgetStyle { theme, intent: s.intent, disabled: inherited.disabled || s.disabled,
         pulse: s.pulse, selected: s.selected, mixed: s.mixed, hide_label: s.hide_label,
+        checkbox_gap: s.checkbox_gap, track_on_color: s.track_on_color, flat_switch: s.flat_switch,
+        web_switch: s.web_switch, press_on_return: s.press_on_return,
         hover_scale: s.hover_scale, press_scale: if s.press_scale == -1.0 { WidgetStyle {}.press_scale } else { s.press_scale } }
 }
 
@@ -194,9 +223,9 @@ priv fn render_view(mut f: Frame, v: View, parent: u64, destination: Rect, inher
         if !open && t <= 0.0 { return true }
         full = target
         if track == .Height {
-            full.h = if s.length >= 0.0 { s.length } else if t > 0.0 { target.h / t }
+            full.h = if s.length >= 0.0 { resolved_length(s) } else if t > 0.0 { target.h / t }
                 else { child_height(mut f,v,target.w,inherited,weight,.Some(key)) }
-        } else if track == .Width { full.w = s.length }
+        } else if track == .Width { full.w = resolved_length(s) }
         let pose = panel_pose(open,inset(Rect.new(rect.x,rect.y,full.w,full.h),s.padding),t)
         reveal = .Some(pose)
     }
@@ -232,13 +261,17 @@ priv fn render_view(mut f: Frame, v: View, parent: u64, destination: Rect, inher
             track == .Height && s.length < 0.0,decorative)
     } else if v.kind is .Stack | .Grid { .. } | .Actions | .Row | .Column | .Toolbar {
         let boxes = layout_children(mut f, v, key, inset(target,s.padding), widget, resolved_weight)
+        let editor = if v.form_field { form_control_index(v) } else { 0u64 }
         for i in 0..v.children.len() {
             // The editor carries the group's full accessible name, including its feedback.
             let child_style = widget
-            if v.form_field && i == 2 {
+            if v.form_field && !s.hide_label && i == 0 && v.children[editor].kind is .Slider { .. } && v.children[editor].style.disabled {
+                child_style.theme.text = widget.theme.muted
+            }
+            if v.form_field && (s.hide_label || i != 0) && i != editor {
                 child_style.theme.text = if v.children[i].style.intent == .Destructive { widget.theme.danger } else { widget.theme.muted }
             }
-            if !render_view(mut f, v.children[i], key, boxes[i], child_style, resolved_weight, decorative || (v.form_field && i != 1),
+            if !render_view(mut f, v.children[i], key, boxes[i], child_style, resolved_weight, decorative || (v.form_field && i != editor),
                 if s.animate_layout { target.x } else { origin_x }, if s.animate_layout { target.y } else { origin_y },
                 rect.x-target.x,rect.y-target.y,panel_track(v,v.children[i])) {
                 ok = false
@@ -253,7 +286,8 @@ priv fn render_view(mut f: Frame, v: View, parent: u64, destination: Rect, inher
                 let select = if selectable && (!decorative || f.selecting.control != 0) && !f.paint_only && !widget.disabled {
                     key
                 } else { 0 }
-                fit = .Some(layout_label(mut f,bounds,v.caption,font,true,marks,select,widget.theme.focus))
+                let mask = if v.mask_text && std.os.target() is .Linux { MASK_TEXT } else { 0u64 }
+                fit = .Some(layout_label(mut f,bounds,v.caption,font,true,marks,select,widget.theme.focus,mask))
                 if !decorative && !f.paint_only {
                     ok = f.access.add(key, v.text_role, v.caption, "", visible, .{ disabled: widget.disabled })
                 }
@@ -273,10 +307,10 @@ priv fn render_view(mut f: Frame, v: View, parent: u64, destination: Rect, inher
                     ok = f.icon_toggle(key,bounds,v.caption,widget.selected,v.icon,v.alternate,widget,v.hint)
                 } else { ok = f.icon_action(key, bounds, v.caption, v.icon, widget, v.hint) }
             }
-            .Glyph | .Artwork | .Badge => ok = paint_decoration(mut f, key, v, bounds, widget, resolved_weight)
-            .Slider { value, min, max, step, scrub } => {
-                let slider = Slider { key, rect: bounds, min, max, step, style: widget }
-                ok = paint_slider(mut f,slider,v.caption,value,"",v.hint,scrub)
+            .Glyph | .Artwork | .Badge => ok = paint_decoration(mut f, key, v, bounds, widget, resolved_weight, decorative)
+            .Slider { value, min, max, step, scrub, snap, options } => {
+                let slider = Slider { key, rect: bounds, min, max, step, snap, options, style: widget }
+                ok = paint_slider(mut f,slider,v.caption,value,v.placeholder,v.hint,scrub)
                 if !ok && (bounds.w <= 16.0 || bounds.h < 16.0) && f.failure.is_none() {
                     f.failure = bad_view(v.name,"bounds","Give this slider more than 16 DIPs of width and at least 16 DIPs of height")
                 }
@@ -284,12 +318,16 @@ priv fn render_view(mut f: Frame, v: View, parent: u64, destination: Rect, inher
             .Checkbox(on) => ok = f.checkbox(key, bounds, v.caption, on, widget)
             .Radio => {
                 ok = register_widget(mut f,key,bounds,v.caption,widget,.RadioButton,v.hint,widget.selected)
-                if ok { fit = .Some(radio_content(mut f,v,key,bounds,widget)) }
+                if ok { fit = .Some(radio_content(mut f,v,key,bounds,widget,v.style.segment_rtl)) }
             }
             .Switch(on) => ok = paint_switch(mut f,key,bounds,v.caption,on,widget,true)
             .Space | .Row | .Column | .Toolbar | .Grid { .. } | .Stack | .Actions | .Reveal { .. } |
                 .Segments | .RadioGroup(_) | .RangeSlider(_) => {}
         }
+    }
+    if ok && !f.paint_only && !decorative && !v.hint.is_empty() &&
+        v.kind is .Button | .Icon | .VisualButton | .Slider { .. } {
+        describe_hint(mut f.access,key,v.caption,v.hint)
     }
     if ok && !f.paint_only && expanded is .Some(open) && v.kind is .Button | .Icon | .VisualButton {
         disclosure(mut f.access,key,open)

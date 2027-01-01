@@ -1,0 +1,339 @@
+namespace salty
+
+// Rune 4db55851, rune-core/src/network.rs and rune-runtime/src/runtime/cx/network_status.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+@derive(Copy, Eq)
+pub enum NetworkKind { Unknown, Offline, Wifi, Cellular, Wired, Other }
+
+/// An unreported path is optimistically online until the first host update.
+@derive(Copy, Eq)
+pub struct NetworkStatus {
+    pub online: bool = true
+    pub expensive: bool = false
+    pub constrained: bool = false
+    pub kind: NetworkKind = .Unknown
+}
+
+pub fn NetworkStatus.offline() -> NetworkStatus {
+    NetworkStatus { online:false,kind:.Offline }
+}
+
+pub fn NetworkStatus.new(online: bool, expensive: bool, constrained: bool, kind: NetworkKind) -> NetworkStatus {
+    if !online { return NetworkStatus.offline() }
+    NetworkStatus {
+        expensive:expensive,constrained:constrained
+        kind:if kind == .Offline { .Unknown } else { kind }
+    }
+}
+
+pub fn NetworkStatus.online_with(kind: NetworkKind) -> NetworkStatus {
+    NetworkStatus.new(true,false,false,kind)
+}
+
+pub fn NetworkStatus.sanitized(s: NetworkStatus) -> NetworkStatus {
+    NetworkStatus.new(s.online,s.expensive,s.constrained,s.kind)
+}
+
+pub fn NetworkStatus.is_online(s: NetworkStatus) -> bool { s.online }
+pub fn NetworkStatus.is_offline(s: NetworkStatus) -> bool { !s.online }
+pub fn NetworkStatus.is_metered(s: NetworkStatus) -> bool { s.expensive || s.constrained }
+
+/// Effects of one host report. Dispatch the optional callback with its captured value.
+@derive(Copy, Eq)
+pub struct NetworkChange {
+    pub advanced: bool = false
+    pub dirty: bool = false
+    pub notify: Option<NetworkStatus> = .None
+}
+
+/// Keep one per runtime. Update interest after each view commit, including reused reads.
+pub struct NetworkWatch {
+    priv current: NetworkStatus = NetworkStatus {}
+    priv generation: u64 = 0
+    priv last_snapshot: u64 = 0
+    priv read_status: bool = false
+    priv has_handler: bool = false
+}
+
+pub fn NetworkWatch.new() -> NetworkWatch { NetworkWatch {} }
+
+pub fn NetworkWatch.interest(mut w: NetworkWatch, read_status: bool, has_handler: bool) {
+    w.read_status = read_status
+    w.has_handler = has_handler
+}
+
+pub fn NetworkWatch.wants_network_watch(w: NetworkWatch) -> bool { w.read_status || w.has_handler }
+pub fn NetworkWatch.network_status(w: NetworkWatch) -> NetworkStatus { w.current }
+pub fn NetworkWatch.network_path_generation(w: NetworkWatch) -> u64 { w.generation }
+
+/// A roam or gateway change still reaches the handler when the visible status is identical.
+pub fn NetworkWatch.notify_network_path_change(mut w: NetworkWatch) -> NetworkChange {
+    w.generation = w.generation.checked_add(1) ?? 0
+    let change = NetworkChange { advanced:true }
+    if w.has_handler { change.notify = .Some(w.current) }
+    change
+}
+
+/// Generation zero is an untagged report. The first tagged sample establishes a
+/// baseline even if equal. Later advances count as path changes regardless of kind.
+pub fn NetworkWatch.apply_network_watch_snapshot(mut w: NetworkWatch, status: NetworkStatus,
+    watch_gen: u64 = 0) -> NetworkChange {
+    let previous = w.last_snapshot
+    if watch_gen != 0 {
+        if watch_gen <= previous { return NetworkChange {} }
+        w.last_snapshot = watch_gen
+    }
+    let clean = status.sanitized()
+    let changed = w.current != clean
+    if !changed && (watch_gen == 0 || previous == 0) { return NetworkChange {} }
+    w.current = clean
+    let change = w.notify_network_path_change()
+    change.dirty = changed && w.read_status
+    change
+}
+
+// Rune 4db55851, rune-shell/src/power.rs. Host adapters supply notifications.
+@derive(Copy, Eq)
+pub enum PowerEvent { WillSleep, DidWake(bool), ScreenLocked, ScreenUnlocked, SessionActive, SessionInactive }
+
+@derive(Copy, Eq)
+pub enum MacWakeState { Awake, Sleeping, WakingUser, DarkAwake }
+
+@derive(Copy, Eq)
+pub enum MacSignal { WillSleep, DidWake(bool), ScreensDidWake, ScreenLocked, ScreenUnlocked, SessionActive, SessionInactive }
+
+/// DidWake carries display_asleep on input and user on output.
+pub fn step_mac(mut state: MacWakeState, signal: MacSignal) -> Option<PowerEvent> {
+    match signal {
+        .WillSleep => {
+            state = .Sleeping
+            return .Some(.WillSleep)
+        }
+        .DidWake(display_asleep) => {
+            let user = state == .WakingUser || !display_asleep
+            state = if user { .Awake } else { .DarkAwake }
+            return .Some(.DidWake(user))
+        }
+        .ScreensDidWake => {
+            if state == .Sleeping { state = .WakingUser }
+            if state == .DarkAwake {
+                state = .Awake
+                return .Some(.DidWake(true))
+            }
+            .None
+        }
+        .ScreenLocked => .Some(.ScreenLocked)
+        .ScreenUnlocked => .Some(.ScreenUnlocked)
+        .SessionActive => .Some(.SessionActive)
+        .SessionInactive => .Some(.SessionInactive)
+    }
+}
+
+@derive(Copy, Eq)
+pub enum WinWakeState { Awake, Sleeping, DarkAwake, UserWoke }
+
+pub const WIN_PBT_APMSUSPEND: u64 = 4
+pub const WIN_PBT_APMRESUMESUSPEND: u64 = 7
+pub const WIN_PBT_APMRESUMEAUTOMATIC: u64 = 18
+pub const WIN_WTS_SESSION_LOCK: u64 = 7
+pub const WIN_WTS_SESSION_UNLOCK: u64 = 8
+
+/// Absorb the paired resume only when automatic resume already reported user activity.
+pub fn step_win_power(mut state: WinWakeState, wparam: u64, is_resume_automatic: () -> bool) -> Option<PowerEvent> {
+    if wparam == WIN_PBT_APMSUSPEND {
+        state = .Sleeping
+        return .Some(.WillSleep)
+    }
+    if wparam == WIN_PBT_APMRESUMEAUTOMATIC {
+        let automatic = is_resume_automatic()
+        state = if automatic { .DarkAwake } else { .UserWoke }
+        return .Some(.DidWake(!automatic))
+    }
+    if wparam == WIN_PBT_APMRESUMESUSPEND {
+        let paired = state == .UserWoke
+        state = .Awake
+        if !paired { return .Some(.DidWake(true)) }
+    }
+    .None
+}
+
+pub fn map_win_session_change(wparam: u64) -> Option<PowerEvent> {
+    if wparam == WIN_WTS_SESSION_LOCK { return .Some(.ScreenLocked) }
+    if wparam == WIN_WTS_SESSION_UNLOCK { return .Some(.ScreenUnlocked) }
+    .None
+}
+
+pub fn map_logind_prepare_for_sleep(going_to_sleep: bool) -> PowerEvent {
+    if going_to_sleep { .WillSleep } else { .DidWake(true) }
+}
+
+pub fn step_logind_locked_hint(mut last_locked: Option<bool>, locked: bool) -> Option<PowerEvent> {
+    if last_locked == .Some(locked) { return .None }
+    last_locked = .Some(locked)
+    if locked { .Some(.ScreenLocked) } else { .Some(.ScreenUnlocked) }
+}
+
+// Rune 4db55851, rune-el/src/user_presence.rs.
+@derive(Eq)
+pub enum UserPresenceError { Unavailable, NotEnrolled, Cancelled, LockedOut, Failed(str) }
+
+pub fn UserPresenceError.message(e: UserPresenceError) -> str {
+    match e {
+        .Unavailable => "user presence verification is unavailable"
+        .NotEnrolled => "no biometric or device credential is enrolled"
+        .Cancelled => "user presence verification was cancelled"
+        .LockedOut => "user presence verification is locked out"
+        .Failed(why) => why.clone()
+    }
+}
+
+@derive(Eq)
+pub struct UserPresenceOptions {
+    pub reason: str = ""
+    pub cancel: Option<str> = .None
+    pub allow_device_credential: bool = true
+}
+
+pub fn UserPresenceOptions.new(reason: str) -> UserPresenceOptions {
+    UserPresenceOptions { reason:reason.clone() }
+}
+
+pub fn UserPresenceOptions.cancel(move opts: UserPresenceOptions, label: str) -> UserPresenceOptions {
+    opts.cancel = .Some(label.clone())
+    move opts
+}
+
+pub fn UserPresenceOptions.allow_device_credential(move opts: UserPresenceOptions, allow: bool) -> UserPresenceOptions {
+    opts.allow_device_credential = allow
+    move opts
+}
+
+// Match Rust str::trim for Unicode whitespace, preserving interior spacing.
+priv fn presence_text(raw: str) -> view str {
+    let chars = std.text.chars(raw)
+    let start = 0u64
+    let end = 0u64
+    while chars.next() is .Some(c) {
+        if !std.text.is_whitespace(c) { end = chars.at }
+        else if end == 0 { start = chars.at }
+    }
+    if end == 0 { return raw[0..0] }
+    raw[start..end]
+}
+
+/// Device-credential fallback disallows an explicit negative button on Android.
+pub fn UserPresenceOptions.effective_cancel(opts: UserPresenceOptions) -> Option<str> {
+    if opts.allow_device_credential { return .None }
+    if opts.cancel is .Some(label) {
+        let text = presence_text(label)
+        if !text.is_empty() { return .Some(text.to_owned()) }
+    }
+    .None
+}
+
+pub fn UserPresenceOptions.validate(opts: UserPresenceOptions) -> Result<(),UserPresenceError> {
+    if presence_text(opts.reason).is_empty() {
+        return .Err(.Failed("user presence reason must not be empty"))
+    }
+    if opts.reason.contains("\u{0}") {
+        return .Err(.Failed("user presence reason must not contain NUL bytes"))
+    }
+    if opts.cancel is .Some(label) {
+        if label.contains("\u{0}") {
+            return .Err(.Failed("user presence cancel label must not contain NUL bytes"))
+        }
+        if !opts.allow_device_credential && presence_text(label).is_empty() {
+            return .Err(.Failed("user presence cancel label must not be empty"))
+        }
+    }
+    .Ok(())
+}
+
+// Rune runtime/input/user_presence.rs. The host routes each deferred answer
+// back to the requesting handler by id on the next frame.
+pub struct PendingUserPresence {
+    pub id: u64
+    pub options: UserPresenceOptions
+}
+
+pub struct UserPresenceAnswer {
+    pub id: u64
+    pub result: Result<(),UserPresenceError>
+}
+
+pub struct UserPresence {
+    priv next_id: u64 = 0
+    priv pending: Option<PendingUserPresence> = .None
+    priv showing: bool = false
+    priv answers: Vec<UserPresenceAnswer> = []
+}
+
+pub fn UserPresence.request_user_presence(mut s: UserPresence, move options: UserPresenceOptions,
+    native_overlay: bool = false) -> u64 {
+    s.next_id += 1
+    let id = s.next_id
+    if options.validate() is .Err(error) {
+        s.answers.push(UserPresenceAnswer { id,result:.Err(error.clone()) })
+    } else if native_overlay {
+        s.answers.push(UserPresenceAnswer { id,result:.Err(.Unavailable) })
+    } else if s.pending.is_some() {
+        s.answers.push(UserPresenceAnswer { id,result:.Err(.Failed("a user-presence request is already open")) })
+    } else {
+        s.pending = .Some(PendingUserPresence { id,options:move options })
+    }
+    id
+}
+
+pub fn UserPresence.user_presence(s: UserPresence) -> Option<UserPresenceOptions> {
+    let .Some(p) = s.pending else { return .None }
+    .Some(p.options.clone())
+}
+
+pub fn UserPresence.take_user_presence(mut s: UserPresence) -> Option<PendingUserPresence> {
+    if s.showing || s.pending.is_none() { return .None }
+    s.showing = true
+    s.pending.clone()
+}
+
+pub fn UserPresence.answer_user_presence(mut s: UserPresence, id: u64, move result: Result<(),UserPresenceError>) -> bool {
+    let .Some(p) = s.pending else { return false }
+    if p.id != id { return false }
+    s.pending = .None
+    s.showing = false
+    s.answers.push(UserPresenceAnswer { id,result:move result })
+    true
+}
+
+pub fn UserPresence.resolve_user_presence(mut s: UserPresence, move result: Result<(),UserPresenceError>) -> Result<(),UserPresenceError> {
+    let .Some(p) = s.pending else { return .Err(.Failed("no user-presence request is open")) }
+    let id = p.id
+    let _ = s.answer_user_presence(id,move result)
+    .Ok(())
+}
+
+pub fn UserPresence.refuse_user_presence(mut s: UserPresence) -> bool {
+    if s.showing { return false }
+    s.resolve_user_presence(.Err(.Unavailable)).is_ok()
+}
+
+pub fn UserPresence.cancel_user_presence(mut s: UserPresence) {
+    if s.pending.is_some() { let _ = s.resolve_user_presence(.Err(.Cancelled)) }
+}
+
+pub fn UserPresence.take_answers(mut s: UserPresence) -> Vec<UserPresenceAnswer> {
+    std.mem.replace(mut s.answers,[])
+}
+
+/// Drain queued replies and cancel requests made by their handlers while
+/// the window state is still alive. Rune bounds recursive requests at 64.
+pub fn UserPresence.teardown(mut s: UserPresence, deliver: (mut UserPresence,UserPresenceAnswer) -> ()) {
+    for _ in 0..64 {
+        s.cancel_user_presence()
+        let .Some(answer) = s.answers.try_remove(0) else { return }
+        deliver(mut s,answer)
+    }
+    s.pending = .None
+    s.showing = false
+    s.answers.clear()
+}

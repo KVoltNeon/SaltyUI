@@ -1,0 +1,313 @@
+namespace salty
+
+// Rune Kit 4db55851 ansi_log/mod.rs. MIT copyright 2026 Anomaly, see NOTICE.md.
+// All offsets are half-open byte ranges in the decoded UTF-8 text.
+@derive(Copy, Eq)
+pub struct AnsiRun {
+    pub start: u64
+    pub end: u64
+    pub style: AnsiStyle
+}
+
+@derive(Copy, Eq)
+pub struct AnsiMatch {
+    pub line: u64
+    pub start: u64
+    pub end: u64
+}
+
+@derive(Eq)
+pub struct AnsiLine {
+    pub seq: u64
+    pub revision: u64 = 0
+    pub text: str = ""
+    pub runs: Vec<AnsiRun> = []
+    pub links: Vec<AnsiLink> = []
+}
+
+pub fn AnsiLine.line_number(line: AnsiLine) -> u64 { line.seq.saturating_add(1) }
+pub fn AnsiLine.is_empty(line: AnsiLine) -> bool { line.text.is_empty() }
+pub fn AnsiLine.is_plain(line: AnsiLine) -> bool { line.runs.is_empty() && line.links.is_empty() }
+pub fn AnsiLine.level(line: AnsiLine) -> Option<LogLevel> { detect_log_level(line.text) }
+pub fn AnsiLine.timestamp(line: AnsiLine) -> Option<(u64,u64)> { detect_timestamp(line.text) }
+
+priv fn AnsiLine.append(mut line: AnsiLine, slice: str, style: AnsiStyle, link: str) {
+    let start = line.text.len()
+    line.text.push(slice)
+    let end = line.text.len()
+    if !style.is_default() {
+        let n = line.runs.len()
+        if n > 0 && line.runs[n-1].end == start && line.runs[n-1].style == style {
+            line.runs[n-1].end = end
+        } else { line.runs.push(.{ start,end,style }) }
+    }
+    if !link.is_empty() {
+        let n = line.links.len()
+        if n > 0 && line.links[n-1].end == start && line.links[n-1].uri == link {
+            line.links[n-1].end = end
+        } else { line.links.push(.{ start,end,uri:link.clone() }) }
+    }
+    line.revision += 1
+}
+
+priv struct AnsiBuffer {
+    priv rows: Vec<AnsiLine> = []
+    priv head: u64 = 0
+    priv limit: Option<u64> = .None
+    priv total: u64 = 0
+    priv evicted: u64 = 0
+    priv open: bool = false
+    priv trailing: bool = false
+    priv structure: u64 = 0
+    priv revision: u64 = 0
+}
+
+// Retained indices are relative to the oldest row. A full ring replaces
+// one slot per newline without moving or cloning any other lines.
+priv fn AnsiBuffer.slot(b: AnsiBuffer, index: u64) -> u64 {
+    (b.head+index)%b.rows.len()
+}
+
+priv fn AnsiBuffer.new_line(mut b: AnsiBuffer) {
+    let seq = b.total
+    b.total = b.total.saturating_add(1)
+    if b.limit == .Some(b.rows.len()) {
+        b.evicted = b.evicted.saturating_add(1)
+        if b.rows.is_empty() { return }
+        b.rows[b.head] = .{ seq }
+        b.head = b.slot(1)
+        b.structure += 1
+    } else { b.rows.push(.{ seq }) }
+}
+
+priv fn ansi_append_text(mut b: AnsiBuffer, slice: str, style: AnsiStyle, link: str) {
+    b.trailing = false
+    if !b.open { b.open = true; b.new_line() }
+    if !b.rows.is_empty() {
+        let i = b.slot(b.rows.len()-1)
+        b.rows[i].append(slice,style,link)
+    }
+    b.revision += 1
+}
+
+priv fn ansi_newline(mut b: AnsiBuffer) {
+    if b.open { b.open = false } else { b.new_line() }
+    b.trailing = true
+    b.revision += 1
+}
+
+priv fn ansi_clear_open_line(mut b: AnsiBuffer) {
+    if !b.open || b.rows.is_empty() { return }
+    let i = b.slot(b.rows.len()-1)
+    if !b.rows[i].is_empty() {
+        b.rows[i].text.clear()
+        b.rows[i].runs.clear()
+        b.rows[i].links.clear()
+        b.rows[i].revision += 1
+    }
+    b.revision += 1
+}
+
+/// Incremental ANSI decoder. The optional limit counts retained logical lines,
+/// including an open last line. A zero limit consumes input without keeping rows.
+pub struct AnsiLog {
+    priv buf: AnsiBuffer = .{}
+    priv parser: AnsiParser = .{}
+}
+
+pub fn AnsiLog.new(max_lines: Option<u64> = .None) -> AnsiLog {
+    AnsiLog { buf:.{ limit:max_lines } }
+}
+
+pub fn AnsiLog.parse(input: str) -> AnsiLog {
+    let log = AnsiLog.new()
+    log.push(input)
+    log.finish()
+    move log
+}
+
+pub fn AnsiLog.parse_bytes(input: [u8]) -> AnsiLog {
+    let log = AnsiLog.new()
+    log.push_bytes(input)
+    log.finish()
+    move log
+}
+
+pub fn AnsiLog.push(mut log: AnsiLog, chunk: str) { ansi_push(mut log.parser,chunk,mut log.buf) }
+pub fn AnsiLog.push_bytes(mut log: AnsiLog, bytes: [u8]) { ansi_push_bytes(mut log.parser,bytes,mut log.buf) }
+pub fn AnsiLog.finish(mut log: AnsiLog) { ansi_finish(mut log.parser,mut log.buf) }
+pub fn AnsiLog.reset_style(mut log: AnsiLog) { log.parser.style = .{} }
+pub fn AnsiLog.active_style(log: AnsiLog) -> AnsiStyle { log.parser.style }
+pub fn AnsiLog.has_pending_escape(log: AnsiLog) -> bool { ansi_has_pending(log.parser) }
+pub fn AnsiLog.pending_escape_bytes(log: AnsiLog) -> u64 { ansi_pending_bytes(log.parser) }
+pub fn AnsiLog.set_overwrite_cr(mut log: AnsiLog, on: bool) { log.parser.overwrite_cr = on }
+pub fn AnsiLog.set_max_escape_bytes(mut log: AnsiLog, cap: u64) { log.parser.max_escape_bytes = std.num.max(2,cap) }
+pub fn AnsiLog.line_count(log: AnsiLog) -> u64 { log.buf.rows.len() }
+pub fn AnsiLog.is_empty(log: AnsiLog) -> bool { log.buf.rows.is_empty() }
+pub fn AnsiLog.evicted_lines(log: AnsiLog) -> u64 { log.buf.evicted }
+pub fn AnsiLog.total_lines(log: AnsiLog) -> u64 { log.buf.total }
+pub fn AnsiLog.max_lines(log: AnsiLog) -> Option<u64> { log.buf.limit }
+pub fn AnsiLog.has_trailing_newline(log: AnsiLog) -> bool { log.buf.trailing }
+pub fn AnsiLog.structure_version(log: AnsiLog) -> u64 { log.buf.structure }
+pub fn AnsiLog.revision(log: AnsiLog) -> u64 { log.buf.revision }
+
+pub fn AnsiLog.set_max_lines(mut log: AnsiLog, limit: Option<u64>) {
+    if limit == log.buf.limit { return }
+    log.buf.limit = limit
+    let n = log.line_count()
+    let drop = n.saturating_sub(limit ?? n)
+    if drop == 0 && log.buf.head == 0 { return }
+    // Unwrap a rotated ring before allowing it to grow again.
+    let rows: Vec<AnsiLine> = []
+    for i in drop..n {
+        let at = log.buf.slot(i)
+        rows.push(std.mem.replace(mut log.buf.rows[at],AnsiLine { seq:0 }))
+    }
+    log.buf.rows = move rows
+    log.buf.head = 0
+    if drop != 0 {
+        log.buf.evicted = log.buf.evicted.saturating_add(drop)
+        log.buf.structure += 1
+        log.buf.revision += 1
+    }
+}
+
+pub fn AnsiLog.clear(mut log: AnsiLog) {
+    let parser = AnsiParser { overwrite_cr:log.parser.overwrite_cr,max_escape_bytes:log.parser.max_escape_bytes }
+    log.parser = move parser
+    if log.buf.total > 0 {
+        let next = AnsiBuffer { limit:log.buf.limit,structure:log.buf.structure+1,revision:log.buf.revision+1 }
+        log.buf = move next
+    }
+}
+
+/// Snapshot a retained line by zero-based index. Sequence IDs survive eviction.
+pub fn AnsiLog.line(log: AnsiLog, index: u64) -> Option<AnsiLine> {
+    if index >= log.line_count() { return .None }
+    .Some(log.buf.rows[log.buf.slot(index)].clone())
+}
+
+pub fn AnsiLog.row_key(log: AnsiLog, index: u64) -> Option<str> {
+    if index >= log.line_count() { return .None }
+    let seq = log.buf.rows[log.buf.slot(index)].seq
+    .Some("l-$seq")
+}
+
+priv fn AnsiLog.append_row(log: AnsiLog, i: u64, slot: u64, mut result: str) {
+    result.push(log.buf.rows[slot].text)
+    if i+1 < log.line_count() || log.buf.trailing { result.push("\n") }
+}
+
+pub fn AnsiLog.plain_text(log: AnsiLog) -> str {
+    let result = ""
+    for i in 0..log.line_count() { log.append_row(i,log.buf.slot(i),mut result) }
+    move result
+}
+
+/// Copy clean text through an exclusive end byte. Interior UTF-8 offsets
+/// round down to the start of the scalar on either end of the selection.
+pub fn AnsiLog.slice_lines(log: AnsiLog, start_line: u64, start_byte: u64, end_line: u64, end_byte: u64) -> Option<str> {
+    if start_line > end_line || end_line >= log.line_count() { return .None }
+    let result = ""
+    for i in start_line..end_line+1 {
+        let line = log.buf.rows[log.buf.slot(i)]
+        let n = line.text.len()
+        let a = if i == start_line { std.text.floor_char_boundary(line.text,std.num.min(n,start_byte)) } else { 0 }
+        let b = if i == end_line { std.text.floor_char_boundary(line.text,std.num.min(n,end_byte)) } else { n }
+        if a > b { return .None }
+        if i > start_line { result.push("\n") }
+        result.push(line.text[a..b])
+    }
+    .Some(move result)
+}
+
+// An exact query can use the source bytes directly. For ASCII logs compare
+// against a single lowercase needle without allocating a folded copy per row.
+priv fn ansi_find_bytes(text: str, query: str, pos: u64, exact: bool) -> Option<u64> {
+    if exact { return std.text.find_sub_in(text,pos,text.len(),query) }
+    let i = pos
+    while i+query.len() <= text.len() {
+        let j = 0u64
+        while j < query.len() {
+            let c = text.byte(i+j)
+            if c >= 65 && c <= 90 { c += 32 }
+            if c != query.byte(j) { break }
+            j += 1
+        }
+        if j == query.len() { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Non-overlapping byte ranges within retained rows. Exact searches match
+/// literal UTF-8. Insensitive searches use the document's Unicode folding.
+pub fn AnsiLog.find_matches(log: AnsiLog, query: str, case_sensitive: bool = false) -> Vec<AnsiMatch> {
+    let result: Vec<AnsiMatch> = []
+    if query.is_empty() { return move result }
+    let ascii = std.text.is_ascii(query)
+    let needle = if case_sensitive { FindText { text:query.clone() } } else { find_fold(query,false,false,false,false) }
+    for i in 0..log.line_count() {
+        let row = log.buf.rows[log.buf.slot(i)]
+        if case_sensitive || ascii && std.text.is_ascii(row.text) {
+            let pos = 0u64
+            while pos < row.text.len() {
+                let .Some(at) = ansi_find_bytes(row.text,needle.text,pos,case_sensitive) else { break }
+                pos = at+needle.text.len()
+                result.push(.{ line:i,start:at,end:pos })
+            }
+        } else {
+            for (start,end) in find_ranges(row.text,needle,false,false,false,false) {
+                result.push(.{ line:i,start,end })
+            }
+        }
+    }
+    move result
+}
+
+/// Combine an optional severity floor with a substring filter. An empty
+/// substring accepts all rows passing the severity check.
+pub fn AnsiLog.matching_lines(log: AnsiLog, min_level: Option<LogLevel> = .None,
+    substring: str = "", case_sensitive: bool = false) -> Vec<u64> {
+    let result: Vec<u64> = []
+    let ascii = std.text.is_ascii(substring)
+    let needle = if case_sensitive { FindText { text:substring.clone() } } else { find_fold(substring,false,false,false,false) }
+    for i in 0..log.line_count() {
+        let row = log.buf.rows[log.buf.slot(i)]
+        if min_level is .Some(minimum) {
+            let .Some(level) = row.level() else { continue }
+            if level.rank() < minimum.rank() { continue }
+        }
+        if !substring.is_empty() {
+            if case_sensitive || ascii && std.text.is_ascii(row.text) {
+                if ansi_find_bytes(row.text,needle.text,0,case_sensitive).is_none() { continue }
+            } else if find_ranges(row.text,needle,false,false,false,true).is_empty() { continue }
+        }
+        result.push(i)
+    }
+    move result
+}
+
+/// The shared entry limit counts both spans and decorations in Rune order.
+pub fn AnsiLine.resolve(line: AnsiLine, palette: AnsiPalette, bold_weight: f32 = 600.0,
+    span_budget: Option<u64> = .None) -> AnsiResolved {
+    let out = AnsiResolved {}
+    let remaining = span_budget ?? std.u64.MAX
+    ansi_append_runs(mut out,line.runs,0,palette,bold_weight,mut remaining)
+    move out
+}
+
+pub fn AnsiLog.resolve(log: AnsiLog, palette: AnsiPalette, bold_weight: f32 = 600.0,
+    span_budget: Option<u64> = .None) -> (str,AnsiResolved) {
+    let out = AnsiResolved {}
+    let remaining = span_budget ?? std.u64.MAX
+    let text = ""
+    for i in 0..log.line_count() {
+        let slot = log.buf.slot(i)
+        if remaining > 0 && !log.buf.rows[slot].runs.is_empty() {
+            ansi_append_runs(mut out,log.buf.rows[slot].runs,text.len(),palette,bold_weight,mut remaining)
+        }
+        log.append_row(i,slot,mut text)
+    }
+    (move text,move out)
+}

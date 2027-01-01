@@ -1,0 +1,171 @@
+namespace salty
+
+// Rune 4db55851, rune-el/src/el/scroll/physics.rs (MIT, 2026 Anomaly).
+// Keep offsets in f64 and launch velocities in logical points per second.
+@derive(Copy, Eq)
+pub enum ScrollPhysics { Touch, Trackpad, HostTrackpad, WebTrackpad }
+
+@derive(Copy)
+pub struct ScrollPhysicsBounds {
+    pub max: f64 = 0.0
+    pub view_len: f64 = 0.0
+    pub allow_overscroll: bool = false
+}
+
+@derive(Copy)
+pub struct ScrollMotion {
+    pub offset: f64
+    pub velocity: f32
+    pub max: f64
+    pub view_len: f64
+    pub allow_overscroll: bool
+}
+
+/// Create a sample with finite position, velocity and nonnegative bounds.
+pub fn ScrollMotion.new(offset: f64, velocity: f32, bounds: ScrollPhysicsBounds) -> ScrollMotion {
+    ScrollMotion {
+        offset: if offset.is_finite() { offset } else { 0.0 },
+        velocity: if velocity.is_finite() { velocity } else { 0.0 },
+        max: physics_extent(bounds.max),
+        view_len: physics_extent(bounds.view_len),
+        allow_overscroll: bounds.allow_overscroll
+    }
+}
+
+/// Whether the input host supplies momentum after release.
+pub fn ScrollPhysics.host_momentum(law: ScrollPhysics) -> bool {
+    law == .HostTrackpad || law == .WebTrackpad
+}
+
+/// Distance in logical points ignored at the edge for host momentum.
+pub fn ScrollPhysics.host_edge_dead_zone(law: ScrollPhysics) -> f64 {
+    if law == .HostTrackpad { 10.0 } else if law == .WebTrackpad { 12.0 } else { 0.0 }
+}
+
+/// Map the signed pull beyond an edge to the displayed displacement.
+pub fn ScrollPhysics.stretch(law: ScrollPhysics, pull: f64) -> f64 {
+    if !pull.is_finite() {
+        return if pull > 0.0 { 300.0 } else if pull < 0.0 { -300.0 } else { 0.0 }
+    }
+    if law == .HostTrackpad { return pull/20.0 }
+    if law == .WebTrackpad { return pull/32.0 }
+    pull*0.55/(1.0f64+pull.abs()*0.55/300.0)
+}
+
+/// Recover a bounded pull distance from the displayed overscroll.
+pub fn ScrollPhysics.unstretch(law: ScrollPhysics, offset: f64) -> f64 {
+    if !offset.is_finite() || offset == 0.0 { return 0.0 }
+    if law == .HostTrackpad { return offset*20.0 }
+    if law == .WebTrackpad { return offset*32.0 }
+    let p = std.num.clamp(offset,-297.0,297.0)
+    p/(0.55f64*(1.0f64-p.abs()/300.0))
+}
+
+priv fn physics_extent(value: f64) -> f64 {
+    if value.is_finite() && value > 0.0 { value } else { 0.0 }
+}
+
+priv fn edge_impact(y: f64, v: f32, limit: f64) -> bool {
+    y == 0.0 && v < 0.0 || y == limit && v > 0.0
+}
+
+priv fn rebound_rate(law: ScrollPhysics) -> f64 {
+    if law == .HostTrackpad { 12.5 } else if law == .WebTrackpad { 15.0 } else { 14.0 }
+}
+
+/// Start a release from the current offset and velocity in points per second.
+pub fn ScrollPhysics.release(law: ScrollPhysics, offset: f64, velocity: f32, bounds: ScrollPhysicsBounds) -> ScrollMotion {
+    if !law.host_momentum() { return ScrollMotion.new(offset,velocity,bounds) }
+    let limit = physics_extent(bounds.max)
+    let y = if offset.is_finite() { offset } else { 0.0 }
+    let v = if velocity.is_finite() { velocity } else { 0.0 }
+    let d = y-std.num.clamp(y,0.0,limit)
+    let scale = if law == .HostTrackpad { 0.31f64 } else { 0.20f64 }
+    let speed = if d != 0.0 || edge_impact(y,v,limit) {
+        (scale*v.to_f64()-rebound_rate(law)*d).to_f32()
+    } else { 0.0 }
+    ScrollMotion.new(y,speed,bounds)
+}
+
+priv fn scroll_rebound(y: f64, v: f32, edge: f64, seconds: f32, rate: f64) -> (f64,f32) {
+    let t = seconds.to_f64()
+    let b = v.to_f64()+rate*(y-edge)
+    let decay = (-rate*t).exp()
+    (edge+(y-edge+b*t)*decay,((v.to_f64()-rate*b*t)*decay).to_f32())
+}
+
+priv fn coast_stopped(law: ScrollPhysics, velocity: f32) -> bool {
+    if law == .Touch { velocity.abs() < 10.0 } else { velocity.abs() <= 1.0 }
+}
+
+/// Sample one frame in seconds. Feed the returned offset and velocity into
+/// the next frame with updated bounds. The third value means settled.
+pub fn ScrollPhysics.step(law: ScrollPhysics, motion: ScrollMotion, seconds: f32) -> (f64,f32,bool) {
+    let limit = physics_extent(motion.max)
+    let y = if motion.offset.is_finite() { motion.offset } else { 0.0 }
+    let v = if motion.velocity.is_finite() { motion.velocity } else { 0.0 }
+    let dt = positive_size(seconds)
+    let edge = std.num.clamp(y,0.0,limit)
+    let impact = edge_impact(y,v,limit)
+    let rubber = motion.allow_overscroll
+    if law.host_momentum() {
+        if !rubber || y == edge && !impact { return (edge,0.0,true) }
+        let (next,speed) = scroll_rebound(y,v,edge,dt,rebound_rate(law))
+        let d = next-edge
+        if y != edge && (y-edge)*d <= 0.0 ||
+            d.abs() < 0.1 && d*speed.to_f64() <= 0.0 && !(impact && dt == 0.0) {
+            return (edge,0.0,true)
+        }
+        return (next,speed,speed.abs() <= 1.0 && next >= 0.0 && next <= limit && !(impact && speed != 0.0))
+    }
+    if !rubber && y != edge { return (edge,0.0,true) }
+    let remaining = dt.to_f64()
+    if dt == 0.0 {
+        if y != edge {
+            if (y-edge).abs() < 0.1 && v.abs() < 1.0 { return (edge,0.0,true) }
+        } else if impact {
+            if !rubber || v.abs() < 1.0 { v = 0.0 }
+        } else if coast_stopped(law,v) { v = 0.0 }
+    } else {
+        // Split at the analytic crossing so a long frame can reenter the
+        // viewport and even reach the opposite edge without losing time.
+        if y != edge {
+            let b = v.to_f64()+14.0f64*(y-edge)
+            let (next,speed) = scroll_rebound(y,v,edge,dt,14.0)
+            if limit > 0.0 && (y-edge)*(next-edge) <= 0.0 && (y-edge)*b < 0.0 {
+                let cross = std.num.clamp(-(y-edge)/b,0.0,remaining)
+                y = edge
+                v = (b*(-14.0f64*cross).exp()).to_f32()
+                remaining -= cross
+                if remaining == 0.0 && coast_stopped(law,v) { v = 0.0 }
+            } else {
+                y = next
+                v = speed
+                if (y-edge).abs() < 0.1 && v.abs() < 1.0 { return (edge,0.0,true) }
+                remaining = 0.0
+            }
+        }
+        if remaining > 0.0 {
+            let rate = 2.002f32
+            let decay = (-rate*remaining.to_f32()).exp()
+            let next = y+(v*(1.0-decay)/rate).to_f64()
+            if v < 0.0 && next <= 0.0 || v > 0.0 && next >= limit {
+                let target = if v < 0.0 { 0.0f64 } else { limit }
+                if !rubber { return (target,0.0,true) }
+                let ratio = std.num.clamp(1.0f64-rate.to_f64()*(target-y)/v.to_f64(),0.000000000001,1.0)
+                let hit = std.num.clamp(-ratio.ln()/rate.to_f64(),0.0,remaining)
+                let (pos,speed) = scroll_rebound(target,(v.to_f64()*ratio).to_f32(),target,(remaining-hit).to_f32(),14.0)
+                y = pos
+                v = speed
+                if (y-target).abs() < 0.1 && v.abs() < 1.0 { return (target,0.0,true) }
+            } else {
+                y = next
+                v *= decay
+                if coast_stopped(law,v) { v = 0.0 }
+            }
+        }
+        if !y.is_finite() { y = edge }
+        if !v.is_finite() { v = 0.0 }
+    }
+    (y,v,v.abs() < 1.0 && y >= 0.0 && y <= limit)
+}

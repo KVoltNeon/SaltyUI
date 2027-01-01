@@ -1,0 +1,234 @@
+namespace salty
+
+// Rune Headless 4db55851 table/{edit_tests,primitives_tests,tsv_fast_tests}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+priv fn grid_all(c: CellCoord) -> bool { true }
+priv fn grid_unlocked(c: CellCoord) -> bool { c.col != 0 }
+priv fn grid_old(c: CellCoord) -> str { "r${c.row}c${c.col}" }
+priv fn grid_blank(c: CellCoord) -> str { "" }
+
+test "grid lifecycle validation cancel and virtual traversal" {
+    let g = GridEditState {}
+    let a = CellCoord { row:1,col:2 }
+    let b = CellCoord { row:2,col:0 }
+    g.begin_edit(a,"old")
+    g.set_validation(.Some("blocked"))
+    assert g.commit_edit("bad",.NextCell,3,3) is .None
+    assert g.validation_error() == .Some("blocked")
+    assert g.cancel_edit() == .Some(a)
+    assert g.commit_edit("bad",.Stay,3,3) is .None
+    g.begin_edit(a,"old")
+    let .Some(result) = g.commit_edit("new",.NextCell,3,3) else { assert false; return }
+    let .Some(edit) = result.edit else { assert false; return }
+    assert edit.coord == a && edit.previous == "old" && edit.value == "new"
+    assert result.moved_to == b && g.editing_cell() is .None
+    g.begin_edit(b,"same")
+    let .Some(same) = g.commit_edit("same",.NextRow,3,3) else { assert false; return }
+    assert same.edit is .None && same.moved_to == b
+    assert step_cell_coord(b,.PrevCell,3,3) == .Some(a)
+    assert step_cell_coord(b,.PrevRow,3,3) == .Some(CellCoord { row:1,col:0 })
+    assert step_cell_coord(a,.Stay,0,3) is .None
+}
+
+priv fn grid_sample(c: CellCoord) -> str {
+    let cells: Vec<str> = ["plain","has\ttab","line1\nline2","he said \"hi\"","","mix\t\"q\"\nend"]
+    cells[c.row*3+c.col].clone()
+}
+
+test "grid quoted tabs newlines quotes and trailing CRLF" {
+    let r = CellRange { start:.{ row:1,col:2 },end:.{ row:0,col:0 } }
+    let s = r.format_tsv_range(2,3,grid_sample)
+    assert s == "plain\t\"has\ttab\"\t\"line1\nline2\"\n\"he said \"\"hi\"\"\"\t\t\"mix\t\"\"q\"\"\nend\""
+    s.push("\r\n")
+    let edits = r.plan_paste_edits(3,3,s,grid_all,grid_old)
+    assert edits.len() == 6
+    for i in 0..edits.len() { assert edits[i].value == grid_sample(edits[i].coord) }
+    assert r.format_tsv_range(2,1,grid_blank) == "\"\"\n\"\""
+    let tail = r.plan_paste_edits(2,3,"\"é\"tail\t\"a\r\nb\"\t",grid_all,grid_old)
+    assert tail.len() == 3 && tail[0].value == "étail" && tail[1].value == "a\r\nb" && tail[2].value == ""
+}
+
+test "grid clipped paste fill clear and unchanged cells" {
+    let r = CellRange { start:.{ row:2,col:1 },end:.{ row:1,col:0 } }
+    assert r.format_tsv_range(3,2,grid_old) == "r1c0\tr1c1\nr2c0\tr2c1"
+    let filled = r.plan_paste_edits(4,3,"42\r\n",grid_all,grid_old)
+    assert filled.len() == 4 && filled[3].coord == r.start && filled[0].value == "42"
+    assert r.plan_clear_edits(2,3,grid_unlocked,grid_old).len() == 1
+    assert r.plan_clear_edits(3,3,grid_all,grid_blank).len() == 0
+    assert r.plan_paste_edits(3,3,"r1c1",grid_unlocked,grid_old).len() == 1
+    let block = r.plan_paste_edits(3,1,"x\ty",grid_all,grid_old)
+    assert block.len() == 1 && block[0].value == "x"
+    let huge = CellRange { start:.{ row:0,col:0 },end:.{ row:1048576,col:0 } }
+    assert huge.plan_paste_edits(1048577,1,"x",grid_all,grid_old).len() == 0
+    assert huge.plan_paste_edits(1048576,1,"123456789012345678901234567890123",grid_all,grid_old).len() == 0
+}
+
+test "grid editor preview protects composition and consumes blocked traversal" {
+    let g = GridEditState {}
+    let cell = CellCoord { row:1,col:0 }
+    let tab = Event { kind:.KeyDown,data:.{key:9,modifiers:1} }
+    let escape = Event { kind:.KeyDown,data:.{key:27} }
+    assert g.handle_editor_key_preview(tab,"",3,2,false) is .PassToEditor
+    g.begin_edit(cell,"old")
+    assert g.handle_editor_key_preview(escape,"",3,2,true) is .PassToEditor
+    for modifiers in [1u32,2u32,4u32,16u32] {
+        let key = Event { kind:.KeyDown,data:.{key:27,modifiers} }
+        assert g.handle_editor_key_preview(key,"",3,2,false) is .PassToEditor
+    }
+    g.set_validation(.Some("invalid"))
+    assert g.handle_editor_key_preview(tab,"bad",3,2,false) is .Consumed
+    assert g.editing_cell() == .Some(cell)
+    g.set_validation(.None)
+    let .Committed(result) = g.handle_editor_key_preview(tab,"new",3,2,false) else { assert false; return }
+    assert result.moved_to == CellCoord { row:0,col:1 }
+    assert result.edit is .Some(edit) && edit.value == "new" && edit.previous == "old"
+    g.begin_edit(cell,"same")
+    let enter = Event { kind:.KeyDown,data:.{key:13} }
+    let .Committed(next) = g.handle_editor_key_preview(enter,"same",3,2,false) else { assert false; return }
+    assert next.edit is .None && next.moved_to == CellCoord { row:2,col:0 }
+    g.begin_edit(cell,"old")
+    assert g.handle_editor_key_preview(escape,"discard",3,2,false) is .Consumed
+    assert g.editing_cell() is .None
+}
+
+test "grid cell navigation keeps the original anchor and clips range after resize" {
+    let g = GridEditState {}
+    assert g.active_cell().is_none() && g.selection_range().is_none()
+    let home = Event { kind:.KeyDown,data:.{key:36,modifiers:3} }
+    let end = Event { kind:.KeyDown,data:.{key:35,modifiers:16} }
+    let first = CellCoord { row:0,col:0 }
+    let last = CellCoord { row:8,col:4 }
+    assert g.handle_cell_key(end,9,5,3) == .Some(last)
+    assert g.clamped_selection_range(8,5).is_none()
+    assert g.handle_cell_key(home,9,5,3) == .Some(first)
+    assert g.selection_range() == .Some(CellRange { start:first,end:last })
+    assert g.clamped_selection_range(2,3) == .Some(CellRange { start:first,end:.{row:1,col:2} })
+    let page = Event { kind:.KeyDown,data:.{key:34,modifiers:1} }
+    assert g.handle_cell_key(page,9,5,0) == .Some(CellCoord { row:1,col:0 })
+    assert g.handle_cell_key(page,9,5,20) == .Some(CellCoord { row:8,col:0 })
+    let left = Event { kind:.KeyDown,data:.{key:37} }
+    assert g.handle_cell_key(left,3,4,1,true) == .Some(CellCoord { row:2,col:1 })
+    assert g.handle_cell_key(left,3,4,1) == .Some(CellCoord { row:2,col:0 })
+    for modifiers in [2u32,4u32,16u32] {
+        let blocked = Event { kind:.KeyDown,data:.{key:38,modifiers} }
+        assert g.handle_cell_key(blocked,3,4,1).is_none()
+    }
+    assert g.handle_cell_key(left,0,4,1).is_none()
+    assert g.active_cell() == .Some(CellCoord { row:2,col:0 })
+}
+
+test "grid selection cancels only when switching editors and follows committed movement" {
+    let g = GridEditState {}
+    let a = CellCoord { row:0,col:1 }
+    let b = CellCoord { row:1,col:0 }
+    g.begin_edit(a,"old")
+    g.set_validation(.Some("invalid"))
+    g.select_cell(a)
+    assert g.validation_error() == .Some("invalid") && g.active_cell() == .Some(a)
+    let down = Event { kind:.KeyDown,data:.{key:40} }
+    assert g.handle_cell_key(down,2,2,1).is_none()
+    g.select_cell(b)
+    assert g.editing_cell().is_none() && g.validation_error().is_none()
+    g.begin_edit(a,"old")
+    assert g.commit_edit("new",.NextCell,2,2).is_some()
+    assert g.active_cell() == .Some(b) && g.selection_range() == .Some(CellRange { start:b,end:b })
+}
+
+test "grid starts a selected draft with F2 and replaces it on printable input" {
+    let g = GridEditState {}
+    let editor = Field.new(42)
+    let tab = Event { kind:.KeyDown,data:.{key:9} }
+    let enter = Event { kind:.KeyDown,data:.{key:13} }
+    let f2 = Event { kind:.KeyDown,data:.{key:113} }
+    let first = CellCoord { row:0,col:0 }
+    let locked = CellCoord { row:1,col:0 }
+    let next = CellCoord { row:1,col:1 }
+    assert g.handle_navigation_key(tab,2,2,1,grid_unlocked,grid_old,mut editor) == .Moved(first)
+    assert g.handle_navigation_key(f2,2,2,1,grid_unlocked,grid_old,mut editor) is .Ignored
+    assert g.handle_navigation_key(enter,2,2,1,grid_unlocked,grid_old,mut editor) == .Moved(locked)
+    assert g.handle_navigation_key(tab,2,2,1,grid_unlocked,grid_old,mut editor) == .Moved(next)
+    assert g.handle_navigation_key(tab,2,2,1,grid_unlocked,grid_old,mut editor) is .Ignored
+    assert g.handle_navigation_key(f2,2,2,1,grid_unlocked,grid_old,mut editor) == .StartedEdit(next)
+    assert editor.key == 42 && editor.document.selected() == "r1c1"
+    assert g.cancel_edit() == .Some(next)
+    let control = Event { kind:.Text,data:.{},text:"\t" }
+    assert g.handle_navigation_key(control,2,2,1,grid_unlocked,grid_old,mut editor) is .Ignored
+    let typed = Event { kind:.Text,data:.{},text:"雪" }
+    assert g.handle_navigation_key(typed,2,2,1,grid_unlocked,grid_old,mut editor) == .StartedEdit(next)
+    assert editor.document.caret() == 3 && editor.document.selected() == ""
+    let result = g.handle_editor_key_preview(enter,editor.document.text().to_owned(),2,2,editor.composing())
+    let .Committed(done) = result else { assert false; return }
+    assert done.edit is .Some(edit) && edit.previous == "r1c1" && edit.value == "雪"
+}
+
+test "grid shortcuts capture clipped selection before asynchronous paste" {
+    let g = GridEditState {}
+    let editor = Field.new(42)
+    let copy_key = Event { kind:.KeyDown,data:.{key:67,modifiers:2} }
+    let paste = Event { kind:.KeyDown,data:.{key:86,modifiers:2} }
+    let cut = Event { kind:.KeyDown,data:.{key:88,modifiers:2} }
+    let del = Event { kind:.KeyDown,data:.{key:46} }
+    let home = Event { kind:.KeyDown,data:.{key:36,modifiers:3} }
+    g.select_cell(.{row:4,col:3})
+    assert g.handle_navigation_key(del,2,2,1,grid_all,grid_old,mut editor) is .Ignored
+    let _ = g.handle_navigation_key(home,5,4,1,grid_all,grid_old,mut editor)
+    let area = CellRange { start:.{row:0,col:0},end:.{row:1,col:1} }
+    assert g.handle_navigation_key(copy_key,2,2,1,grid_all,grid_old,mut editor) == .CopyRange(area)
+    assert g.handle_navigation_key(cut,2,2,1,grid_all,grid_old,mut editor) == .CutRange(area)
+    assert g.handle_navigation_key(del,2,2,1,grid_all,grid_old,mut editor) == .ClearRange(area)
+    let .PasteAt(saved) = g.handle_navigation_key(paste,2,2,1,grid_all,grid_old,mut editor) else { assert false; return }
+    g.select_cell(.{row:0,col:0})
+    let changes = saved.plan_paste_edits(1,2,"x",grid_unlocked,grid_old)
+    assert changes.len() == 1 && changes[0].coord == CellCoord { row:0,col:1 }
+}
+
+test "late editor callbacks cannot commit another cell's draft" {
+    let g = GridEditState {}
+    let old = CellCoord { row:0,col:0 }
+    let current = CellCoord { row:1,col:0 }
+    let enter = Event { kind:.KeyDown,data:.{key:13} }
+    let editor = Field.new(42,"new")
+    g.begin_edit(old,"first")
+    g.begin_edit(current,"second")
+    assert g.handle_editor_key_preview(enter,"stale",3,1,false,.Some(old)) is .PassToEditor
+    assert g.commit_on_editor_leave(old,editor,3,1).is_none()
+    assert g.editing_cell() == .Some(current)
+    g.set_validation(.Some("required"))
+    assert g.commit_on_editor_leave(current,editor,3,1).is_none()
+    assert g.editing_cell() == .Some(current)
+    g.set_validation(.None)
+    let .Some(outcome) = g.commit_on_editor_leave(current,editor,3,1) else { assert false; return }
+    assert outcome.moved_to == current && g.editing_cell().is_none()
+    assert outcome.edit is .Some(edit) && edit.value == "new" && edit.previous == "second"
+    assert g.commit_on_editor_leave(current,editor,3,1).is_none()
+}
+
+test "mounted grid editor takes text and returns focus only after a valid commit" {
+    for width in [264.0f32,720.0] {
+        let g = GridEditState {}
+        let editor = Field.new(42)
+        let cell = CellCoord { row:0,col:0 }
+        let enter = Event { kind:.KeyDown,data:.{key:13} }
+        assert g.handle_navigation_key(enter,2,2,1,grid_all,grid_old,mut editor) == .StartedEdit(cell)
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,140.0))
+        f.focused = true
+        let _ = f.request_focus(editor.key)
+        f.begin(.{width,height:140.0})
+        assert f.show(col().child(el().h(32.0).on_press(41,"Grid")).child(field("cell",editor,"Value").h(32.0)))
+        f.commit()
+        assert f.issue().is_none() && f.has_focus(42)
+        assert f.access.find(42,.Editor,.{focused:true}).is_some()
+        let out = Commands.new()
+        let typed = Event { kind:.Text,data:.{},text:"new" }
+        assert g.handle_editor(cell,mut editor,typed,f,mut out,41,2,2) is .Consumed
+        assert editor.document.text() == "new"
+        g.set_validation(.Some("blocked"))
+        assert g.handle_editor(cell,mut editor,enter,f,mut out,41,2,2) is .Consumed
+        assert editor.invalid && g.editing_cell() == .Some(cell)
+        g.set_validation(.None)
+        let .Committed(done) = g.handle_editor(cell,mut editor,enter,f,mut out,41,2,2) else { assert false; return }
+        assert done.edit is .Some(change) && change.value == "new" && change.previous == "r0c0"
+        assert out.items.any({ command => command is .Focus(key) && key == 41 })
+    }
+}

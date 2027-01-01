@@ -1,0 +1,235 @@
+namespace salty
+
+// Rune 4db55851, rune-vector/src/{transform,track}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+/// A vector keyframe in local coordinates. Angles are in radians.
+@derive(Copy)
+pub struct VectorTransform {
+    pub translate: Point = .{ x:0.0,y:0.0 }
+    pub scale: Point = .{ x:1.0,y:1.0 }
+    pub rotate: f32 = 0.0
+    pub skew: Point = .{ x:0.0,y:0.0 }
+    pub pivot: Point = .{ x:0.0,y:0.0 }
+}
+
+priv fn vector_mix(a: Point, b: Point, t: f32) -> Point {
+    Point { x:a.x+(b.x-a.x)*t, y:a.y+(b.y-a.y)*t }
+}
+
+/// Interpolate before matrix composition to retain full turns and spring overshoot.
+pub fn VectorTransform.lerp(a: VectorTransform, b: VectorTransform, t: f32) -> VectorTransform {
+    if !t.is_finite() || t == 0.0 { return a }
+    if t == 1.0 { return b }
+    VectorTransform {
+        translate:vector_mix(a.translate,b.translate,t), scale:vector_mix(a.scale,b.scale,t),
+        rotate:a.rotate+(b.rotate-a.rotate)*t, skew:vector_mix(a.skew,b.skew,t),
+        pivot:vector_mix(a.pivot,b.pivot,t),
+    }
+}
+
+priv fn vector_shear(angle: f32) -> f32 {
+    let bound = std.f32.TAU*0.25-0.001
+    let (s,c) = std.num.clamp(canvas_finite(angle),-bound,bound).sin_cos()
+    s/c
+}
+
+/// Use this matrix directly with Frame.draw_path or compose child.then(parent).
+pub fn VectorTransform.to_affine(v: VectorTransform) -> Transform2D {
+    let sx = if v.scale.x.is_finite() { v.scale.x } else { 1.0 }
+    let sy = if v.scale.y.is_finite() { v.scale.y } else { 1.0 }
+    let (s,c) = canvas_finite(v.rotate).sin_cos()
+    let m = Transform2D { xx:c,xy:-s,yx:s,yy:c }
+    if v.skew.x != 0.0 || v.skew.y != 0.0 {
+        m = Transform2D { xy:vector_shear(v.skew.x),yx:vector_shear(v.skew.y) }.then(m)
+    }
+    m.xx *= sx
+    m.yx *= sx
+    m.xy *= sy
+    m.yy *= sy
+    let x = canvas_finite(v.pivot.x)
+    let y = canvas_finite(v.pivot.y)
+    m.tx = x+canvas_finite(v.translate.x)-(m.xx*x+m.xy*y)
+    m.ty = y+canvas_finite(v.translate.y)-(m.yx*x+m.yy*y)
+    m
+}
+
+/// A key imported from a scene. Timing governs the segment leaving this key.
+@derive(Copy)
+pub struct VectorKey {
+    pub at: f32
+    pub value: VectorTransform
+    pub timing: TimingFunction = .Preset(.Linear)
+}
+
+/// Vector transform keys use absolute seconds. A repeated timestamp is a jump.
+pub struct VectorTrack {
+    priv keys: Vec<VectorKey>
+}
+
+pub fn VectorTrack.new(value: VectorTransform) -> VectorTrack {
+    VectorTrack { keys:[VectorKey { at:0.0,value }] }
+}
+
+/// Preserve source order at simultaneous keys, including negative times
+/// clamped to zero. A non-finite timestamp cannot define a segment.
+pub fn VectorTrack.try_from_keys(keys: [VectorKey]) -> Option<VectorTrack> {
+    let order: Vec<(f32,u64)> = []
+    for i in 0..keys.len() {
+        if !keys[i].at.is_finite() { continue }
+        if keys[i].timing.eval(0.0).is_none() { return .None }
+        order.push((std.num.max(0.0,keys[i].at),i))
+    }
+    if order.is_empty() { return .None }
+    order.sort_by(|a: (f32,u64),b: (f32,u64)| -> std.Ordering {
+        if a.0 < b.0 || a.0 == b.0 && a.1 < b.1 { .Less }
+        else if a.0 > b.0 || a.0 == b.0 && a.1 > b.1 { .Greater }
+        else { .Equal }
+    })
+    let track = VectorTrack { keys:[] }
+    for pair in order {
+        let key = keys[pair.1]
+        track.keys.push(VectorKey { at:pair.0,value:key.value,timing:key.timing })
+    }
+    .Some(move track)
+}
+
+pub fn VectorTrack.duration(track: VectorTrack) -> f32 {
+    track.keys[track.keys.len()-1].at
+}
+
+/// Insert after any existing keys at this time. The timing applies to the
+/// preceding segment. Use Steps(1) for a hold until the new key.
+pub fn VectorTrack.to(mut track: VectorTrack, seconds: f32, value: VectorTransform,
+    timing: TimingFunction = .Preset(.Linear)) -> bool {
+    if timing.eval(0.0).is_none() { return false }
+    let at = std.num.max(0.0,canvas_finite(seconds))
+    let i = track.keys.len()
+    track.keys.push(VectorKey { at,value })
+    while i > 0 && track.keys[i-1].at > at {
+        track.keys.swap(i-1,i)
+        i -= 1
+    }
+    if i > 0 { track.keys[i-1].timing = timing }
+    true
+}
+
+/// Seek in either direction without resampling earlier frames. Unlike
+/// normalized timelines, vector tracks use the outgoing key's easing.
+pub fn VectorTrack.sample(track: VectorTrack, seconds: f64) -> VectorTransform {
+    let t = if seconds.is_finite() && seconds > 0.0 { seconds } else { 0.0 }
+    let first = track.keys[0].at.to_f64()
+    if t+std.num.max(first*0.0000001,0.0000001) <= first { return track.keys[0].value }
+    let lo = 1u64
+    let hi = track.keys.len()
+    while lo < hi {
+        let mid = lo+(hi-lo)/2
+        let at = track.keys[mid].at.to_f64()
+        let epsilon = std.num.max(at*0.0000001,0.0000001)
+        if at <= t+epsilon { lo = mid+1 } else { hi = mid }
+    }
+    let a = track.keys[lo-1]
+    if lo == track.keys.len() { return a.value }
+    let b = track.keys[lo]
+    let span = b.at.to_f64()-a.at.to_f64()
+    if span <= 0.000000001 { return b.value }
+    let u = std.num.clamp((t-a.at.to_f64())/span,0.0,1.0)
+    let .Some(fraction) = a.timing.eval(u.to_f32()) else { return a.value }
+    a.value.lerp(b.value,fraction)
+}
+
+// Rune 4db55851, rune-vector/src/scene.rs.
+@derive(Copy, Eq)
+pub enum VectorFit { Stretch, Contain, Cover, None }
+
+pub fn VectorFit.transform(fit: VectorFit, view_box: Point, viewport: Point) -> Option<Transform2D> {
+    if positive_size(view_box.x) == 0.0 || positive_size(view_box.y) == 0.0 ||
+        positive_size(viewport.x) == 0.0 || positive_size(viewport.y) == 0.0 { return .None }
+    if fit == .None { return .Some(Transform2D {}) }
+    let x = viewport.x/view_box.x
+    let y = viewport.y/view_box.y
+    let m = Transform2D { xx:x,yy:y }
+    if fit != .Stretch {
+        let k = if fit == .Contain { std.num.min(x,y) } else { std.num.max(x,y) }
+        m = Transform2D { xx:k,yy:k,tx:(viewport.x-view_box.x*k)*0.5,ty:(viewport.y-view_box.y*k)*0.5 }
+    }
+    if valid_matrix(m) { .Some(m) } else { .None }
+}
+
+priv struct VectorLayer {
+    priv path: VectorPath
+    priv fill: u32
+    priv transform: VectorTrack
+}
+
+/// Retained filled paths with independent transform tracks on a common clock.
+pub struct VectorScene {
+    priv view_box: Point
+    priv layers: Vec<VectorLayer>
+    priv minimum: f32 = 0.0
+    priv longest: f32 = 0.0
+    priv looping: bool = false
+}
+
+pub fn VectorScene.new(width: f32, height: f32) -> VectorScene {
+    VectorScene { view_box:.{ x:positive_size(width),y:positive_size(height) },layers:[] }
+}
+
+pub fn VectorScene.duration_secs(mut scene: VectorScene, seconds: f32) {
+    scene.minimum = positive_size(seconds)
+}
+
+pub fn VectorScene.duration(scene: VectorScene) -> f32 {
+    std.num.max(scene.minimum,scene.longest)
+}
+
+pub fn VectorScene.indefinite(mut scene: VectorScene, looping: bool) {
+    scene.looping = looping
+}
+
+pub fn VectorScene.push(mut scene: VectorScene, move path: VectorPath, fill: u32, move transform: VectorTrack) {
+    scene.longest = std.num.max(scene.longest,transform.duration())
+    scene.layers.push(VectorLayer { path:move path,fill,transform:move transform })
+}
+
+/// Evaluate into the current frame. Explicit end seeks bypass natural looping.
+pub fn VectorScene.evaluate_with(scene: VectorScene, seconds: f64, hold_end: bool,
+    root: Transform2D, mut frame: Frame) {
+    let bounds = frame.bounds
+    vector_layers(scene,seconds,hold_end,root,bounds,mut frame.scene)
+}
+
+priv fn vector_layers(scene: VectorScene, seconds: f64, hold_end: bool,
+    root: Transform2D, bounds: Rect, mut out: Scene) {
+    if !valid_matrix(root) { return }
+    let t = if seconds.is_finite() && seconds > 0.0 { seconds } else { 0.0 }
+    let duration = scene.duration().to_f64()
+    if duration <= 0.0 { t = 0.0 }
+    else if hold_end { t = std.num.min(t,duration) }
+    else if scene.looping && t >= duration { t = t%duration }
+    for layer in scene.layers {
+        let m = layer.transform.sample(t).to_affine().then(root)
+        let _ = record_path_pair(mut out,bounds,layer.path,layer.path,0.0,layer.fill,0,1.0,m)
+    }
+}
+
+/// Replace a dedicated output scene, keeping its storage. Invalid sizes
+/// produce an empty scene. Use evaluate_with to append to a live Frame.
+pub fn VectorScene.sample_into_in(scene: VectorScene, viewport: Point, seconds: f64,
+    hold_end: bool, fit: VectorFit, mut out: Scene) {
+    out.clear()
+    if fit.transform(scene.view_box,viewport) is .Some(root) {
+        vector_layers(scene,seconds,hold_end,root,Rect.new(0.0,0.0,viewport.x,viewport.y),mut out)
+    }
+}
+
+pub fn VectorScene.sample_into_at(scene: VectorScene, seconds: f64, hold_end: bool, mut out: Scene) {
+    out.clear()
+    let bounds = Rect.new(0.0,0.0,scene.view_box.x,scene.view_box.y)
+    vector_layers(scene,seconds,hold_end,.{},bounds,mut out)
+}
+
+pub fn VectorScene.sample_progress_into(scene: VectorScene, progress: f32, mut out: Scene) {
+    let p = if progress > 0.0 { std.num.min(progress,1.0) } else { 0.0 }
+    scene.sample_into_at(p.to_f64()*scene.duration().to_f64(),p >= 1.0,mut out)
+}

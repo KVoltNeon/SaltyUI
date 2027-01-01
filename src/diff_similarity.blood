@@ -1,0 +1,86 @@
+namespace salty
+
+// Rune Headless 4db55851 diff/pairs.rs, MIT copyright 2026 Anomaly, see NOTICE.md.
+
+// Pierre compares JavaScript strings after removing whitespace. Keep UTF-16
+// units so two different scalars can still have a common high surrogate.
+priv fn diff_push_stripped(mut units: Vec<u16>, text: str) {
+    let chars = std.text.chars(text)
+    while chars.next() is .Some(c) {
+        if diff_js_space(c) { continue }
+        if c <= 0xffff { units.push(c.to_u64().to_u16()) }
+        else {
+            let value = c-0x10000
+            units.push((0xd800u32+(value >> 10)).to_u16())
+            units.push((0xdc00u32+(value & 1023)).to_u16())
+        }
+    }
+}
+
+priv fn diff_similarity(a: [u16], b: [u16]) -> f64 {
+    let limit = std.num.min(a.len(),b.len())
+    let longest = std.num.max(a.len(),b.len())
+    if longest == 0 { return 1.0 }
+    let prefix = 0u64
+    while prefix < limit && a[prefix] == b[prefix] { prefix += 1 }
+    let suffix = 0u64
+    while suffix < limit-prefix && a[a.len()-1-suffix] == b[b.len()-1-suffix] { suffix += 1 }
+    (prefix+suffix).to_f64()/longest.to_f64()
+}
+
+// Compare every contiguous alignment, keeping the earliest strictly better
+// shift. The baseline gets a half-point advantage per pair.
+priv fn diff_best_shift(units: [u16], starts: [u64], d: u64, a: u64, pairs: u64, surplus: u64) -> u64 {
+    let maximum = pairs.to_f64()
+    let best: f64 = 0.0
+    let shift = 0u64
+    for offset in 0..(surplus+1) {
+        let old = if d > a { offset } else { 0u64 }
+        let new = if a > d { d+offset } else { d }
+        let score: f64 = 0.0
+        for k in 0..pairs {
+            let i = old+k
+            let j = new+k
+            score += diff_similarity(units[starts[i]..starts[i+1]],units[starts[j]..starts[j+1]])
+            // Allow for rounding in the remaining sequential f64 additions.
+            let remaining = pairs-1-k
+            if remaining > 0 && score+remaining.to_f64()*(1.0+1e-12) <= best { break }
+        }
+        if offset == 0 { best = score+maximum*0.5 }
+        else if score > best {
+            best = score
+            shift = offset
+        }
+        if best >= maximum { break }
+    }
+    shift
+}
+
+priv fn diff_blocks(removed: Vec<DiffLine>, added: Vec<DiffLine>) -> Vec<(u64,u64)> {
+    let d = removed.len()
+    let a = added.len()
+    let pairs = std.num.min(d,a)
+    let surplus = std.num.max(d,a)-pairs
+    // At most 4096 comparisons including the unshifted run.
+    if pairs == 0 || surplus == 0 || surplus >= 4096u64/pairs { return [(d,a)] }
+
+    let bytes = 0u64
+    for line in removed { bytes += line.text.len() }
+    for line in added { bytes += line.text.len() }
+    let units = Vec.with_capacity<u16>(bytes)
+    let starts = Vec.with_capacity<u64>(d+a+1)
+    for line in removed {
+        starts.push(units.len())
+        diff_push_stripped(mut units,line.text)
+    }
+    for line in added {
+        starts.push(units.len())
+        diff_push_stripped(mut units,line.text)
+    }
+    starts.push(units.len())
+    let shift = diff_best_shift(units.view_of(),starts.view_of(),d,a,pairs,surplus)
+    if shift == 0 { return [(d,a)] }
+    let tail = surplus-shift
+    if a > d { return [(0u64,shift),(pairs,pairs),(0u64,tail)] }
+    [(shift,0u64),(pairs,pairs),(tail,0u64)]
+}

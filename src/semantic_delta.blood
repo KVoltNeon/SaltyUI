@@ -1,0 +1,243 @@
+namespace salty
+
+// Rune 4db55851 rune-devtools/src/rewind/capture/{mod,summary}.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+@derive(Eq)
+pub struct SemanticFlags {
+    pub focusable: bool = false
+    pub focused: bool = false
+    pub focus_visible: bool = false
+    pub inert: bool = false
+    pub exiting: bool = false
+    pub moving: bool = false
+    pub clips: bool = false
+    pub scrolling: bool = false
+    pub item_selected: bool = false
+    pub busy: bool = false
+    pub secure: bool = false
+    pub expanded: Option<bool> = .None
+    pub level: Option<u32> = .None
+    pub scroll_axes: [bool;2] = [false,false]
+    pub material_fallback: bool = false
+    pub has_blur: bool = false
+    pub has_backdrop_blur: bool = false
+}
+
+/// Use capture-local IDs and only explicitly allowlisted static names.
+/// Geometry is in hundredths of a point and opacity in thousandths.
+pub struct SemanticNode {
+    pub id: u32
+    pub parent: Option<u32> = .None
+    pub role: str
+    pub static_name: Option<str> = .None
+    pub rect_q: [i32;4]
+    pub opacity_q: i32
+    pub flags: SemanticFlags = .{}
+}
+
+pub struct SemanticSnapshot {
+    pub revision: u64
+    pub nodes: Vec<SemanticNode>
+}
+
+pub struct SemanticNodeUpdate {
+    pub node: SemanticNode
+    pub changed_fields: Vec<str>
+}
+
+pub struct SemanticDelta {
+    pub base_revision: u64
+    pub revision: u64
+    pub added: Vec<SemanticNode>
+    pub updated: Vec<SemanticNodeUpdate>
+    pub removed: Vec<u32>
+}
+
+priv fn semantic_changes(a: SemanticNode, b: SemanticNode) -> Vec<str> {
+    let fields: Vec<str> = []
+    if a.parent != b.parent { fields.push("parent") }
+    if a.role != b.role { fields.push("role") }
+    if a.static_name != b.static_name { fields.push("static_name") }
+    if a.rect_q != b.rect_q { fields.push("rect") }
+    if a.opacity_q != b.opacity_q { fields.push("opacity") }
+    if a.flags != b.flags { fields.push("flags") }
+    move fields
+}
+
+/// Additions and updates follow the new tree. Removals follow the base tree.
+pub fn diff_semantic_snapshots(base: SemanticSnapshot, next: SemanticSnapshot) -> SemanticDelta {
+    let positions: Map<u32,u64> = Map.new()
+    let ids: Set<u32> = Set.new()
+    let result = SemanticDelta { base_revision:base.revision,revision:next.revision,added:[],updated:[],removed:[] }
+    for i in 0..base.nodes.len() { positions.insert(base.nodes[i].id,i) }
+    for node in next.nodes {
+        let _ = ids.insert(node.id)
+        if positions.lookup(node.id) is .Some(i) {
+            let fields = semantic_changes(base.nodes[i],node)
+            if !fields.is_empty() {
+                result.updated.push(SemanticNodeUpdate { node:node.clone(),changed_fields:move fields })
+            }
+        } else { result.added.push(node.clone()) }
+    }
+    for node in base.nodes { if !ids.contains(node.id) { result.removed.push(node.id) } }
+    move result
+}
+
+pub struct SemanticDivergence {
+    pub expected_revision: u64
+    pub actual_revision: u64
+    pub kind: str
+    pub capture_id: u32
+    pub static_name: Option<str>
+    pub changed_fields: Vec<str>
+    pub detail: str
+}
+
+/// The first missing node takes priority over additions, then field updates.
+pub fn first_semantic_divergence(expected: SemanticSnapshot, actual: SemanticSnapshot) -> Option<SemanticDivergence> {
+    let delta = diff_semantic_snapshots(expected,actual)
+    if !delta.removed.is_empty() {
+        let id = delta.removed[0]
+        let name: Option<str> = .None
+        for node in expected.nodes {
+            if node.id == id { name = node.static_name.clone(); break }
+        }
+        return .Some(SemanticDivergence { expected_revision:expected.revision,actual_revision:actual.revision,
+            kind:"removed",capture_id:id,static_name:move name,changed_fields:[],
+            detail:"capture node #$id present in expected snapshot is missing" })
+    }
+    if !delta.added.is_empty() {
+        let added = delta.added[0]
+        return .Some(SemanticDivergence { expected_revision:expected.revision,actual_revision:actual.revision,
+            kind:"added",capture_id:added.id,static_name:added.static_name.clone(),changed_fields:[],
+            detail:"unexpected capture node #${added.id} (role ${std.json.encode(added.role)}) added" })
+    }
+    if delta.updated.is_empty() { return .None }
+    let update = delta.updated[0]
+    let detail = "capture node #${update.node.id} changed fields: "
+    for i in 0..update.changed_fields.len() {
+        if i != 0 { detail.push(", ") }
+        detail.push(update.changed_fields[i])
+    }
+    .Some(SemanticDivergence { expected_revision:expected.revision,actual_revision:actual.revision,
+        kind:"updated",capture_id:update.node.id,static_name:update.node.static_name.clone(),
+        changed_fields:update.changed_fields.clone(),detail:move detail })
+}
+
+/// Apply at capture ingestion, before a dynamic key reaches any retained snapshot.
+pub enum PrivacyPolicy {
+    Strict
+    Allowlist { keys: Vec<str> }
+}
+
+pub fn PrivacyPolicy.is_strict(policy: PrivacyPolicy) -> bool {
+    if policy is .Allowlist { keys } { return keys.is_empty() }
+    true
+}
+
+pub fn PrivacyPolicy.mode_str(policy: PrivacyPolicy) -> str {
+    if policy.is_strict() { "strict_allowlist" } else { "explicit_key_allowlist" }
+}
+
+pub fn PrivacyPolicy.allows_key(policy: PrivacyPolicy, key: str) -> bool {
+    if policy is .Allowlist { keys } { return keys.any({ item => item == key }) }
+    false
+}
+
+/// The second result records suppression. Trace names must be static and non-sensitive.
+pub fn PrivacyPolicy.filter_name(policy: PrivacyPolicy, secure: bool, trace_name: Option<str>,
+    key: Option<str>) -> (Option<str>,bool) {
+    if secure { return (.None,trace_name.is_some() || key.is_some()) }
+    if trace_name is .Some(trace) && !trace.is_empty() { return (.Some(trace.clone()),false) }
+    if key is .Some(value) && !value.is_empty() {
+        if policy.allows_key(value) { return (.Some(value.clone()),false) }
+        return (.None,true)
+    }
+    (.None,false)
+}
+
+/// Capture only the resolved name. Labels, editor values and raw keys are never retained.
+pub fn SemanticSnapshot.record(mut snapshot: SemanticSnapshot, move node: SemanticNode,
+    policy: PrivacyPolicy, key: Option<str>) -> bool {
+    let (name,suppressed) = policy.filter_name(node.flags.secure,node.static_name,key)
+    node.static_name = move name
+    snapshot.nodes.push(move node)
+    suppressed
+}
+
+/// Keep one table per captured window across steps. Retain numeric identities only.
+pub struct CaptureIdTable {
+    priv next_id: u32 = 0
+    priv local: Map<u64,u32>
+}
+
+pub fn CaptureIdTable.new() -> CaptureIdTable { CaptureIdTable { local:Map.new() } }
+
+pub fn CaptureIdTable.get(ids: CaptureIdTable, key: u64) -> Option<u32> { ids.local.lookup(key) }
+
+pub fn CaptureIdTable.intern(mut ids: CaptureIdTable, key: u64) -> u32 {
+    if ids.get(key) is .Some(id) { return id }
+    ids.next_id = ids.next_id.saturating_add(1)
+    if ids.next_id <= 65536 { ids.local.insert(key,ids.next_id) }
+    ids.next_id
+}
+
+// Rune rune-el/src/rewind/tape.rs quantizes points to hundredths.
+priv fn capture_point(value: f32) -> i32 {
+    let q = (value*100.0).round()
+    if q >= 2147483648.0 { return 2147483647 }
+    if q <= -2147483648.0 { return -2147483647-1 }
+    if !q.is_finite() { return 0 }
+    q.to_i32()
+}
+
+/// Inspect a committed frame without exporting raw keys, captions or editor values.
+/// Enable inspection before drawing. ControlInfo only exposes binary visibility.
+pub fn Frame.semantic_snapshot(f: Frame, mut ids: CaptureIdTable, policy: PrivacyPolicy = .Strict) -> SemanticSnapshot {
+    let source = f.snapshot()
+    let snapshot = SemanticSnapshot { revision:source.revision,nodes:[] }
+    let live: Map<u64,u32> = Map.new()
+    let masked: Set<u64> = Set.new()
+    let has_masked = false
+    // Modal and exiting controls may have skipped state resolution in Frame.snapshot.
+    for entry in f.access.entries {
+        if (entry.state & 4096) != 0 {
+            let _ = masked.insert(entry.key)
+            has_masked = true
+        }
+    }
+    let parents: Map<u64,u64> = Map.new()
+    for item in source.nodes {
+        live.insert(item.key,ids.intern(item.key))
+        if has_masked && item.parent != 0 { parents.insert(item.key,item.parent) }
+    }
+    let order: Set<u64> = Set.new()
+    for key in f.tab_order() { let _ = order.insert(key) }
+    for i in 0..source.nodes.len() {
+        let item = source.nodes[i]
+        let r = item.bounds
+        let expanded: Option<bool> = .None
+        if (item.state & 48) != 0 { expanded = .Some((item.state & 16) != 0) }
+        let secure = (item.state & 4096) != 0
+        if has_masked {
+            let key = item.key
+            for _depth in 0..source.nodes.len() {
+                if masked.contains(key) { secure = true; break }
+                let .Some(parent_key) = parents.lookup(key) else { break }
+                key = parent_key
+            }
+        }
+        let flags = SemanticFlags { focusable:order.contains(item.key),focused:item.focused,
+            inert:item.modal_blocked || (item.state & 2) != 0,exiting:item.exiting,moving:item.moving,
+            item_selected:(item.state & 8) != 0,busy:(item.state & 8192) != 0,
+            secure,expanded }
+        let parent: Option<u32> = if item.parent == 0 { .None } else { live.lookup(item.parent) }
+        let node = SemanticNode { id:live.lookup(item.key) ?? 0,parent,role:item.role.clone(),
+            rect_q:[capture_point(r.x),capture_point(r.y),capture_point(r.w),capture_point(r.h)],
+            opacity_q:if item.visible { 1000 } else { 0 },flags:move flags }
+        // append_direct derives names from labels. Only layout records have logical keys.
+        let key: Option<str> = if !secure && i < f.details.len() && policy.allows_key(item.name) { .Some(item.name.clone()) } else { .None }
+        let _ = snapshot.record(move node,policy,key)
+    }
+    move snapshot
+}

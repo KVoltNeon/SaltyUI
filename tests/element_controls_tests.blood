@@ -334,9 +334,33 @@ test "menu trigger measures the displayed choice and preserves the name for assi
         f.set_label_width("Original order",13.0,400,84.0)
         assert f.show(col().pad(16.0).child(picker("sort",p,"Sort tracks").w(width)),WidgetTheme.dark())
         f.commit()
-        assert form_name(f) == "Sort tracks: Original order"
+        assert std.text.from_utf8_lossy(f.access.strings.view_of()) == "Sort tracks\u{0}Original order\u{0}"
         assert f.snapshot().nodes.any({ n => n.name == "sort" && n.label.is_empty() &&
             n.intrinsic == 84.0 && n.available == width-42.0 && n.shortened == (width == 90.0) })
+    }
+}
+
+// Rune 4db55851 select_current_label_displays_out_of_list_and_override_values
+// and resolve_combobox_trigger_label. The override belongs to this paint only.
+test "plain and searchable triggers resolve explicit labels before looking up a choice" {
+    for field_key in [0u64,13] {
+        let p = Picker.new(12,field_key,20)
+        assert p.add(20,"1:500")
+        for selected in [20u64,21,0] {
+            p.selected = selected
+            for explicit in [true,false] {
+                let f = Frame.new(0,0,Rect.new(0.0,0.0,260.0,180.0))
+                let label: Option<str> = if explicit { .Some("1:750") } else { .None }
+                let t = WidgetTheme.dark()
+                assert f.show(col().child(picker("scale",p,"Scale","",.{},label)),t)
+                f.commit()
+                let value = if explicit { "1:750" } else if selected == 20 { "1:500" } else { "" }
+                assert std.text.from_utf8_lossy(f.access.strings.view_of()) == "Scale\u{0}$value\u{0}"
+                assert f.scene.commands.any({ cmd => cmd is .Text { color, .. } &&
+                    color == (if value.is_empty() { t.muted } else { t.text }) })
+                assert p.selected == selected && p.len() == 1
+            }
+        }
     }
 }
 
@@ -428,7 +452,78 @@ test "fractional disclosure preserves a full line only when its column fits" {
     }
 }
 
+test "deferred copy preserves one typed action and updates the accessible label" {
+    let theme = WidgetTheme.light()
+    for show_label in [false,true] {
+        let width = if show_label { 240.0f32 } else { 40.0 }
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,40.0))
+        f.set_reduced_motion(true)
+        for phase in [0u64,1,2] {
+            let disabled = phase == 2
+            f.begin(.{ width,height:40.0 })
+            let item = copy_button("copy",phase == 1,PanelEvent.One,theme,
+                .{ show_label,disabled,help:"Copy excerpt",copied_help:.Some("Done") })
+            assert f.show_actions<PanelEvent>(col().align(.Start,.Start).child(move item),theme)
+            f.commit()
+            let key = f.path(["copy"])
+            let label = if phase == 1 { "Copied" } else { "Copy" }
+            assert form_name(f) == label && f.access.find(key,.Button,.{disabled}).is_some()
+            assert f.tab_order().contains(key) == !disabled
+            let action = f.action<PanelEvent>(.{ kind:.Activate,data:.{ key } })
+            if disabled { assert action.is_none() } else { assert action is .Some(.One) }
+        }
+    }
+}
+
+test "copy machine fences stale wakes even after the sequence wraps" {
+    let c = CopyButtonState { sequence:0xffffffff }
+    assert c.phase() is .Idle
+    let wake = c.step(.Copied { now:8.0,duration:1.25 })
+    assert wake is .Some(.WakeAt { attempt,due }) && attempt == 0 && due == 9.25
+    assert c.step(.Timeout { attempt:0xffffffff }).is_none()
+    assert c.step(.Tick { now:9.0 }).is_none()
+    assert c.phase() is .Copied { attempt:id,due:at } && id == 0 && at == 9.25
+    assert c.step(.Reset).is_none() && c.phase() is .Idle
+    assert c.step(.Copied { now:10.0,duration:0.0 }).is_none()
+    assert c.step(.Copied { now:10.0,duration:2.0 }).is_some()
+    assert c.step(.Timeout { attempt:1 }).is_none() && c.phase() is .Idle
+}
+
+test "declined lazy copy preserves a prior confirmation and empty payloads still copy" {
+    let c = CopyButtonState {}
+    let out = Commands.new()
+    assert c.request(.Some("東京"),1.0,mut out)
+    assert !c.request(.None,1.5,mut out)
+    assert out.items.len() == 1 && out.items[0] is .Copy(value) && value == "東京"
+    assert c.due() == .Some((1,3.0))
+    assert c.request(.Some(""),2.0,mut out,0.0)
+    assert out.items.len() == 2 && out.items[1] is .Copy(empty) && empty.is_empty()
+    assert !c.is_copied()
+}
+
+test "copy confirmation replaces the deadline and ignores stale callbacks" {
+    let c = CopyButtonState {}
+    assert !c.is_copied() && c.due().is_none()
+    assert c.trigger(1.0) == .Some((1,3.0))
+    assert c.trigger(2.0,1.5) == .Some((2,3.5))
+    assert !c.timeout(1) && !c.poll(3.0) && c.is_copied()
+    assert !c.poll(std.f64.INFINITY) && !c.poll(std.f64.NAN)
+    assert c.poll(3.5) && !c.reset()
+    assert c.trigger(4.0) == .Some((3,6.0))
+    assert c.trigger(4.5,0.0).is_none() && !c.is_copied()
+    assert c.trigger(5.0) == .Some((4,7.0))
+    assert c.timeout(4) && !c.timeout(4)
+    assert c.trigger(6.0).is_some() && c.reset() && !c.poll(8.0)
+    for duration in [-1.0f64,std.f64.INFINITY,std.f64.NAN,std.f64.MAX] {
+        assert c.trigger(7.0).is_some()
+        assert c.trigger(std.f64.MAX,duration).is_none() && !c.is_copied()
+    }
+    assert c.trigger(std.f64.NAN).is_none()
+}
+
 priv struct LinkProbe {
+    priv variant: LinkVariant = .Accent
+    priv underline: LinkUnderline = .Hover
     priv visits: u64 = 0
     priv typed: u64 = 0
     priv disabled: bool = false
@@ -438,7 +533,7 @@ impl Application for LinkProbe {
     fn view(app: LinkProbe, mut f: Frame) {
         let theme = WidgetTheme.light()
         theme.accent = 0x2255bbff
-        let item = link("guide","Read the guide",PanelEvent.Open).h(28.0).disabled(app.disabled)
+        let item = link("guide","Read the guide",PanelEvent.Open,app.underline,.None,app.variant).h(28.0).disabled(app.disabled)
         if app.visits > 0 { item = item.color(0x663399ff) }
         assert f.show_actions<PanelEvent>(row().align(.Start,.Start).child(move item),theme)
     }
@@ -450,6 +545,70 @@ impl Application for LinkProbe {
         }
         .Quiet
     }
+}
+
+test "link variants resolve against local ink and respect an explicit visited color" {
+    let t = WidgetTheme.light()
+    let p = Packet { width:200.0,height:40.0 }
+    for variant in [LinkVariant.Neutral,.Danger,.Muted] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,40.0))
+        f.set_reduced_motion(true)
+        let app = LinkProbe { variant }
+        let out = Commands.new()
+        draw(app,mut f,p)
+        let rest = if variant == .Danger { t.danger } else if variant == .Muted { t.muted } else { t.text }
+        assert f.scene.commands.any({ c => c is .Text { color,.. } && color == rest })
+        let _ = dispatch(mut app,mut f,.{kind:.Move,data:.{x:6.0,y:10.0}},mut out)
+        draw(app,mut f,p)
+        let hot = if variant == .Muted { t.text } else { rest }
+        assert f.scene.commands.any({ c => c is .Text { color,.. } && color == hot })
+        app.visits = 1
+        draw(app,mut f,p)
+        assert f.scene.commands.any({ c => c is .Text { color,.. } && color == 0x663399ff })
+    }
+}
+
+test "explicit link underline modes preserve keyboard focus and visited ink" {
+    for width in [96.0f32,320.0] {
+        let f = Frame.new(0,0,Rect.new(0.0,0.0,width,60.0))
+        f.focused = true
+        f.set_reduced_motion(true)
+        let app = LinkProbe { visits:1,underline:.Always }
+        let out = Commands.new()
+        let p = Packet { width:width,height:60.0 }
+        draw(app,mut f,p)
+        assert f.scene.commands.any({ c => c is .Box { rect,color,.. } && rect.h == 1.0 && color == 0x663399ff })
+        app.underline = .None
+        let _ = dispatch(mut app,mut f,.{ kind:.KeyDown,data:.{key:9} },mut out)
+        draw(app,mut f,p)
+        let key = f.path(["guide"])
+        assert f.access.find(key,.Link,.{focused:true}).is_some()
+        assert !f.scene.commands.any({ c => c is .Box { rect,color,.. } && rect.h == 1.0 && color == 0x663399ff })
+    }
+}
+
+test "link accessible label replaces the name without adding a second target" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,140.0,40.0))
+    let item = link("guide","More",PanelEvent.Open,.Hover,.Some("Read the guide")).tooltip("Open documentation")
+    assert f.show_actions<PanelEvent>(col().align(.Start,.Start).child(move item),WidgetTheme.light())
+    f.commit()
+    let key = f.path(["guide"])
+    assert form_name(f) == "Read the guide" && f.tab_order() == [key]
+    assert f.access.find(key,.Link).is_some()
+    assert f.action<PanelEvent>(.{ kind:.Activate,data:.{ key } }) is .Some(.Open)
+}
+
+test "disabled links retain permanent decoration without a live target" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,200.0,60.0))
+    f.set_reduced_motion(true)
+    let app = LinkProbe { underline:.Always,disabled:true }
+    draw(app,mut f,.{ width:200.0,height:60.0 })
+    let key = f.path(["guide"])
+    assert f.access.find(key,.Link,.{disabled:true}).is_some() && !f.access.actionable(key)
+    assert f.scene.commands.any({ c => c is .Box { rect,.. } && rect.h == 1.0 })
+    app.underline = .Hover
+    draw(app,mut f,.{ width:200.0,height:60.0 })
+    assert !f.scene.commands.any({ c => c is .Box { rect,.. } && rect.h == 1.0 })
 }
 
 test "a regular link uses the UI line box even with compact host metrics" {
@@ -537,4 +696,16 @@ test "custom disabled artwork can keep its color without restoring any input" {
         let built_in = button("action","Open",PanelEvent.Open).disabled(true,dim)
         assert built_in.widget is .Some(view) && view.style.disabled && !built_in.inactive
     }
+}
+
+test "a disabled slider prompt uses muted title ink with one disabled semantic range" {
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,212.0,120.0))
+    let theme = WidgetTheme.dark()
+    f.set_label_metrics("Trim",theme.caption,400,.{ width:24.0,height:13.0,baseline:10.0 })
+    let item = slider("trim","",0.6,PanelEvent.Level,0.0,1.0,0.05,.{ disabled:true }).prompt("gain","Trim")
+    assert f.show_actions<PanelEvent>(col().child(move item),theme)
+    f.commit()
+    let key = f.path(["gain","trim"])
+    assert f.tab_order().is_empty() && f.access.range(key).is_some()
+    assert f.scene.commands.any({ c => c is .Text { color,.. } && color == theme.muted })
 }

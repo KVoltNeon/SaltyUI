@@ -1,0 +1,141 @@
+namespace salty
+
+// Adapted from Rune 4db55851, rune-spell/src/tests.rs and rune-el/src/look_up.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+test "Look Up trims before the byte cap and removes spaces left by truncation" {
+    assert sanitize_lookup_term(" \t\n\u{3000}").is_none()
+    assert sanitize_lookup_term("\u{3000}two words\n") == .Some("two words")
+    let prefix = std.text.repeat("é",511)
+    assert sanitize_lookup_term("  ${prefix}éx") == .Some("${prefix}é")
+    assert sanitize_lookup_term("${prefix} 界") == .Some(prefix)
+}
+
+// Rune 4db55851 rune/src/look_up_tests.rs.
+test "Look Up resolves mounted anchors after layout and drains invalid anchors in order" {
+    let q = HeadlessLookUp {}
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,200.0))
+    q.look_up("  ",.Point(0.0,0.0))
+    q.look_up("  quixotic ",.Key("btn"))
+    q.look_up("missing",.Key("no-such-key"))
+    q.look_up("point",.Point(12.0,34.0))
+    q.look_up("bad",.Point(std.f32.NAN,10.0))
+    q.look_up("rect",.Rect(Rect.new(-8.0,4.0,-10.0,12.0)))
+    f.begin(.{ width:320.0,height:200.0 })
+    let .Some(key) = f.key(0,"btn") else { assert false; return }
+    assert f.target(key,Rect.new(10.0,10.0,80.0,24.0))
+    f.commit()
+    let requests = q.take_look_up_requests(f,2.0)
+    assert requests.len() == 5
+    assert requests[0].term == "quixotic" && requests[0].rect == .Some(Rect.new(20.0,20.0,160.0,48.0))
+    assert requests[1].term == "missing" && requests[1].rect.is_none()
+    assert requests[2].rect == .Some(Rect.new(24.0,68.0,0.0,0.0))
+    assert requests[3].term == "bad" && requests[3].rect.is_none()
+    assert requests[4].rect == .Some(Rect.new(-16.0,8.0,0.0,24.0))
+    assert q.take_look_up_requests(f).is_empty()
+}
+
+test "spelling menu checks the live word before suggestion and undo" {
+    let field = Field.new(8,"é teh cat")
+    let f = Frame.new(0,0,Rect.new(0.0,0.0,320.0,200.0))
+    assert field.misspelled_at(1,[(1,2)]).is_none()
+    assert field.misspelled_at(7,[(3,6)]).is_none()
+    let .Some(action) = field.misspelled_at(6,[(3,6)]) else { assert false; return }
+    assert action.suggestions(["teh","the","ten","tech","tea","tie","too"]) == ["the","ten","tech","tea","tie"]
+    assert !action.replace(mut field,f,"the")
+    f.focus = 8
+    assert !action.replace(mut field,f,"the",[(5,7)])
+    field.read_only = true
+    assert action.current_word(field).is_none()
+    field.read_only = false
+    assert action.replace(mut field,f,"the")
+    assert field.document.text() == "é the cat"
+    assert action.current_word(field).is_none()
+    assert !action.replace(mut field,f,"ten")
+    field.document.undo()
+    assert field.document.text() == "é teh cat"
+    assert field.document.selected() == "teh"
+    assert action.current_word(field) == .Some("teh")
+}
+
+test "spell dictionary defaults preserve original tags and prefer exact then bare then regional" {
+    assert resolve_spell_languages(["de-DE","en-US"],[],["de-AT"]) == ["de-DE","en-US"]
+    assert resolve_spell_languages(["en-GB"],[],["en-AU"]) == ["en-GB"]
+    assert resolve_spell_languages(["en-US"],[],["en_US"]) == ["en-US"]
+    assert resolve_spell_languages(["en_US","fr-FR"],[],["fr-CA"]) == ["fr-FR","en_US"]
+    assert resolve_spell_languages(["de-DE","de","de-AT"],[],["de-AT"]) == ["de-AT"]
+    assert resolve_spell_languages(["de-DE","de"],[],["de-AT"]) == ["de"]
+    assert resolve_spell_languages(["est-EE","en-US"],[],["es-MX"]) == ["en-US"]
+    assert resolve_spell_languages(["eng-GB"],[],["en-AU"]).is_empty()
+}
+
+test "spell dictionary choices override defaults and keep distinct dialects" {
+    assert resolve_spell_languages(["en-US","de-DE"],["en_us","de-AT"],["fr-FR"]) == ["en-US","de-DE"]
+    assert resolve_spell_languages(["en-GB","en-US"],["en-GB","en-US"],[]) == ["en-GB","en-US"]
+    assert resolve_spell_languages(["en-US"],["fr-FR"],["en-AU"]) == ["en-US"]
+    assert resolve_spell_languages(["en-GB","en-US"],[],["en-GB","en-US"]) == ["en-GB"]
+    assert resolve_spell_languages(["de-DE","en-US"],[" DE_de ","de-DE"],["en"]) == ["de-DE"]
+    assert resolve_spell_languages([],["en"],["de"]).is_empty()
+}
+
+test "dictionary menu keeps the last active tag and preserves selection order" {
+    let tags: Vec<str> = ["en_US","en-GB","fr-FR"]
+    let current = resolve_spell_languages(tags,[],["fr-CA"])
+    assert toggle_spell_language(tags,current,"en-GB") == .Some(["fr-FR","en_US","en-GB"])
+    assert toggle_spell_language(tags,current,"en_US") == .Some(["fr-FR"])
+    assert toggle_spell_language(tags,["fr-FR"],"fr-FR").is_none()
+    assert toggle_spell_language(tags,current,"de-DE").is_none()
+}
+
+priv fn check_spell_tick(mut w: SpellWatch, now: f64, wake: Option<f64>, redraw: bool, arrivals: u64 = 0) {
+    let result = w.tick(now,arrivals)
+    assert result.0 == wake && result.1 == redraw
+}
+
+test "spell typing schedules one wake and extends through the earlier deadline" {
+    let w = SpellWatch {}
+    assert w.observe(1,"hello",5,5,1.0).is_none()
+    check_spell_tick(mut w,1.0,.None,false)
+    assert w.observe(1,"hellx",5,5,2.0) == .Some(5)
+    assert w.observe(1,"hellx",5,5,2.1) == .Some(5)
+    check_spell_tick(mut w,2.1,.Some(3.0),false)
+    check_spell_tick(mut w,2.5,.None,false)
+    assert w.observe(1,"hellxx",6,6,2.6) == .Some(6)
+    check_spell_tick(mut w,2.6,.Some(3.6),false)
+    check_spell_tick(mut w,3.0,.None,false)
+    assert w.observe(1,"hellxx",6,6,3.0) == .Some(6)
+    check_spell_tick(mut w,3.6,.None,true)
+    assert w.observe(1,"hellxx",6,6,4.0).is_none()
+    check_spell_tick(mut w,4.0,.None,false)
+}
+
+test "spell field switch and selection suppress waiting and caret movement cancels the wake" {
+    let w = SpellWatch {}
+    assert w.observe(1,"teh",3,3,1.0).is_none()
+    assert w.observe(1,"tehh",4,4,1.5) == .Some(4)
+    assert w.observe(2,"other",5,5,1.6).is_none()
+    check_spell_tick(mut w,1.6,.None,false)
+    assert w.observe(2,"other!",1,6,2.0).is_none()
+    assert w.observe(2,"other!",1,1,2.1).is_none()
+    check_spell_tick(mut w,2.1,.None,false)
+    check_spell_tick(mut w,3.5,.None,false)
+    assert w.observe(2,"other!!",7,7,4.0) == .Some(7)
+    check_spell_tick(mut w,5.0,.None,true)
+}
+
+test "spell arrivals redraw once and invalid clocks preserve pending wakes on tick" {
+    let w = SpellWatch {}
+    assert w.observe(1,"é",2,2,1.0,5).is_none()
+    assert w.observe(1,"éx",3,3,2.0,5) == .Some(3)
+    check_spell_tick(mut w,std.f64.NAN,.None,true,6)
+    check_spell_tick(mut w,2.5,.Some(3.0),false,6)
+    assert w.observe(1,"éxy",4,4,std.f64.INFINITY,6).is_none()
+    check_spell_tick(mut w,4.0,.None,false,6)
+}
+
+test "spell dictionary labels normalize dialects and preserve unknown Linux tags" {
+    assert spell_language_name("en_US") == "American English"
+    assert spell_language_name("en-au") == "Australian English"
+    assert spell_language_name(" ZH_hant ") == "Traditional Chinese"
+    assert spell_language_name("es-419") == "Latin American Spanish"
+    assert spell_language_name("fr_FR") == "fr_FR"
+}

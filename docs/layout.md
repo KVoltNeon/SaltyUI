@@ -36,6 +36,8 @@ frame.scene.unclip()
   Use `visible_rows_at` and retain the returned `origin` as f64 to preserve single
   pixels in large documents. Subtract it before narrowing a relative coordinate
   to f32. A zero-sized viewport or nonpositive row height draws no rows.
+  Both functions accept a final optional gap between rows. A viewport wholly
+  inside a gap has an empty range before overscan. The last row has no trailing gap.
   [RowHeights](row_heights.md) indexes variable measurements in fixed row order.
 * To nest scrolling containers, pass `scroll_axis` the current offset, signed movement,
   content extent and viewport extent. Store the returned offset, then pass its

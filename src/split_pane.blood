@@ -2,20 +2,38 @@ namespace salty
 
 // Behavior adapted from Rune 4db55851, rune-headless split_drag and
 // rune-kit-core shell/split_pane (MIT, copyright 2026 Anomaly, see NOTICE.md).
-/// A ratio of the space remaining after a one-point divider. Vertical
+/// Choose whether minimums also constrain the app's requested layout.
+@derive(Copy, Eq)
+pub enum MinApplies { LayoutAndChanges, Changes }
+
+/// A ratio of the space remaining after the divider. Vertical
 /// stacks the first pane above the second. Minimum sizes are in points.
 @derive(Copy)
 pub struct SplitPane {
+    /// Preferred share of available space for the first pane.
     pub ratio: f32 = 0.5
+    /// Stack panes vertically with the first pane above the divider.
     pub vertical: bool = false
+    /// Minimum first pane extent in points.
     pub min_first: f32 = 0.0
+    /// Minimum second pane extent in points.
     pub min_second: f32 = 0.0
+    /// Use Changes to preserve the preferred layout while constraining user edits.
+    pub min_applies: MinApplies = .LayoutAndChanges
+    /// Visible divider width in points. Zero leaves a transparent resize target.
+    pub divider_width: f32 = 1.0
+    /// Preferred grip extent across the divider, at least the divider width.
+    pub handle_size: f32 = 6.0
+    /// Ratio change for an arrow key or an assistive increment.
+    pub fine_step: f32 = 0.02
+    /// Ratio change for Shift with an arrow key.
+    pub coarse_step: f32 = 0.1
     /// Disable only the divider. Both panes keep their normal input.
     pub disabled: bool = false
 }
 
 @derive(Copy)
-priv enum SplitPart { None, Layout(SplitPane), Grip(SplitTarget), Shield }
+priv enum SplitPart { None, Layout(SplitPane), Grip(SplitTarget), TableDivider(TableGrip), Shield }
 
 @derive(Copy)
 priv struct SplitTarget {
@@ -25,26 +43,33 @@ priv struct SplitTarget {
     priv vertical: bool
     priv low: f32
     priv high: f32
+    priv changes_only: bool
+    priv fine: f32
+    priv coarse: f32
 }
 
-priv fn split_target(s: SplitPane, span: f32) -> SplitTarget {
-    let a = positive_size(s.min_first).to_f64()
-    let b = positive_size(s.min_second).to_f64()
-    let space = positive_size(span-1.0)
+priv fn split_target(s: SplitPane, space: f32) -> SplitTarget {
+    let a = positive_size(s.min_first)
+    let b = positive_size(s.min_second)
     let low = 0.0f32
     let high = 1.0f32
     if space > 0.0 {
-        if a+b >= space.to_f64() {
-            low = (a/(a+b)).to_f32()
+        let sum = a+b
+        if sum >= space {
+            // Rune widens only when two finite minima overflow their sum.
+            low = if sum.is_finite() { a/sum } else { (a.to_f64()/(a.to_f64()+b.to_f64())).to_f32() }
             high = low
         } else {
-            low = std.num.clamp((a/space.to_f64()).to_f32(),0.0,1.0)
-            high = std.num.clamp((1.0-b/space.to_f64()).to_f32(),low,1.0)
+            low = std.num.clamp(a/space,0.0,1.0)
+            high = std.num.clamp(1.0-b/space,low,1.0)
         }
     }
     let preferred = if s.ratio.is_finite() { std.num.clamp(s.ratio,0.0,1.0) } else { 0.5 }
-    let ratio = std.num.clamp(preferred,low,high)
-    SplitTarget { preferred, ratio, span:space, vertical:s.vertical, low, high }
+    let changes_only = s.min_applies == .Changes
+    let ratio = if changes_only { preferred } else { std.num.clamp(preferred,low,high) }
+    let fine = if positive_size(s.fine_step) > 0.0 { s.fine_step } else { 0.02f32 }
+    let coarse = if positive_size(s.coarse_step) > 0.0 { s.coarse_step } else { fine }
+    SplitTarget { preferred, ratio, span:space, vertical:s.vertical, low, high, changes_only, fine, coarse }
 }
 
 priv fn split_track(vertical: bool) -> El {
@@ -110,27 +135,35 @@ priv fn split_shield(mut panel: El) {
 // Resolve from the allocated span before measuring the two panels. Only
 // the ratio springs. Direct manipulation and resize replace a pending step.
 priv fn prepare_split(mut f: Frame, mut root: El, s: SplitPane, total: f32, theme: WidgetTheme) {
-    let t = split_target(s,total)
+    let width = if s.divider_width.is_finite() { positive_size(s.divider_width) } else { 1.0f32 }
+    let divider = std.num.min(total,width)
+    let t = split_target(s,total-divider)
     let key = root.children[1].children[1].id
     let grip_disabled = root.children[1].children[1].inactive
     let held = !root.inactive && !f.paint_only && f.pressed == key && f.slider_grab.key == key &&
         !grip_disabled
     let resize = el_resized(f) || f.staging && !grip_disabled && !f.saved[0].sliders.any({ old =>
         old.key == key && old.split is .Some(prev) &&
-        prev.span == t.span && prev.low == t.low && prev.high == t.high
+        prev.span == t.span && prev.low == t.low && prev.high == t.high && prev.changes_only == t.changes_only
     })
     // A stationary press continues the key spring. Travel is relative to
     // the accepted ratio and takes effect immediately on the first move.
     let direct = f.slider_direct == key || f.blurred || resize || f.time_ns == 0 || root.timing == .Still
     let from: Option<f32> = if direct { .Some(t.ratio) } else { .None }
     let ratio = animate_scalar(mut f,key,SPLIT_RATIO,t.ratio,root.timing.curve(),control_start(f),0.0,from)
-    let size = t.span*std.num.clamp(ratio,t.low,t.high)
+    let shown = if t.changes_only { std.num.clamp(ratio,0.0,1.0) } else { std.num.clamp(ratio,t.low,t.high) }
+    let size = t.span*shown
     if held {
         root.children[0].children[1].background = theme.focus
         root.children[1].split = .Shield
-        if !f.slider_grab.moved {
+        // A pending key edit can land after pointer down. Keep the drag's
+        // original travel and limits even if the first redraw also resizes.
+        if !f.slider_grab.moved && f.slider_grab.split is .Some(start) && start.preferred != t.preferred {
+            let accepted = start
+            accepted.preferred = t.preferred
+            accepted.ratio = if start.changes_only { t.preferred } else { std.num.clamp(t.preferred,start.low,start.high) }
             f.slider_grab.before = t.preferred
-            f.slider_grab.split = .Some(t)
+            f.slider_grab.split = .Some(accepted)
         }
     } else if !root.inactive && !f.paint_only && f.pressed != 0 &&
         f.pressed == f.slider_grab.key && f.slider_grab.split.is_some() {
@@ -143,11 +176,12 @@ priv fn prepare_split(mut f: Frame, mut root: El, s: SplitPane, total: f32, them
         }
     }
     split_size(mut root.children[0].children[0],t.vertical,size)
-    split_size(mut root.children[0].children[1],t.vertical,total-t.span)
+    split_size(mut root.children[0].children[1],t.vertical,divider)
     split_size(mut root.children[0].children[2],t.vertical,t.span-size)
-    // The grip extends 2.5 points beyond either side of the divider.
-    let start = positive_size(size-2.5)
-    let end = std.num.min(total,size+3.5)
+    let handle = if positive_size(s.handle_size) > 0.0 { s.handle_size } else { 6.0f32 }
+    let pad = positive_size(handle-width)*0.5
+    let start = positive_size(size-pad)
+    let end = std.num.min(total,size+divider+pad)
     split_size(mut root.children[1].children[0],t.vertical,start)
     split_size(mut root.children[1].children[1],t.vertical,positive_size(end-start))
     root.children[1].children[1].split = .Grip(t)
@@ -176,12 +210,22 @@ priv fn split_change(f: Frame, key: u64, t: SplitTarget, e: Event, base: f32) ->
         let next = if cancel || ratio == start.ratio && base == grab.before { grab.before } else { ratio }
         return if next == base { .None } else { .Some(next) }
     }
-    if grab.split.is_some() || t.span <= 0.0 || e.kind != .KeyDown || f.focus != key || e.control() || e.alt() {
-        return .None
+    if grab.split.is_some() || t.span <= 0.0 { return .None }
+    let raw = if base.is_finite() { base } else { t.ratio }
+    let drawn = if t.changes_only { std.num.clamp(raw,0.0,1.0) } else { std.num.clamp(raw,t.low,t.high) }
+    if e.kind == .Adjust {
+        if e.data.key != key || f.access.range(key).is_none() ||
+            !(f.access.entry(key) is .Some(n) && (n.state & (2 | 256 | OFFSCREEN)) == 0) { return .None }
+        let delta = e.data.delta
+        if delta != 0.0 && delta != 1.0 && delta != -1.0 { return .None }
+        let value = if delta == 0.0 { e.data.x } else { drawn+delta*t.fine }
+        if !value.is_finite() { return .None }
+        let adjusted = std.num.clamp(value,t.low,t.high)
+        return if (adjusted-drawn).abs() > std.f32.EPSILON { .Some(adjusted) } else { .None }
     }
-    let drawn = std.num.clamp(if base.is_finite() { base } else { t.ratio },t.low,t.high)
+    if e.kind != .KeyDown || f.focus != key || e.control() || e.alt() { return .None }
     let next = drawn
-    let step = if e.shift() { 0.1f32 } else { 0.02f32 }
+    let step = if e.shift() { t.coarse } else { t.fine }
     let k = e.data.key
     if k == (if t.vertical { 38 } else { 37 }) { next -= step }
     else if k == (if t.vertical { 40 } else { 39 }) { next += step }

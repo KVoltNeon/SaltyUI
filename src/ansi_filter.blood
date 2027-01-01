@@ -1,0 +1,216 @@
+namespace salty
+
+// Rune Kit 4db55851 ansi_log/filter.rs, MIT copyright 2026 Anomaly, see NOTICE.md.
+// All spans are half-open UTF-8 byte ranges in the displayed line.
+@derive(Eq)
+pub struct AnsiLink {
+    pub start: u64
+    pub end: u64
+    pub uri: str
+}
+
+@derive(Eq)
+pub struct FilePathSpan {
+    pub start: u64
+    pub end: u64
+    pub path: str
+    pub line: Option<u32> = .None
+    pub column: Option<u32> = .None
+}
+
+@derive(Copy, Eq)
+pub enum LogLevel {
+    Trace
+    Debug
+    Info
+    Warn
+    Error
+    Fatal
+}
+
+pub fn LogLevel.rank(level: LogLevel) -> u64 {
+    match level {
+        .Trace => 0
+        .Debug => 1
+        .Info => 2
+        .Warn => 3
+        .Error => 4
+        .Fatal => 5
+    }
+}
+
+pub fn LogLevel.text(level: LogLevel) -> str {
+    match level {
+        .Trace => "TRACE"
+        .Debug => "DEBUG"
+        .Info => "INFO"
+        .Warn => "WARN"
+        .Error => "ERROR"
+        .Fatal => "FATAL"
+    }
+}
+
+priv fn ansi_letter(c: u8) -> bool { c >= 65 && c <= 90 || c >= 97 && c <= 122 }
+priv fn ansi_digit(c: u8) -> bool { c >= 48 && c <= 57 }
+priv fn ansi_space(c: u8) -> bool { c == 32 || c == 9 || c == 10 || c == 12 || c == 13 }
+
+// None leaves the current hyperlink unchanged. An empty string closes it,
+// including when a replacement OSC 8 payload is invalid.
+priv fn ansi_osc8(pending: [u8]) -> Option<str> {
+    if pending.len() < 5 || pending[0] != 27 || pending[1] != 93 || pending[2] != 56 || pending[3] != 59 {
+        return .None
+    }
+    let start = 4u64
+    while start < pending.len() && pending[start] != 59 { start += 1 }
+    if start == pending.len() { return .None }
+    start += 1
+    let end = pending.len()
+    while start < end && pending[start] == 32 { start += 1 }
+    while end > start && pending[end-1] == 32 { end -= 1 }
+    if end-start < 4 || !ansi_letter(pending[start]) { return .Some("") }
+    let colon = start+1
+    while colon < end && pending[colon] != 58 {
+        let b = pending[colon]
+        if !ansi_letter(b) && !ansi_digit(b) && b != 43 && b != 45 && b != 46 { return .Some("") }
+        colon += 1
+    }
+    if colon-start < 2 || colon+1 >= end { return .Some("") }
+    let uri = std.text.from_utf8_slice(pending[start..end]) ?? ""
+    if uri.is_empty() { return .Some("") }
+    let scheme = std.text.ascii_lower_str(uri[0..colon-start].clone())
+    if scheme == "javascript" || scheme == "data" || scheme == "vbscript" { return .Some("") }
+    for c in uri.chars() {
+        if c <= 32 || c >= 127 && c <= 159 || std.text.is_whitespace(c) { return .Some("") }
+    }
+    .Some(move uri)
+}
+
+/// First case-insensitive severity keyword bounded by ASCII word breaks.
+pub fn detect_log_level(line: str) -> Option<LogLevel> {
+    let i = 0u64
+    while i < line.len() {
+        let start = i
+        while i < line.len() {
+            let b = line.byte(i)
+            if !ansi_letter(b) && !ansi_digit(b) && b != 95 { break }
+            i += 1
+        }
+        if i-start >= 3 && i-start <= 8 {
+            let word = std.text.ascii_lower_str(line[start..i].clone())
+            match word {
+                "trace" => return .Some(.Trace)
+                "debug" | "dbg" => return .Some(.Debug)
+                "info" => return .Some(.Info)
+                "warn" | "warning" => return .Some(.Warn)
+                "error" | "err" => return .Some(.Error)
+                "fatal" | "critical" | "panic" => return .Some(.Fatal)
+                _ => {}
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn ansi_pair(s: str, at: u64) -> bool {
+    at+2 <= s.len() && ansi_digit(s.byte(at)) && ansi_digit(s.byte(at+1))
+}
+
+/// Leading ISO date and time or clock time, excluding optional brackets.
+pub fn detect_timestamp(line: str) -> Option<(u64,u64)> {
+    let start = 0u64
+    let n = line.len()
+    while start < n && ansi_space(line.byte(start)) { start += 1 }
+    if start < n && line.byte(start) == 91 { start += 1 }
+    let end = start
+    if start+19 <= n && ansi_pair(line,start) && ansi_pair(line,start+2) &&
+        line.byte(start+4) == 45 && ansi_pair(line,start+5) && line.byte(start+7) == 45 &&
+        ansi_pair(line,start+8) {
+        let sep = line.byte(start+10)
+        if sep != 84 && sep != 116 && sep != 32 { return .None }
+        end += 11
+    }
+    if end+8 > n || !ansi_pair(line,end) || line.byte(end+2) != 58 ||
+        !ansi_pair(line,end+3) || line.byte(end+5) != 58 || !ansi_pair(line,end+6) { return .None }
+    end += 8
+    if end+1 < n && (line.byte(end) == 46 || line.byte(end) == 44) && ansi_digit(line.byte(end+1)) {
+        end += 2
+        while end < n && ansi_digit(line.byte(end)) { end += 1 }
+    }
+    if end < n {
+        let zone = line.byte(end)
+        if zone == 90 || zone == 122 { end += 1 }
+        else if (zone == 43 || zone == 45) && ansi_pair(line,end+1) {
+            end += 3
+            if end < n && line.byte(end) == 58 && ansi_pair(line,end+1) { end += 3 }
+            else if ansi_pair(line,end) { end += 2 }
+        }
+    }
+    .Some((start,end))
+}
+
+priv fn ansi_path_boundary(b: u8, leading: bool) -> bool {
+    match b {
+        41 | 93 | 125 | 34 | 39 | 96 | 62 | 44 | 59 => true
+        40 | 91 | 123 | 60 => leading
+        _ => ansi_space(b)
+    }
+}
+
+// Rust's u32 parser accepts an optional leading plus and rejects overflow.
+priv fn ansi_path_number(s: str, start: u64, end: u64) -> Option<(u64,u32)> {
+    let i = end
+    while i > start && ansi_digit(s.byte(i-1)) { i -= 1 }
+    if i == end { return .None }
+    let first = i
+    if i > start && s.byte(i-1) == 43 { i -= 1 }
+    if i == start || s.byte(i-1) != 58 { return .None }
+    let value = 0u64
+    for j in first..end {
+        value = 10*value+s.byte(j).to_u64()-48
+        if value > 4294967295 { return .None }
+    }
+    .Some((i-1,value.to_u32()))
+}
+
+/// Bare dir/file.ext references with optional line and column. Skip scheme:// URLs.
+pub fn detect_file_paths(text: str) -> Vec<FilePathSpan> {
+    let out: Vec<FilePathSpan> = []
+    let i = 0u64
+    while i < text.len() {
+        while i < text.len() && ansi_path_boundary(text.byte(i),true) { i += 1 }
+        let start = i
+        let base = start
+        let url = false
+        while i < text.len() && !ansi_path_boundary(text.byte(i),false) {
+            let b = text.byte(i)
+            if b == 47 || b == 92 { base = i+1 }
+            if b == 58 && i+2 < text.len() && text.byte(i+1) == 47 && text.byte(i+2) == 47 { url = true }
+            i += 1
+        }
+        if url || base == start { continue }
+        let end = i
+        while end > start && (text.byte(end-1) == 58 || text.byte(end-1) == 46) { end -= 1 }
+        let path_end = end
+        let line: Option<u32> = .None
+        let column: Option<u32> = .None
+        if ansi_path_number(text,start,end) is .Some((last,n)) {
+            path_end = last
+            line = .Some(n)
+            if ansi_path_number(text,start,last) is .Some((prev,l)) {
+                path_end = prev
+                column = .Some(n)
+                line = .Some(l)
+            }
+        }
+        let ext = path_end
+        while ext > base && text.byte(ext-1) != 46 { ext -= 1 }
+        if ext <= base+1 || path_end == ext || path_end-ext > 16 { continue }
+        let valid = true
+        for j in ext..path_end {
+            if !ansi_letter(text.byte(j)) && !ansi_digit(text.byte(j)) { valid = false; break }
+        }
+        if valid { out.push(.{start,end,path:text[start..path_end].clone(),line,column}) }
+    }
+    out
+}

@@ -1,0 +1,141 @@
+namespace salty
+
+// Rune Headless 4db55851 diff/words.rs, MIT copyright 2026 Anomaly, see NOTICE.md.
+priv fn diff_js_space(c: std.text.Char) -> bool {
+    c >= 9 && c <= 13 || c == 32 || c == 0xa0 || c == 0x1680 ||
+    c >= 0x2000 && c <= 0x200a || c == 0x2028 || c == 0x2029 ||
+    c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff
+}
+
+priv fn diff_word_char(c: std.text.Char) -> bool {
+    c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 ||
+    c == 95 || c == 0xad || c >= 0xc0 && c <= 0xd6 || c >= 0xd8 && c <= 0xf6 ||
+    c >= 0xf8 && c <= 0x2c6 || c >= 0x2c8 && c <= 0x2d7 ||
+    c >= 0x2de && c <= 0x2ff || c >= 0x1e00 && c <= 0x1eff
+}
+
+priv fn diff_word_limit(s: str) -> bool {
+    if s.len() <= 1000 { return false }
+    let units = 0u64
+    for c in s.chars() {
+        units += if c > 0xffff { 2u64 } else { 1u64 }
+        if units > 1000 { return true }
+    }
+    false
+}
+
+// Byte boundaries of word runs, whitespace runs, CRLF and single scalars.
+priv fn diff_word_edges(s: str) -> Vec<u64> {
+    let edges: Vec<u64> = []
+    let chars = std.text.chars(s)
+    let start = 0u64
+    let word = false
+    let space = false
+    let cr = false
+    while chars.next() is .Some(c) {
+        let w = diff_word_char(c)
+        let ws = c != 10 && c != 13 && diff_js_space(c)
+        if !(word && w || space && ws || cr && c == 10) { edges.push(start) }
+        word = w
+        space = ws
+        cr = c == 13
+        start = chars.at
+    }
+    edges.push(s.len())
+    move edges
+}
+
+@derive(Copy)
+priv struct DiffWordPath {
+    priv valid: bool = false
+    priv x: u64 = 0
+    priv y: u64 = 0
+    // Token indices fit in u16 under the 1,000 UTF-16 unit limit.
+    priv removed: Option<(u16,u16)> = .None
+    priv added: Option<(u16,u16)> = .None
+}
+
+priv fn diff_extend_word(span: Option<(u16,u16)>, at: u64) -> Option<(u16,u16)> {
+    if span is .Some((first,_)) { return .Some((first,(at+1).to_u16())) }
+    .Some((at.to_u16(),(at+1).to_u16()))
+}
+
+priv fn diff_word_bytes(edges: Vec<u64>, span: Option<(u16,u16)>) -> Option<(u64,u64)> {
+    let .Some((first,end)) = span else { return .None }
+    .Some((edges[first.to_u64()],edges[end.to_u64()]))
+}
+
+priv fn diff_has_token(s: str, edges: Vec<u64>, start: u64, end: u64, token: str) -> bool {
+    for i in start..end {
+        if s[edges[i]..edges[i+1]] == token { return true }
+    }
+    false
+}
+
+// Enclosing byte spans of the first through last changed tokens on each side.
+pub fn word_diff(old: str, new: str) -> (Option<(u64,u64)>,Option<(u64,u64)>) {
+    if old == new || diff_word_limit(old) || diff_word_limit(new) { return (.None,.None) }
+    let a = diff_word_edges(old)
+    let b = diff_word_edges(new)
+    let n = a.len()-1
+    let m = b.len()-1
+    let first = 0u64
+    while first < n && first < m && old[a[first]..a[first+1]] == new[b[first]..b[first+1]] { first += 1 }
+    let suffix = 0u64
+    while n > first+suffix && m > first+suffix &&
+        old[a[n-suffix-1]..a[n-suffix]] == new[b[m-suffix-1]..b[m-suffix]] { suffix += 1 }
+    // Repeated suffix anchors must stay in the search for leftmost ties.
+    if suffix > 0 {
+        let anchor = old[a[n-suffix]..a[n-suffix+1]]
+        if !diff_has_token(old,a,first,n-suffix,anchor) && !diff_has_token(new,b,first,m-suffix,anchor) {
+            n -= suffix
+            m -= suffix
+        }
+    }
+    if first == n && first == m { return (.None,.None) }
+    if first == n { return (.None,.Some((b[first],b[m]))) }
+    if first == m { return (.Some((a[first],a[n])),.None) }
+    // If all four endpoints must change, no interior edit can affect the span.
+    if !diff_has_token(new,b,first,m,old[a[first]..a[first+1]]) &&
+        !diff_has_token(new,b,first,m,old[a[n-1]..a[n]]) &&
+        !diff_has_token(old,a,first,n,new[b[first]..b[first+1]]) &&
+        !diff_has_token(old,a,first,n,new[b[m-1]..b[m]]) {
+        return (.Some((a[first],a[n])),.Some((b[first],b[m])))
+    }
+    // At a fixed edit distance each removal count identifies one Myers diagonal.
+    // Walk backwards so both predecessors still belong to the preceding distance.
+    let best = Vec.with_capacity<DiffWordPath>(n-first+1)
+    for i in 0..(n-first+1) { best.push(.{}) }
+    for edits in 0..(n+m-2*first+1) {
+        let i = std.num.min(n-first,edits)+1
+        while i > edits.saturating_sub(m-first) {
+            i -= 1
+            let p = DiffWordPath { valid:true,x:first,y:first }
+            if edits > 0 {
+                let add = best[i]
+                let remove = if i > 0 { best[i-1] } else { DiffWordPath {} }
+                let can_remove = remove.valid && remove.x < n
+                // Prefer removal on ties. Matching a suffix early can shift repeated tokens.
+                if edits > i && add.valid && add.y < m && (!can_remove || remove.x < add.x) {
+                    p = add
+                    p.added = diff_extend_word(p.added,p.y)
+                    p.y += 1
+                } else if can_remove {
+                    p = remove
+                    p.removed = diff_extend_word(p.removed,p.x)
+                    p.x += 1
+                } else {
+                    best[i] = .{}
+                    continue
+                }
+            }
+            while p.x < n && p.y < m && old[a[p.x]..a[p.x+1]] == new[b[p.y]..b[p.y+1]] {
+                p.x += 1
+                p.y += 1
+            }
+            if p.x == n && p.y == m { return (diff_word_bytes(a,p.removed),diff_word_bytes(b,p.added)) }
+            best[i] = p
+        }
+    }
+    (.None,.None)
+}

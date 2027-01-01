@@ -18,8 +18,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from time import perf_counter
-from typing import Callable, Iterable, Mapping, Sequence
+from typing import Callable, Iterable, Mapping, Sequence, TextIO
 
 if __package__:
     from .compiler_env import child_env
@@ -61,7 +62,7 @@ GUI_ORDER = (
 
 SHARED_CORE_BLOOD = {
     "src/app.blood", "src/window.blood", "src/effects.blood",
-    "src/geometry.blood", "src/render.blood",
+    "src/geometry.blood", "src/render.blood", "src/box_coverage.blood",
 }
 SHARED_NATIVE_WINDOWS = {
     "native/window.h", "native/path_stream.h",
@@ -87,10 +88,24 @@ PURE_DOC_FILES = {
 }
 
 # Subsystem-local BLOOD modules -> (tests, demos, gui checks).
+_CHART_MODULES = ("chart", "chart_labels", "chart_scale", "chart_values", "line_chart", "bar_chart")
+_CHART_TESTS = tuple(f"tests/{module}_tests.blood" for module in _CHART_MODULES)
+_DIFF_MODULES = ("diff", "diff_ansi", "diff_paths", "diff_export", "diff_pairs", "diff_similarity", "diff_words")
+_DIFF_TESTS = tuple(f"tests/{module}_tests.blood" for module in _DIFF_MODULES)
 _RANGE_TESTS = ("tests/slider_tests.blood", "tests/range_slider_tests.blood", "tests/element_controls_tests.blood")
 _ROW_TESTS = ("tests/table_tests.blood", "tests/tree_tests.blood", "tests/row_paint_tests.blood",
               "tests/command_queue_tests.blood")
 _FIELD_TESTS = ("tests/number_field_tests.blood", "tests/color_picker_tests.blood", "tests/date_field_tests.blood")
+_MODEL_MODULES = (
+    "accessible_text_navigation", "app_drags", "application_global_shortcuts", "audio_voice",
+    "browser_accessibility_html", "credentials_privacy", "data_compression", "device_signals", "editable_grid", "gpu_submission",
+    "hosted_native_views", "image_filters_lighting", "image_profiles_icons", "image_url",
+    "long_press_touch", "memoized_subtrees", "native_overlay_geometry", "network_watch", "open_share_print",
+    "parity_markdown_notes", "parity_math", "parity_mermaid", "persistence_recovery",
+    "registration_live_tuning", "rich_editing_html", "scripting_hot_reload", "secret_entry",
+    "shader_compute", "shared_utilities", "speech", "spelling_lookup", "system_notifications_shell",
+    "text_item_flights", "unix_portals", "update_store", "video_playback",
+)
 FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = {
     **{f"src/{module}.blood": (("tests/authoring_tests.blood", "tests/binding_tests.blood", "tests/view_tests.blood", "tests/dispatch_tests.blood",
                                "tests/element_action_tests.blood", "tests/render/animation_tests.blood"),
@@ -121,6 +136,7 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
                                "tests/element_action_tests.blood", "tests/element_scroll_tests.blood",
                                "tests/element_controls_tests.blood",
                                "tests/flow_tests.blood", "tests/render/animation_tests.blood",
+                               *(("tests/chart_tests.blood", "tests/loading_tests.blood") if module in ("element", "element_layout", "element_paint") else ()),
                                *(_ROW_TESTS if module == "element_scroll" else ())),
                                (), ()) for module in ("controls", "element", "element_layout", "element_paint", "element_scroll", "replacement")},
     **{f"src/{module}.blood": (("tests/flow_tests.blood", "tests/design_tests.blood",
@@ -152,6 +168,7 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
        for module in ("table", "tree")},
     **{f"src/{module}.blood": ((*_FIELD_TESTS, "tests/binding_tests.blood", "tests/form_field_tests.blood"), (), ())
        for module in ("number_field", "color_picker")},
+    "src/slider.blood": ((*_RANGE_TESTS, "tests/services/widgets_tests.blood", "tests/authoring_tests.blood"), (), ()),
     "src/range_slider.blood": ((*_RANGE_TESTS, "tests/control_polish_tests.blood", "tests/binding_tests.blood"), (), ()),
     "src/details.blood": (("tests/details_tests.blood", "tests/static_text_tests.blood",
                            "tests/element_action_tests.blood"), (), ("picker-probe",)),
@@ -164,6 +181,22 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
        for module in ("sortable", "swipe_row")},
     "src/split_pane.blood": (("tests/split_pane_tests.blood", "tests/slider_tests.blood",
                               "tests/page_navigation_tests.blood", "tests/element_scroll_tests.blood"), (), ()),
+    **{f"src/{module}.blood": (_CHART_TESTS, (), ()) for module in _CHART_MODULES},
+    **{f"src/{module}.blood": ((f"tests/{module}_tests.blood",), (), ()) for module in _MODEL_MODULES},
+    "src/image_zoom.blood": (("tests/image_zoom_tests.blood", "tests/zoom_pan_tests.blood"), (), ()),
+    "src/media_viewer.blood": (("tests/media_viewer_tests.blood", "tests/geometry_tests.blood"), (), ()),
+    "src/line_selection.blood": (("tests/line_selection_tests.blood", "tests/document_tests.blood", "tests/diff_tests.blood"), (), ()),
+    **{f"src/{module}.blood": (("tests/syntax_tests.blood", "tests/rich_spans_pills_tests.blood"), (), ())
+       for module in ("syntax", "rich_spans_pills")},
+    "src/dock.blood": (("tests/dock_tests.blood", "tests/geometry_tests.blood"), (), ()),
+    "src/clip_timeline.blood": (("tests/clip_timeline_tests.blood",), (), ()),
+    "src/node_graph.blood": (("tests/node_graph_tests.blood", "tests/zoom_pan_tests.blood"), (), ()),
+    **{f"src/{module}.blood": ((*_DIFF_TESTS, "tests/line_selection_tests.blood"), (), ()) for module in _DIFF_MODULES},
+    **{f"src/ansi_{module}.blood": (("tests/ansi_log_tests.blood", "tests/ansi_parser_tests.blood",
+                                    "tests/ansi_style_tests.blood", "tests/ansi_filter_tests.blood"), (), ())
+       for module in ("log", "parser", "style", "filter")},
+    "src/zoom_pan.blood": (("tests/zoom_pan_tests.blood", "tests/image_zoom_tests.blood", "tests/node_graph_tests.blood", "tests/gesture_tests.blood",
+                            "tests/geometry_tests.blood"), (), ()),
     "src/navigation.blood": (("tests/page_navigation_tests.blood", "tests/element_motion_tests.blood",
                               "tests/split_pane_tests.blood", "tests/dispatch_tests.blood"), (), ()),
     "src/toasts.blood": (("tests/toast_tests.blood", "tests/dispatch_tests.blood", "tests/element_popup_tests.blood"),
@@ -183,15 +216,16 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
     "src/input.blood": (("tests/layout/input_tests.blood", "tests/keymap_tests.blood", "tests/dispatch_tests.blood", "tests/segmented_tests.blood"), ("workspace",), ("windows-smoke",)),
     "src/keymap.blood": (("tests/keymap_tests.blood", "tests/shortcut_tests.blood"), (), ()),
     "src/shortcut.blood": (("tests/shortcut_tests.blood", "tests/keymap_tests.blood", "tests/dispatch_tests.blood"), (), ()),
-    "src/motion.blood": (("tests/render/motion_tests.blood", "tests/render/timeline_tests.blood", "tests/motion_showcase_tests.blood",
+    "examples/showreel/shock.blood": (("examples/showreel/shock.blood",), (), ()),
+    "src/motion.blood": (("examples/showreel/shock.blood", "tests/render/motion_tests.blood", "tests/render/timeline_tests.blood", "tests/motion_showcase_tests.blood",
                           "tests/rune_parity_tests.blood", "tests/segmented_tests.blood", "tests/reflow_tests.blood",
                           "tests/element_popup_tests.blood", "tests/swipe_row_tests.blood", "tests/wheel_picker_tests.blood"),
                          ("motion", "gallery", "prism"), ("windows-smoke", "prism-interaction")),
     "src/timeline.blood": (("tests/render/timeline_tests.blood", "tests/render/stepped_tests.blood", "examples/prism.blood"), ("prism",), ("prism-interaction",)),
     "src/path.blood": (("tests/render/path_tests.blood", "tests/premium_tests.blood", "examples/prism.blood"), ("prism", "probe"), ("premium-pixels", "prism-interaction")),
     "src/premium.blood": (("tests/premium_tests.blood", "tests/render/path_tests.blood"), ("atlas", "prism", "probe"), ("premium-pixels", "atlas-interaction", "prism-interaction")),
-    "src/find.blood": (("tests/document_tests.blood", "tests/text_area_tests.blood"), ("editor",), ()),
-    "src/document.blood": (("tests/document_tests.blood", "tests/navigation_tests.blood", "tests/clipboard_tests.blood",
+    "src/find.blood": (("tests/document_tests.blood", "tests/text_area_tests.blood", "tests/ansi_log_tests.blood"), ("editor",), ()),
+    "src/document.blood": (("tests/document_tests.blood", "tests/line_selection_tests.blood", "tests/navigation_tests.blood", "tests/clipboard_tests.blood",
                             "tests/text_area_tests.blood", "tests/static_text_tests.blood", "tests/command_queue_tests.blood"),
                            ("editor",), ("windows-smoke",)),
     "src/state.blood": (("tests/state_tests.blood", "tests/view_tests.blood"), ("workspace",), ("windows-smoke",)),
@@ -206,7 +240,7 @@ FOCUSED_SRC_MAP: dict[str, tuple[tuple[str, ...], tuple[str, ...], tuple[str, ..
                            "tests/view_tests.blood", "tests/dispatch_tests.blood", "tests/segmented_tests.blood",
                            "tests/form_field_tests.blood"),
                           ("hello", "gallery", "workspace"), ("accessibility-probe", "windows-smoke")),
-    "src/services.blood": (("tests/services/services_tests.blood", "tests/services/widgets_tests.blood", "tests/clipboard_tests.blood",
+    "src/services.blood": (("tests/chart_tests.blood", "tests/services/services_tests.blood", "tests/services/widgets_tests.blood", "tests/clipboard_tests.blood",
                             "tests/element_controls_tests.blood", "tests/number_field_tests.blood", "tests/text_area_tests.blood"),
                            ("hello", "editor", "probe"), ("accessibility-probe", "picker-probe", "windows-smoke")),
     "src/replay.blood": (("tests/replay_tests.blood", "tests/dispatch_tests.blood", "tests/element_action_tests.blood"), (), ()),
@@ -597,7 +631,7 @@ def build_plan(
                 _add(focused_tests, path, [path])
             else:
                 mark_broad(path, "deleted or non-existent BLOOD test file triggered full suite")
-        elif path in ("tools/check_changed.py", "tools/compiler_env.py", "tools/premium/quick.py") or path.startswith("tests/tools/"):
+        elif path in ("tools/check_changed.py", "tools/compiler_env.py", "tools/reference_space.py", "tools/premium/quick.py") or path.startswith("tests/tools/"):
             _add(special, "tools-unittest", [path])
             if path == "tools/compiler_env.py":
                 _add(special, "release-verify", [path])
@@ -816,7 +850,17 @@ def build_plan(
     return Plan(mode, normalized, checks, skipped, notes)
 
 
-def format_plan(plan: Plan) -> str:
+def format_plan(plan: Plan, brief: bool = False) -> str:
+    if brief:
+        checks = ", ".join(c.name + (" [GUI]" if c.gui else "") for c in plan.checks)
+        skipped = ", ".join(s.name for s in plan.skipped)
+        lines = [f"{plan.mode} (paths={len(plan.changed_paths)}): {checks or 'no checks'}"]
+        for c in plan.checks:
+            if c.name == "blood-test":
+                lines.append("Tests: " + (" ".join(c.argv[2:]) or "full suite"))
+        if skipped:
+            lines.append("Skipped: " + skipped)
+        return "\n".join([*lines, *plan.notes])
     lines = [f"Mode: {plan.mode}"]
     lines.append(f"Changed paths ({len(plan.changed_paths)}):" if plan.changed_paths else "Changed paths (0): none")
     lines.extend(f"  - {p}" for p in plan.changed_paths)
@@ -881,7 +925,8 @@ def _run_check(check: Check, root: Path, env: dict[str, str], capture: bool) -> 
     return code, output, perf_counter() - start
 
 
-def execute_plan(plan: Plan, root: Path, env: dict[str, str], keep_going: bool = False, jobs: int = 1) -> int:
+def execute_plan(plan: Plan, root: Path, env: dict[str, str], keep_going: bool = False, jobs: int = 1,
+                 log: TextIO | None = None) -> int:
     if not plan.checks:
         if plan.mode not in ("empty", "docs-only"):
             print("INCOMPLETE: all matching checks were skipped. See prerequisites in the plan.", file=sys.stderr)
@@ -920,8 +965,8 @@ def execute_plan(plan: Plan, root: Path, env: dict[str, str], keep_going: bool =
                             continue
                         workspace_busy = True
                     pending.remove(check)
-                    print(f"\n==> [{check.name}] {' '.join(check.argv)}", flush=True)
-                    running[pool.submit(_run_check, check, root, env, limit > 1)] = check
+                    print(f"\n==> [{check.name}] {' '.join(check.argv)}", file=log, flush=True)
+                    running[pool.submit(_run_check, check, root, env, limit > 1 or log is not None)] = check
                     active.add(check.name)
                 if not running:
                     if pending and not first_failure:
@@ -932,6 +977,17 @@ def execute_plan(plan: Plan, root: Path, env: dict[str, str], keep_going: bool =
                     check = running.pop(future)
                     code, output, elapsed = future.result()
                     durations[check.name] = elapsed
+                    if log is not None:
+                        print(f"[{check.name}] exit={code} ({elapsed:.1f}s)\n{output.rstrip()}", file=log, flush=True)
+                        lines = output.splitlines()
+                        if code:
+                            output = "\n".join(lines[:6] + ["..."] + lines[-6:]) if len(lines) > 12 else output
+                            if len(output) > 2000:
+                                output = output[:1000] + "\n...\n" + output[-1000:]
+                        elif check.name == "blood-test":
+                            output = next((line for line in lines if line.startswith("ok listed=")), "")
+                        else:
+                            output = ""
                     if output:
                         print(f"[{check.name}]\n{output.rstrip()}", file=sys.stderr if code else sys.stdout, flush=True)
                     if code:
@@ -962,7 +1018,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--keep-going", action="store_true", help="continue running remaining checks after a failure (still exits non-zero)")
     parser.add_argument("--blood", help="explicit path to the BLOOD 0.0.27 executable")
     parser.add_argument("--root", type=Path, default=REPO_ROOT, help="repository root directory")
-    parser.add_argument("--json", action="store_true", help="output the plan as JSON")
+    display = parser.add_mutually_exclusive_group()
+    display.add_argument("--json", action="store_true", help="output the plan as JSON")
+    display.add_argument("--brief", action="store_true", help="summarize the plan and save the last run in build/checks.log")
     args = parser.parse_args(argv)
     if args.jobs < 1:
         parser.error("--jobs must be positive")
@@ -995,8 +1053,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                    for c in plan.checks if not c.gui]
         plan = Plan("gui-only", changed, [c for c in plan.checks if c.gui], skipped,
                     ["Run --all --no-gui on the same sources for the headless checks."])
-    print(json.dumps(asdict(plan), indent=2) if args.json else format_plan(plan))
-    return execute_plan(plan, root=root, env=child_env(), keep_going=args.keep_going, jobs=args.jobs) if args.run else 0
+    print(json.dumps(asdict(plan), indent=2) if args.json else format_plan(plan, args.brief), flush=True)
+    if not args.run:
+        return 0
+    if args.brief:
+        target = root / "build/checks.log"
+        target.parent.mkdir(exist_ok=True)
+        # Concurrent runs publish complete transcripts, never interleaved writes.
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+            path = Path(tmp) / target.name
+            with path.open("w", encoding="utf8") as log:
+                print(format_plan(plan), file=log)
+                result = execute_plan(plan, root, child_env(), args.keep_going, args.jobs, log)
+            path.replace(target)
+        print(f"Full plan and output: {target}", flush=True)
+        return result
+    return execute_plan(plan, root, child_env(), args.keep_going, args.jobs)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,318 @@
+namespace salty
+
+// Rune Kit Core 4db55851 media_viewer/tests.rs and math.rs.
+// MIT copyright 2026 Anomaly, see NOTICE.md.
+
+test "media viewer centres letterbox and pillarbox bars at the source aspect" {
+    let container = Rect.new(0.0,0.0,800.0,600.0)
+    let fit = fit_aspect_rect(container,AspectRatio {})
+    assert fit == Rect.new(0.0,75.0,800.0,450.0)
+    let bars = letterbox_bars(container,fit)
+    assert bars.len() == 2 && bars[0].h == 75.0 && bars[1].h == 75.0
+    let wide = Rect.new(0.0,0.0,1200.0,600.0)
+    let academy = fit_aspect_rect(wide,AspectRatio.new(4.0,3.0))
+    assert (academy.x-200.0).abs() < 0.001 && academy.y.abs() < 0.001
+    assert (academy.w-800.0).abs() < 0.001 && (academy.h-600.0).abs() < 0.001
+    let sides = letterbox_bars(wide,academy)
+    assert sides.len() == 2 && (sides[0].w-200.0).abs() < 0.001 && (sides[1].w-200.0).abs() < 0.001
+    let exact = Rect.new(0.0,0.0,1920.0,1080.0)
+    assert letterbox_bars(exact,fit_aspect_rect(exact,AspectRatio {})).len() == 0
+    for aspect in [AspectRatio.new(2.39,1.0),AspectRatio.new(1.85,1.0),AspectRatio.new(1.0,1.0),
+        AspectRatio.new(9.0,16.0),AspectRatio.from_dimensions(3840,2160)] {
+        let r = fit_aspect_rect(Rect.new(0.0,0.0,1000.0,700.0),aspect)
+        assert (r.w/r.h-aspect.ratio()).abs() < 0.001
+    }
+}
+
+test "media viewer round trips screen points to 4K export across five viewports and four cameras" {
+    let target = Point { x:1234.5,y:876.25 }
+    let norm = export_px_to_media(target,3840,2160)
+    let cameras: Vec<ViewerCamera> = [ViewerCamera {},ViewerCamera { zoom:2.0,pan:.{ x:0.12,y:-0.08 } },
+        ViewerCamera { zoom:4.5,pan:.{ x:-0.25,y:0.2 } },ViewerCamera { zoom:12.0,pan:.{ x:0.4,y:-0.35 } }]
+    let sizes: Vec<(f32,f32)> = [(640.0,480.0),(1920.0,600.0),(500.0,900.0),(1280.0,720.0),(1440.0,900.0)]
+    for (w,h) in sizes {
+        let stage = fit_aspect_rect(Rect.new(0.0,0.0,w,h),AspectRatio {})
+        for cam in cameras {
+            let p = media_to_screen(norm.xy(),stage,cam)
+            let back = screen_to_media(p,stage,cam)
+            assert (back.x-norm.x).abs() < 0.00001 && (back.y-norm.y).abs() < 0.00001
+            let px = media_to_export_px(NormPoint.new(back.x,back.y),3840,2160)
+            assert (px.x-target.x).abs() < 0.05 && (px.y-target.y).abs() < 0.05
+        }
+    }
+}
+
+test "media viewer zoom anchors a pointer and clamps pan to the frame" {
+    let stage = fit_aspect_rect(Rect.new(0.0,0.0,1280.0,800.0),AspectRatio {})
+    let cam = ViewerCamera {}
+    let steps: Vec<(f32,f32,f32)> = [(2.0,0.3,0.4),(3.5,0.65,0.55),(6.0,0.5,0.25),(2.5,0.4,0.6)]
+    for (z,x,y) in steps {
+        let anchor = Point { x:stage.x+stage.w*x,y:stage.y+stage.h*y }
+        let source = screen_to_media(anchor,stage,cam)
+        cam = zoom_camera_at(cam,z,anchor,stage)
+        let limit = max_camera_pan(z)
+        assert cam.zoom == z && cam.pan.x.abs() <= limit && cam.pan.y.abs() <= limit
+        if cam.pan.x.abs() < limit-0.0001 && cam.pan.y.abs() < limit-0.0001 {
+            let after = media_to_screen(source,stage,cam)
+            assert (after.x-anchor.x).abs() < 0.01 && (after.y-anchor.y).abs() < 0.01
+        }
+    }
+    cam = zoom_camera_at(cam,1.0,stage.center(),stage)
+    assert cam.zoom == 1.0 && cam.pan.x == 0.0 && cam.pan.y == 0.0
+    let edge = pan_camera_by(ViewerCamera { zoom:2.0 },.{ x:5000.0,y:-5000.0 },stage)
+    assert edge.pan.x == -0.25 && edge.pan.y == 0.25
+    assert screen_to_media_clamped(.{ x:-1.0,y:900.0 },stage,cam,std.f32.NAN) == NormPoint.new(0.0,1.0)
+}
+
+test "media viewer synchronizes side by side stages and splits both wipe axes" {
+    let cam = ViewerCamera { zoom:2.0,pan:.{ x:0.1,y:-0.1 } }
+    let two = compute_viewer_layout(.{ x:1008.0,y:600.0 },AspectRatio {},.TwoUp,cam)
+    let .Some(sec) = two.secondary else { assert false; return }
+    let a = two.primary
+    assert a.outer.w == 500.0 && sec.outer.x == 508.0 && sec.outer.w == 500.0
+    assert a.stage.w == sec.stage.w && a.stage.h == sec.stage.h && a.stage.right()+8.0 <= sec.stage.x+0.001
+    let norm = Point { x:0.35,y:0.65 }
+    let pa = media_to_screen(norm,a.stage,cam)
+    let pb = media_to_screen(norm,sec.stage,cam)
+    assert ((pa.x-a.stage.x)-(pb.x-sec.stage.x)).abs() < 0.001
+    assert ((pa.y-a.stage.y)-(pb.y-sec.stage.y)).abs() < 0.001
+    assert pane_at_point(.{ x:504.0,y:300.0 },two) is .None
+    assert pane_at_point(.{ x:508.0,y:1.0 },two) is .Some(p) && p.slot == .Secondary
+    for axis in [WipeOrientation.Vertical,WipeOrientation.Horizontal] {
+        for pos in [0.0f32,0.25,0.5,0.78,1.0] {
+            let wipe = compute_viewer_layout(.{ x:1000.0,y:700.0 },AspectRatio {},.SplitWipe,cam,pos,axis)
+            let .Some(b) = wipe.secondary else { assert false; return }
+            let .Some(handle) = wipe.wipe_handle else { assert false; return }
+            let clip = wipe.primary.clip
+            assert wipe.primary.stage == b.stage && wipe.primary.media == b.media
+            if axis == .Vertical {
+                assert (clip.right()-b.clip.x).abs() < 0.001 && (clip.w+b.clip.w-b.stage.w).abs() < 0.001
+                assert clip.h == b.stage.h && b.clip.h == b.stage.h
+            } else {
+                assert (clip.bottom()-b.clip.y).abs() < 0.001 && (clip.h+b.clip.h-b.stage.h).abs() < 0.001
+                assert clip.w == b.stage.w && b.clip.w == b.stage.w
+            }
+            assert hit_test_wipe_handle(handle,wipe)
+            assert (screen_to_wipe_position(handle,b.stage,axis)-pos).abs() < 0.001
+            let expected = if pos == 0.0 { MediaSlot.Secondary } else { MediaSlot.Primary }
+            assert pane_at_point(handle,wipe) is .Some(slot) && slot.slot == expected
+        }
+    }
+}
+
+test "media viewer handles invalid stages and cameras and assigns the wipe boundary to primary" {
+    let huge = std.f32.MAX
+    let tiny = std.f32.MIN_POSITIVE
+    let nan = std.f32.NAN
+    let inf = std.f32.INFINITY
+    assert AspectRatio.new(huge,tiny) == AspectRatio {} && AspectRatio.new(tiny,huge) == AspectRatio {}
+    assert AspectRatio.new(nan,9.0) == AspectRatio {} && AspectRatio.new(-16.0,-9.0) == AspectRatio {}
+    let bad = Rect.new(nan,12.0,800.0,450.0)
+    let cam = ViewerCamera { zoom:nan,pan:.{ x:inf,y:-inf } }
+    assert displayed_media_rect(bad,cam) == Rect.new(0.0,12.0,0.0,0.0)
+    let origin = screen_to_media(.{ x:100.0,y:100.0 },bad,cam)
+    assert origin.x == 0.0 && origin.y == 0.0
+    let center = media_to_screen(.{ x:0.5,y:0.5 },bad,cam)
+    assert center.x == 0.0 && center.y == 12.0
+    let stage = Rect.new(0.0,0.0,800.0,450.0)
+    let sm = screen_to_media(stage.center(),stage,cam)
+    let ms = media_to_screen(.{ x:0.5,y:0.5 },stage,cam)
+    assert sm.x == 0.5 && sm.y == 0.5 && ms.x == 400.0 && ms.y == 225.0
+    let zoomed = ViewerCamera { zoom:4.0,pan:.{ x:0.2,y:-0.1 } }
+    let anchor = Point { x:nan,y:inf }
+    let z = zoom_camera_at(zoomed,4.0,anchor,stage)
+    assert (z.pan.x-0.2).abs() < 0.00001 && (z.pan.y+0.1).abs() < 0.00001
+    let pan = pan_camera_by(zoomed,anchor,stage)
+    assert pan.pan.x == 0.2 && pan.pan.y == -0.1
+    let half = compute_viewer_layout(.{ x:1000.0,y:700.0 },AspectRatio {},.SplitWipe,ViewerCamera {})
+    assert pane_at_point(.{ x:250.0,y:350.0 },half) is .Some(left) && left.slot == .Primary
+    assert pane_at_point(.{ x:500.0,y:350.0 },half) is .Some(mid) && mid.slot == .Primary
+    assert pane_at_point(.{ x:750.0,y:350.0 },half) is .Some(right) && right.slot == .Secondary
+}
+
+test "media viewer holds active strokes then fades tinted past and future ghosts" {
+    let cfg = GhostConfig.symmetric(3)
+    cfg.max_opacity = 0.6
+    cfg.min_opacity = 0.2
+    cfg.tint_before = .Some(0xff4040ff)
+    cfg.tint_after = .Some(0x40bfffff)
+    assert evaluate_ghost_visibility(10,0,10,cfg) == .Some(GhostVisibility { kind:.Active })
+    for (distance,opacity) in [(1u32,0.6f32),(2,0.4),(3,0.2)] {
+        let .Some(future) = evaluate_ghost_visibility(10,0,10-distance.to_i64(),cfg) else { assert false; return }
+        assert future.kind == .After { distance } && future.tint == cfg.tint_after
+        assert (future.opacity_scale-opacity).abs() < 0.00001
+        let .Some(before) = evaluate_ghost_visibility(10,0,10+distance.to_i64(),cfg) else { assert false; return }
+        assert before.kind == .Before { distance } && before.tint == cfg.tint_before
+        assert (before.opacity_scale-opacity).abs() < 0.00001
+    }
+    assert evaluate_ghost_visibility(10,0,14,cfg) is .None && evaluate_ghost_visibility(10,0,6,cfg) is .None
+    assert evaluate_ghost_visibility(10,2,11,cfg) == .Some(GhostVisibility { kind:.Held { age:1 } })
+    assert evaluate_ghost_visibility(10,2,12,cfg) == .Some(GhostVisibility { kind:.Held { age:2 } })
+    assert evaluate_ghost_visibility(10,2,13,cfg) == evaluate_ghost_visibility(10,0,11,cfg)
+    cfg.enabled = false
+    cfg.hold_frames = 2
+    assert evaluate_ghost_visibility(10,0,12,cfg) == .Some(GhostVisibility { kind:.Held { age:2 } })
+    assert evaluate_ghost_visibility(10,2,13,cfg) is .None && evaluate_ghost_visibility(10,0,9,cfg) is .None
+}
+
+test "media viewer bounds ghost windows at signed frame limits and handles invalid opacity" {
+    let lo = std.i64.MIN
+    let hi = std.i64.MAX
+    let n = std.u32.MAX
+    let cfg = GhostConfig.symmetric(n)
+    assert evaluate_ghost_visibility(lo,0,hi,cfg) is .None && evaluate_ghost_visibility(hi,0,lo,cfg) is .None
+    assert evaluate_ghost_visibility(lo,n,lo+n.to_i64(),cfg) == .Some(GhostVisibility { kind:.Held { age:n } })
+    assert evaluate_ghost_visibility(hi,10,hi,cfg) == .Some(GhostVisibility { kind:.Active })
+    let nan = GhostConfig.symmetric(2)
+    nan.max_opacity = std.f32.NAN
+    nan.min_opacity = std.f32.INFINITY
+    assert evaluate_ghost_visibility(10,0,11,nan) is .Some(near) && near.opacity_scale == 0.55
+    assert evaluate_ghost_visibility(10,0,12,nan) is .Some(far) && (far.opacity_scale-0.15).abs() < 0.000001
+    nan.max_opacity = 0.08
+    nan.min_opacity = std.f32.NAN
+    assert evaluate_ghost_visibility(10,0,12,nan) is .Some(low) && low.opacity_scale == 0.08
+}
+
+test "annotation hit testing respects aspect, endpoints and shared panes" {
+    let wide = AspectRatio.new(2.0,1.0)
+    let a = Point { x:0.25,y:0.0 }
+    let b = Point { x:0.25,y:0.5 }
+    let p = Point { x:0.5,y:0.25 }
+    assert aspect_distance(a,b,wide) == 0.5
+    assert distance_to_segment_aspect(p,a,b,wide) == 0.5
+    assert distance_to_segment_aspect(p,a,b,AspectRatio.new(1.0,2.0)) == 0.125
+    assert distance_to_segment_aspect(Point { x:0.25,y:1.0 },a,b,wide) == 0.5
+    assert distance_to_segment_aspect(p,b,b,wide) == aspect_distance(p,b,wide)
+    assert slot_matches(.Shared,.Secondary) && slot_matches(.Primary,.Shared)
+    assert slot_matches(.Secondary,.Secondary) && !slot_matches(.Primary,.Secondary)
+}
+
+test "eraser crosses wipes in camera space and stays locked in two-up" {
+    let camera = ViewerCamera { zoom:2.0 }
+    let size = Point { x:800.0,y:600.0 }
+    let wide = compute_viewer_layout(size,AspectRatio {},.SplitWipe,camera)
+    let (left,next) = wide.erase_move(camera,.Primary,NormPoint.new(0.375,0.375),.{ x:600.0,y:412.5 })
+    let .Some(right) = next else { assert false; return }
+    assert left.slot == .Primary && right.slot == .Secondary && left.b == right.a
+    assert left.b == NormPoint.new(0.5,0.5) && right.b == NormPoint.new(0.625,0.625)
+    let flat = ViewerCamera {}
+    let horizontal = compute_viewer_layout(size,AspectRatio {},.SplitWipe,flat,0.25,.Horizontal)
+    let (lower,upper) = horizontal.erase_move(flat,.Secondary,NormPoint.new(0.5,0.75),.{ x:400.0,y:-20.0 })
+    assert lower.b == NormPoint.new(0.5,0.25)
+    assert upper is .Some(top) && top.slot == .Primary && top.a == lower.b && top.b.y == 0.0
+    let pair = compute_viewer_layout(size,AspectRatio {},.TwoUp,flat)
+    let (locked,extra) = pair.erase_move(flat,.Secondary,NormPoint.new(0.5,0.5),.{ x:20.0,y:300.0 })
+    assert extra.is_none() && locked.slot == .Secondary && locked.b.x == 0.0
+}
+
+test "segment erasure splits between samples and preserves stroke metadata" {
+    let ink: Vec<AnnotationStroke> = [
+        .{ id:5,frame:7,color:0x11223344,opacity:0.75,hold_frames:5,stroke_width:std.f32.NAN,
+            kind:.Freehand([NormPoint.new(0.1,0.5),NormPoint.new(0.3,0.5,0.4),
+                NormPoint.new(0.7,0.5),NormPoint.new(0.9,0.5)]) },
+        .{ id:6,frame:7,slot:.Secondary,color:0,kind:.Freehand([NormPoint.new(0.5,0.5)]) },
+        .{ id:7,frame:8,color:0,kind:.Freehand([NormPoint.new(0.5,0.5)]) }
+    ]
+    let next = 8u64
+    let a = Point { x:0.5,y:0.2 }
+    let b = Point { x:0.5,y:0.8 }
+    assert erase_annotations_along_segment(mut ink,7,.Primary,a,b,0.01,AspectRatio {},.Segment,mut next)
+    assert ink.len() == 4 && ink[0].id == 5 && ink[1].id == 8 && ink[2].id == 6 && ink[3].id == 7
+    assert ink[0].kind is .Freehand(left) && left.len() == 2 && left[1].pressure == 0.4
+    assert ink[1].kind is .Freehand(right) && right.len() == 2 && right[0].x == 0.7
+    assert ink[1].hold_frames == 5 && ink[1].opacity == 0.75 && ink[1].color == 0x11223344
+    assert ink[1].stroke_width == 0.005 && next == 9
+    assert !erase_annotations_along_segment(mut ink,7,.Primary,a,b,0.01,AspectRatio {},.Segment,mut next)
+    assert erase_annotations_along_segment(mut ink,7,.Shared,a,b,0.01,AspectRatio {},.WholeStroke,mut next)
+    assert ink.len() == 3 && ink[2].id == 7 && next == 9
+}
+
+test "erasing shapes requires contact with their contour" {
+    let start = NormPoint.new(0.25,0.25)
+    let end = NormPoint.new(0.75,0.75)
+    let center = NormPoint.new(0.5,0.5)
+    let ink: Vec<AnnotationStroke> = [
+        .{ id:1,frame:0,color:0,kind:.Line { start,end } },
+        .{ id:2,frame:0,color:0,kind:.Arrow { start,end } },
+        .{ id:3,frame:0,color:0,kind:.Rect { min:start,max:end } },
+        .{ id:4,frame:0,color:0,kind:.Ellipse { center,radius:.{ x:0.25,y:0.25 } } }
+    ]
+    let next = 5u64
+    let p = center.xy()
+    assert erase_annotations_along_segment(mut ink,0,.Shared,p,p,0.01,AspectRatio {},.Segment,mut next)
+    assert ink.len() == 2 && ink[0].id == 3 && ink[1].id == 4
+    let edge = Point { x:0.5,y:0.0 }
+    assert erase_annotations_along_segment(mut ink,0,.Shared,p,edge,std.f32.NAN,AspectRatio {},.Segment,mut next)
+    assert ink.is_empty() && next == 5
+}
+
+test "Rune frame five eraser cuts sampled ink then removes the rectangle border" {
+    let points: Vec<NormPoint> = []
+    for i in 0..11 { points.push(NormPoint.new(0.1+0.08*i.to_f32(),0.5)) }
+    let ink: Vec<AnnotationStroke> = [
+        .{ id:1,frame:5,color:0xffffffff,kind:.Freehand(move points) },
+        .{ id:2,frame:5,color:0xffffffff,kind:.Rect { min:NormPoint.new(0.2,0.2),max:NormPoint.new(0.4,0.35) } },
+        .{ id:3,frame:6,color:0xffffffff,kind:.Line { start:NormPoint.new(0.0,0.5),end:NormPoint.new(1.0,0.5) } }
+    ]
+    let next = 10u64
+    assert erase_annotations_along_segment(mut ink,5,.Shared,.{ x:0.5,y:0.45 },.{ x:0.5,y:0.55 },
+        0.03,AspectRatio {},.Segment,mut next)
+    assert ink.len() == 4 && ink[0].id == 1 && ink[1].id == 10 && ink[2].id == 2 && ink[3].id == 3
+    assert ink[0].kind is .Freehand(left) && left.len() == 5
+    assert ink[1].kind is .Freehand(right) && right.len() == 5
+    assert erase_annotations_along_segment(mut ink,5,.Shared,.{ x:0.3,y:0.19 },.{ x:0.3,y:0.21 },
+        0.02,AspectRatio {},.WholeStroke,mut next)
+    assert ink.len() == 3 && ink[2].id == 3 && next == 11
+}
+
+test "eraser history groups sweeps, cancels and settles before other edits" {
+    let viewer = MediaViewerState {}
+    let p = NormPoint.new(0.2,0.5)
+    let q = NormPoint.new(0.8,0.5)
+    let left = EraseSegment { slot:.Primary,a:p,b:p }
+    let right = EraseSegment { slot:.Primary,a:q,b:q }
+    viewer.add_annotation(.{ id:8,frame:1,color:0,kind:.Freehand([p]) })
+    viewer.add_annotation(.{ id:9,frame:1,color:0,kind:.Freehand([q]) })
+    assert viewer.allocate_annotation_id() == 10
+    assert viewer.erase_segment(1,left,AspectRatio {})
+    viewer.cancel_erase()
+    assert viewer.annotations().len() == 2 && !viewer.can_redo()
+    assert viewer.erase_segment(1,left,AspectRatio {})
+    assert viewer.erase_segment(1,right,AspectRatio {})
+    assert viewer.annotations().is_empty() && viewer.undo()
+    assert viewer.annotations().len() == 2 && viewer.can_redo()
+    assert !viewer.erase_segment(2,left,AspectRatio {}) && !viewer.finish_erase()
+    assert !viewer.clear_frame_annotations(2) && viewer.redo() && viewer.annotations().is_empty()
+    assert viewer.undo() && viewer.clear_frame_annotations(1) && !viewer.can_redo()
+    assert viewer.undo() && viewer.annotations()[1].id == 9
+    assert viewer.clear_all_annotations() && !viewer.clear_all_annotations()
+    assert viewer.undo() && viewer.annotations().len() == 2 && viewer.allocate_annotation_id() == 11
+}
+
+test "annotation history discards the oldest snapshot after 128 edits" {
+    let viewer = MediaViewerState {}
+    for i in 0..129 {
+        viewer.add_annotation(.{ id:i,frame:0,color:0,kind:.Freehand([]) })
+    }
+    for i in 0..128 { assert viewer.undo() }
+    assert !viewer.can_undo() && viewer.annotations().len() == 1 && viewer.annotations()[0].id == 0
+}
+
+test "ghost paint order preserves insertion ties across edits" {
+    let viewer = MediaViewerState {}
+    for (id,frame,hold) in [(1u64,10i64,0u32),(2,8,0),(3,11,0),(4,7,3),(5,8,0),(6,7,0),(7,14,0),(8,13,0)] {
+        viewer.add_annotation(.{ id,frame,hold_frames:hold,color:0xffffffff,kind:.Freehand([]) })
+    }
+    let cfg = GhostConfig.symmetric(3)
+    let visible = visible_annotations_for_frame(viewer.annotations(),10,cfg)
+    assert visible.len() == 7
+    assert visible[0].0 == 5 && visible[1].0 == 1 && visible[2].0 == 4
+    assert visible[3].0 == 7 && visible[4].0 == 2 && visible[5].0 == 3 && visible[6].0 == 0
+    assert visible[5].1.kind == .Held { age:3 }
+    assert viewer.clear_frame_annotations(10)
+    let held = visible_annotations_for_frame(viewer.annotations(),10,GhostConfig {})
+    assert held.len() == 1 && held[0].0 == 2
+    assert viewer.undo()
+    let restored = visible_annotations_for_frame(viewer.annotations(),10,GhostConfig {})
+    assert restored.len() == 2 && restored[1].1.kind == .Active
+}
