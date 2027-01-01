@@ -265,7 +265,7 @@ The heart reuses Atlas's original cubic silhouette in stroked and filled states.
 
 The pinned Rune comparison covers [button content and state](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-kit-core/src/controls/actions.rs#L294-L332) and [centering an icon in a rectangular target](https://github.com/anomalyco/rune/blob/51fd90cb4d27dcfc0317040b0ed0053e9c358b75/crates/rune-kit-core/src/controls/actions/icon_button_tests.rs#L608-L622). SaltyUI's shared face and registration live in [widgets](../src/widgets.blood). The [content constructors](../src/button_content.blood) and [icon values](../src/icons.blood) use the existing scene and path protocol.
 
-On Windows x64, run the window-free checks with BLOOD 0.0.27 and LLVM on PATH.
+On Windows x64, run the window-free checks with BLOOD 0.0.30 and LLVM on PATH.
 
 ~~~powershell
 blood test tests/services/button_content_tests.blood tests/design_tests.blood tests/services/widgets_tests.blood examples/atlas.blood

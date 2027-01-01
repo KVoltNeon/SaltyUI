@@ -4,11 +4,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if (!$Blood) { $Blood = Join-Path $PSScriptRoot '..\..\..\SaltyUI-references\blood-0.0.27\bin\blood.exe' }
+if (!$Blood) { $Blood = Join-Path $PSScriptRoot '..\..\..\SaltyUI-references\blood-0.0.30\bin\blood.exe' }
 $compiler = Get-Command $Blood -CommandType Application -ErrorAction Stop |
     Select-Object -First 1 -ExpandProperty Source
 $version = & $compiler --version
-if ($LASTEXITCODE -or $version -notmatch '^blood 0\.0\.27\b') { throw "Expected Blood 0.0.27, got $version" }
+if ($LASTEXITCODE -or $version -notmatch '^blood 0\.0\.30\b') { throw "Expected Blood 0.0.30, got $version" }
 Write-Host $version
 $source = Join-Path $PSScriptRoot '..\..\tests\toolchain'
 $tmp = (Get-Item -LiteralPath ([IO.Path]::GetTempPath())).FullName.TrimEnd('\')

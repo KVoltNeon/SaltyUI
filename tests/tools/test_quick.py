@@ -271,7 +271,7 @@ class QuickPlanTests(unittest.TestCase):
             base = Path(tmp)
             repo = base / "SaltyUI"
             repo.mkdir()
-            sibling = base / "SaltyUI-references" / "blood-0.0.27" / "bin" / "blood.exe"
+            sibling = base / "SaltyUI-references" / "blood-0.0.30" / "bin" / "blood.exe"
             sibling.parent.mkdir(parents=True)
             sibling.write_text("", encoding="utf-8")
 

@@ -18,7 +18,7 @@ const output = join(mobile, "out", target);
 buildBridge(output, (work, source, build) => {
     writeFileSync(join(work, "package.blood"), `Package {
         name: "salty"
-        toolchain: "0.0.27"
+        toolchain: "0.0.30"
         src: "src"
         ffi: .Some { value: Ffi {
             symbols: ["sui_*"]

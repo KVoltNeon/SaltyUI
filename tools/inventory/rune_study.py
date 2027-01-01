@@ -1,4 +1,4 @@
-"""Check the 0.5.0 capability matrix against the separate Rune study pin."""
+"""Check the 0.5.1 capability matrix against the separate Rune study pin."""
 import argparse
 from collections import Counter
 import json

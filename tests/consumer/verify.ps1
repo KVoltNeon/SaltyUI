@@ -7,7 +7,7 @@ if (!$Blood) { $Blood = & (Join-Path $root 'tools\toolchain\install.ps1') }
 $compiler = Get-Command $Blood -CommandType Application -ErrorAction Stop |
     Select-Object -First 1 -ExpandProperty Source
 $version = & $compiler --version
-if ($LASTEXITCODE -or $version -notmatch '^blood 0\.0\.27\b') { throw "Expected Blood 0.0.27, got $version" }
+if ($LASTEXITCODE -or $version -notmatch '^blood 0\.0\.30\b') { throw "Expected Blood 0.0.30, got $version" }
 
 function Confirm-DeniedCapability([string]$Manifest, [string]$Capability) {
     $ErrorActionPreference = 'Continue'

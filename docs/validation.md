@@ -10,7 +10,7 @@ For shorter output add `--brief` to either command. Check selection, ordering ru
 
 The optional source inventory and timing reports read their original inputs from Git history. In a shallow clone, run `git fetch origin tag v0.3.0 tag v0.4.0` before running these reports or the integration suite. Building the framework and running `blood test` need neither tag.
 
-Run integration once on the release sources with BLOOD 0.0.27. On Windows use an unobstructed 96 DPI desktop.
+Run integration once on the release sources with BLOOD 0.0.30. On Windows use an unobstructed 96 DPI desktop.
 
 ~~~powershell
 python -B tools/check_changed.py --all --plan
@@ -20,6 +20,12 @@ python -B tools/check_changed.py --all --run
 The runner prints elapsed time per check and the three slowest commands. Up to three headless processes can run together. The repository's compiler commands share a single queue. ABI, consumer, release and bridge builds use independent workspaces. Use `--jobs 1` for serial execution and streaming logs. Each bridge test waits for its own build. After a failure the runner drains active commands and returns a nonzero status. `--keep-going` runs the remaining independent checks.
 
 Windows runs each desktop command alone after headless work finishes. To split the run across desktop sessions, use `--all --no-gui --run` followed by `--all --gui-only --run` on the same sources. The desktop pass rebuilds its demos to avoid testing stale binaries. After a successful headless run you can repeat the desktop pass independently. Keep timing measurements separate from compilation and other validation work.
+
+## Local 0.5.1 checks
+
+Windows x64 with BLOOD 0.0.30 and LLVM 22.1.8. The [toolchain probe](toolchain.md#0030-probe) checked the native Unicode round trip. The preview and annotation comparisons in the [Windows viewer and editor record](engineering/rune-parity.md#windows-integration-of-viewer-and-editor-models) describe the original 0.0.27 replays. The new uniform gutter cases cover merged folds, header selection, visible numbering and saturated offsets. Reproduce the focused checks with `blood test tests/image_zoom_tests.blood tests/media_viewer_tests.blood tests/line_selection_tests.blood`.
+
+Use the [release procedure](../tools/release/README.md) to verify the local archives, each historical client, the published downloads and rollback. The [retrospective](engineering/release-0.5.1.md) separates cached results from fresh execution.
 
 ## Published v0.5.0
 

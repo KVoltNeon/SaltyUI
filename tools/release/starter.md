@@ -1,6 +1,6 @@
 # Build a SaltyUI app
 
-Open a terminal in this folder. You need BLOOD 0.0.27 on PATH and the [native tools for your platform](https://github.com/KVoltNeon/SaltyUI#build-from-source). The starter privately loads Inter Regular, Medium and SemiBold from `assets/Inter.ttc` on Windows and Linux. macOS uses system fonts. Keep the [Inter license](assets/Inter-LICENSE.txt) with the collection. The photo counter uses a measured toolbar, an animated appearance switch and a searchable picker. Resize to see wrapping, reverse the switch mid-slide or type "coast" and press Enter. Its headless test uses a controlled clock.
+Open a terminal in this folder. You need BLOOD 0.0.30 on PATH and the [native tools for your platform](https://github.com/KVoltNeon/SaltyUI#build-from-source). The starter privately loads Inter Regular, Medium and SemiBold from `assets/Inter.ttc` on Windows and Linux. macOS uses system fonts. Keep the [Inter license](assets/Inter-LICENSE.txt) with the collection. The photo counter uses a measured toolbar, an animated appearance switch and a searchable picker. Resize to see wrapping, reverse the switch mid-slide or type "coast" and press Enter. Its headless test uses a controlled clock.
 
 ~~~sh
 blood run salty.blood -- offline
@@ -32,7 +32,7 @@ For a different font, pass `--font path/to/font.ttf` and use the same file in `s
 
 Build each component as a function returning `salty.El`. Use `salty.toolbar().gap(8.0)` to wrap controls at their measured widths, or `salty.grid(240.0).gap(12.0)` to fit as many equal columns as the available width allows. Both take `.child(...)`, `.children(move items)` or `.push(...)`.
 
-Call `f.show_actions<Intent>(move root,t)` for a window, `f.place_actions<Intent>(bounds,move root,t)` for an exact region, or `f.fit_actions<Intent>(bounds,move root,t)` to draw at the supplied width and get the measured height. The last call returns `.None` on failure. Try `blood test -k "typed mixer"` in the 0.5.0 starter for a working slider and switch. For two handles on the same rail, keep a `SliderRange` in app state and call `clip.handle(e,f,Trim.Start,Trim.End)` so each edit respects the latest opposite endpoint. Run `blood test -k "interval handles"` to try it.
+Call `f.show_actions<Intent>(move root,t)` for a window, `f.place_actions<Intent>(bounds,move root,t)` for an exact region, or `f.fit_actions<Intent>(bounds,move root,t)` to draw at the supplied width and get the measured height. The last call returns `.None` on failure. Try `blood test -k "typed mixer"` in the 0.5.1 starter for a working slider and switch. For two handles on the same rail, keep a `SliderRange` in app state and call `clip.handle(e,f,Trim.Start,Trim.End)` so each edit respects the latest opposite endpoint. Run `blood test -k "interval handles"` to try it.
 
 For dates, colors and virtual collections, start with the schedule and outline examples in [desk/recipes.blood](desk/recipes.blood). Run `blood test -k "scheduled entry"` or `blood test -k "virtual outline"`. Keep row IDs stable across sorting. The app owns the current values and selection.
 

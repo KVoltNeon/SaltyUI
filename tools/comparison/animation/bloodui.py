@@ -26,11 +26,11 @@ def sample(tmp):
     if run(BLOODUI, "git", "rev-parse", "HEAD") != PIN or run(BLOODUI, "git", "status", "--porcelain"):
         raise SystemExit(f"Expected clean BloodUI at {PIN}")
     compiler = shutil.which(os.environ.get("BLOOD", "blood"))
-    if not compiler or not run(tmp, compiler, "--version").startswith("blood 0.0.27 "):
-        raise SystemExit("Expected BLOOD 0.0.27")
+    if not compiler or not run(tmp, compiler, "--version").startswith("blood 0.0.30 "):
+        raise SystemExit("Expected BLOOD 0.0.30")
     print(platform.platform(), platform.machine(), run(tmp, compiler, "--version"))
     (tmp / "workspace.blood").write_text(
-        'Workspace { members: ["salty", "bloodui", "sample"], toolchain: "0.0.27" }\n')
+        'Workspace { members: ["salty", "bloodui", "sample"], toolchain: "0.0.30" }\n')
     for name in ["salty", "bloodui", "sample"]:
         (tmp / name).mkdir()
     for name, files in {"salty": [ROOT / "src/motion.blood", ROOT / "src/timeline.blood"],

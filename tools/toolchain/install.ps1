@@ -5,11 +5,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if (!$Destination) { $Destination = Join-Path $PSScriptRoot '..\..\..\SaltyUI-references\blood-0.0.27' }
-$version = '0.0.27'
+if (!$Destination) { $Destination = Join-Path $PSScriptRoot '..\..\..\SaltyUI-references\blood-0.0.30' }
+$version = '0.0.30'
 $url = "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-windows-x86_64.zip"
-$archiveDigest = '38552892462cdf22eb3e1cf50a91ad9946105e298c2b87b2864ae0acc6eb0051'
-$binaryDigest = '161fd80cb00db60b481deeab6209e09143ab60dff1ece01ba8898e1ee0c79fa1'
+$archiveDigest = 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec'
+$binaryDigest = 'b140ce823490fffd26022b20d885490147b599a667d5eb3be40050dd8a7fad71'
 
 function Confirm-BloodInstallation([string]$Root) {
     $exe = Join-Path $Root 'bin\blood.exe'

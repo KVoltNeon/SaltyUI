@@ -6,7 +6,7 @@ Start with the primary task and an existing visual reference. Keep controls clos
 
 Build each component as a function returning `salty.El`. Use `salty.toolbar().gap(8.0)` to wrap controls at their measured widths, or `salty.grid(240.0).gap(12.0)` to fit as many equal columns as the available width allows. Both take `.child(...)`, `.children(move items)` or `.push(...)`.
 
-Call `f.show_actions<Intent>(move root,t)` for a window, `f.place_actions<Intent>(bounds,move root,t)` for an exact region, or `f.fit_actions<Intent>(bounds,move root,t)` to draw at the supplied width and get the measured height. The last call returns `.None` on failure. Try `blood test -k "typed mixer"` in the 0.5.0 starter for a working slider and switch. For two handles on the same rail, keep a `SliderRange` in app state and call `clip.handle(e,f,Trim.Start,Trim.End)` so each edit respects the latest opposite endpoint. Run `blood test -k "interval handles"` to try it.
+Call `f.show_actions<Intent>(move root,t)` for a window, `f.place_actions<Intent>(bounds,move root,t)` for an exact region, or `f.fit_actions<Intent>(bounds,move root,t)` to draw at the supplied width and get the measured height. The last call returns `.None` on failure. Try `blood test -k "typed mixer"` in the 0.5.1 starter for a working slider and switch. For two handles on the same rail, keep a `SliderRange` in app state and call `clip.handle(e,f,Trim.Start,Trim.End)` so each edit respects the latest opposite endpoint. Run `blood test -k "interval handles"` to try it.
 
 For a typed number, keep a `NumberField` in app state and mount it with `salty.number_field`. Run `blood test -k "decimal drafts"` to try editing, rejecting and rounding a gain value.
 
@@ -54,7 +54,7 @@ In `Application.view`, pass the composed tree to `f.show_actions<NoteAction>(mov
 
 Use direct drawing for custom artwork, plots or dense surfaces. All layers share the frame clock and reduced motion preference.
 
-This guide targets SaltyUI 0.5.0 with BLOOD 0.0.27. Start with the [photo counter](../tests/consumer/starter.blood.in) or [upgrade an existing app](migration.md#working-with-050).
+This guide targets SaltyUI 0.5.1 with BLOOD 0.0.30. Start with the [photo counter](../tests/consumer/starter.blood.in) or [upgrade an existing app](migration.md#working-with-051).
 
 For a modal or edge drawer, see [popovers, dialogs and drawers](pickers.md#popovers-dialogs-and-drawers). For an inline disclosure, use `.expanded(open)` on its button and keep `details.named("details").shown(open)` in the row or column. The button reports the expanded or collapsed state immediately. Closing removes the drawer controls from input while the size, gap and paint animate together. Use `.shown(open,.{ x: 16.0,restore: "toggle" })` for a horizontal offset and focus return to a named sibling. Use `restore_id` for a window-wide `.identified(...)` trigger in another group. Set `timed: true` to follow the theme’s enter and exit durations. See [drawer motion](motion.md#open-a-drawer) and the `print_row` starter recipe.
 
@@ -251,7 +251,7 @@ Build [Reading preferences](../examples/preferences.blood), the [Vesper library]
 .\build.ps1 -Demos preferences,library,console
 ~~~
 
-On Windows or little-endian Linux, install BLOOD 0.0.27, LLVM, Python 3.10+ and FFmpeg. Replay a named action across three window sizes and check a moving control.
+On Windows or little-endian Linux, install BLOOD 0.0.30, LLVM, Python 3.10+ and FFmpeg. Replay a named action across three window sizes and check a moving control.
 
 ~~~powershell
 python -B tools/premium/offscreen.py --app examples/library.blood --factory 'Library {}' --scene queue --sizes 360x800 768x585 1120x800 --times-ms 0 18 65 180 550 --tap 18 queue
@@ -268,7 +268,7 @@ Open `build/offscreen/reveal-280x80-strip.png` alongside its JSON report. Compar
 
 Use the [quick performance checks](quick-perf.md) for allocation counts, scheduling, motion and list scaling. The [inspection benchmark](inspection-cost.md) measures recording and snapshot capture separately.
 
-Run from the checkout root with BLOOD 0.0.27 and LLVM on PATH.
+Run from the checkout root with BLOOD 0.0.30 and LLVM on PATH.
 
 ~~~powershell
 blood test tests/element_controls_tests.blood tests/authoring_tests.blood tests/binding_tests.blood tests/flow_tests.blood tests/services/button_content_tests.blood tests/edits_tests.blood examples/console.blood examples/library.blood

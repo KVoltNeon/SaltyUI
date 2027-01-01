@@ -3,19 +3,19 @@
   SaltyUI
 </h1>
 
-**SaltyUI 0.5.0** · [Release notes](docs/notes-0.5.0.md) · [Managed motion](docs/motion.md) · [Controls](src/controls.blood) · [Searchable picker](docs/pickers.md)
+**SaltyUI 0.5.1** · [Release notes](docs/notes-0.5.1.md) · [Managed motion](docs/motion.md) · [Controls](src/controls.blood) · [Searchable picker](docs/pickers.md)
 
 This experimental release includes a partial port of Rune to BLOOD. Check the [capability matrix](docs/engineering/rune-parity.md) for tested behavior and remaining differences before relying on a feature.
 
 [App authoring](docs/authoring.md) · [Migration](docs/migration.md) · [Buttons and icons](docs/controls.md) · [Flow and typography](docs/flow.md) · [Bounded edits](docs/edits.md)
 
-Build a screen as one `El` tree. The [starter](tests/consumer/starter.blood.in) combines custom artwork, buttons, a switch and a picker. See [Preferences](examples/preferences.blood) for forms and [Library](examples/library.blood) for custom buttons and drawers. [Migrating from 0.4.0](docs/migration.md#working-with-050)
+Build a screen as one `El` tree. The [starter](tests/consumer/starter.blood.in) combines custom artwork, buttons, a switch and a picker. See [Preferences](examples/preferences.blood) for forms and [Library](examples/library.blood) for custom buttons and drawers. [Migrating from 0.4.0](docs/migration.md#working-with-051)
 
 <p align="center">
   <a href="examples/gallery.blood"><img src="https://raw.githubusercontent.com/KVoltNeon/SaltyUI/e63c26fa74bf858551b63367bb15ed945164a903/docs/screens/030/release/gallery-1280-light.png" width="900" alt="Gallery with appearance controls, a preset editor, adjustable spring preview and component search"></a>
 </p>
 
-Build this branch with BLOOD 0.0.27. Run Gallery to reverse a spring, try the compact dark theme, or filter 10,000 samples. Atlas now expands thumbnails into reversible previews and searches by title or location.
+Build this branch with BLOOD 0.0.30. Run Gallery to reverse a spring, try the compact dark theme, or filter 10,000 samples. Atlas now expands thumbnails into reversible previews and searches by title or location.
 
 <p align="center">
   Build native desktop apps in <a href="https://blood-lang.org/">BLOOD</a>.<br>
@@ -23,9 +23,9 @@ Build this branch with BLOOD 0.0.27. Run Gallery to reverse a spring, try the co
 </p>
 
 <p align="center">
-  <strong><a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.5.0/SaltyUI-v0.5.0.zip">Download SaltyUI 0.5.0</a></strong> &nbsp; · &nbsp;
+  <strong><a href="https://github.com/KVoltNeon/SaltyUI/releases/download/v0.5.1/SaltyUI-v0.5.1.zip">Download SaltyUI 0.5.1</a></strong> &nbsp; · &nbsp;
   <a href="docs/api.md">API guide</a> &nbsp; · &nbsp;
-  <a href="https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.5.0">v0.5.0</a>
+  <a href="https://github.com/KVoltNeon/SaltyUI/releases/tag/v0.5.1">v0.5.1</a>
 </p>
 
 <p align="center">
@@ -60,7 +60,7 @@ Both recordings show real Windows clients. Motion plays one nine-second cycle at
 
 ## Try it
 
-The [complete ZIP](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.5.0/SaltyUI-v0.5.0.zip) includes the framework, drawing and image APIs, editable app, tests, documentation and 12 Windows demos.
+The [complete ZIP](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.5.1/SaltyUI-v0.5.1.zip) includes the framework, drawing and image APIs, editable app, tests, documentation and 12 Windows demos.
 
 **Windows x64** · Extract the ZIP, open `Windows` and run `gallery.exe`, `prism.exe`, `motion.exe` or `atlas.exe`. Keep the assets folder beside the executables. These builds are unsigned and may need the [Visual C++ runtime](docs/toolchain.md). Press Ctrl+Shift+I to inspect controls, hit targets and drawing counts.
 
@@ -80,7 +80,7 @@ The ZIP includes these four apps. Build them from source with `.\build.ps1 -Demo
 
 ## Start an app
 
-Open `App` in the [extracted download](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.5.0/SaltyUI-v0.5.0.zip). With BLOOD 0.0.27 and your [platform tools](#build-from-source) installed, run these commands there.
+Open `App` in the [extracted download](https://github.com/KVoltNeon/SaltyUI/releases/download/v0.5.1/SaltyUI-v0.5.1.zip). With BLOOD 0.0.30 and your [platform tools](#build-from-source) installed, run these commands there.
 
 ~~~sh
 blood run salty.blood -- offline
@@ -108,7 +108,7 @@ The [photo counter](tests/consumer/starter.blood.in) exposes the icon and changi
 
 ## Build from source
 
-Use BLOOD 0.0.27 and the native toolchain for your platform, both for this checkout and for `Framework` in the v0.5.0 ZIP. GitHub's language breakdown currently omits `.blood` files.
+Use BLOOD 0.0.30 and the native toolchain for your platform, both for this checkout and for `Framework` in the v0.5.1 ZIP. GitHub's language breakdown currently omits `.blood` files.
 
 | Source | What runs there |
 | --- | --- |

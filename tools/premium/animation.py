@@ -101,7 +101,7 @@ def trace(name, reduced, executable, refresh, stage):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--blood", type=Path, default=REF/"blood-0.0.27/bin/blood.exe")
+    parser.add_argument("--blood", type=Path, default=REF/"blood-0.0.30/bin/blood.exe")
     parser.add_argument("--output", type=Path, default=ROOT/"build/animation.json")
     args = parser.parse_args()
     env = child_env(cpu="x86-64")

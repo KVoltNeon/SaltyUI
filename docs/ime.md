@@ -2,7 +2,7 @@
 
 ## Editor replay
 
-For a headless check of the [plain-text field](form-field.md), run `blood test tests/document_tests.blood tests/text_area_tests.blood tests/render/caret_tests.blood tests/picker_tests.blood tests/binding_tests.blood --engine native` with BLOOD 0.0.27. The Linux run uses simulated composition events and measured text.
+For a headless check of the [plain-text field](form-field.md), run `blood test tests/document_tests.blood tests/text_area_tests.blood tests/render/caret_tests.blood tests/picker_tests.blood tests/binding_tests.blood --engine native` with BLOOD 0.0.30. The Linux run uses simulated composition events and measured text.
 
 Plain fields keep tabs in pasted and committed text. A single-line field drops leading and trailing runs of CR, LF, U+2028 and U+2029. An interior run becomes one space unless it touches an ASCII space. This follows [Rune's plain input sanitization](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-edit/src/replace.rs#L210-L280). Text areas preserve lone CR and normalize CRLF to LF. Two differences remain. Both editors drop NUL because the native accessibility string table reserves it as a terminator. Text areas still convert Unicode line and paragraph separators to LF.
 
@@ -112,7 +112,7 @@ Run the following from the repository root on an interactive Windows desktop.
 & .\tests\services\ime.ps1
 ~~~
 
-The [PowerShell runner](../tests/services/ime.ps1) prints the configured languages and input methods, stages the current library and native sources in a temporary directory and builds a short-lived [BLOOD application](../tests/services/ime.blood.in). Pass `-Blood` to select an installed BLOOD 0.0.27 executable. The [test-only Windows bridge](../tests/services/ime_win.cpp.in) checks the class, thread and process owning the test window before sending an allowlisted message or reading the input context. It uses no system-wide input simulation, keyboard layout changes or clipboard operations.
+The [PowerShell runner](../tests/services/ime.ps1) prints the configured languages and input methods, stages the current library and native sources in a temporary directory and builds a short-lived [BLOOD application](../tests/services/ime.blood.in). Pass `-Blood` to select an installed BLOOD 0.0.30 executable. The [test-only Windows bridge](../tests/services/ime_win.cpp.in) checks the class, thread and process owning the test window before sending an allowlisted message or reading the input context. It uses no system-wide input simulation, keyboard layout changes or clipboard operations.
 
 ## What the probe observes
 

@@ -4,7 +4,7 @@ Sona is a desktop listening room with 72 fictional tracks on 12 releases. Its cl
 
 ## Run on Windows
 
-Use [BLOOD 0.0.27](toolchain.md) and run the following commands in the repository root. Keep the working directory writable. Sona reads `assets/sona/` and saves `sona-session.json` in the working directory on normal exit. Use a fresh copy of the distribution for a clean comparison.
+Use [BLOOD 0.0.30](toolchain.md) and run the following commands in the repository root. Keep the working directory writable. Sona reads `assets/sona/` and saves `sona-session.json` in the working directory on normal exit. Use a fresh copy of the distribution for a clean comparison.
 
 ```powershell
 blood build salty.sona.main --release -o build/sona.exe

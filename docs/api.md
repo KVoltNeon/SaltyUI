@@ -8,7 +8,7 @@ Text operations borrow UTF-8 for the call. An ordinary numeric weight retains th
 
 ## Start an application
 
-Implement `salty.Application`. Its two methods are pure with respect to the host. The caller supplies native providers at the entry point. BLOOD 0.0.27 requires trait methods to be pure, so every host operation requested by a view travels through a typed command.
+Implement `salty.Application`. Its two methods are pure with respect to the host. The caller supplies native providers at the entry point. BLOOD 0.0.30 requires trait methods to be pure, so every host operation requested by a view travels through a typed command.
 
 ~~~blood
 namespace desk

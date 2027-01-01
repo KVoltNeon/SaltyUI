@@ -12,7 +12,7 @@ import upgrade
 
 class UpgradeChecks(unittest.TestCase):
     def setUp(self):
-        scratch = ROOT / "build/upgrade-030"
+        scratch = ROOT / "build/upgrade-051"
         scratch.mkdir(parents=True, exist_ok=True)
         temporary = tempfile.TemporaryDirectory(dir=scratch)
         self.addCleanup(temporary.cleanup)
@@ -22,6 +22,20 @@ class UpgradeChecks(unittest.TestCase):
         self.digest = sha256(self.tar.read_bytes()).hexdigest()
         self.line = f"{self.digest}  {self.tar.name}\n"
         self.mirror = self.root / "mirror"
+
+    def test_migrate_only_the_historical_workspace_pin(self):
+        workspace = self.root / "workspace.blood"
+        template = b'Workspace {\r\n    members: ["salty", "desk"]\r\n    toolchain: "%s"\r\n}\r\n'
+        for old in upgrade.BASELINES:
+            with self.subTest(old=old):
+                workspace.write_bytes(template % upgrade.TOOLCHAINS[old].encode())
+                self.assertEqual(upgrade.migrate_workspace(workspace, old), template % b"0.0.30")
+                self.assertEqual(workspace.read_bytes(), template % b"0.0.30")
+        for invalid in (template % b"0.0.26", (template % b"0.0.27") * 2):
+            workspace.write_bytes(invalid)
+            with self.assertRaisesRegex(RuntimeError, "Unexpected starter toolchain"):
+                upgrade.migrate_workspace(workspace, "v0.5.0")
+            self.assertEqual(workspace.read_bytes(), invalid)
 
     def test_wrong_pin_or_ambiguous_manifest_never_stages(self):
         wrong = "0" * 64

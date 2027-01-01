@@ -8,7 +8,7 @@ The outlined Previous and Next triangles keep distinct hollow centers and separa
 
 ## Reproduce the pair
 
-Run from the repository root with BLOOD 0.0.27, LLVM and FFmpeg on PATH. The [offscreen driver](../tools/premium/offscreen.py) used Windows 11 x64, software Direct2D, a WIC bitmap and 1 DIP per pixel.
+Run from the repository root with BLOOD 0.0.30, LLVM and FFmpeg on PATH. The [offscreen driver](../tools/premium/offscreen.py) used Windows 11 x64, software Direct2D, a WIC bitmap and 1 DIP per pixel.
 
 ```powershell
 python -B tools/premium/offscreen.py --app examples/library.blood --factory 'Library {}' --width 1120 --height 800 --scene icons --times-ms 0 16 600 --click 16 271 728

@@ -4,7 +4,7 @@
 
 ## Commands
 
-Run from the repository root with Python 3.11+ and [BLOOD 0.0.27](toolchain.md). It resolves the compiler using `--blood`, `SALTY_BLOOD`, the pinned sibling install, then `PATH`. It clears `BLOOD_DB` in the child environment. On Windows it prepends `%ProgramFiles%\LLVM\bin` when it finds `clang.exe` there.
+Run from the repository root with Python 3.11+ and [BLOOD 0.0.30](toolchain.md). It resolves the compiler using `--blood`, `SALTY_BLOOD`, the pinned sibling install, then `PATH`. It clears `BLOOD_DB` in the child environment. On Windows it prepends `%ProgramFiles%\LLVM\bin` when it finds `clang.exe` there.
 
 ~~~powershell
 # Dry-run preview of steps, exact commands, and selected inputs:

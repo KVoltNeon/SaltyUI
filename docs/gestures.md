@@ -66,4 +66,4 @@ Keep the release position and velocity fixed and pass elapsed seconds on every f
 
 ## Scope and reference
 
-The [gesture tests](../tests/gesture_tests.blood) use BLOOD 0.0.27. Compare [Rune gesture.rs](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-motion/src/gesture.rs) and [curve.rs](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-motion/src/curve.rs), MIT, copyright 2026 Anomaly. These helpers operate on one two-axis pointer and scalar coasts. They leave pointer routing, cancellation and frame scheduling to the caller.
+The [gesture tests](../tests/gesture_tests.blood) use BLOOD 0.0.30. Compare [Rune gesture.rs](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-motion/src/gesture.rs) and [curve.rs](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/crates/rune-motion/src/curve.rs), MIT, copyright 2026 Anomaly. These helpers operate on one two-axis pointer and scalar coasts. They leave pointer routing, cancellation and frame scheduling to the caller.

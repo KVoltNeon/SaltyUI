@@ -4,6 +4,20 @@ Start with one model and one deterministic event trace. Port the model and inter
 
 See the [app authoring guide](authoring.md) and [starter and upgrades](updates.md).
 
+## Working with 0.5.1
+
+Install [BLOOD 0.0.30](toolchain.md#upgrading-a-workspace). Commit the current workspace and lock. Set `toolchain: "0.0.30"` in the root `workspace.blood`, then test the existing app before updating SaltyUI. The updater leaves that field alone. On macOS ARM64 use Apple Clang 17 or later. On Linux ARM64 use Clang 18 or later.
+
+~~~sh
+blood check
+blood test
+blood run salty.blood -- update v0.5.1
+blood check
+blood test
+~~~
+
+Review `git diff -- workspace.blood salty.lock`, rebuild and test the app. If it uses custom previews, check the Close button and return focus with both keyboard and pointer. [Updates and rollback](updates.md#upgrade-and-roll-back) explains how to restore the library. Restore the old workspace pin and compiler too when reproducing an older build.
+
 ## Working with 0.5.0
 
 [Upgrade the workspace to BLOOD 0.0.27](toolchain.md#upgrading-a-workspace) and test the existing app. To upgrade, run `blood run salty.blood -- update v0.5.0`, review `salty.lock`, then run `blood check`, `blood test` and rebuild. To try a checkout without changing the lock, use `blood run salty.blood -- local /path/to/SaltyUI`. Use `blood run salty.blood -- offline` to return to your cached release. See [upgrade and rollback](updates.md#upgrade-and-roll-back).

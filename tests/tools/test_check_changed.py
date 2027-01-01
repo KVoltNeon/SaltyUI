@@ -859,6 +859,11 @@ class CheckChangedGitAndExecutionTests(unittest.TestCase):
         self.assertIn(output, log.getvalue())
         self.assertIn("unmarked_copy", cc._brief_failure("blood-lint", advice.splitlines()))
         self.assertIn("unmarked_copy", cc._brief_failure("blood-check", output.splitlines()))
+        warnings = "".join(warning.replace(":21:", f":{n}:") for n in range(21, 34))
+        brief = cc._brief_failure("blood-lint", (advice * 8 + warnings + advice * 8).splitlines())
+        self.assertIn(warnings, brief)
+        self.assertIn("lint advice (16 lines)", brief)
+        self.assertIn("...", cc._brief_failure("blood-lint", (warnings * 4).splitlines()))
 
     def test_isolated_builds_overlap_but_gui_and_workspace_have_exclusive_access(self) -> None:
         barrier = Barrier(2, timeout=5)

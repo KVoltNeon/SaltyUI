@@ -1,6 +1,6 @@
 # Lights on the web
 
-From the repository root, put BLOOD 0.0.27 and LLVM's `wasm-ld` on PATH.
+From the repository root, put BLOOD 0.0.30 and LLVM's `wasm-ld` on PATH.
 Use Node.js 22 or newer. No packages need installing.
 
 ```sh
@@ -22,7 +22,7 @@ The build copies the framework and [native example](../examples/hello.blood) int
 a temporary package. It appends [a BLOOD export](bridge.blood.in) to the example file
 so the private `Lights` type remains private. The freestanding target uses
 `--target wasm32-unknown-unknown --emit cdylib` and produces `out/lights.wasm`.
-The [BLOOD FFI guide](https://github.com/anomalyco/blood/blob/635fdfc3b31d20361847ba01d5da6d3fd8193937/docs/guide/ffi.md#L57)
+The [BLOOD FFI guide](https://github.com/anomalyco/blood/blob/c28f09053cb2fdabfd3bd6ee6aa8222ad3614309/docs/guide/ffi.md#L57)
 documents this ABI.
 
 The browser supplies pointer, keyboard, focus and activation packets. The returned

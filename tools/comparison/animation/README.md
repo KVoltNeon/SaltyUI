@@ -4,7 +4,7 @@
 
 ## Run outside the framework build
 
-Use the clean [locked sources](../../../upstream.lock.json) at ../SaltyUI-references/rune and ../SaltyUI-references/gpui. Install the upstream Rust toolchains and the BLOOD 0.0.27 native prerequisites. With the BLOOD and LLVM binaries on PATH, run from the repository root.
+Use the clean [locked sources](../../../upstream.lock.json) at ../SaltyUI-references/rune and ../SaltyUI-references/gpui. Install the upstream Rust toolchains and the BLOOD 0.0.30 native prerequisites. With the BLOOD and LLVM binaries on PATH, run from the repository root.
 
 ~~~powershell
 python -B tools/comparison/animation/compare.py
@@ -12,7 +12,7 @@ python -B tools/comparison/animation/compare.py
 
 The [runner](compare.py) rejects dirty or unpinned checkouts. It builds a temporary standalone BLOOD application and Rune libraries in a sibling scratch folder. It stages one GPUI integration test exclusively in the external checkout, runs Cargo with its upstream lockfile and headless test support, then removes the unchanged test source. Rust is only needed for this optional comparison. There is no Rust step in SaltyUI's build or release package.
 
-The default command checks the recorded host, compilers, matching observations and known differences. The 0.0.27 driver will report a compiler mismatch against the retained 0.0.25 evidence. Use --write only to record a new run after reviewing host and input changes. The Windows 11 x64 build 26200 run used BLOOD 0.0.25, Rune's rustc 1.99.1 and GPUI's rustc 1.100.0. Both references ran without a physical display or native application window. Times are injected.
+The default command checks the recorded host, compilers, matching observations and known differences. The 0.0.30 driver will report a compiler mismatch against the retained 0.0.25 evidence. Use --write only to record a new run after reviewing host and input changes. The Windows 11 x64 build 26200 run used BLOOD 0.0.25, Rune's rustc 1.99.1 and GPUI's rustc 1.100.0. Both references ran without a physical display or native application window. Times are injected.
 
 ## Rune
 
@@ -39,7 +39,7 @@ All ten poses matched within 0.0001. Eight of ten combined pose and scheduling r
 
 ## BloodUI clock
 
-Run `python -B tools/comparison/animation/bloodui.py` with BLOOD 0.0.27 on PATH and a clean checkout of [BloodUI at 8e129c5](https://github.com/Mail-0/BloodUI/blob/8e129c536e8def87f799469c1e4cc00bcd188736/animation.blood) in ../SaltyUI-references/BloodUI. The [driver](bloodui.py) builds one release executable in a temporary sibling workspace. It compiles the unmodified BloodUI animation source, SaltyUI motion and timeline sources and a [shared fixture](bloodui.blood.in). No Cargo, Rust, native UI or additional packages are needed.
+Run `python -B tools/comparison/animation/bloodui.py` with BLOOD 0.0.30 on PATH and a clean checkout of [BloodUI at 8e129c5](https://github.com/Mail-0/BloodUI/blob/8e129c536e8def87f799469c1e4cc00bcd188736/animation.blood) in ../SaltyUI-references/BloodUI. The [driver](bloodui.py) builds one release executable in a temporary sibling workspace. It compiles the unmodified BloodUI animation source, SaltyUI motion and timeline sources and a [shared fixture](bloodui.blood.in). No Cargo, Rust, native UI or additional packages are needed.
 
 On Windows 11 x64 build 26200, BLOOD 0.0.25 (#02fef4fd) produced identical progress and completion flags on **46 of 48 samples**. A start at 40 ms and a 200 ms traversal gave these results on both implementations.
 

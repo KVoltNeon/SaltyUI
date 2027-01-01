@@ -17,7 +17,7 @@ try {
     if (!$Blood) { $Blood = & .\tools\toolchain\install.ps1 }
     $compiler = (Get-Command $Blood -CommandType Application).Source
     $version = & $compiler --version
-    if ($LASTEXITCODE -or $version -notmatch '^blood 0\.0\.27\b') { throw "Expected BLOOD 0.0.27. Found $version" }
+    if ($LASTEXITCODE -or $version -notmatch '^blood 0\.0\.30\b') { throw "Expected BLOOD 0.0.30. Found $version" }
     $llvm = Join-Path $env:ProgramFiles 'LLVM\bin'
     if (Test-Path -LiteralPath (Join-Path $llvm 'clang.exe')) { $env:Path = "$llvm;$env:Path" }
     Write-Host $version

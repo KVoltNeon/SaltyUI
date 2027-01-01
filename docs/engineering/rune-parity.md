@@ -1,4 +1,4 @@
-# Rune capability matrix for 0.5.0
+# Rune capability matrix for 0.5.1
 
 [R]: https://github.com/anomalyco/rune/tree/4db55851f18452a370df9d319540199819501983
 [C]: https://github.com/anomalyco/rune/tree/4db55851f18452a370df9d319540199819501983/crates
@@ -27,7 +27,7 @@ Use `--focus` for up to three matching capability names or modules, their gaps a
 
 The [checker](../../tools/inventory/rune_study.py) reads Git objects at the pin from the sibling `SaltyUI-references/rune-study` checkout or `--rune PATH`. It checks links to local files, all 155 nested Cargo manifests, and 316 source families derived from 10,923 [Kit and Headless entries](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/docs/kit-api-index.md) and 2,140 [builder and runtime entries](https://github.com/anomalyco/rune/blob/4db55851f18452a370df9d319540199819501983/docs/api-index.md). These include re-exports, related members and feature-gated declarations. Source grouping cannot establish reachability, macro expansion, complete behavior or a percentage of equivalence. New gaps can exist within any group.
 
-Run BLOOD 0.0.27 with `blood test <linked test file>` from the checkout. For probes and packages use [validation](../validation.md#local-050-checks). A linked example identifies a caller only. The [Linux comparisons](authoring-0.5.0.md#rune-control-comparison) document actual 1× frame samples, inputs, error metric and limits. Windows, macOS and assistive device behavior need separate runs on the working version.
+Run BLOOD 0.0.30 with `blood test <linked test file>` from the checkout. For probes and packages use [validation](../validation.md#running-checks-after-an-edit). A linked example identifies a caller only. The [Linux comparisons](authoring-0.5.0.md#rune-control-comparison) document actual 1× frame samples, inputs, error metric and limits. Windows, macOS and assistive device behavior need separate runs on the working version.
 
 For each control replay identical content, dimensions, font bytes, locale, scale, assets and timestamps. Cover compact, normal and wide layouts in dark and light. Record pixels, bounds, baseline, clipping, focus, accessible name, role, value and actions at rest, hover, press, commit, interruption, dismissal, disabled and reduced motion where applicable. A passing isolated test cannot close a row. Retain paired captures and event traces separately from their original baselines. Record the environment, command, exact passing scope and independent review before marking a contract verified.
 

@@ -97,7 +97,7 @@ def main():
         parser.error("Choose from " + ", ".join(CASES))
     blood = shutil.which(args.blood)
     if not blood:
-        parser.error("Use BLOOD 0.0.27 on PATH or specify --blood")
+        parser.error("Use BLOOD 0.0.30 on PATH or specify --blood")
     if os.name == "nt" and not shutil.which("llvm-objcopy"):
         parser.error("Windows builds require llvm-objcopy on PATH")
     if os.name != "nt" and not (sys.platform == "linux" and sys.byteorder == "little"):

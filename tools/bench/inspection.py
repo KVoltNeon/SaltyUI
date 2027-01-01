@@ -38,13 +38,13 @@ def measure(directory, compiler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--blood", default="blood", help="path to BLOOD 0.0.27")
+    parser.add_argument("--blood", default="blood", help="path to BLOOD 0.0.30")
     args = parser.parse_args()
     compiler = shutil.which(args.blood)
     if not compiler:
-        parser.error("Pass --blood with the path to BLOOD 0.0.27")
+        parser.error("Pass --blood with the path to BLOOD 0.0.30")
     version = subprocess.check_output([compiler, "--version"], text=True).strip()
-    if not version.startswith("blood 0.0.27 "):
+    if not version.startswith("blood 0.0.30 "):
         parser.error(version)
     (ROOT/"build").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT/"build", prefix="inspection-") as tmp:

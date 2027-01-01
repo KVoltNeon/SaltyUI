@@ -4,11 +4,11 @@ The [report](../../../benchmarks/rune-motion.json) records 114 scalar samples fr
 
 ## Reproduce
 
-Use Python 3.10 or newer, Git, Rust 1.99.1 and BLOOD 0.0.27 with its native build prerequisites. Keep the clean Rune checkout outside SaltyUI at the [locked revision](../../../upstream.lock.json). From the repository root run the following on Windows.
+Use Python 3.10 or newer, Git, Rust 1.99.1 and BLOOD 0.0.30 with its native build prerequisites. Keep the clean Rune checkout outside SaltyUI at the [locked revision](../../../upstream.lock.json). From the repository root run the following on Windows.
 
 ```powershell
 $env:Path = "C:\Program Files\LLVM\bin;$env:Path"
-$env:BLOOD = (Resolve-Path ..\SaltyUI-references\blood-0.0.27\bin\blood.exe).Path
+$env:BLOOD = (Resolve-Path ..\SaltyUI-references\blood-0.0.30\bin\blood.exe).Path
 python tools/comparison/rune/compare.py --rune ..\SaltyUI-references\rune
 ```
 
@@ -16,7 +16,7 @@ The [driver](compare.py) invokes rustc directly on upstream rune-alloc and rune-
 
 The default invocation checks tolerances, source pins and the generated tests. On a matching operating system and compiler pair it also checks the recorded report exactly. Pass `--write` after investigating a change to refresh the report and [golden tests](../../../tests/rune_parity_tests.blood) from the same run. Ordinary BLOOD tests use those checked-in reference samples without Rust, Cargo or a Rune checkout.
 
-## Study pin for 0.5.0
+## Study pin for 0.5.1
 
 Run `python -B tools/comparison/rune/compare.py --study` with the pinned compilers on PATH. This extracts only the committed Rust toolchain file and two source directories from `../SaltyUI-references/rune-study` at [4db55851](https://github.com/anomalyco/rune/tree/4db55851f18452a370df9d319540199819501983/crates/rune-motion). Use `--rune PATH` for another checkout containing that commit. The fixture, sample times and tolerances stay the same. The command reports differences from the recorded 51fd90cb reference separately from errors against BLOOD. It cannot be combined with `--write`.
 

@@ -12,7 +12,7 @@ The goal for SaltyUI is a full 1:1 port of [pinned Rune](upstream.lock.json) to 
 
 ## Implementation and checks
 
-- Use [BLOOD 0.0.27](docs/toolchain.md) for behavior. Use `./blood.sh` on Linux and macOS for the 2 GiB cache threshold. Limit native code to OS and graphics calls with [explicit ABI and ownership](docs/api.md).
+- Use [BLOOD 0.0.30](docs/toolchain.md) for behavior. Use `./blood.sh` on Linux and macOS for the 2 GiB cache threshold. Limit native code to OS and graphics calls with [explicit ABI and ownership](docs/api.md).
 - Start UI with El. Reuse layout, input, accessibility and motion. Preserve View compatibility and use Frame for custom drawing. Keep one-offs in the app and examples consumer-independent. Require a concrete gap for new APIs or dependencies. Check costs in framework and app. Avoid aliases and duplicate paths.
 - Remove obsolete private code after checking callers, packaged starters and platform builds. Local usage cannot establish public API obsolescence. Preserve compatibility tests. Update existing tests and guides. Summarize substantial additions and removals.
 - Use `python -B tools/check_changed.py --plan --brief` and `--run --brief` during iteration. Before claiming a milestone run [full validation](docs/validation.md) and affected example builds. Run Windows GUI checks serially on unobstructed DISPLAY2 at 96 DPI, verify placement and leave user settings unchanged.

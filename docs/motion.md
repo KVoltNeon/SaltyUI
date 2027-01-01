@@ -22,7 +22,7 @@ let _ = f.show_actions<PrintAction>(salty.row().gap(12.0).child(move trigger).ch
 - The drawer accepts input, Tab and accessible actions once open. Closing drops them immediately. Set `restore` to the name of a trigger in the same parent scope to return focus when a drawer control held it. During motion, the drawer reserves its moving clip against earlier pointer targets. Later overlays still work. Use a modal to exclude background keyboard actions.
 - Keep the name, role, binding and parent scope stable. The closing content comes from the current declaration. Removing the layer or a parent drops it immediately. A fully closed layer keeps its own name, occupies zero space and releases its child targets and motion. Use [page replacement](#page-changes) when a revision should dissolve from a retained picture.
 
-The [controlled tests](../tests/element_presence_tests.blood) exercise interrupted entry, pointer barriers, focus restoration, adjacent drawers, resizing, rollback and large live exits. Run `blood test tests/element_presence_tests.blood --engine vm` with BLOOD 0.0.27. These tests inspect layout and display commands. Host rendering and screen readers need separate checks.
+The [controlled tests](../tests/element_presence_tests.blood) exercise interrupted entry, pointer barriers, focus restoration, adjacent drawers, resizing, rollback and large live exits. Run `blood test tests/element_presence_tests.blood --engine vm` with BLOOD 0.0.30. These tests inspect layout and display commands. Host rendering and screen readers need separate checks.
 
 For a single line under a button, delay its fade until the row has room for the text. Give the line a stable name. This example reserves 40 DIPs for a centered 20-DIP caption. The offset keeps the caption centered as the opening grows. Test the threshold against your own type and focus ring.
 
@@ -60,7 +60,7 @@ By default `salty.page(id,revision,move body)` transfers ownership immediately, 
 
 With `.clip().radius(50.0).guarded()`, the descendant element's target must share some area with the combined rounded clips. Two circles that only touch leave no visible area, so the child loses its action, semantic entry and Tab stop. Partly visible actions keep their generous rectangular hits. This check applies to a `control(...)` layer as a whole. Keep individual actions inside an embedded View within visible bounds. The check uses layout geometry and ignores artwork transforms.
 
-The [controlled tests](../tests/element_motion_tests.blood) check display commands, bounds, dispatch, clipping, reversal, interrupted pages and wrapping. Run `blood test tests/element_motion_tests.blood` with BLOOD 0.0.27. These are window-free tests. Live renderer cadence, raster edges and assistive technology sessions need separate verification.
+The [controlled tests](../tests/element_motion_tests.blood) check display commands, bounds, dispatch, clipping, reversal, interrupted pages and wrapping. Run `blood test tests/element_motion_tests.blood` with BLOOD 0.0.30. These are window-free tests. Live renderer cadence, raster edges and assistive technology sessions need separate verification.
 
 ### Keep a toggle readable
 

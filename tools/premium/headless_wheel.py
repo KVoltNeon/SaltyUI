@@ -102,9 +102,9 @@ def main():
     args = parser.parse_args()
     compiler = shutil.which(args.blood)
     if not compiler or args.rounds < 1:
-        parser.error("Select BLOOD 0.0.27 and a positive round count")
+        parser.error("Select BLOOD 0.0.30 and a positive round count")
     version = subprocess.check_output([compiler, "--version"], text=True).strip()
-    if not version.startswith("blood 0.0.27 "):
+    if not version.startswith("blood 0.0.30 "):
         parser.error(version)
     old = REF/"salty-020"
     tag = subprocess.check_output(["git","rev-parse","v0.2.0^{commit}"], cwd=ROOT, text=True).strip()

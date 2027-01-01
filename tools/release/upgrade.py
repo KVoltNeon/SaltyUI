@@ -21,6 +21,8 @@ from compiler_env import child_env
 
 # Published runtime and starter SHA-256 pairs, independent of the download route.
 BASELINES = {
+    "v0.5.0": ("3d25e06c1b02923cca61e422ef2f10d36859f6ccbaf6583c4acae997483e8cf5",
+               "e6d3d8315ba4e9db72c4b35fcd115f03939759d7a4290eb9302b032b6255abaf"),
     "v0.4.0": ("349b2b809133f44dc50dd4a88767508cefdf038dc0b94ad81fabba6e13e420f7",
                "a1a3f1d3a23e2f94526ae05f06ffdb0bcd09d9fdd71af3e4e6dfd92f85c7efa8"),
     "v0.3.0": ("bdc7e1e3dcd83b9e5a6ac9e1a8e5ce1d06e2b3c626a8b9a98bd095d8f029b249",
@@ -28,7 +30,9 @@ BASELINES = {
     "v0.2.0": ("bcd44ae712d423aa05168259ecbea20dc69470378a9d6c75ca539ed4ab5d2446",
                "906298075327581edffa59b48121f2f608eddc67551d79558a50fbad363ab1a2"),
 }
-CURRENT = "v0.5.0"
+CURRENT = "v0.5.1"
+COMPLETE_ZIPS = {"v0.5.0", "v0.4.0"}
+TOOLCHAINS = {"v0.5.0": "0.0.27", "v0.4.0": "0.0.26", "v0.3.0": "0.0.25", "v0.2.0": "0.0.25"}
 
 
 def stage_candidate(directory, digest, mirror):
@@ -49,7 +53,7 @@ def stage_candidate(directory, digest, mirror):
 
 def published_starter(root, old):
     starter_sha = BASELINES[old][1]
-    name = f"SaltyUI-{old}.zip" if old == "v0.4.0" else f"SaltyUI-Starter-{old}.zip"
+    name = f"SaltyUI-{old}.zip" if old in COMPLETE_ZIPS else f"SaltyUI-Starter-{old}.zip"
     path = root / name
     subprocess.run(["curl", "-q", "--proto", "=https", "--proto-redir", "=https",
                     "-fsSL", "--max-time", "90", "-o", str(path), f"{BASE}/{old}/{name}"],
@@ -63,10 +67,15 @@ def historical_starter(root, mirror, old):
     old_sha = BASELINES[old][0]
     prior = root / "source"
     archive = root / "tag.zip"
+    extra = ["assets/atlas"] if old in COMPLETE_ZIPS else []
+    if old == "v0.5.0":
+        extra.extend(["assets/Inter.ttc", "assets/sona/Inter-LICENSE.txt", "upstream.lock.json",
+                      "tools/compiler_env.py", "tools/premium/offscreen.py",
+                      "tools/premium/scene.blood.in", "tools/premium/bitmap.cpp.in"])
     subprocess.run(["git", "archive", "--format=zip", "-o", str(archive), old, "--",
                     "tools/release", "tests/consumer", "tools/toolchain/BLOOD-LICENSE",
                     "inventory/rune/LICENSE", "inventory/gpui/notices/LICENSE-APACHE",
-                    *(["assets/atlas"] if old == "v0.4.0" else []),
+                    *extra,
                     "package.blood", "src", "native", "LICENSE", "NOTICE.md"], cwd=package.ROOT, check=True)
     with zipfile.ZipFile(archive) as z:
         z.extractall(prior)
@@ -74,7 +83,17 @@ def historical_starter(root, mirror, old):
                    cwd=prior, check=True)
     old_tar = mirror / old / f"SaltyUI-{old}.tar"
     check(sha256(old_tar.read_bytes()).hexdigest() == old_sha, "Unexpected historical package")
-    return mirror / old / ("App.zip" if old == "v0.4.0" else f"SaltyUI-Starter-{old}.zip")
+    return mirror / old / ("App.zip" if old in COMPLETE_ZIPS else f"SaltyUI-Starter-{old}.zip")
+
+
+def migrate_workspace(workspace, old):
+    """Change only the compiler pin in the scratch client."""
+    original = workspace.read_bytes()
+    old_pin = f'toolchain: "{TOOLCHAINS[old]}"'.encode()
+    check(original.count(b"toolchain:") == 1 and old_pin in original, "Unexpected starter toolchain")
+    migrated = original.replace(old_pin, b'toolchain: "0.0.30"')
+    workspace.write_bytes(migrated)
+    return migrated
 
 
 def verify_install(work, version, digest):
@@ -95,11 +114,11 @@ def verify_install(work, version, digest):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--from-version", choices=BASELINES, default="v0.4.0")
+    parser.add_argument("--from-version", choices=BASELINES, default="v0.5.0")
     source = parser.add_mutually_exclusive_group()
-    source.add_argument("--candidate", type=Path, metavar="DIR", help="Local v0.5.0 distribution")
+    source.add_argument("--candidate", type=Path, metavar="DIR", help=f"Local {CURRENT} distribution")
     source.add_argument("--published", action="store_true", help="Test both public release downloads")
-    parser.add_argument("--sha256", metavar="HEX", help="Expected v0.5.0 library SHA-256")
+    parser.add_argument("--sha256", metavar="HEX", help=f"Expected {CURRENT} library SHA-256")
     parser.add_argument("--blood", default="blood")
     args = parser.parse_args()
     if (args.candidate is None) != (args.sha256 is None):
@@ -107,7 +126,7 @@ def main():
     old = args.from_version
     old_sha = BASELINES[old][0]
     env = child_env()
-    scratch = package.ROOT / "build/upgrade-050"
+    scratch = package.ROOT / "build/upgrade-051"
     scratch.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="rollback-", dir=scratch) as folder:
         root = Path(folder).resolve()
@@ -132,14 +151,8 @@ def main():
                 work = work / "App"
             else:
                 z.extractall(work)
-        # BLOOD 0.0.27 refuses older checkout pins. Migrate the scratch client
-        # exactly as an existing user would, leaving the release archive intact.
         workspace = work / "workspace.blood"
-        old_workspace = workspace.read_bytes()
-        old_pin = b'toolchain: "0.0.26"' if old == "v0.4.0" else b'toolchain: "0.0.25"'
-        check(old_workspace.count(old_pin) == 1, "Unexpected starter toolchain")
-        migrated = old_workspace.replace(old_pin, b'toolchain: "0.0.27"')
-        workspace.write_bytes(migrated)
+        migrated = migrate_workspace(workspace, old)
         script = work / "salty.blood"
         updater = script.read_bytes()
         text = updater.decode("utf8")

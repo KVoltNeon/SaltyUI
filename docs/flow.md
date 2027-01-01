@@ -49,7 +49,7 @@ Pure `draw_at` and `Tape.run` rely on cached metrics, explicit inputs or estimat
 
 ## Reproduce
 
-Use BLOOD 0.0.27 in this checkout. The tests cover headless metrics, clipped captions, combining characters, emoji, mixed scripts, two densities and palettes, 360, 768 and 1280 DIP widths, doubled button measurements, popup focus and keyboard order.
+Use BLOOD 0.0.30 in this checkout. The tests cover headless metrics, clipped captions, combining characters, emoji, mixed scripts, two densities and palettes, 360, 768 and 1280 DIP widths, doubled button measurements, popup focus and keyboard order.
 
 ```powershell
 blood test tests/flow_tests.blood tests/picker_tests.blood examples/console.blood --engine native --release

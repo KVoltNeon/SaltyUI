@@ -1,4 +1,4 @@
-# SaltyUI 0.5.0
+# SaltyUI 0.5.1
 
 SaltyUI is MIT licensed. See [the notices](Framework/NOTICE.md) for third-party artwork, fonts and libraries.
 
@@ -8,7 +8,7 @@ On Windows x64, open [Windows](Windows/) and double-click gallery.exe or sona.ex
 
 ## Make an app
 
-Open a terminal in [App](App/). Install BLOOD 0.0.27 and the [native development tools](Framework/README.md#build-from-source). Then run
+Open a terminal in [App](App/). Install BLOOD 0.0.30 and the [native development tools](Framework/README.md#build-from-source). Then run
 
 ~~~sh
 blood run salty.blood -- offline

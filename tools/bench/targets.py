@@ -16,7 +16,7 @@ from compiler_env import child_env
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--blood", type=Path, default=REF / "blood-0.0.27/bin/blood.exe")
+    parser.add_argument("--blood", type=Path, default=REF / "blood-0.0.30/bin/blood.exe")
     parser.add_argument("--output", type=Path, default=ROOT / "build/windows-targets.json")
     parser.add_argument("--rounds", type=int, default=5)
     args = parser.parse_args()

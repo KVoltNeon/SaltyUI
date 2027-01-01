@@ -628,7 +628,7 @@ def main():
     parser.add_argument("--max-step", type=float, default=48, help="per-sample limit for each bounds component (DIPs)")
     parser.add_argument("--allow-snap", action="store_true", help="allow an instant state change")
     parser.add_argument("--allow-overshoot", action="store_true", help="allow motion beyond its destination")
-    parser.add_argument("--blood", help="path to BLOOD 0.0.27")
+    parser.add_argument("--blood", help="path to BLOOD 0.0.30")
     args = parser.parse_args()
     if STARTER:
         if not (RUNTIME/"src/app.blood").is_file():
@@ -684,7 +684,7 @@ def main():
         compiler = str(Path(compiler).resolve())
     ffmpeg = shutil.which("ffmpeg")
     if not compiler or not ffmpeg:
-        parser.error("BLOOD 0.0.27 and FFmpeg required")
+        parser.error("BLOOD 0.0.30 and FFmpeg required")
     out = args.out or ROOT/"build/offscreen"
     (ROOT/"build").mkdir(exist_ok=True)
     out.mkdir(exist_ok=True, parents=True)

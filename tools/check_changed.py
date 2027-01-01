@@ -298,7 +298,7 @@ def resolve_blood(root: Path, explicit: str | None = None, is_windows: bool | No
         return env_blood
     win = (os.name == "nt") if is_windows is None else is_windows
     exe = "blood.exe" if win else "blood"
-    sibling = root.parent / "SaltyUI-references" / "blood-0.0.27" / "bin" / exe
+    sibling = root.parent / "SaltyUI-references" / "blood-0.0.30" / "bin" / exe
     if sibling.is_file():
         return str(sibling)
     return which(exe) or which("blood") or (str(sibling) if win else "blood")
@@ -937,6 +937,9 @@ def _brief_failure(name: str, lines: list[str]) -> str:
         if len(diagnostics) < len(lines):
             note = f"\nSee full log for lint advice ({len(lines) - len(diagnostics)} lines)."
             lines = diagnostics
+        # A short warning in the middle can fit even after twelve lines.
+        if len(lines) <= 2000 and sum(map(len, lines)) + len(lines) - 1 + len(note) <= 2000:
+            return "\n".join(lines) + note
     output = "\n".join(lines[:6] + ["..."] + lines[-6:] if len(lines) > 12 else lines)
     if len(output) + len(note) > 2000:
         output = output[:1000] + "\n...\n" + output[-1000 + len(note):]
@@ -1032,7 +1035,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--jobs", type=int, default=3, help="maximum concurrent headless commands (default 3, use 1 for serial logs)")
     parser.add_argument("--all", action="store_true", help="plan or run platform integration checks including bridge builds (Node.js), release and inventory. Windows adds consumer, renderer, input and interactive checks.")
     parser.add_argument("--keep-going", action="store_true", help="continue running remaining checks after a failure (still exits non-zero)")
-    parser.add_argument("--blood", help="explicit path to the BLOOD 0.0.27 executable")
+    parser.add_argument("--blood", help="explicit path to the BLOOD 0.0.30 executable")
     parser.add_argument("--root", type=Path, default=REPO_ROOT, help="repository root directory")
     display = parser.add_mutually_exclusive_group()
     display.add_argument("--json", action="store_true", help="output the plan as JSON")

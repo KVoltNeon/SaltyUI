@@ -162,7 +162,7 @@ class CatalogGenerationTests(unittest.TestCase):
         self.assertEqual(doc["schema"], catalog.SCHEMA_VERSION)
         self.assertEqual(doc["package"], "salty")
         self.assertEqual(doc["version"], version)
-        self.assertEqual(doc["toolchain"], "0.0.27")
+        self.assertEqual(doc["toolchain"], "0.0.30")
         self.assertEqual(doc["runtime_sha256"], sha256(tar).hexdigest())
 
         control_names = [item["name"] for item in doc["controls"]]
@@ -582,7 +582,7 @@ pub fn View.three() -> View { View { kind:.Button } }
 
     def test_project_write_failure_preserves_empty_destination_and_allows_retry(self) -> None:
         with tempfile.TemporaryDirectory() as temp, patch.object(package, "local_files", return_value={
-            "package.blood": b'version: "0.5.0"'
+            "package.blood": b'version: "0.5.1"'
         }), patch.object(package, "app_files") as files:
             target = Path(temp)
             files.return_value = {"desk/main.blood": b"app", "desk/main.blood/conflict": b""}
@@ -608,7 +608,7 @@ pub fn View.three() -> View { View { kind:.Button } }
 
     def test_new_project_skips_git_in_a_parent_worktree(self) -> None:
         with tempfile.TemporaryDirectory() as temp, patch.object(package, "local_files", return_value={
-            "package.blood": b'version: "0.5.0"'
+            "package.blood": b'version: "0.5.1"'
         }), patch.object(package, "app_files", return_value={"README.md": b"starter"}), patch.object(
             package.subprocess, "run"
         ) as run:
@@ -711,13 +711,13 @@ pub fn View.three() -> View { View { kind:.Button } }
             workspace.unlink()
             with self.assertRaisesRegex(ValueError, "missing workspace.blood"):
                 catalog.verify_starter(work, version, tar)
-            for bad_pin in (b'// toolchain: "0.0.27"', b'toolchain: ""',
-                            b'toolchain: "0.0.27"\n toolchain: "0.0.26"'):
+            for bad_pin in (b'// toolchain: "0.0.30"', b'toolchain: ""',
+                            b'toolchain: "0.0.30"\n toolchain: "0.0.26"'):
                 with self.subTest(pin=bad_pin):
-                    workspace.write_bytes(original.replace(b'toolchain: "0.0.27"', bad_pin))
+                    workspace.write_bytes(original.replace(b'toolchain: "0.0.30"', bad_pin))
                     with self.assertRaisesRegex(ValueError, "one toolchain pin"):
                         catalog.verify_starter(work, version, tar)
-            workspace.write_bytes(original.replace(b"0.0.27", b"0.0.26"))
+            workspace.write_bytes(original.replace(b"0.0.30", b"0.0.26"))
             with self.assertRaisesRegex(ValueError, "does not match pinned BLOOD"):
                 catalog.verify_starter(work, version, tar)
             workspace.write_bytes(original)

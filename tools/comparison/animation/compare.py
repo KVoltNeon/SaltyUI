@@ -108,8 +108,8 @@ def main():
     args.add_argument("--write", action="store_true", help="Record a local run as checked-in evidence")
     config = args.parse_args()
     blood = shutil.which(config.blood)
-    if not blood or not run(ROOT, blood, "--version").startswith("blood 0.0.27 "):
-        raise SystemExit("Use BLOOD 0.0.27")
+    if not blood or not run(ROOT, blood, "--version").startswith("blood 0.0.30 "):
+        raise SystemExit("Use BLOOD 0.0.30")
     report = dict(platform=platform.platform(), arch=platform.machine(), blood=run(ROOT, blood, "--version"))
     with TemporaryDirectory(dir=REFS, prefix="salty-animation-") as directory:
         tmp = Path(directory)

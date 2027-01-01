@@ -35,7 +35,7 @@ It does not follow each child's paint transform.
 
 ## Reproduce the checks
 
-Run `blood test tests/element_contents_tests.blood` with BLOOD 0.0.27.
+Run `blood test tests/element_contents_tests.blood` with BLOOD 0.0.30.
 The Windows headless checks cover wrapping, removal and restoration, grid
 placement, scroll clipping, inherited styles, scoped keys, tab and pointer
 targets, stale press cancellation and rollback. The wrapping case uses

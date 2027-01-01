@@ -10,7 +10,7 @@ From the repository root, run the following in Windows PowerShell 5.1 or PowerSh
 & .\tests\consumer\verify.ps1
 ~~~
 
-Pass `-Blood C:\path\to\blood.exe` to supply BLOOD 0.0.27. Otherwise the script resolves the [pinned installation](../../docs/toolchain.md). Pass `-Keep` to retain the temporary workspace. Its `counter.exe` opens a small native window with a button. The script itself runs the headless test and links the executable without opening a window.
+Pass `-Blood C:\path\to\blood.exe` to supply BLOOD 0.0.30. Otherwise the script resolves the [pinned installation](../../docs/toolchain.md). Pass `-Keep` to retain the temporary workspace. Its `counter.exe` opens a small native window with a button. The script itself runs the headless test and links the executable without opening a window.
 
 ## Package layout
 
@@ -25,7 +25,7 @@ salty/
     native/
 ~~~
 
-The [workspace template](workspace.blood.in) pins BLOOD 0.0.27 at the workspace root. Keep both local packages in that workspace. Both the standalone repository and the sample workspace leave the toolchain field out of the member manifests, so the same library manifest works in either checkout.
+The [workspace template](workspace.blood.in) pins BLOOD 0.0.30 at the workspace root. Keep both local packages in that workspace. Both the standalone repository and the sample workspace leave the toolchain field out of the member manifests, so the same library manifest works in either checkout.
 
 The [consumer manifest](package.blood.in) explicitly grants `.Fs` to the application and its local dependency. The [entry](main.blood.in) declares `needs { std.sys.Fs }` because the shared desktop runner can execute file commands, even though this counter sends none. It provides the framework's Desktop, Graphics and Services from the dependency. `allow_ffi: true` authorizes trusted native code. A host capability list does not sandbox that code. The staged framework retains the standalone manifest's capability settings.
 

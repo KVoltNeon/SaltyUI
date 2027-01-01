@@ -21,7 +21,7 @@ The child keeps its expanded dimensions behind the moving clip. Pointer hits res
 
 ## Reproduce
 
-Run `blood test tests/reflow_tests.blood tests/binding_tests.blood tests/authoring_tests.blood examples/library.blood` with BLOOD 0.0.27. The controlled clock checks sibling movement, entry, exit, interruption, pointer clipping, focus restoration, measured ancestors and reduced motion. On Windows x64 with LLVM, FFmpeg and BLOOD on PATH, capture the software-rendered queue at 96 DPI.
+Run `blood test tests/reflow_tests.blood tests/binding_tests.blood tests/authoring_tests.blood examples/library.blood` with BLOOD 0.0.30. The controlled clock checks sibling movement, entry, exit, interruption, pointer clipping, focus restoration, measured ancestors and reduced motion. On Windows x64 with LLVM, FFmpeg and BLOOD on PATH, capture the software-rendered queue at 96 DPI.
 
 ```powershell
 python -B tools/premium/offscreen.py --app examples/library.blood --factory "Library {}" --scene reflow --width 1120 --height 800 --times-ms 0 200 240 280 400 500 540 620 720 --click 200 450 728 --click 500 788 728 --watch play --max-step 230
